@@ -35,8 +35,9 @@ import (
 // targets, may be stale when a fence lifts (a routing switch, a revert, an
 // unfence): table rules apply when a statement is planned. So the executor
 // does not wait for a new leader, which a fenced shard never gets: it waits
-// until the catalog snapshot no longer fences the target that refused it,
-// plans the statement again, and runs it again. A statement in a transaction
+// until the catalog snapshot no longer fences the shard that serves the
+// target that refused it (under the snapshot's shard rules, the shard the
+// next attempt is sent to), plans the statement again, and runs it again. A statement in a transaction
 // is retried only while nothing of the transaction has reached a pooler;
 // otherwise the client gets the MTF02, which tells it to retry.
 
@@ -44,8 +45,9 @@ import (
 // gateway's sharding catalog cache.
 type RoutingSnapshots interface {
 	// WaitForUnfenced fetches the database's snapshot and returns once the
-	// installed one has no admission fence on shard of tableGroup, or with
-	// ctx's error when ctx ends first.
+	// installed one has no admission fence on the shard that serves shard of
+	// tableGroup under its routing rules, or with ctx's error when ctx ends
+	// first.
 	WaitForUnfenced(ctx context.Context, database, tableGroup, shard string) error
 }
 
@@ -97,8 +99,8 @@ const (
 // without forwarding its rows (resolve_set_config's resolve), or sent output
 // the gateway produced itself, before a later step was refused.
 //
-// Each retry waits until the snapshot no longer fences the target that
-// refused the last attempt, then runs, the first one at once and each later
+// Each retry waits until the snapshot no longer fences the shard that serves
+// the target that refused the last attempt, then runs, the first one at once and each later
 // one after a growing backoff (fenceRetryBaseDelay, doubling up to
 // fenceRetryMaxDelay). A snapshot that still fences the target is not worth a
 // retry; one that does not can still meet a pooler that has not caught up
