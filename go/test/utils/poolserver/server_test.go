@@ -75,7 +75,9 @@ func TestAllocPortIsImmediatelyBindable(t *testing.T) {
 	port, err := c.AllocPort()
 	require.NoError(t, err)
 
-	l, bindErr := net.Listen("tcp", fmt.Sprintf("localhost:%d", port))
+	require.GreaterOrEqual(t, port, 20000)
+	require.Less(t, port, 30000)
+	l, bindErr := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	require.NoError(t, bindErr, "port %d should be bindable immediately after AllocPort", port)
 	l.Close()
 

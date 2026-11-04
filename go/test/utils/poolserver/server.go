@@ -74,6 +74,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strconv"
@@ -201,22 +202,27 @@ func (s *Server) handleConn(conn net.Conn) {
 // allocPort finds a free port, records it in the registry, and returns it.
 // The listener is closed immediately so the port can be bound by callers.
 func (s *Server) allocPort() (int, error) {
-	l, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		return 0, fmt.Errorf("open listener: %w", err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-
+	// Child HTTP servers bind the wildcard address. Probe the same address,
+	// not just one localhost family. Use a non-ephemeral range so clients of
+	// services already under test do not consume the port before the child binds.
+	const first, span = 20000, 10000
+	start := rand.IntN(span)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	// Rare collision: OS returned a port already in our registry.
-	if _, exists := s.allocated[port]; exists {
-		return 0, errors.New("port collision, retry")
+	for n := range span {
+		port := first + (start+n)%span
+		if _, exists := s.allocated[port]; exists {
+			continue
+		}
+		l, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(port)))
+		if err != nil {
+			continue
+		}
+		s.allocated[port] = struct{}{}
+		l.Close()
+		return port, nil
 	}
-	s.allocated[port] = struct{}{}
-	return port, nil
+	return 0, errors.New("no available test port in 20000-29999")
 }
 
 // returnPort removes port from the registry.

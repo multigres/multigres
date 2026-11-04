@@ -70,18 +70,11 @@ falls into the bootstrap race described above.
 
 ## Configuration: two config files, and why `pg2` isn't in either
 
-Multigres generates pgBackRest's config from templates rather than letting
-an operator hand-write it, and splits it into two files with different
-owners and different trust levels:
-
-| Config                     | Owner       | Purpose                                      | Contains secrets?                                             |
-| -------------------------- | ----------- | -------------------------------------------- | ------------------------------------------------------------- |
-| `pgbackrest.conf` (client) | multipooler | runs `backup` / `restore` / `info`           | yes: repo credentials, cipher passphrases (mode `0600`)       |
-| `pgbackrest-server.conf`   | pgctld      | runs the TLS server other poolers connect to | no: only the paths of the TLS cert/key/CA files (mode `0644`) |
-
-Both live in `<pooler-dir>/pgbackrest/` and are rendered from the templates in
-`config/pgbackrest/` by `go/common/backup` (`WriteClientConfig`,
-`WriteServerConfig`).
+pgbackrestd owns both pgBackRest configurations, in `<sidecar-state-dir>/conf/`,
+and keeps credentials out of their rendered text. Its supervised workers use
+`<sidecar-state-dir>/lock/` and its spool. Inspect pgbackrestd logs for child,
+TLS and credential failures; inspect PostgreSQL logs for the WAL command's
+exit status. Multipooler owns repository reconciliation, not pgBackRest children.
 
 Both are static per-pooler except for one thing: **`pg2-*` is never written
 into a config file at all.** pgBackRest's `pg2` settings point at a second
@@ -151,8 +144,33 @@ and reports its health through the `pgbackrest.server.up`,
 
 ## WAL archiving
 
-The primary's `archive_command` is `pgbackrest archive-push`, rendered with
-`archive-async=y` for every repository count. In synchronous mode each WAL
+The sidecar release uses the existing on-disk WAL command strings:
+
+```text
+"${MULTIGRES_WAL_BIN_DIR:?}"/pgbackrest-archive-wal "%p"
+"${MULTIGRES_WAL_BIN_DIR:?}"/pgbackrest-restore-wal "%f" "%p"
+```
+
+Upgrade pgctld, both independent executable copies, multipooler and pgbackrestd
+together. **Restart PostgreSQL under the new pgctld.** Live adoption of a
+postmaster from the preceding release is unsupported. Recognised legacy
+settings are converted on stopped volumes, including data restored from a
+pre-conversion backup. Unrecognised assignments remain unchanged and show
+`wal_command_unrecognized` in backup readiness. A valid retained database can
+start without pgbackrestd. Until the sidecar is verified and configured, WAL
+archival fails and retries; streaming standbys can continue using replication.
+An incomplete restore marker still fences that data directory.
+
+The same commands work after a downgrade to the preceding release with the
+flag enabled. Restart PostgreSQL with the preceding release's pgctld and both
+of its local pgBackRest executable copies. Its multipooler regenerates the
+local pgBackRest configuration and passfile with the preceding deployment's
+credentials. The sidecar keeps its configuration and spool separate.
+
+The executables connect to the Unix socket selected at PostgreSQL launch by
+`MULTIGRES_WAL_SOCKET` (default `/run/pgbackrest-wal/wal.sock`). The sidecar runs
+`archive-push` with `archive-async=y` on Linux and explicitly resets the push
+queue cap. In synchronous mode each WAL
 segment costs a full process start, config load, repo connection and
 `archive.info` read, and pgBackRest cannot push more than one segment per
 invocation, so `[global:archive-push] process-max` buys no parallelism
@@ -173,21 +191,15 @@ What this does and does not change for durability:
   acknowledges and drops WAL once the backlog exceeds it, which silently
   breaks PITR. The trade-off is unchanged from synchronous mode: if the
   repository stays unreachable, WAL fills the primary's disk.
-- `spool-path` (`<pooler-dir>/pgbackrest/spool`) holds those tiny ack files
-  for archive-push and up to `archive-get-queue-max` (128MiB) of prefetched
-  WAL for archive-get. It needs no extra provisioning. pgBackRest prunes an
-  ack only when a later async run finds no matching `.ready` file, and it
-  trusts any ack it finds, so the spool must not survive a restart of the
-  host's WAL history: timeline IDs keep segment names unique within one
-  cluster, but a fresh `initdb` against a fresh repository in a reused
-  pooler directory could recycle a same-named segment that never reached
-  the repository. Nothing clears the spool today.
-- archive-push runs as the postgres OS user and now writes to `spool-path`
-  and takes a lock in `lock-path`, both created by multipooler. That works
-  because multipooler and postgres share a uid (postgres already has to read
-  the 0600 `pgbackrest.conf`). A uid split fails loudly: the foreground
-  archive-push reports the permission error in the postgres log, and the
-  bootstrap-time `pgbackrest check` aborts cluster creation.
+- The active `spool-path` lives under `<sidecar-state-dir>/spool/<physical-repository-set-digest>`.
+  It contains small archive-push acknowledgements and the archive-get prefetch
+  queue. Remapping repository numbers or physical locations never reuses the previous spool's acknowledgements.
+  The sidecar resets push acknowledgements during stanza reset or fresh
+  bootstrap, and clears prefetched entries after restore. Do not copy a spool
+  between locations or reuse it after replacing repository contents.
+- Both WAL executables bind every socket request to the verified sidecar
+  instance, repository location and shard scope. A crossed or replaced socket
+  fails without acknowledging WAL or installing a fetched file.
 - `archive-async` also applies to `restore_command` (`archive-get`): a
   standby catching up from the archive prefetches segments into the spool.
   Its prefetcher detaches from the restore-wrapper's process group, so
@@ -205,15 +217,13 @@ from measurements is a follow-up.
 
 ### Rolling out and rolling back
 
-The change is in the rendered `pgbackrest.conf`, which multipooler writes at
-startup; a restart of multipooler on each pod is enough, and postgres picks
-up the new mode on its next `archive_command` invocation. After rollout,
-watch `pg_stat_archiver` (`failed_count`, `last_failed_wal`) and the
-`archive_status` backlog on the primary, and check
-`<pooler-dir>/pgbackrest/log/multigres-archive-push-async.log` exists. To
-roll back, deploy the previous multipooler image and restart it: the conf is
-re-rendered with `archive-async=n`, in-flight async pushes finish or are
-retried by postgres, and nothing in the repository or WAL changes shape.
+Rollback requires a matched deployment: stop PostgreSQL and use the preceding
+release's pgctld, multipooler and both WAL executables, with its configuration
+and credentials. Restart PostgreSQL under that release. The stable commands
+remain unchanged on disk. Check PostgreSQL's `pg_stat_archiver`, its
+`pg_wal/archive_status` backlog, and the pgBackRest logs in that deployment.
+Do not roll back only multipooler or assume the old log location applies to a
+running sidecar deployment.
 
 ## Ongoing backups default to replicas
 
@@ -252,6 +262,108 @@ In production environments, the pgBackRest repository typically resides
 in an object store, such as AWS S3. These tend to provide encryption at
 rest for further security.
 
+## S3 endpoint verification
+
+pgBackRest verifies the S3 endpoint's TLS certificate against the system
+trust store. Two fields of the S3 backup location change that, and each
+pgbackrestd is started with the matching flag:
+
+| Location field    | pgbackrestd flag       | pgBackRest option              |
+| ----------------- | ---------------------- | ------------------------------ |
+| `ca_file`         | `--s3-ca-file`         | `repoN-storage-ca-file=<file>` |
+| `skip_tls_verify` | `--s3-skip-tls-verify` | `repoN-storage-verify-tls=n`   |
+
+`ca_file` is a PEM file of the certificate authorities that verify the
+endpoint, for a self-hosted S3 service behind a private CA. It may hold
+several certificates, and a self-signed server certificate works as its own
+CA. The sidecar requires an absolute path that is outside the data volume
+after symbolic links are resolved and a regular file that holds a
+certificate, and adds read access to that one file for the pgBackRest
+commands that open the repository. That is a statement about the added
+access only: every pgBackRest command can already read `/etc` and the system
+trust stores, so a CA file kept there is readable by all of them. pgBackRest
+reads the file for every command, so new
+content at the same path applies from the next command on. To rotate the
+CA, put the old and the new one in the file, switch the endpoint's
+certificate, then remove the old one: a command that started before a change
+keeps the file it read, and fails and is retried if the endpoint's
+certificate stops matching it.
+
+OpenSSL finds a trust anchor by subject name. If the file holds two
+self-signed certificates with the same subject and no key identifiers (an old
+and a new server certificate, both `CN=s3.internal.example`), only the first
+is tried, so put the one in use first.
+
+`skip_tls_verify` turns verification off. It is never set implicitly and
+cannot be combined with `ca_file`. A sidecar started with it:
+
+- logs a warning (`TLS certificate verification of the S3 endpoint is OFF`)
+  when it starts and for every Configure it applies,
+- reports `s3_tls_verify_disabled: true` in its `Status` response,
+- exports the gauge `pgbackrest.s3.tls_verify_disabled` with value 1.
+
+Both settings are part of the location fingerprint that multipooler compares
+with its sidecar's: a sidecar that verifies differently from the topology's
+backup location is refused until it is restarted with matching flags. That
+holds for a sidecar restarted on its own while multipooler keeps running: it
+does not load the configuration an instance with other settings saved, it
+refuses a Configure that names another fingerprint, and multipooler does not
+configure it, so it archives nothing until its flags match again. They
+are not part of the repository's identity, so changing the CA of an existing
+repository does not make it a different repository.
+
+### Changing a location setting
+
+To change the CA file path or the verification setting of a running shard,
+change the database record's backup location and restart each sidecar with
+the matching flags, in either order:
+
+- A sidecar restarted first reports a fingerprint the record does not name.
+  Multipooler reads the record again on every sync pass (10 seconds) and
+  leaves the sidecar unconfigured until the record names what the sidecar
+  serves. It then configures the sidecar without being restarted. WAL queues
+  in postgres meanwhile.
+- A multipooler that starts while its sidecar still runs with the old
+  settings does not become ready and does not start postgres. It reads the
+  record and the sidecar again every sync interval, and exits with
+  `pgbackrest sidecar location does not match topology` if they still differ
+  when its topology load timeout ends.
+
+Changing the record alone stops nothing: a multipooler and a sidecar that both
+run with the old settings keep archiving with them until the sidecar is
+restarted.
+
+### A sidecar that stays unconfigured
+
+A sidecar that does not load its saved configuration (it was saved under
+another fingerprint, by a build that recorded none, or the file is damaged)
+moves the file to `state/generations.json.bad*`, logs
+`persisted generations could not be loaded`, reports the reason as
+`state_error` in `Status`, and waits for multipooler's Configure. It refuses
+any revision below the one the file held. Multipooler and pgbackrestd must be
+the same build: the sidecar refuses a Configure that names no fingerprint.
+
+The first start after an upgrade from a build whose saved configuration has no
+fingerprint takes this path once per pod. The sidecar offers the list from the
+file it set aside (`set_aside_repos` in `Status`) and multipooler sends it
+back at the same revision, so the sidecar is configured within one sync
+interval and needs no database for it.
+
+If the file is damaged the sidecar has no list to offer, and multipooler's
+copy on the data volume may be older than the revision the sidecar refuses
+below. Multipooler then logs `pgbackrest sidecar is not configured and refused
+this pooler's copy of the generation list` with both revisions. It resolves on
+its own once multipooler can read that revision from the generation table,
+which needs postgres on that pod to answer queries. A standby that cannot
+start without WAL from the archive never gets there. To recover it, remove
+`generations.json.bad*` from that sidecar's state directory and restart the
+sidecar: with no revision to refuse below, it accepts multipooler's copy. That
+is safe while the copy's list is current, which it always is while only the
+initial repository generation exists.
+
+For the local provisioner, see
+[Self-hosted S3](../local-cluster.md#self-hosted-s3).
+
 ## No in-place restores
 
 Restore is guarded so it can only run against a data directory that is
@@ -266,3 +378,68 @@ one purpose: bringing up a new (or being-rebuilt) replica from a known-good
 backup. It is intentionally **not** a disaster-recovery "restore on top of
 a live primary" tool, and not a point-in-time-recovery workflow against an
 existing cluster.
+
+### Interrupted bootstrap stanza delete
+
+Bootstrap may delete a stale stanza only when an earlier attempt left a
+bootstrap marker, no backup exists, and the archive is not in use. The shard's
+backup lease stays held until exact worker settlement or proven retirement.
+Cancellation and lease loss close a per-delete pipe. The worker supervisor
+signals and reaps independently of the sidecar daemon, including while the
+daemon is suspended. A canceled registration cannot authorize a late Run;
+no timeout or shutdown reply is proof of settlement. If the sidecar cannot
+prove quiescence from its own worker supervision, it logs the run and exits
+non-zero instead of admitting conflicting operations.
+The operator runs the sidecar as PID 1 in its own Linux PID namespace, so
+teardown of that container kills its remaining workers. A local or shared-PID
+restart is not equivalent and still requires positive worker retirement.
+
+**Risk shared with main:** lease expiry or revocation can let another pooler
+bootstrap the same empty repository before the previous pooler's delete has
+stopped. A suspended supervisor is analogous to a suspended multipooler
+on main, where the worker also outlives a frozen owner. The lease is not proof
+of another container's worker retirement. A forced Backup RPC can revoke
+the lease and proceed after five seconds, while the old holder may need up
+to one ten-second check interval to notice. The runnable supervisor then
+escalates after one second, so the normal overlap can still be about six
+seconds. This race predates the sidecar.
+Bootstrap records the attempt's PostgreSQL system ID and backup job before
+dispatch. Uncached repository info must confirm that exact job and system ID
+with explicit repository health. Confirmation retries after restore; it can
+clear only the recorded marker revision. A vanished or
+mismatched stanza is a bootstrap failure, not success. This check does not
+prevent a later concurrent deletion. There is no separate topology fence.
+
+On sidecar replacement, multipooler watches the control socket directory and
+refreshes the verified WAL identity; periodic reconciliation is the fallback.
+Until that succeeds, an obsolete identity returns HTTP 412 and PostgreSQL
+retries without discarding WAL. Check the control socket and multipooler if
+412 persists, and monitor the retained WAL backlog while repairing it. A
+physical repository remap never updates a running sidecar. It stops new
+admission, removes WAL authorization, and saves the new mapping for the
+replacement before exiting non-zero. Revocation is durable and must succeed before staging;
+if staging fails, the current instance keeps its old mapping and retries on
+reconciliation instead of restarting. Check sidecar Status and logs for the
+cause and desired mapping, or alert on `pgbackrest_repository_handoff_blocked`.
+Conflicting mappings at the same revision are refused. Kubernetes restarts the container;
+with the local provisioner, restart pgbackrestd explicitly. A replacement
+starts with a new instance ID and WAL cutover token. A delayed response or a
+bootstrap delete classified by the old instance cannot authorize work on the
+new one. Refreshing credentials for the same physical targets can remain
+in place.
+
+A container restart can retain its emptyDir, while replacing the pod loses
+it. Neither makes pgBackRest's spool the WAL source: an unacknowledged
+segment and its `.ready` marker remain in PostgreSQL's `pg_wal`, and the next
+archiver invocation rebuilds the queue. An empty archive-get prefetch spool
+is similarly repopulated from the repository. WAL already acknowledged
+before a cutover resides in the old repository; a remap is not a migration of
+that history. To retain recovery across the boundary, keep the old repository
+available or migrate its backups and WAL before retiring it.
+
+A restored backup with an unrecognised WAL command leaves
+`.multigres-restore-terminal` next to the ordinary restore sentinel in the
+pooler directory. The first file records the backup and reason. Preserve both
+while diagnosing. After arranging a known-good backup, remove only the
+terminal marker to allow a new fenced restore; do not remove the ordinary
+restore sentinel to force PostgreSQL to start.

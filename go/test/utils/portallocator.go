@@ -130,7 +130,8 @@ func getFreePortLocal(t *testing.T) int {
 	}()
 
 	for {
-		lis, err := net.Listen("tcp", "localhost:0")
+		//nolint:gosec // G102: probe the wildcard bind used by child services, then close.
+		lis, err := net.Listen("tcp", ":0")
 		if err != nil {
 			t.Fatalf("failed to allocate free port: %v", err)
 		}
