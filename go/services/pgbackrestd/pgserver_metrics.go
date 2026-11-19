@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
 
@@ -27,6 +28,7 @@ const pgServerMeterName = "github.com/multigres/multigres/go/services/pgbackrest
 // registerPgServerMetrics exports the gauges under the names pgctld used for
 // the same child, so existing dashboards keep working.
 func (s *Server) registerPgServerMetrics() {
+	s.registerRepositoryHandoffMetric()
 	p := &s.pg
 	meter := otel.Meter(pgServerMeterName)
 	up, err := meter.Int64ObservableGauge("pgbackrest.server.up",
@@ -87,5 +89,26 @@ func (s *Server) registerTLSVerifyMetric() {
 	}, disabled)
 	if err != nil {
 		s.logger.Warn("register pgbackrest.s3.tls_verify_disabled", "error", err)
+	}
+}
+
+func (s *Server) registerRepositoryHandoffMetric() {
+	meter := otel.Meter(pgServerMeterName)
+	gauge, err := meter.Int64ObservableGauge("pgbackrest.repository_handoff_blocked", metric.WithDescription("1 when a repository handoff is blocked or the configured WAL token is missing"))
+	if err != nil {
+		s.logger.Warn("register repository handoff metric", "error", err)
+		return
+	}
+	if _, err := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		if failure := s.remapFailure.Load(); failure != nil {
+			o.ObserveInt64(gauge, 1, metric.WithAttributes(attribute.String("stage", failure.stage), attribute.Int64("desired_revision", failure.revision), attribute.String("desired_mapping", failure.desired)))
+		} else if s.configured() && !s.walCutoverPublished() {
+			o.ObserveInt64(gauge, 1, metric.WithAttributes(attribute.String("stage", "wal authorization")))
+		} else {
+			o.ObserveInt64(gauge, 0)
+		}
+		return nil
+	}, gauge); err != nil {
+		s.logger.Warn("register repository handoff callback", "error", err)
 	}
 }

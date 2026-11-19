@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -209,7 +210,9 @@ func repos(pairs ...uint32) []*pb.RepoGeneration {
 
 func (h *controlHarness) configure(t *testing.T, rev int64, r []*pb.RepoGeneration) *pb.ConfigureResponse {
 	t.Helper()
-	resp, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: rev, Repos: r}))
+	req := connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: rev, Repos: r})
+	req.Header().Set("X-Multigres-Repository-Scope", "scope:"+h.s.scope)
+	resp, err := h.client.Configure(t.Context(), req)
 	require.NoError(t, err)
 	return resp.Msg
 }
@@ -246,6 +249,26 @@ func (h *controlHarness) runRaw(ctx context.Context, req *pb.RunRequest) (runRes
 		req.Restore = &pb.RestoreOperation{Id: uuid.NewString(), Sequence: h.s.restoreRecord.GetOperation().GetSequence() + 1, Predecessor: h.s.restoreRecord.GetOperation().GetId(), Incarnation: h.s.incarnation}
 		h.s.restoreMu.Unlock()
 	}
+	if req.Command == pb.Command_COMMAND_STANZA_DELETE && req.ExpectedInstanceId == h.s.incarnation && !h.s.deleteLatched() {
+		stop, cancel, err := os.Pipe()
+		if err != nil {
+			return runResult{}, err
+		}
+		verify, proof, err := os.Pipe()
+		if err != nil {
+			stop.Close()
+			cancel.Close()
+			return runResult{}, err
+		}
+		defer verify.Close()
+		defer cancel.Close()
+		if !h.s.registerDelete(deleteKey{req.ExpectedInstanceId, req.RunId}, deletePipes{stop, proof}) {
+			stop.Close()
+			proof.Close()
+			return runResult{}, errors.New("test delete registration refused")
+		}
+	}
+
 	stream, err := h.client.Run(ctx, connect.NewRequest(req))
 	if err != nil {
 		return runResult{}, err
@@ -309,7 +332,7 @@ func TestConfigure_RejectsOlderRevision(t *testing.T) {
 	assert.Equal(t, map[uint32]uint32{1: 1}, h.s.snapshot().Repos)
 
 	// Equal is accepted: a retry of the same Configure must succeed.
-	resp = h.configure(t, 5, repos(1, 1, 2, 2))
+	resp = h.configure(t, 5, repos(1, 1))
 	assert.True(t, resp.Accepted)
 	assert.Equal(t, int64(5), resp.HeldRevision)
 }
@@ -454,7 +477,7 @@ func TestRender_FixedSettings(t *testing.T) {
 	conf := readFile(t, h.s.cfg.stateSub(fileClientConf))
 	for _, want := range []string{
 		"log-level-file=off", "log-level-stderr=info", "archive-get-queue-max=512MiB",
-		"lock-path=" + h.s.cfg.stateSub(dirLock), "spool-path=" + h.s.cfg.stateSub(dirSpool),
+		"lock-path=" + h.s.cfg.stateSub(dirLock), "spool-path=" + testActiveRepoSpool(t, h.s),
 		"log-path=" + h.s.cfg.stateSub(dirLog),
 		"repo1-type=posix", "repo1-path=" + h.s.cfg.FSRepoPath,
 		"pg1-path=" + h.s.cfg.PGData, "pg1-socket-path=" + h.s.cfg.PGSocketDir,
@@ -514,7 +537,7 @@ func TestConfigure_FailedConfigureChangesNothing(t *testing.T) {
 	t.Run("key file unreadable", func(t *testing.T) {
 		require.NoError(t, os.Rename(keys, keys+".gone"))
 		defer func() { require.NoError(t, os.Rename(keys+".gone", keys)) }()
-		_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
+		_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1)}))
 		require.Error(t, err)
 		assertUnchanged(t)
 	})
@@ -526,7 +549,7 @@ func TestConfigure_FailedConfigureChangesNothing(t *testing.T) {
 		dir := h.s.cfg.stateSub(dirState)
 		require.NoError(t, os.Chmod(dir, 0o500))
 		defer func() { require.NoError(t, os.Chmod(dir, 0o700)) }()
-		_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
+		_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1)}))
 		require.Error(t, err)
 		assert.Equal(t, connect.CodeInternal, connect.CodeOf(err))
 		// The conf was rendered for the new list before the write failed, and
@@ -537,16 +560,16 @@ func TestConfigure_FailedConfigureChangesNothing(t *testing.T) {
 	t.Run("pgpass cannot be read", func(t *testing.T) {
 		h.s.cfg.PGPasswordFile = filepath.Join(t.TempDir(), "missing")
 		defer func() { h.s.cfg.PGPasswordFile = "" }()
-		_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
+		_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1)}))
 		require.Error(t, err)
 		assertUnchanged(t)
 	})
 
 	// And the next, valid Configure goes through: nothing was left locked or
 	// half-applied.
-	require.True(t, h.configure(t, 2, repos(1, 1, 2, 2)).Accepted)
+	require.True(t, h.configure(t, 2, repos(1, 1)).Accepted)
 	_, got := h.s.held()
-	assert.Equal(t, []repoGen{{1, 1}, {2, 2}}, got)
+	assert.Equal(t, []repoGen{{1, 1}}, got)
 }
 
 // Several fields change in one Configure: the generations, their repo
@@ -557,34 +580,24 @@ func TestConfigure_SeveralFieldsInOneUpdate(t *testing.T) {
 	h := newControlHarness(t, func(c *Config) { c.CipherKeyFile = keys })
 	require.True(t, h.configure(t, 1, repos(1, 1, 2, 2)).Accepted)
 
-	resp, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{
-		LocationFingerprint: h.s.cfg.locationFingerprint(),
-		Revision:            2, Repos: repos(2, 1, 3, 3, 1, 2), WalSegmentSizeBytes: 1 << 30,
-	}))
+	old := h.s.incarnation
+	req := &pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(2, 1, 3, 3, 1, 2), WalSegmentSizeBytes: 1 << 30}
+	_, err := h.s.configure(req)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	assert.Equal(t, map[uint32]uint32{1: 1, 2: 2}, h.s.snapshot().Repos)
+	s2 := restartServer(t, h.s)
+	require.NotEqual(t, old, s2.incarnation)
+	assert.Equal(t, map[uint32]uint32{1: 2, 2: 1, 3: 3}, s2.snapshot().Repos)
+	assert.Equal(t, uint32(1<<30), s2.walSegmentSize())
+	requireConsistent(t, s2)
+	req.Revision = 3
+	req.WalSegmentSizeBytes = 0
+	resp, err := s2.configure(req)
 	require.NoError(t, err)
-	require.True(t, resp.Msg.Accepted)
-
-	assert.Equal(t, map[uint32]uint32{1: 2, 2: 1, 3: 3}, h.s.snapshot().Repos)
-	assert.Equal(t, uint32(1<<30), h.s.walSegmentSize())
-	conf := readFile(t, h.s.cfg.stateSub(fileClientConf))
-	assert.Contains(t, conf, "repo1-path="+h.s.cfg.FSRepoPath+"/gen-2")
-	assert.Contains(t, conf, "repo2-path="+h.s.cfg.FSRepoPath+"\n", "generation 1 sits on repo 2, so its path has no gen suffix")
-	assert.Contains(t, conf, "repo3-path="+h.s.cfg.FSRepoPath+"/gen-3")
-
-	st, err := h.client.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
-	require.NoError(t, err)
-	assert.Equal(t, []*pb.RepoGeneration{{Generation: 2, RepoNumber: 1}, {Generation: 1, RepoNumber: 2}, {Generation: 3, RepoNumber: 3}}, st.Msg.Repos)
-
-	// An omitted segment size keeps the established one rather than
-	// resetting to the default.
-	resp, err = h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 3, Repos: repos(1, 1)}))
-	require.NoError(t, err)
-	require.True(t, resp.Msg.Accepted)
-	assert.Equal(t, uint32(1<<30), h.s.walSegmentSize())
+	require.True(t, resp.Accepted)
+	assert.Equal(t, uint32(1<<30), s2.walSegmentSize())
 }
 
-// A to B to A again: the return trip renders exactly what the first A did,
-// and a replayed A at the old revision is refused.
 func TestConfigure_RevertedMidFlight(t *testing.T) {
 	keys := writeKeyFile(t, `{"1":"one","2":"two"}`)
 	h := newControlHarness(t, func(c *Config) { c.CipherKeyFile = keys })
@@ -592,34 +605,36 @@ func TestConfigure_RevertedMidFlight(t *testing.T) {
 	confA := readFile(t, h.s.cfg.stateSub(fileClientConf))
 	snapA := *h.s.snapshot()
 
-	require.True(t, h.configure(t, 2, repos(1, 1, 2, 2)).Accepted)
-	assert.NotEqual(t, confA, readFile(t, h.s.cfg.stateSub(fileClientConf)))
-
-	assert.False(t, h.configure(t, 1, repos(1, 1)).Accepted, "the old revision cannot roll the list back")
-	assert.Equal(t, map[uint32]uint32{1: 1, 2: 2}, h.s.snapshot().Repos)
-
-	require.True(t, h.configure(t, 3, repos(1, 1)).Accepted)
-	assert.Equal(t, confA, readFile(t, h.s.cfg.stateSub(fileClientConf)))
-	assert.Equal(t, snapA, *h.s.snapshot())
+	stage := func(s *Server, rev int64, mapping []*pb.RepoGeneration) *Server {
+		t.Helper()
+		_, err := s.configure(&pb.ConfigureRequest{LocationFingerprint: s.cfg.locationFingerprint(), Revision: rev, Repos: mapping})
+		require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+		return restartServer(t, s)
+	}
+	s2 := stage(h.s, 2, repos(1, 1, 2, 2))
+	assert.NotEqual(t, confA, readFile(t, s2.cfg.stateSub(fileClientConf)))
+	res, err := s2.configure(&pb.ConfigureRequest{LocationFingerprint: s2.cfg.locationFingerprint(), Revision: 1, Repos: repos(1, 1)})
+	require.NoError(t, err)
+	assert.False(t, res.Accepted)
+	s3 := stage(s2, 3, repos(1, 1))
+	assert.Equal(t, confA, readFile(t, s3.cfg.stateSub(fileClientConf)))
+	assert.Equal(t, snapA, *s3.snapshot())
 }
 
-// Configures racing each other and commands starting meanwhile: at the end
-// the memory, the persisted state and the conf describe one and the same
-// accepted Configure, and the held revision is the highest one accepted.
 func TestConfigure_ConcurrentConsistency(t *testing.T) {
 	newFakeBackrest(t, nil, false)
 	keys := writeKeyFile(t, `{"1":"one","2":"two","3":"three"}`)
 	h := newControlHarness(t, func(c *Config) { c.CipherKeyFile = keys })
 	require.True(t, h.configure(t, 1, repos(1, 1)).Accepted)
 
-	sets := [][]*pb.RepoGeneration{repos(1, 1), repos(1, 1, 2, 2), repos(3, 1, 2, 2), repos(2, 1, 1, 2, 3, 3)}
+	mapping := repos(1, 1)
 	var maxAccepted atomic.Int64
 	maxAccepted.Store(1)
 	var wg sync.WaitGroup
 	for i := range 24 {
 		wg.Go(func() {
 			rev := int64(2 + i)
-			resp, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: rev, Repos: sets[i%len(sets)]}))
+			resp, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: rev, Repos: mapping}))
 			if err != nil || !resp.Msg.Accepted {
 				return
 			}
@@ -789,7 +804,7 @@ func TestRun_FixedFlags(t *testing.T) {
 	assert.True(t, strings.HasSuffix(lines[1],
 		"--pg2-host=10.1.1.1 --pg2-path=/d --pg2-host-type=tls --pg2-host-ca-file="+ca+" --pg2-host-cert-file="+cert+" --pg2-host-key-file="+key), lines[1])
 
-	wantRestoreCmd := `pgctld restore-wrapper '/var/lib/po'\''oler/restore.pid' --rename "%p.fetch" "%p" -- curl -sS --fail-with-body --unix-socket /run/pgbackrest-wal/wal.sock --connect-timeout 5 --max-time 600 -o "%p.fetch" http://pgbackrest/wal/%f`
+	wantRestoreCmd := backup.RestoreWALCommand
 	assert.Equal(t, wantRestoreCmd, h.s.restoreCommand())
 	assert.True(t, strings.HasSuffix(lines[5],
 		"--set=latest --type=standby --recovery-option=restore_command="+strings.ReplaceAll(wantRestoreCmd, "'", "''")), lines[5])
@@ -1030,14 +1045,14 @@ func TestConfigure_UnavailableDuringRestore(t *testing.T) {
 	}()
 	fake.waitRestoreStarted(t)
 
-	_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
+	_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1)}))
 	require.Error(t, err)
 	assert.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
 	assert.Equal(t, conf, readFile(t, h.s.cfg.stateSub(fileClientConf)))
 
 	fake.releaseRestore(t)
 	require.NoError(t, <-done)
-	assert.True(t, h.configure(t, 2, repos(1, 1, 2, 2)).Accepted)
+	assert.True(t, h.configure(t, 2, repos(1, 1)).Accepted)
 }
 
 // A failed first Configure must not leave its conf behind for start and stop
@@ -1271,7 +1286,7 @@ func TestRestore_ClearsPrefetchQueueOnly(t *testing.T) {
 	fake := newFakeBackrest(t, nil, false)
 	h := newControlHarness(t, nil)
 	require.True(t, h.configure(t, 1, repos(1, 1)).Accepted)
-	archive := filepath.Join(h.s.cfg.stateSub(dirSpool), "archive", Stanza)
+	archive := filepath.Join(testActiveRepoSpool(t, h.s), "archive", Stanza)
 	require.NoError(t, os.MkdirAll(filepath.Join(archive, "in"), 0o700))
 	require.NoError(t, os.MkdirAll(filepath.Join(archive, "out"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(archive, "in", "000000010000000000000001"), []byte("w"), 0o600))
@@ -1296,7 +1311,7 @@ func TestRestore_PlantedSpoolLinkIsNotFollowed(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(victim, Stanza, "in"), 0o700))
 	precious := filepath.Join(victim, Stanza, "in", "precious")
 	require.NoError(t, os.WriteFile(precious, []byte("keep"), 0o600))
-	require.NoError(t, os.Symlink(victim, filepath.Join(h.s.cfg.stateSub(dirSpool), "archive")))
+	require.NoError(t, os.Symlink(victim, filepath.Join(testActiveRepoSpool(t, h.s), "archive")))
 
 	res, err := h.run(t.Context(), pb.Command_COMMAND_RESTORE)
 	require.Error(t, err)
@@ -1512,17 +1527,14 @@ func TestConfigure_IdenticalConfigureLeavesTheServerAlone(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, int64(2), st.Revision, "but the state file records it")
 
-	require.True(t, h.configure(t, 3, repos(1, 1, 2, 2)).Accepted)
-	assert.Equal(t, int64(2), pauses.Load(), "a changed repository list pauses it")
-
 	n := pauses.Load()
-	resp, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 4, Repos: repos(1, 1, 2, 2), WalSegmentSizeBytes: 1 << 30}))
+	resp, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 4, Repos: repos(1, 1), WalSegmentSizeBytes: 1 << 30}))
 	require.NoError(t, err)
 	require.True(t, resp.Msg.Accepted)
 	assert.Equal(t, n+1, pauses.Load(), "a segment size that changes the rendered queue pauses it")
 
 	require.NoError(t, os.WriteFile(pw, []byte("rotated\n"), 0o600))
-	require.True(t, h.configure(t, 5, repos(1, 1, 2, 2)).Accepted)
+	require.True(t, h.configure(t, 5, repos(1, 1)).Accepted)
 	assert.Equal(t, n+2, pauses.Load(), "a rotated postgres password pauses it")
 	assert.Equal(t, "*:*:*:pgbackrest:rotated\n", readFile(t, h.s.cfg.stateSub(filePgpass)))
 }
@@ -1643,7 +1655,7 @@ func TestConfigure_ErrorAfterStateRenameIsRolledBack(t *testing.T) {
 		}
 		return false, false
 	})
-	_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
+	_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1)}))
 	require.Error(t, err)
 	require.True(t, failed, "the injected failure must have been reached")
 
@@ -1658,83 +1670,24 @@ func TestConfigure_ErrorAfterStateRenameIsRolledBack(t *testing.T) {
 	requireConsistent(t, s2)
 }
 
-// When the rollback of a failed Configure fails too, the conf on disk and the
-// state in memory can no longer be shown to agree. The server must stop
-// admitting repository work, not carry on with a child reading the new conf
-// under the old environment, and a later Configure must repair it.
-func TestConfigure_FailedRollbackStopsServing(t *testing.T) {
-	for name, stateRenamed := range map[string]bool{"state write failed before its rename": false, "state write failed after its rename": true} {
-		t.Run(name, func(t *testing.T) {
-			keys := writeKeyFile(t, `{"1":"one","2":"two"}`)
-			h := newControlHarness(t, func(c *Config) { c.CipherKeyFile = keys })
-			require.True(t, h.configure(t, 1, repos(1, 1)).Accepted)
-
-			confWrites := 0
-			failWrites(t, h.s, func(path string) (bool, bool) {
-				switch {
-				case isFile(path, fileGenerations):
-					return true, stateRenamed
-				case isFile(path, fileClientConf):
-					confWrites++
-					// The first write renders the new conf; every later one is
-					// the rollback.
-					return confWrites > 1, false
-				}
-				return false, false
-			})
-			_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
-			require.Error(t, err)
-			require.Greater(t, confWrites, 1, "the rollback must have tried to put the conf back")
-
-			require.False(t, h.s.configured(), "an unproven rollback must close admission")
-			status, err := h.client.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
-			require.NoError(t, err)
-			assert.False(t, status.Msg.GetConfigured())
-			assert.Empty(t, status.Msg.GetRepos(), "Status must not advertise a mapping the files may not match")
-			assert.Contains(t, status.Msg.GetStateError(), "could not be rolled back")
-			assert.GreaterOrEqual(t, status.Msg.GetRevision(), int64(1), "the revision floor is kept")
-			_, err = h.run(t.Context(), pb.Command_COMMAND_INFO)
-			require.Error(t, err)
-			assert.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err), "no child may start on the unproven configuration")
-
-			// A restart serves whichever complete state the file holds, with a
-			// conf rendered from it.
-			h.s.writeFileFn = nil
-			s2 := restartServer(t, h.s)
-			require.True(t, s2.configured())
-			requireConsistent(t, s2)
-		})
-	}
-}
-
-// And without a restart: the next Configure that can write repairs a server
-// that closed admission after a failed rollback.
-func TestConfigure_RepairsAfterFailedRollback(t *testing.T) {
-	keys := writeKeyFile(t, `{"1":"one","2":"two"}`)
-	h := newControlHarness(t, func(c *Config) { c.CipherKeyFile = keys })
+// Even an ambiguous same-target rollback permanently stops this instance.
+func TestConfigure_FailedRollbackRequiresNewInstance(t *testing.T) {
+	h := newControlHarness(t, nil)
 	require.True(t, h.configure(t, 1, repos(1, 1)).Accepted)
-	confWrites := 0
-	failWrites(t, h.s, func(path string) (bool, bool) {
-		switch {
-		case isFile(path, fileGenerations):
-			return true, false
-		case isFile(path, fileClientConf):
-			confWrites++
-			return confWrites > 1, false
-		}
-		return false, false
-	})
-	_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1, 2, 2)}))
+	token := backup.WALCutoverPath(h.s.cfg.WALSocket)
+	require.FileExists(t, token)
+	failWrites(t, h.s, func(path string) (bool, bool) { return isFile(path, fileGenerations), true })
+	_, err := h.s.configure(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(1, 1)})
 	require.Error(t, err)
 	require.False(t, h.s.configured())
-
+	require.NoFileExists(t, token)
+	require.NotNil(t, h.s.restartReason.Load())
 	h.s.writeFileFn = nil
-	require.True(t, h.configure(t, 2, repos(1, 1, 2, 2)).Accepted)
-	require.True(t, h.s.configured())
-	requireConsistent(t, h.s)
-	status, err := h.client.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
-	require.NoError(t, err)
-	assert.Empty(t, status.Msg.GetStateError())
+	_, err = h.s.configure(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 3, Repos: repos(2, 1)})
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	next := restartServer(t, h.s)
+	require.NotEqual(t, h.s.incarnation, next.incarnation)
+	requireConsistent(t, next)
 }
 
 // A first Configure whose state write fails after its rename must not leave a
@@ -1751,4 +1704,166 @@ func TestConfigure_FailedFirstConfigureLeavesNoStateFile(t *testing.T) {
 	h.s.writeFileFn = nil
 	s2 := restartServer(t, h.s)
 	assert.False(t, s2.configured(), "a restart must not load a first Configure that was reported failed")
+}
+
+func TestDeleteCancelRejectsLateDispatch(t *testing.T) {
+	h := newControlHarness(t, nil)
+	key := deleteKey{Instance: h.s.incarnation, Run: uuid.NewString()}
+	stop, cancel, err := os.Pipe()
+	require.NoError(t, err)
+	defer cancel.Close()
+	read, proof, err := os.Pipe()
+	require.NoError(t, err)
+	defer read.Close()
+	require.True(t, h.s.registerDelete(key, deletePipes{stop, proof}))
+	require.Equal(t, http.StatusNoContent, h.s.cancelUndispatchedDelete(key))
+	_, ok := h.s.claimDelete(key)
+	require.False(t, ok, "a delayed Run must not acquire a canceled registration")
+	require.Equal(t, http.StatusPreconditionFailed, h.s.cancelUndispatchedDelete(deleteKey{"stale", key.Run}))
+}
+
+func TestConfigurePersistentStageFailureKeepsOldMappingServing(t *testing.T) {
+	for _, afterRename := range []bool{false, true} {
+		t.Run(strconv.FormatBool(afterRename), func(t *testing.T) {
+			h := newControlHarness(t, nil)
+			require.True(t, h.configure(t, 17, repos(1, 1)).GetAccepted())
+			tokenPath := backup.WALCutoverPath(h.s.cfg.WALSocket)
+			original := readFile(t, tokenPath)
+			failures := 0
+			failWrites(t, h.s, func(path string) (bool, bool) {
+				if isFile(path, fileGenerations) {
+					failures++
+					return true, afterRename
+				}
+				return false, false
+			})
+			for range 3 {
+				_, err := h.s.configure(&pb.ConfigureRequest{Revision: 18, LocationFingerprint: h.s.cfg.locationFingerprint(), Repos: repos(2, 1)})
+				require.ErrorContains(t, err, "stage replacement state")
+				assert.ErrorContains(t, err, "injected write failure")
+				require.Nil(t, h.s.restartReason.Load())
+				require.Equal(t, original, readFile(t, tokenPath))
+				release, ok := h.s.gate.TryEnter()
+				require.True(t, ok)
+				release()
+				requireConsistent(t, h.s)
+				assert.Contains(t, h.s.status(t.Context()).GetStateError(), "revision 18")
+				require.NotNil(t, h.s.remapFailure.Load())
+				assert.Equal(t, int64(18), h.s.remapFailure.Load().revision)
+			}
+			assert.Positive(t, failures)
+			h.s.writeFileFn = nil
+			_, err := h.s.configure(&pb.ConfigureRequest{Revision: 18, LocationFingerprint: h.s.cfg.locationFingerprint(), Repos: repos(2, 1)})
+			require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+			require.NotNil(t, h.s.restartReason.Load())
+		})
+	}
+}
+
+func TestConfigureRevisionConflictCannotStageReplacement(t *testing.T) {
+	h := newControlHarness(t, nil)
+	require.True(t, h.configure(t, 17, repos(1, 1)).GetAccepted())
+	token := readFile(t, backup.WALCutoverPath(h.s.cfg.WALSocket))
+	_, err := h.s.configure(&pb.ConfigureRequest{Revision: 17, LocationFingerprint: h.s.cfg.locationFingerprint(), Repos: repos(2, 1)})
+	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
+	require.ErrorContains(t, err, "revision conflict")
+	require.Nil(t, h.s.restartReason.Load())
+	require.True(t, h.configure(t, 17, repos(1, 1)).GetAccepted())
+	require.Equal(t, token, readFile(t, backup.WALCutoverPath(h.s.cfg.WALSocket)))
+	requireConsistent(t, h.s)
+}
+
+func TestRemapAtFirstHTTPRequestStillExits(t *testing.T) {
+	fake := newFakeBackrestOpts(t, fakeOpts{infoJSON: infoEmptyStanza})
+	dir, err := os.MkdirTemp("/tmp", "first-remap-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	s := newTestServer(t, func(c *Config) {
+		c.StateDir = filepath.Join(dir, "state")
+		c.WALSocket = filepath.Join(dir, "wal", "w.sock")
+		c.ControlSocket = filepath.Join(dir, "ctl", "c.sock")
+	})
+	s.pauseFn = pauseRecorder(t, fake)
+	configure := func(g uint32) *pb.ConfigureRequest {
+		return &pb.ConfigureRequest{Revision: int64(g), LocationFingerprint: s.cfg.locationFingerprint(), Repos: repos(g, 1)}
+	}
+	_, err = s.configure(configure(1))
+	require.NoError(t, err)
+	arrived, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	s.testAfterListenersStarted = func() { close(arrived); <-resume }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer unblock()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	select {
+	case <-arrived:
+	case err := <-done:
+		t.Fatalf("sidecar exited during startup: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("listeners did not start")
+	}
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", s.cfg.ControlSocket)
+	}}
+	defer tr.CloseIdleConnections()
+	client := pgbackrestdserviceconnect.NewPgBackRestdClient(&http.Client{Transport: tr}, "http://unix")
+	_, err = client.Configure(ctx, connect.NewRequest(configure(2)))
+	require.ErrorContains(t, err, "staged physical repository handoff")
+	unblock()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, errRepositoryRestart)
+	case <-time.After(4 * time.Second):
+		t.Fatal("lost early restart signal")
+	}
+}
+
+func TestConfigureHeldWALRepairCannotInitializeOrRemap(t *testing.T) {
+	h := newControlHarness(t, nil)
+	s := h.s
+	req := &pb.ConfigureRequest{Revision: 5, Repos: repos(1, 1), LocationFingerprint: s.cfg.locationFingerprint(), ExpectedInstanceId: s.incarnation}
+	_, err := s.configure(req)
+	require.ErrorContains(t, err, "repair does not match")
+	require.False(t, s.configured())
+	require.True(t, h.configure(t, 5, repos(1, 1)).GetAccepted())
+	req.Revision = 6
+	_, err = s.configure(req)
+	require.ErrorContains(t, err, "repair does not match")
+	req.Repos = repos(2, 1)
+	_, err = s.configure(req)
+	require.ErrorContains(t, err, "repair does not match")
+	require.Nil(t, s.restartReason.Load())
+	req.Revision, req.Repos, req.ExpectedInstanceId = 5, repos(1, 1), "previous-instance"
+	_, err = s.configure(req)
+	require.ErrorContains(t, err, "repair does not match")
+	req.ExpectedInstanceId = s.incarnation
+	require.NoError(t, os.Remove(backup.WALCutoverPath(s.cfg.WALSocket)))
+	resp, err := s.configure(req)
+	require.NoError(t, err)
+	require.True(t, resp.GetAccepted())
+	require.True(t, s.walCutoverPublished())
+	requireConsistent(t, s)
+}
+
+func TestConfigureClassifiesRetiredKeyAndPinsHandoffPeer(t *testing.T) {
+	keys := writeKeyFile(t, `{"1":"one","2":"two"}`)
+	h := newControlHarness(t, func(c *Config) { c.CipherKeyFile = keys })
+	require.True(t, h.configure(t, 5, repos(2, 1)).GetAccepted())
+	require.NoError(t, os.Remove(backup.WALCutoverPath(h.s.cfg.WALSocket)))
+	require.NoError(t, os.WriteFile(keys, []byte(`{"1":"one"}`), 0o600))
+	location := h.s.cfg.locationFingerprint()
+	_, err := h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{Revision: 5, Repos: repos(2, 1), LocationFingerprint: location, ExpectedInstanceId: h.s.incarnation}))
+	var encoded *connect.Error
+	require.ErrorAs(t, err, &encoded)
+	require.Equal(t, "2", encoded.Meta().Get(backup.ConfigureMissingCipherKey))
+	req := connect.NewRequest(&pb.ConfigureRequest{Revision: 6, Repos: repos(1, 1), LocationFingerprint: location})
+	req.Header().Set(backup.ConfigurePeerInstance, "previous-instance")
+	_, err = h.client.Configure(t.Context(), req)
+	require.ErrorContains(t, err, "peer instance changed")
+	require.Nil(t, h.s.restartReason.Load())
+	req.Header().Set(backup.ConfigurePeerInstance, h.s.incarnation)
+	_, err = h.client.Configure(t.Context(), req)
+	require.ErrorContains(t, err, "staged physical repository handoff")
 }

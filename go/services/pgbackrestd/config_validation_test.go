@@ -58,3 +58,11 @@ func TestConfigAcceptsCredentialModesAndPortBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigReservesDeleteListenerBasename(t *testing.T) {
+	for _, name := range []string{"delete.sock", "DELETE.SOCK", "Delete.Sock"} {
+		cfg := testConfig(t)
+		cfg.ControlSocket = "/private/multigres-control/" + name
+		require.ErrorContains(t, cfg.Validate(), "basename delete.sock is reserved")
+	}
+}

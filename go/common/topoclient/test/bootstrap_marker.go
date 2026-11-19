@@ -54,9 +54,11 @@ func checkBootstrapMarker(t *testing.T, ctx context.Context, ts topoclient.Store
 	assert.True(t, present)
 
 	t.Log("===      clear removes it, and clearing again is not an error")
-	require.NoError(t, ts.ClearBootstrapMarker(ctx, shardRef))
+	_, ver, err := ts.ReadBootstrapAttempt(ctx, shardRef)
+	require.NoError(t, err)
+	require.NoError(t, ts.ClearBootstrapMarker(ctx, shardRef, ver))
 	present, err = ts.BootstrapInProgress(ctx, shardRef)
 	require.NoError(t, err)
 	assert.False(t, present)
-	require.NoError(t, ts.ClearBootstrapMarker(ctx, shardRef))
+	require.NoError(t, ts.ClearBootstrapMarker(ctx, shardRef, ver))
 }

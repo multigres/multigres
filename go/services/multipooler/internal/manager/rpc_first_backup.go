@@ -17,18 +17,19 @@ package manager
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	commonbackup "github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
+	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
 	backupengine "github.com/multigres/multigres/go/services/multipooler/internal/manager/backup"
 )
@@ -74,7 +75,7 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	}
 
 	// Refuse to run on an already-initialized data directory. This node is already initialized
-	if pm.hasDataDirectory() {
+	if pm.dataDirPresentOrUntrusted() {
 		return false, false, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 			"data directory already exists; cannot create first backup on an initialized node")
 	}
@@ -97,7 +98,11 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	if err != nil {
 		return false, false, mterrors.Wrap(err, "failed to load database record")
 	}
-	if err := requireInitialRepoEncryptionError(db.BackupLocation, pm.config.BackupCipherKeys); err != nil {
+	keys, err := pm.cipherKeys(ctx)
+	if err != nil {
+		return false, false, mterrors.Wrap(err, "failed to read cipher keys")
+	}
+	if err := requireInitialRepoEncryptionError(db.BackupLocation, keys); err != nil {
 		return false, false, mterrors.Wrap(err, "refusing to bootstrap")
 	}
 
@@ -106,14 +111,6 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	// (not PGDATA), so it is not captured by pgBackRest backups.
 	if err := pm.bootstrapSentinel().write(); err != nil {
 		return false, false, mterrors.Wrap(err, "failed to write bootstrap sentinel")
-	}
-
-	// A restore sentinel left by an interrupted restore would make pgctld refuse
-	// the start below. Bootstrap rebuilds the data directory from scratch, and the
-	// bootstrap sentinel written above now guards whatever is on disk, so the
-	// restore sentinel can go.
-	if err := pm.restoreSentinel().remove(); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to remove restore sentinel")
 	}
 
 	// Cleanup runs on every exit path. On success it tears down the local
@@ -157,8 +154,11 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 		}
 	}()
 
-	if err := clearArchiveSpool(pm.record.PoolerDir()); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to clear stale archive spool")
+	// Clears the async archive-push state of earlier attempts and lifts a stop
+	// file an interrupted stanza reset left, which would block stanza-create and
+	// archive-push. PostgreSQL is not running, so the sidecar has nothing to drain.
+	if err := pm.backup.ResetArchiveSpool(ctx); err != nil {
+		return false, false, mterrors.Wrap(err, "failed to reset the archive spool")
 	}
 
 	// Initialize a fresh data directory.
@@ -167,14 +167,11 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	}
 
 	// Configure archive_mode before starting PostgreSQL.
-	if err := pm.backup.ConfigureArchiveMode(ctx, pm.supportsWALWrappers(ctx)); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to configure archive mode")
+	if pm.config.WALCommandWrappers && !pm.supportsWALWrappers(ctx) {
+		return false, false, errors.New("pgctld did not verify sidecar WAL capability for bootstrap")
 	}
-
-	// A stop file left by an interrupted stanza reset would block stanza-create
-	// and archive-push.
-	if err := pm.backup.StanzaStart(ctx); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to start the pgbackrest stanza")
+	if err := pm.backup.ConfigureArchiveMode(ctx); err != nil {
+		return false, false, mterrors.Wrap(err, "failed to configure archive mode")
 	}
 
 	// Start PostgreSQL as a writable primary: this one-time bootstrap of a
@@ -196,6 +193,11 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	if err := pm.insertInitialPgBackRestRepo(ctx); err != nil {
 		return false, false, err
 	}
+	// The seed has committed, so the PVC copy may follow it; a failure is
+	// logged because the sync loop writes it again.
+	if err := pm.refreshGenerationsCopy(ctx); err != nil {
+		pm.logger.WarnContext(ctx, "failed to copy the seeded pgbackrest generation list to the PVC", "error", err)
+	}
 
 	// The initial row (term=0, empty cohort) was already inserted by
 	// CreateRuleTables via createSidecarSchema above. This signals to multiorch
@@ -208,7 +210,16 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	var fnStarted bool
 	err = pm.withBackupLease(ctx, false /* steal */, "create-first-backup", func(leaseCtx context.Context) error {
 		fnStarted = true
-		found, err := pm.prepareStanzaLocked(leaseCtx)
+		id, err := pm.bootstrapSystemID(leaseCtx)
+		if err != nil {
+			return err
+		}
+		attempt := topoclient.BootstrapAttempt{
+			Holder:   pm.record.Id().Name,
+			JobID:    commonbackup.GenerateJobID(pm.record.Id()),
+			SystemID: id,
+		}
+		found, version, err := pm.prepareStanzaLocked(leaseCtx, attempt)
 		if err != nil {
 			return err
 		}
@@ -227,10 +238,11 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 			return mterrors.Wrap(err, "pgbackrest archive check failed")
 		}
 
-		if _, err := pm.backupLocked(leaseCtx, true, "full", "", nil); err != nil {
+		label, err := pm.backupLocked(leaseCtx, true, "full", attempt.JobID, nil)
+		if err != nil {
 			return mterrors.Wrap(err, "failed to create initial backup")
 		}
-		return pm.topoClient.ClearBootstrapMarker(leaseCtx, pm.shardRef())
+		return pm.confirmFirstBackupAndClearMarker(leaseCtx, attempt, version, label)
 	})
 	if err != nil {
 		if errors.Is(err, &topoclient.TopoError{Code: topoclient.NodeExists}) {
@@ -246,6 +258,75 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	return false, backupFound, nil
 }
 
+func (pm *MultipoolerManager) bootstrapSystemID(ctx context.Context) (uint64, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := pm.adminQuery(queryCtx, "SELECT system_identifier::text FROM pg_control_system()")
+	if err != nil {
+		return 0, mterrors.Wrap(err, "failed to read PostgreSQL system identifier")
+	}
+	if res == nil || len(res.Rows) != 1 {
+		return 0, errors.New("PostgreSQL did not report one system identifier")
+	}
+	var raw string
+	if err := executor.ScanRow(res.Rows[0], &raw); err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(raw, 10, 64)
+}
+
+func (pm *MultipoolerManager) confirmFirstBackupAndClearMarker(ctx context.Context, attempt topoclient.BootstrapAttempt, version topoclient.Version, label string) error {
+	if err := pm.backup.VerifyBootstrapJob(ctx, label, attempt.JobID, attempt.SystemID); err != nil {
+		return mterrors.Wrap(err, "failed to confirm initial backup in repository; bootstrap marker retained")
+	}
+	return pm.topoClient.ClearBootstrapMarker(ctx, pm.shardRef(), version)
+}
+
+// Marker confirmation is optional recovery bookkeeping. Bound it independently
+// of pgctld discovery, with at most one probe per manager.
+func (pm *MultipoolerManager) retryBootstrapMarkerInBackground(ctx context.Context) {
+	if pm.topoClient == nil || pm.backup == nil || !pm.bootstrapMarkerChecking.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer pm.bootstrapMarkerChecking.Store(false)
+		probe, cancel := context.WithTimeout(ctx, commonbackup.InfoTimeout+5*time.Second)
+		defer cancel()
+		if err := pm.reconcileBootstrapMarker(probe); err != nil {
+			pm.logger.DebugContext(probe, "bootstrap marker confirmation not yet available", "error", err)
+		}
+	}()
+}
+
+// reconcileBootstrapMarker retries the same proof even after the original
+// PGDATA was removed. It never treats some other usable backup as a match.
+func (pm *MultipoolerManager) reconcileBootstrapMarker(ctx context.Context) error {
+	if pm.topoClient == nil || pm.backup == nil {
+		return nil
+	}
+	attempt, version, err := pm.topoClient.ReadBootstrapAttempt(ctx, pm.shardRef())
+	if err != nil {
+		return err
+	}
+	if version == nil {
+		pm.bootstrapMarkerProblem.Store(nil)
+		return nil
+	}
+	problem := "bootstrap marker remains after PostgreSQL initialization"
+	if attempt.JobID == "" || attempt.SystemID == 0 {
+		problem += ": missing attempt evidence"
+		pm.bootstrapMarkerProblem.Store(&problem)
+		return nil
+	}
+	if err := pm.confirmFirstBackupAndClearMarker(ctx, attempt, version, ""); err != nil {
+		problem += ": " + err.Error()
+		pm.bootstrapMarkerProblem.Store(&problem)
+		return err
+	}
+	pm.bootstrapMarkerProblem.Store(nil)
+	return nil
+}
+
 var (
 	errArchiveInUse = mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
 		"stanza has no backups but its archive holds more WAL than a failed bootstrap, refusing to reset it")
@@ -258,37 +339,45 @@ var (
 // returns true when a complete backup already exists. The repository is read
 // inside the lease because another pooler may have created the backup since the
 // monitor looked. Caller must hold the backup lease.
-func (pm *MultipoolerManager) prepareStanzaLocked(ctx context.Context) (backupFound bool, err error) {
+func (pm *MultipoolerManager) prepareStanzaLocked(ctx context.Context, attempt topoclient.BootstrapAttempt) (bool, topoclient.Version, error) {
+	if pm.sidecar != nil {
+		bound, err := pm.sidecar.bindBootstrapSidecar(ctx)
+		if err != nil {
+			return false, nil, err
+		}
+		ctx = bound
+	}
+	_, observed, err := pm.topoClient.ReadBootstrapAttempt(ctx, pm.shardRef())
+	if err != nil {
+		return false, nil, err
+	}
 	repoState, err := pm.repositoryBackupState(ctx)
 	if err != nil {
-		return false, mterrors.Wrap(err, "failed to check for existing backups")
+		return false, nil, mterrors.Wrap(err, "failed to check for existing backups")
 	}
 
 	switch repoState {
 	case completeBackupAvailable:
 		pm.logger.InfoContext(ctx, "first backup already exists (created by another pooler)")
-		if err := pm.topoClient.ClearBootstrapMarker(ctx, pm.shardRef()); err != nil {
-			return false, err
-		}
-		return true, nil
+		// This pooler has a different initdb. Only the creator can clear its
+		// marker after checking the backup against its own system identifier.
+		return true, nil, nil
 	case noUsableBackup:
-		return false, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
+		return false, nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
 			"repository holds backups but none is a complete backup of this shard, refusing to reset the stanza")
 	case archiveInUse:
-		return false, errArchiveInUse
+		return false, nil, errArchiveInUse
 	case unmarkedStanza:
-		return false, errUnmarkedStanza
+		return false, nil, errUnmarkedStanza
 	}
 
-	unfinished := repoState == emptyStanza
-	if repoState == noStanza {
-		unfinished, err = pm.topoClient.BootstrapInProgress(ctx, pm.shardRef())
-		if err != nil {
-			return false, mterrors.Wrap(err, "failed to read bootstrap marker")
-		}
+	unfinished := observed != nil
+	if repoState == emptyStanza && !unfinished {
+		return false, nil, errUnmarkedStanza
 	}
-	if err := pm.topoClient.MarkBootstrapInProgress(ctx, pm.shardRef(), pm.record.Id().Name); err != nil {
-		return false, mterrors.Wrap(err, "failed to record bootstrap in progress")
+	version, err := pm.topoClient.WriteBootstrapAttempt(ctx, pm.shardRef(), attempt, observed)
+	if err != nil {
+		return false, nil, mterrors.Wrap(err, "failed to record bootstrap in progress")
 	}
 
 	deletedStale := false
@@ -298,7 +387,7 @@ func (pm *MultipoolerManager) prepareStanzaLocked(ctx context.Context) (backupFo
 		// repository with no stanza skips this, so a first bootstrap never stops
 		// archiving.
 		if err := pm.backup.StanzaDelete(ctx); err != nil {
-			return false, mterrors.Wrap(err, "failed to remove stale pgbackrest stanza")
+			return false, nil, mterrors.Wrap(err, "failed to remove stale pgbackrest stanza")
 		}
 		deletedStale = true
 	}
@@ -311,34 +400,27 @@ func (pm *MultipoolerManager) prepareStanzaLocked(ctx context.Context) (backupFo
 		if !unfinished {
 			// No earlier bootstrap left it, so it is not ours to reset, and the
 			// marker written above must not make it look as if one did.
-			if err := pm.topoClient.ClearBootstrapMarker(ctx, pm.shardRef()); err != nil {
-				return false, err
+			if err := pm.topoClient.ClearBootstrapMarker(ctx, pm.shardRef(), version); err != nil {
+				return false, nil, err
 			}
-			return false, errUnmarkedStanza
+			return false, nil, errUnmarkedStanza
 		}
 		inUse, err := pm.backup.ArchiveInUse(ctx)
 		if err != nil {
-			return false, mterrors.Wrap(err, "failed to inspect the pgbackrest archive")
+			return false, nil, mterrors.Wrap(err, "failed to inspect the pgbackrest archive")
 		}
 		if inUse {
-			return false, errArchiveInUse
+			return false, nil, errArchiveInUse
 		}
 		if err := pm.backup.StanzaDelete(ctx); err != nil {
-			return false, mterrors.Wrap(err, "failed to remove stale pgbackrest stanza")
+			return false, nil, mterrors.Wrap(err, "failed to remove stale pgbackrest stanza")
 		}
 		createErr = pm.backup.StanzaCreate(ctx)
 	}
 	if createErr != nil {
-		return false, mterrors.Wrap(createErr, "failed to create pgbackrest stanza")
+		return false, nil, mterrors.Wrap(createErr, "failed to create pgbackrest stanza")
 	}
-	return false, nil
-}
-
-// clearArchiveSpool removes async archive-push state from earlier attempts. A new
-// initdb restarts WAL numbering, so a stale acknowledgement would make
-// archive-push skip the new cluster's first segment and the archive check time out.
-func clearArchiveSpool(poolerDir string) error {
-	return os.RemoveAll(filepath.Join(poolerDir, "pgbackrest", "spool", "archive"))
+	return false, version, nil
 }
 
 // bootstrapSentinel returns the first-backup bootstrap sentinel; see

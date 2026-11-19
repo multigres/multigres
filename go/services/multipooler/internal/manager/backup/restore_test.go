@@ -17,7 +17,6 @@ package backup
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,7 +25,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	commonbackup "github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
@@ -49,9 +47,8 @@ func TestRestore_ExecPaths(t *testing.T) {
 			stubPgbackrest(t, fmt.Sprintf("#!/bin/bash\nexit %d\n", tt.exitCode))
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
 
-			err := e.Restore(context.Background(), tt.backupID, true, poolerDir)
+			err := e.Restore(context.Background(), tt.backupID, poolerDir)
 			if tt.wantErr {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.errContains)
@@ -60,15 +57,6 @@ func TestRestore_ExecPaths(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
-}
-
-func TestRestore_ErrorsWhenConfigPathMissing(t *testing.T) {
-	poolerDir := t.TempDir()
-	e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-	err := e.Restore(context.Background(), "20250104-100000F", true, poolerDir)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pgbackrest config not found")
-	assert.True(t, e.Health().Snapshot().RestoreInProgressStart.IsZero())
 }
 
 // Observe the real execution path while the command is blocked, then verify
@@ -100,7 +88,6 @@ while [ ! -f "$RESTORE_TEST_RELEASE" ]; do sleep 0.01; done
 exit %d
 `, tt.exitCode))
 			e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
 
 			assertIdle := func() {
 				t.Helper()
@@ -118,7 +105,7 @@ exit %d
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)
-				done <- e.Restore(ctx, "20250104-100000F", true, poolerDir)
+				done <- e.Restore(ctx, "20250104-100000F", poolerDir)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -165,19 +152,4 @@ exit %d
 			assertIdle()
 		})
 	}
-}
-
-func TestRestoreCommand(t *testing.T) {
-	e := NewEngine(slog.New(slog.DiscardHandler), nil, nil, Settings{})
-
-	_, err := e.RestoreCommand(true, "/pooler")
-	require.Error(t, err, "no pgbackrest config yet")
-
-	e.SetConfigPath("/etc/pgbackrest.conf")
-	cmd, err := e.RestoreCommand(true, "/pooler")
-	require.NoError(t, err)
-	assert.Equal(t, commonbackup.RestoreWALCommand, cmd)
-	cmd, err = e.RestoreCommand(false, "/pooler")
-	require.NoError(t, err)
-	require.Equal(t, `pgctld restore-wrapper '/pooler/restore_command.pid' -- pgbackrest --stanza='multigres' --config='/etc/pgbackrest.conf' archive-get %f "%p"`, cmd)
 }

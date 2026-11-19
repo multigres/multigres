@@ -110,6 +110,15 @@
               <th>Backup lease held</th>
               <td>{{if .Backups.LeaseHeld}}yes{{else}}no{{end}}</td>
             </tr>
+            {{if .Backups.BootstrapMarkerProblem}}
+            <tr><th>Bootstrap marker</th><td class="error">{{.Backups.BootstrapMarkerProblem}}</td></tr>
+            {{end}}
+            {{if .Backups.StanzaDeleteProblem}}
+            <tr>
+              <th>Stanza delete settlement</th>
+              <td class="error">{{.Backups.StanzaDeleteProblem}}</td>
+            </tr>
+            {{end}}
             {{if .Backups.LastFailure}}
             <tr>
               <th>Last failure</th>

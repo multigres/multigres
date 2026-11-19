@@ -18,6 +18,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,85 +36,73 @@ import (
 	"github.com/multigres/multigres/go/tools/executil"
 
 	"github.com/multigres/multigres/go/common/backup"
-	"github.com/multigres/multigres/go/common/constants"
 )
 
-func TestWALHelper(t *testing.T) {
-	sub := os.Getenv("TEST_WAL_SUBCOMMAND")
-	if sub == "" {
-		t.Skip("subprocess helper")
-	}
-	var args []string
-	if sub == "pgbackrest-restore-wal" {
-		args = append(args, "00000001.history")
-	}
-	args = append(args, "pg_wal/path with space")
-	require.NoError(t, RunWALCommand(sub, args))
-}
-
-func TestWALCommands(t *testing.T) {
-	for _, sub := range []string{"pgbackrest-archive-wal", "pgbackrest-restore-wal"} {
-		t.Run(sub, func(t *testing.T) {
-			dir := t.TempDir()
+func TestWALRestoreHTTPMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		status        int
+		length, body  string
+		success       bool
+		wrongIdentity bool
+	}{
+		{200, "4", "data", true, false},
+		{200, "8", "data", false, false},
+		{204, "", "", false, false},
+		{206, "4", "part", false, false},
+		{302, "4", "body", false, false},
+		{404, "4", "miss", false, false},
+		{404, "4", "miss", false, true},
+	} {
+		t.Run(fmt.Sprintf("%d/%s/%t", tc.status, tc.length, tc.wrongIdentity), func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "pgwal-http-")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			socket := filepath.Join(dir, "wal.sock")
+			listener, err := net.Listen("unix", socket)
+			require.NoError(t, err)
+			identity := backup.SidecarWALIdentity("scope", "location", "instance")
+			cutover := strings.Repeat("a", 64)
+			require.NoError(t, os.WriteFile(backup.WALCutoverPath(socket), []byte(cutover), 0o600))
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.Header.Get(backup.WALIdentityHeader) != identity {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				}
+				if !tc.wrongIdentity {
+					w.Header().Set(backup.WALIdentityHeader, identity)
+					w.Header().Set(backup.WALCutoverHeader, cutover)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			_ = server.Listener.Close()
+			server.Listener = listener
+			server.Start()
+			t.Cleanup(server.Close)
 			t.Setenv(backup.WALPoolerDirEnv, dir)
-			t.Setenv("TEST_WAL_SUBCOMMAND", sub)
-			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-			log := filepath.Join(dir, "args")
-			t.Setenv("TEST_WAL_ARGS", log)
-			stub := filepath.Join(dir, "pgbackrest")
-			require.NoError(t, os.WriteFile(stub, []byte(`#!/bin/sh
-printf '%s\n' "$@" > "$TEST_WAL_ARGS"
-exit "$TEST_WAL_EXIT"
-`), 0o700))
-			helper := func() *executil.Cmd { return executil.Command(t.Context(), os.Args[0], "-test.run=^TestWALHelper$") }
-			for _, code := range []int{0, 37} {
-				t.Setenv("TEST_WAL_EXIT", strconv.Itoa(code))
-				err := helper().Run()
-				if code == 0 {
-					require.NoError(t, err)
+			t.Setenv(backup.WALSocketEnv, socket)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, backup.WALIdentityFile), []byte(identity+"\n"+socket), 0o600))
+			dest := filepath.Join(dir, "recovery")
+			require.NoError(t, os.WriteFile(dest, []byte("old"), 0o600))
+			err = RunWALCommand(backup.RestoreWALExecutable, []string{"00000001.history", dest})
+			want := "old"
+			if tc.success {
+				require.NoError(t, err)
+				want = tc.body
+			} else {
+				require.Error(t, err)
+				if tc.status == 404 && !tc.wrongIdentity {
+					require.ErrorIs(t, err, ErrWALNotFound)
 				} else {
-					var e *exec.ExitError
-					require.ErrorAs(t, err, &e)
-					require.NotZero(t, e.ExitCode())
+					require.NotErrorIs(t, err, ErrWALNotFound)
 				}
 			}
-			got, err := os.ReadFile(log)
+			got, err := os.ReadFile(dest)
 			require.NoError(t, err)
-			want := []string{"--stanza=multigres", "--config=" + filepath.Join(dir, "pgbackrest", "pgbackrest.conf")}
-			if sub == "pgbackrest-restore-wal" {
-				want = append(want, "archive-get", "00000001.history")
-			} else {
-				want = append(want, "--reset-archive-push-queue-max", "archive-push")
-			}
-			want = append(want, "pg_wal/path with space")
-			require.Equal(t, want, strings.Split(strings.TrimSuffix(string(got), "\n"), "\n"))
-			require.Error(t, RunWALCommand(sub, nil))
-			require.Error(t, RunWALCommand(sub, []string{"one", "two", "three"}))
-			// The child announces readiness only after installing its TERM handler.
-			ready := filepath.Join(dir, "ready")
-			t.Setenv("TEST_WAL_READY", ready)
-			require.NoError(t, os.WriteFile(stub, []byte(`#!/bin/sh
-trap 'exit 19' TERM
-echo $$ > "$TEST_WAL_READY"
-while :; do :; done
-`), 0o700))
-			c := helper()
-			require.NoError(t, c.Start())
-			t.Cleanup(func() { _, _ = c.Stop(context.Background()) })
-			var pid int
-			require.Eventually(t, func() bool {
-				data, _ := os.ReadFile(ready)
-				pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
-				return pid > 0
-			}, 5*time.Second, 10*time.Millisecond)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			err, exited := c.Terminate(ctx)
-			require.True(t, exited)
-			require.Error(t, err)
-			require.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH)
-			require.NoFileExists(t, filepath.Join(dir, constants.RestoreCommandPIDFile))
+			require.Equal(t, want, string(got))
 		})
 	}
 }
@@ -169,6 +161,7 @@ func TestInvalidWALPoolerDir(t *testing.T) {
 }
 
 func TestWALProbeRejectsWrongAbsolutePooler(t *testing.T) {
+	t.Setenv(backup.WALSocketEnv, "/wal.sock")
 	dir := t.TempDir()
 	expected := fmt.Sprintf("%x", sha256.Sum256([]byte(dir)))
 	probe := []string{"--probe", "pooler-root", expected}
@@ -186,7 +179,7 @@ func TestWALInstallReprobe(t *testing.T) {
 	archive := filepath.Join(dir, backup.ArchiveWALExecutable)
 	restore := filepath.Join(dir, backup.RestoreWALExecutable)
 	write := func(p, body string) { require.NoError(t, os.WriteFile(p, []byte(body), 0o700)) }
-	success := "#!/bin/sh\necho wal-wrapper-v1\n"
+	success := "#!/bin/sh\necho wal-wrapper-v2\n"
 	write(archive, success)
 	write(restore, success)
 	check := func(ctx context.Context, force bool, v uint32, unknown bool) {
@@ -195,7 +188,7 @@ func TestWALInstallReprobe(t *testing.T) {
 		require.Equal(t, v, got)
 		require.Equal(t, unknown, u)
 	}
-	check(t.Context(), false, 1, false)
+	check(t.Context(), false, backup.WALWrapperVersion, false)
 	info, err := os.Stat(archive)
 	require.NoError(t, err)
 	write(archive, "#!/bin/sh\nexit 127\n"+strings.Repeat("#", len(success)-len("#!/bin/sh\nexit 127\n")))
@@ -221,10 +214,10 @@ func TestWALInstallCachesIncompatibleOutput(t *testing.T) {
 	require.NoError(t, os.WriteFile(archive, []byte(`#!/bin/sh
 printf 'probe\n' >> "$TEST_WAL_PROBES"
 # A valid prefix followed by excess output must not be accepted.
-printf 'wal-wrapper-v1\n'
+printf 'wal-wrapper-v2\n'
 while :; do printf 'excess output\n'; done
 `), 0o700))
-	require.NoError(t, os.WriteFile(restore, []byte("#!/bin/sh\necho wal-wrapper-v1\n"), 0o700))
+	require.NoError(t, os.WriteFile(restore, []byte("#!/bin/sh\necho wal-wrapper-v2\n"), 0o700))
 	var cache walInstallCache
 	for _, force := range []bool{false, false, true, false} {
 		version, unknown := cache.check(t.Context(), dir, force)
@@ -244,7 +237,7 @@ func TestWALProbeBoundsDescendantPipeWait(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(`#!/bin/sh
 /bin/sleep 10 &
 printf '%s\n' "$!" > "$TEST_WAL_DESCENDANT_PID"
-echo wal-wrapper-v1
+echo wal-wrapper-v2
 `), 0o700))
 	t.Cleanup(func() {
 		if data, err := os.ReadFile(pidFile); err == nil {
@@ -268,11 +261,11 @@ func TestWALInstallOrdinaryCheckDoesNotWaitForForcedProbe(t *testing.T) {
 	archive := filepath.Join(dir, backup.ArchiveWALExecutable)
 	restore := filepath.Join(dir, backup.RestoreWALExecutable)
 	for _, path := range []string{archive, restore} {
-		require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\necho wal-wrapper-v1\n"), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\necho wal-wrapper-v2\n"), 0o700))
 	}
 	var cache walInstallCache
 	version, unknown := cache.check(t.Context(), dir, false)
-	require.EqualValues(t, 1, version)
+	require.EqualValues(t, backup.WALWrapperVersion, version)
 	require.False(t, unknown)
 	require.NoError(t, os.WriteFile(archive, []byte(`#!/bin/sh
 : > "$TEST_WAL_PROBE_STARTED"
@@ -333,7 +326,7 @@ func TestWALChildEnvDoesNotUsePATHFallback(t *testing.T) {
 	for _, path := range []string{archive, restore} {
 		require.NoError(t, os.WriteFile(path, []byte(`#!/bin/sh
 if [ "$1" = --probe ]; then
-  echo wal-wrapper-v1
+  echo wal-wrapper-v2
 else
   echo 'approved sibling'
 fi
@@ -351,7 +344,7 @@ fi
 
 	// Neither kind of link to a mutable pgctld file is an independent wrapper.
 	ctl := filepath.Join(bin, "pgctld")
-	require.NoError(t, os.WriteFile(ctl, []byte("#!/bin/sh\necho wal-wrapper-v1\n"), 0o700))
+	require.NoError(t, os.WriteFile(ctl, []byte("#!/bin/sh\necho wal-wrapper-v2\n"), 0o700))
 	require.NoError(t, os.Link(ctl, archive))
 	assertResolution(bin, false)
 	require.NoError(t, os.Remove(archive))

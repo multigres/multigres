@@ -96,7 +96,7 @@ func TestStanzaDelete_RunsTheSequence(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, fake := newExclusiveHarness(t, fakeOpts{infoJSON: info})
-			spool := h.s.cfg.stateSub(dirSpool + "/archive/multigres/out")
+			spool := filepath.Join(testActiveRepoSpool(t, h.s), "archive", "multigres", "out")
 			require.NoError(t, os.MkdirAll(spool, 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(spool, "000000010000000000000001.ok"), nil, 0o600))
 
@@ -105,7 +105,7 @@ func TestStanzaDelete_RunsTheSequence(t *testing.T) {
 			assert.Equal(t, int32(0), res.exit)
 			assert.Equal(t, append(configurePause, "start", "stop", "info", "stanza-delete", "start", "RESUME"), shortened(fake.lines(t)))
 			assert.Contains(t, fake.lines(t), "KILL", "stop --force took effect")
-			_, statErr := os.Stat(h.s.cfg.stateSub(dirSpool + "/archive"))
+			_, statErr := os.Stat(filepath.Join(testActiveRepoSpool(t, h.s), "archive"))
 			assert.True(t, os.IsNotExist(statErr), "the push spool is cleared")
 			_, statErr = os.Stat(fake.stop)
 			assert.True(t, os.IsNotExist(statErr), "archiving is started again")
@@ -117,15 +117,16 @@ func TestStanzaDelete_RunsTheSequence(t *testing.T) {
 
 func TestStanzaDelete_PreflightRefusals(t *testing.T) {
 	cases := map[string]fakeOpts{
-		"a backup exists":        {infoJSON: infoWithBackup},
-		"status 99 with exit 0":  {infoJSON: infoUnreachable},
-		"malformed JSON":         {infoJSON: `[{"name":`},
-		"empty document":         {infoJSON: `[]`},
-		"info exits nonzero":     {infoJSON: infoEmptyStanza, failing: []string{"info"}},
-		"info hangs":             {hang: []string{"info"}},
-		"truncated, too large":   {infoBytes: 4096},
-		"not json at all":        {},
-		"json null, no stanzas ": {infoJSON: `null`},
+		"a backup exists":                {infoJSON: infoWithBackup},
+		"status 99 with exit 0":          {infoJSON: infoUnreachable},
+		"malformed JSON":                 {infoJSON: `[{"name":`},
+		"empty document":                 {infoJSON: `[]`},
+		"missing backup.info is unknown": {infoJSON: strings.Replace(infoEmptyStanza, `"code":2`, `"code":3`, 1)},
+		"info exits nonzero":             {infoJSON: infoEmptyStanza, failing: []string{"info"}},
+		"info hangs":                     {hang: []string{"info"}},
+		"truncated, too large":           {infoBytes: 4096},
+		"not json at all":                {},
+		"json null, no stanzas ":         {infoJSON: `null`},
 	}
 	for name, o := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -148,7 +149,7 @@ func TestStanzaDelete_PreflightRefusals(t *testing.T) {
 
 func TestStanzaDelete_FailedDeleteReportsExitAndUnwinds(t *testing.T) {
 	h, fake := newExclusiveHarness(t, fakeOpts{infoJSON: infoEmptyStanza, failing: []string{"stanza-delete"}})
-	spool := h.s.cfg.stateSub(dirSpool + "/archive")
+	spool := filepath.Join(testActiveRepoSpool(t, h.s), "archive")
 	require.NoError(t, os.MkdirAll(spool, 0o700))
 
 	res, err := deleteStanza(h, t.Context())
@@ -310,7 +311,7 @@ func TestArchiveSpoolReset_ClearsThroughSafefs(t *testing.T) {
 	outside := t.TempDir()
 	victim := filepath.Join(outside, "keep")
 	require.NoError(t, os.WriteFile(victim, []byte("x"), 0o600))
-	spool := h.s.cfg.stateSub(dirSpool)
+	spool := testActiveRepoSpool(t, h.s)
 	out := filepath.Join(spool, "archive", Stanza, "out")
 	require.NoError(t, os.MkdirAll(out, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(out, "000000010000000000000001.ok"), nil, 0o600))
@@ -631,7 +632,7 @@ func TestExclusive_StopFailureEndsTheSequence(t *testing.T) {
 					t.Cleanup(func() { resetStepTimeout = old })
 				}
 				h, fake := newExclusiveHarness(t, o)
-				spool := h.s.cfg.stateSub(dirSpool + "/archive/multigres/out")
+				spool := filepath.Join(testActiveRepoSpool(t, h.s), "archive", "multigres", "out")
 				require.NoError(t, os.MkdirAll(spool, 0o700))
 
 				res, err := h.run(t.Context(), cmd)
@@ -1009,7 +1010,7 @@ func TestExclusive_LiveWorkerEndsTheSequenceBeforeAnyDestructiveStep(t *testing.
 			workerStopWait = 300 * time.Millisecond
 			t.Cleanup(func() { workerStopWait = oldWait })
 			h, fake := newExclusiveHarness(t, fakeOpts{infoJSON: infoEmptyStanza})
-			spool := h.s.cfg.stateSub(dirSpool + "/archive/multigres/out")
+			spool := filepath.Join(testActiveRepoSpool(t, h.s), "archive", "multigres", "out")
 			require.NoError(t, os.MkdirAll(spool, 0o700))
 
 			w := &ownedWorker{done: make(chan struct{})}
@@ -1190,4 +1191,55 @@ func TestStanzaDelete_LatchDuringShutdownStillReportsTheExit(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the delete's Run never ended")
 	}
+}
+
+func TestStanzaDelete_CanceledRunReportsExactSettlement(t *testing.T) {
+	h, fake := newExclusiveHarness(t, fakeOpts{infoJSON: infoEmptyStanza, hang: []string{"stanza-delete"}})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.runRaw(ctx, &pb.RunRequest{Command: pb.Command_COMMAND_STANZA_DELETE, ExpectedInstanceId: h.s.incarnation, RunId: "canceled-delete"})
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(fake.stop + ".pid.stanza-delete")
+		return err == nil
+	}, 10*time.Second, 5*time.Millisecond)
+	cancel()
+	require.Error(t, <-done)
+	require.Eventually(t, func() bool {
+		st := h.s.status(t.Context())
+		return st.GetInstanceId() == h.s.incarnation && st.GetSettledStanzaDeleteRunId() == "canceled-delete" && !st.GetDeleteUnproven()
+	}, 15*time.Second, 10*time.Millisecond)
+}
+
+func TestConfigureRemapExitsAndRefusesClassifiedDelete(t *testing.T) {
+	fake := newFakeBackrestOpts(t, fakeOpts{infoJSON: infoEmptyStanza})
+	h, done, _ := runRealServer(t, fake)
+	key := deleteKey{h.s.incarnation, "classified-before-remap"}
+	stop, cancel, err := os.Pipe()
+	require.NoError(t, err)
+	defer cancel.Close()
+	read, proof, err := os.Pipe()
+	require.NoError(t, err)
+	defer read.Close()
+	require.True(t, h.s.registerDelete(key, deletePipes{stop, proof}))
+	oldConf := readFile(t, h.s.cfg.stateSub(fileClientConf))
+	_, err = h.client.Configure(t.Context(), connect.NewRequest(&pb.ConfigureRequest{LocationFingerprint: h.s.cfg.locationFingerprint(), Revision: 2, Repos: repos(2, 1)}))
+	require.ErrorContains(t, err, errRepositoryRestart.Error())
+	_, _, err = h.s.runExclusive(t.Context(), &pb.RunRequest{Command: pb.Command_COMMAND_STANZA_DELETE, ExpectedInstanceId: key.Instance, RunId: key.Run}, newStreamSender(discardStream{}))
+	require.Error(t, err)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, errRepositoryRestart)
+	case <-time.After(30 * time.Second):
+		t.Fatal("sidecar did not exit")
+	}
+	require.Equal(t, oldConf, readFile(t, h.s.cfg.stateSub(fileClientConf)))
+	assert.NotContains(t, shortened(fake.lines(t)), "stanza-delete")
+	fresh := restartServer(t, h.s)
+	require.NotEqual(t, key.Instance, fresh.incarnation)
+	require.False(t, fresh.registerDelete(key, deletePipes{stop, proof}), "new instance must not accept the old classification")
+	require.Equal(t, map[uint32]uint32{1: 2}, fresh.snapshot().Repos)
 }

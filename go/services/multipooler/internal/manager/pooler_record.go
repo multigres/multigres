@@ -105,8 +105,9 @@ type poolerTopoStore interface {
 // re-creates the record if it is missing. Steady state adds no etcd load, so
 // the cost does not grow with the number of poolers.
 type poolerRecord struct {
-	logger     *slog.Logger
-	topoClient poolerTopoStore
+	desiredWriteMu sync.Mutex
+	logger         *slog.Logger
+	topoClient     poolerTopoStore
 
 	desired       atomic.Pointer[clustermetadatapb.Multipooler]
 	lastPublished atomic.Pointer[clustermetadatapb.Multipooler]
@@ -193,6 +194,29 @@ func (r *poolerRecord) ServingStatus() clustermetadatapb.PoolerServingStatus {
 
 // RoutingState returns the pooler's recorded routing/HA advertisement, or nil if
 // this pooler is not currently the writable PRIMARY of its shard.
+// publishSidecarPort fills a port that could not be read during degraded startup.
+func (r *poolerRecord) publishSidecarPort(port int32) {
+	if port < 1 || port > 65535 {
+		return
+	}
+	r.desiredWriteMu.Lock()
+	defer r.desiredWriteMu.Unlock()
+	m := r.desired.Load()
+	if m.PortMap["pgbackrest"] == port {
+		return
+	}
+	next := proto.Clone(m).(*clustermetadatapb.Multipooler)
+	if next.PortMap == nil {
+		next.PortMap = make(map[string]int32)
+	}
+	next.PortMap["pgbackrest"] = port
+	r.desired.Store(next)
+	select {
+	case r.wakeup <- struct{}{}:
+	default:
+	}
+}
+
 func (r *poolerRecord) RoutingState() *clustermetadatapb.RoutingState {
 	return r.desired.Load().RoutingState
 }
@@ -246,6 +270,8 @@ func (r *poolerRecord) Mutate(ctx context.Context, fn func(*MutablePoolerRecordS
 // state). It cannot fail: PoolerType is derived, so there is no cross-field
 // invariant to violate.
 func (r *poolerRecord) applyMutation(fn func(*MutablePoolerRecordState)) {
+	r.desiredWriteMu.Lock()
+	defer r.desiredWriteMu.Unlock()
 	current := r.desired.Load()
 	state := MutablePoolerRecordState{
 		ServingStatus:   current.ServingStatus,

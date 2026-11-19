@@ -350,6 +350,9 @@ func (s *Server) childArgv(kind Kind, command string, args []string) []string {
 		if command != cmdCheck && command != cmdVerify && command != cmdRepoLs {
 			argv = append(argv, "--lock-path="+s.cfg.stateSub(dirLock))
 		}
+		if command == cmdArchivePush {
+			argv = append(argv, "--reset-archive-push-queue-max")
+		}
 		argv = append(argv, "--log-level-file=off", command)
 		if command == cmdRestore {
 			argv = append(argv, "--spool-path="+s.cfg.stateSub(restoreSpoolRel))

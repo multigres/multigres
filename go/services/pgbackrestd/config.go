@@ -18,7 +18,9 @@
 package pgbackrestd
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -170,6 +172,9 @@ func (c Config) Validate() error {
 	// directory. Sharing a directory, or nesting one in the other, gives one
 	// mount both sockets; naming one path twice leaves a single socket, and
 	// the second bind replaces the first.
+	if strings.EqualFold(filepath.Base(filepath.Clean(c.ControlSocket)), filepath.Base(backup.DeleteLifetimeSocket(c.ControlSocket))) {
+		return errors.New("--control-socket basename delete.sock is reserved for the delete lifetime listener")
+	}
 	walDir, controlDir := filepath.Dir(filepath.Clean(c.WALSocket)), filepath.Dir(filepath.Clean(c.ControlSocket))
 	if pathWithin(walDir, controlDir) || pathWithin(controlDir, walDir) {
 		return fmt.Errorf("--wal-socket %q and --control-socket %q must be in separate directories, neither inside the other", c.WALSocket, c.ControlSocket)
@@ -405,4 +410,40 @@ func (c Config) storageCAFile() string {
 		return ""
 	}
 	return c.S3CAFile
+}
+
+// repoSpool names the ordered set of effective physical pgBackRest targets.
+// Include repo numbers: an acknowledgment about repo1 must not cross a remap.
+// TLS options and credentials do not change which bytes are stored where.
+func (cfg Config) repoSpool(repos []repoGen) (string, error) {
+	bc, err := cfg.backupConfig()
+	if err != nil {
+		return "", err
+	}
+	if len(repos) == 0 {
+		repos = []repoGen{{Generation: backup.InitialRepoGeneration, RepoNumber: 1}}
+	}
+	targets := make(map[string]string)
+	for _, r := range repos {
+		fields, err := bc.PgBackRestConfig(int(r.RepoNumber), int64(r.Generation), Stanza)
+		if err != nil {
+			return "", err
+		}
+		for _, suffix := range []string{"type", "path", "s3-bucket", "s3-endpoint", "s3-uri-style", "s3-region"} {
+			key := fmt.Sprintf("repo%d-%s", r.RepoNumber, suffix)
+			if value, ok := fields[key]; ok {
+				targets[key] = value
+			}
+		}
+	}
+	doc, err := json.Marshal(targets)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cfg.stateSub(dirSpool), fmt.Sprintf("%x", sha256.Sum256(doc))), nil
+}
+
+func (s *Server) activeRepoSpool() (string, error) {
+	_, repos := s.held()
+	return s.cfg.repoSpool(repos)
 }

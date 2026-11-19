@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
+
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/queryservice"
@@ -86,6 +88,18 @@ var _ poolerserver.PoolerController = (*mockPoolerController)(nil)
 
 // newTestManagerWithMock creates a test MultipoolerManager with a mock query service
 func newTestManagerWithMock(t *testing.T, tableGroup, shard string) (*MultipoolerManager, *mock.QueryService) {
+	pm, qs := newTestManagerWithMockNoSidecar(t, tableGroup, shard)
+	// The sidecar is not optional; a fake that answers Status stands in for it.
+	pm.sidecar = newSidecarClient(serveFakeSidecar(t, &fakeSidecarServer{status: &pb.StatusResponse{}}))
+	t.Cleanup(pm.sidecar.Close)
+	return pm, qs
+}
+
+// newTestManagerWithMockNoSidecar is newTestManagerWithMock without a sidecar
+// client, for a test inside a synctest bubble: a serving fake is a goroutine
+// blocked in Accept, which is not durably blocked and so stops the bubble's
+// clock. The caller installs useTestSidecar if it needs a client at all.
+func newTestManagerWithMockNoSidecar(t *testing.T, tableGroup, shard string) (*MultipoolerManager, *mock.QueryService) {
 	logger := slog.New(slog.DiscardHandler)
 	mockQueryService := mock.NewQueryService()
 
@@ -206,6 +220,7 @@ func addBackendVpidMissing(m *mock.QueryService) {
 // schemas are all in place, so a transition to serving primary writes
 // nothing. A pattern a test registered before it takes precedence.
 func addSidecarsInPlace(m *mock.QueryService) {
+	m.AddQueryPattern("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos_meta", mock.MakeQueryResult(nil, nil))
 	m.AddQueryPattern(regexp.QuoteMeta(shardref.CheckLegacyTypeSQL),
 		mock.MakeQueryResult([]string{"legacy", "current"}, [][]any{{false, true}}))
 	m.AddQueryPattern(regexp.QuoteMeta(shardref.CheckTypeSQL),
@@ -387,6 +402,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 			pm, mockQueryService := newTestManagerWithMock(t, tt.tableGroup, constants.DefaultShard)
 
 			tt.setupMock(mockQueryService)
+			mockQueryService.AddQueryPattern("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos_meta", mock.MakeQueryResult(nil, nil))
 
 			ctx := context.Background()
 			err := pm.createSidecarSchema(ctx, testBootstrapPolicy())
@@ -572,4 +588,29 @@ func TestCreateBackendVpidTable_WritesOnlyWhenNotInPlace(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A failed pgbackrest_repos_meta ensure is reported, but only after the catalog
+// ensure ran: the two are unrelated, and a brief failure of the first must not
+// leave a catalog shard without its schema upgrade on this open.
+func TestEnsureSidecarSchemas_ReposMetaFailureDoesNotSkipTheCatalog(t *testing.T) {
+	pm, mockQueryService := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+
+	var queries []string
+	record := func(q string) { queries = append(queries, q) }
+	addShardRefEnsure(mockQueryService, record)
+	addBackendVpidMissing(mockQueryService)
+	addCatalogDefinitionMissing(mockQueryService)
+	addCatalogLock(mockQueryService)
+	mockQueryService.AddQueryPatternOnceWithError("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos_meta", errors.New("canceling statement due to statement timeout"))
+	mockQueryService.AddQueryPatternWithCallback(catalogStatePresentPattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
+	mockQueryService.AddQueryPatternWithCallback(connectionsProbePattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
+	mockQueryService.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), record)
+
+	err := pm.ensureSidecarSchemas(context.Background(), nil)
+	require.ErrorContains(t, err, "pgbackrest_repos_meta", "the failure is still reported")
+	require.NoError(t, mockQueryService.ExpectationsWereMet(), "the meta ensure should have been attempted")
+	assert.Contains(t, queries, migration.GrantStatMigrationSQL, "the catalog ensure should run after a failed meta ensure")
 }

@@ -15,141 +15,220 @@
 package backup
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	commonbackup "github.com/multigres/multigres/go/common/backup"
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
-	"github.com/multigres/multigres/go/common/parser/ast"
+	"github.com/multigres/multigres/go/common/sandbox"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
-func TestAutoConfPath(t *testing.T) {
+func TestOpenAutoConf(t *testing.T) {
 	t.Run("errors when PgDataDir is not configured", func(t *testing.T) {
-		e := NewEngine(slog.Default(), nil, &fakeIdentity{}, Settings{})
-		_, err := e.autoConfPath()
+		_, _, err := OpenAutoConf("", "", sandbox.AnchorMount)
 		require.Error(t, err)
 		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 	})
 
-	t.Run("joins PgDataDir when configured", func(t *testing.T) {
-		e := NewEngine(slog.Default(), nil, &fakeIdentity{}, Settings{PgDataDir: "/var/lib/pg"})
-		path, err := e.autoConfPath()
+	t.Run("rejects a data dir outside the volume root", func(t *testing.T) {
+		_, _, err := OpenAutoConf("/elsewhere/pg", t.TempDir(), sandbox.AnchorDir)
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+	})
+
+	t.Run("rejects a volume root that is not a mount point", func(t *testing.T) {
+		vol := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(vol, "pg"), 0o700))
+		_, _, err := OpenAutoConf(filepath.Join(vol, "pg"), vol, sandbox.AnchorMount)
+		require.Error(t, err)
+	})
+
+	t.Run("reaches the file by a path relative to the volume root", func(t *testing.T) {
+		vol := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(vol, "pg"), 0o700))
+		root, rel, err := OpenAutoConf(filepath.Join(vol, "pg"), vol, sandbox.AnchorDir)
 		require.NoError(t, err)
-		assert.Equal(t, "/var/lib/pg/postgresql.auto.conf", path)
+		defer root.Close()
+		assert.Equal(t, filepath.Join("pg", "postgresql.auto.conf"), rel)
 	})
 }
 
+// The relative walk from the volume root is what refuses a symlinked
+// directory above PGDATA; rooting at PGDATA by name would follow it.
+func TestOpenAutoConf_RefusesSymlinkedParentOfPgData(t *testing.T) {
+	vol := t.TempDir()
+	decoy := filepath.Join(t.TempDir(), "decoy")
+	require.NoError(t, os.MkdirAll(filepath.Join(decoy, "pg"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(decoy, "pg", "postgresql.auto.conf"), []byte("planted\n"), 0o600))
+	require.NoError(t, os.Symlink(decoy, filepath.Join(vol, "sub")))
+
+	root, rel, err := OpenAutoConf(filepath.Join(vol, "sub", "pg"), vol, sandbox.AnchorDir)
+	require.NoError(t, err)
+	defer root.Close()
+	_, err = root.ReadFile(rel)
+	require.Error(t, err, "a symlinked component below the volume root must be refused")
+	require.Error(t, root.WriteFile(rel, []byte("x"), 0o600))
+	b, err := os.ReadFile(filepath.Join(decoy, "pg", "postgresql.auto.conf"))
+	require.NoError(t, err)
+	assert.Equal(t, "planted\n", string(b))
+}
+
+func TestAutoConfPerm_RejectsNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	root, rel, err := OpenAutoConf(dir, "", sandbox.AnchorDir)
+	require.NoError(t, err)
+	defer root.Close()
+	perm, err := AutoConfPerm(root, rel, 0o644)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), perm, "absent file takes the fallback")
+	require.NoError(t, os.Symlink("/etc/hosts", filepath.Join(dir, "postgresql.auto.conf")))
+	_, err = AutoConfPerm(root, rel, 0o644)
+	require.Error(t, err)
+}
+
+// A line break in an operator-supplied path must not end the archive_command
+// line and start a setting of the attacker's choosing.
+func TestConfigureArchiveMode_RejectsLineBreakInCommand(t *testing.T) {
+	for _, bad := range []string{"\n", "\r"} {
+		poolerDir := t.TempDir()
+		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
+		e.settings.ArchiveCommand = func() string { return "pg" + bad + "archive_command = 'evil'" }
+
+		require.Error(t, e.ConfigureArchiveMode(context.Background()), "%q", bad)
+		_, err := os.Stat(filepath.Join(poolerDir, "postgresql.auto.conf"))
+		assert.True(t, os.IsNotExist(err), "nothing is written")
+	}
+}
+
+// A NUL cannot be in a file name, so it can only arrive through a renderer.
+func TestConfigureArchiveMode_RejectsNULInCommand(t *testing.T) {
+	poolerDir := t.TempDir()
+	e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
+	e.settings.ArchiveCommand = func() string { return "pgbackrest\x00x" }
+	require.Error(t, e.ConfigureArchiveMode(context.Background()))
+	_, err := os.Stat(filepath.Join(poolerDir, "postgresql.auto.conf"))
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestConfigureArchiveMode_QuotesBackslash(t *testing.T) {
+	poolerDir := t.TempDir()
+	e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
+	e.settings.ArchiveCommand = func() string { return `a\b'c.conf` }
+	require.NoError(t, e.ConfigureArchiveMode(context.Background()))
+	b, err := os.ReadFile(filepath.Join(poolerDir, "postgresql.auto.conf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `a\\b''c.conf`)
+}
+
+// postgres can plant a symlink at postgresql.auto.conf, which resolves to the
+// pooler's own files; the writers must fail rather than follow it.
+func TestAutoConfWriters_RefuseSymlink(t *testing.T) {
+	ctx := context.Background()
+	poolerDir := t.TempDir()
+	e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
+
+	outside := filepath.Join(t.TempDir(), "secret")
+	const secret = "-----secret-----\n"
+	require.NoError(t, os.WriteFile(outside, []byte(secret), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(poolerDir, "postgresql.auto.conf")))
+
+	require.Error(t, e.ConfigureArchiveMode(ctx))
+	require.Error(t, e.RemoveArchiveConfig())
+
+	b, err := os.ReadFile(outside)
+	require.NoError(t, err)
+	assert.Equal(t, secret, string(b))
+}
+
+func TestEngineCommandRenderers(t *testing.T) {
+	poolerDir := t.TempDir()
+	e := NewEngine(slog.Default(), &fakeIdentity{}, Settings{
+		PgDataDir:      poolerDir,
+		ArchiveCommand: func() string { return "pgbackrest-sidecar-archive 'x'" },
+		RestoreCommand: func(pid string) string { return "restore " + pid },
+	})
+	assert.Equal(t, "pgbackrest-sidecar-archive 'x'", e.ArchiveCommand())
+	assert.Equal(t, "restore /pool/"+constants.RestoreCommandPIDFile, e.RestoreCommand("/pool"))
+}
+
 func TestConfigureArchiveMode(t *testing.T) {
+	ctx := context.Background()
+
 	t.Run("writes archive config and is idempotent", func(t *testing.T) {
 		poolerDir := t.TempDir()
-		configPath := setupMockPgBackRestConfig(t, poolerDir)
 		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
-		e.SetConfigPath(configPath)
 
-		require.NoError(t, e.ConfigureArchiveMode(t.Context(), true))
+		require.NoError(t, e.ConfigureArchiveMode(ctx))
 
 		autoConf := filepath.Join(poolerDir, "postgresql.auto.conf")
 		content, err := os.ReadFile(autoConf)
 		require.NoError(t, err)
 		assert.Contains(t, string(content), "archive_mode = 'on'")
-		archiveValue, err := ast.QuoteConfValue(commonbackup.ArchiveWALCommand)
-		require.NoError(t, err)
-		assert.Contains(t, string(content), "archive_command = "+archiveValue)
+		assert.Contains(t, string(content), "archive_command = 'archive-command'")
 
 		// A second call detects the existing archive_mode and skips, so the
 		// config is not appended twice.
-		require.NoError(t, e.ConfigureArchiveMode(t.Context(), true))
+		require.NoError(t, e.ConfigureArchiveMode(ctx))
 		content, err = os.ReadFile(autoConf)
 		require.NoError(t, err)
 		assert.Equal(t, 1, strings.Count(string(content), "archive_mode = 'on'"))
 	})
 
-	t.Run("legacy when wrapper capability is absent", func(t *testing.T) {
-		dir := t.TempDir()
-		config := setupMockPgBackRestConfig(t, dir)
-		e, _ := newTestEngine(t, dir, "tg", "0", "/tmp/backups")
-		e.SetConfigPath(config)
-		require.NoError(t, e.ConfigureArchiveMode(t.Context(), false))
-		got, err := os.ReadFile(filepath.Join(dir, "postgresql.auto.conf"))
-		require.NoError(t, err)
-		require.Contains(t, string(got), "archive_command = 'pgbackrest --stanza=multigres --config="+config+" archive-push %p'")
-	})
-	t.Run("errors when config path is not set", func(t *testing.T) {
-		poolerDir := t.TempDir()
-		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
-		err := e.ConfigureArchiveMode(t.Context(), true)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not yet generated")
-	})
-
 	t.Run("errors when backup config is not set", func(t *testing.T) {
 		poolerDir := t.TempDir()
-		configPath := setupMockPgBackRestConfig(t, poolerDir)
 		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "") // no backup location → no repo config
-		e.SetConfigPath(configPath)
-		err := e.ConfigureArchiveMode(t.Context(), true)
+		err := e.ConfigureArchiveMode(ctx)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "backup config not set")
 	})
 }
 
-func TestFinalizeRestore(t *testing.T) {
-	const original = "archive_mode = 'off'\n" + archiveConfigHeader + "\n" +
-		"archive_command = 'wrong pooler'\nARCHIVE_COMMAND 'another pooler'\n" +
-		"restore_command = 'wrong restore command'\nrestore_command = 'old wrapper'\n" +
-		"# restore_command = 'comment'\narchive_timeout = '5min'\nshared_buffers = '128MB'"
-	const kept = "# restore_command = 'comment'\narchive_timeout = '5min'\nshared_buffers = '128MB'\n"
+func TestRemoveArchiveConfig(t *testing.T) {
+	t.Run("removes only the archive lines", func(t *testing.T) {
+		poolerDir := t.TempDir()
+		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
 
-	for _, tc := range []struct {
-		name     string
-		wrappers bool
-	}{{"standalone wrappers", true}, {"legacy commands", false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			configPath := setupMockPgBackRestConfig(t, dir)
-			e, _ := newTestEngine(t, dir, "tg", "0", "/tmp/backups")
-			e.SetConfigPath(configPath)
-			path := filepath.Join(dir, "postgresql.auto.conf")
-			require.NoError(t, os.WriteFile(path, []byte(original), 0o640))
-			before, err := os.Stat(path)
-			require.NoError(t, err)
+		autoConf := filepath.Join(poolerDir, "postgresql.auto.conf")
+		original := strings.Join([]string{
+			"shared_buffers = '128MB'",
+			"# Archive mode for pgbackrest backups",
+			"archive_mode = 'on'",
+			"archive_command = 'pgbackrest --stanza=multigres --config=/x archive-push %p'",
+			"max_connections = 100",
+			"",
+		}, "\n")
+		require.NoError(t, os.WriteFile(autoConf, []byte(original), 0o644))
 
-			require.NoError(t, e.FinalizeRestore(t.Context(), tc.wrappers, dir))
-			got, err := os.ReadFile(path)
-			require.NoError(t, err)
-			archive, restore := commonbackup.WALCommands(tc.wrappers, configPath, dir)
-			archiveValue, err := ast.QuoteConfValue(archive)
-			require.NoError(t, err)
-			restoreValue, err := ast.QuoteConfValue(restore)
-			require.NoError(t, err)
-			assert.Equal(t, kept+archiveConfigHeader+"\narchive_mode = 'on'\narchive_command = "+archiveValue+"\nrestore_command = "+restoreValue+"\n", string(got))
-			after, err := os.Stat(path)
-			require.NoError(t, err)
-			assert.False(t, os.SameFile(before, after), "must replace atomically, not truncate in place")
-			assert.Equal(t, before.Mode(), after.Mode())
-			assert.Equal(t, before.Sys().(*syscall.Stat_t).Uid, after.Sys().(*syscall.Stat_t).Uid)
-			assert.Equal(t, before.Sys().(*syscall.Stat_t).Gid, after.Sys().(*syscall.Stat_t).Gid)
-		})
-	}
+		require.NoError(t, e.RemoveArchiveConfig())
 
-	t.Run("invalid replacement keeps original file", func(t *testing.T) {
-		dir := t.TempDir()
-		configPath := setupMockPgBackRestConfig(t, dir)
-		e, _ := newTestEngine(t, dir, "tg", "0", "/tmp/backups")
-		e.SetConfigPath(configPath)
-		path := filepath.Join(dir, "postgresql.auto.conf")
-		require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
-		require.ErrorContains(t, e.FinalizeRestore(t.Context(), false, "invalid\npath"), "must not contain a line break")
-		got, err := os.ReadFile(path)
+		content, err := os.ReadFile(autoConf)
 		require.NoError(t, err)
-		assert.Equal(t, original, string(got))
+		s := string(content)
+		assert.NotContains(t, s, "archive_mode")
+		assert.NotContains(t, s, "archive_command")
+		assert.NotContains(t, s, "# Archive mode for pgbackrest backups")
+		assert.Contains(t, s, "shared_buffers = '128MB'")
+		assert.Contains(t, s, "max_connections = 100")
+	})
+
+	t.Run("no-op when the file is missing", func(t *testing.T) {
+		poolerDir := t.TempDir()
+		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
+		require.NoError(t, e.RemoveArchiveConfig())
+	})
+
+	t.Run("errors when PgDataDir is not configured", func(t *testing.T) {
+		e := NewEngine(slog.Default(), &fakeIdentity{}, Settings{})
+		err := e.RemoveArchiveConfig()
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 	})
 }

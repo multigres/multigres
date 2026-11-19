@@ -16,6 +16,13 @@ package backup
 
 import "time"
 
+// Configure headers used to identify a missing repository-specific key and
+// constrain a SQL-backed handoff to the peer the manager revalidated.
+const (
+	ConfigureMissingCipherKey = "X-Multigres-Missing-Cipher-Generation"
+	ConfigurePeerInstance     = "X-Multigres-Configure-Peer-Instance"
+)
+
 const (
 	// S3 upload chunk size for pgBackRest
 	S3UploadChunkSize = "10MiB"
@@ -27,14 +34,6 @@ const (
 	// CipherType is the pgBackRest repository cipher used for client-side
 	// backup encryption.
 	CipherType = "aes-256-cbc"
-
-	// CipherKeyFileEnvVar names an environment variable that points at a file
-	// containing backup repository cipher keys: a JSON document mapping
-	// repository generation to passphrase, e.g. {"1": "<passphrase>"}.
-	// Typically a mounted Kubernetes Secret. An explicitly configured file is
-	// authoritative and must be readable, or startup fails — never a silent
-	// fallback to unencrypted.
-	CipherKeyFileEnvVar = "MULTIGRES_PGBACKREST_CIPHER_KEY_FILE"
 
 	// cipherKeyFingerprintLen is the length in hex characters of a cipher key
 	// fingerprint (128 bits of the SHA-256).
@@ -89,10 +88,10 @@ const (
 	// pause between attempts.
 	StartAttempts   = 3
 	StartRetryDelay = time.Second
-	// ChildSpawnedTrailer is the response trailer a COMMAND_STANZA_DELETE Run ends
-	// with: "1" when a stanza-delete child was started for the run, "0" when none
-	// was (refused, failed or cancelled before spawn). A caller that gets no
-	// trailer, because the response was lost, must assume one was.
+	// Exact terminal proof, independent of the command's exit status.
+	DeleteSettledInstanceTrailer = "Pgbackrestd-Delete-Settled-Instance"
+	DeleteSettledRunTrailer      = "Pgbackrestd-Delete-Settled-Run"
+	// ChildSpawnedTrailer is diagnostic only. It cannot authorize settlement.
 	ChildSpawnedTrailer = "Pgbackrestd-Child-Spawned"
 	// ChildSpawnedYes and ChildSpawnedNone are its two values.
 	ChildSpawnedYes  = "1"

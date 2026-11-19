@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/safefs"
 	"github.com/multigres/multigres/go/common/sandbox"
 	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
@@ -73,6 +74,7 @@ type Server struct {
 	restoreClosed   bool
 	restorePoison   error
 	incarnation     string
+	settledDelete   atomic.Pointer[string]
 	// deleteUnproven is non-nil, holding the reason, once a stanza delete's worker
 	// could not be proven settled. The stop file stays in place and no start,
 	// restore, stanza delete or spool reset runs, and the process exits non-zero.
@@ -81,7 +83,16 @@ type Server struct {
 	// startup. Elsewhere a killed supervisor's marker keeps the next instance from
 	// starting until it is removed by hand, and the local provisioner does not
 	// restart pgbackrestd. It is never cleared in this process.
-	deleteUnproven atomic.Pointer[string]
+	configureGate             *Gate
+	deleteMu                  sync.Mutex
+	deleteEntry               *registeredDelete
+	deleteRegistrationClosed  bool
+	retiredDelete             deleteKey
+	walCutover                atomic.Pointer[string]
+	restartReason             atomic.Pointer[error]
+	remapFailure              atomic.Pointer[repositoryHandoffFailure]
+	deleteUnproven            atomic.Pointer[string]
+	testAfterListenersStarted func()
 	// latchExit, when set, replaces the shutdown the latch triggers, so a test can
 	// observe it. exitOnce makes the trigger fire once.
 	latchExit func()
@@ -175,14 +186,15 @@ func newServer(cfg Config, d sandbox.Decision) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		self:     self,
-		token:    token,
-		gate:     NewGate(),
-		anchor:   anchor,
-		decision: d,
-		logger:   slog.Default(),
-		bin:      "pgbackrest",
+		cfg:           cfg,
+		self:          self,
+		token:         token,
+		gate:          NewGate(),
+		configureGate: NewGate(),
+		anchor:        anchor,
+		decision:      d,
+		logger:        slog.Default(),
+		bin:           "pgbackrest",
 	}
 	if err := s.acquireOwnership(); err != nil {
 		closeAnchor()
@@ -219,6 +231,12 @@ func newServer(cfg Config, d sandbox.Decision) (*Server, error) {
 		s.Close()
 		return nil, err
 	}
+	// Revoke stale on-disk authorization before loading any startup mapping,
+	// not merely before serving. A delayed response may outlive the old process.
+	if err := s.updateWALCutover(""); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("revoke prior WAL authorization before loading repository state: %w", err)
+	}
 	s.setRepoSnapshot(RepoSnapshot{})
 	if err := s.loadState(); err != nil {
 		s.Close()
@@ -253,10 +271,17 @@ func (s *Server) binPath() string {
 // restore closure before the stopped gate is observable: decoded restore
 // requests use restoreMu, not TryEnter, to publish their durable CAS record.
 func (s *Server) stopAdmission() {
+	s.configureGate.StopAdmission()
 	s.restoreMu.Lock()
 	s.restoreClosed = true
 	s.gate.StopAdmission()
 	s.restoreMu.Unlock()
+	s.deleteMu.Lock()
+	s.deleteRegistrationClosed = true
+	if entry := s.deleteEntry; entry != nil && !entry.started {
+		s.finishDeleteLocked(entry, true)
+	}
+	s.deleteMu.Unlock()
 	s.workersMu.Lock()
 	s.workersClosing = true
 	s.workersMu.Unlock()
@@ -293,6 +318,12 @@ func (s *Server) Close() error {
 	if gerr := s.gate.drainStopped(ctx, workerStopWait); gerr != nil {
 		return fmt.Errorf("handlers still active; retaining instance lock: %w", gerr)
 	}
+	// An exclusive remap owns the instance separately from the repository gate:
+	// that gate counts the work a handoff drains, not the handoff itself.
+	if err := s.configureGate.drainStopped(ctx, workerStopWait); err != nil {
+		return fmt.Errorf("Configure still active; retaining instance lock: %w", err)
+	}
+
 	s.ownershipClosed = true
 	if s.instanceLock != nil {
 		err = errors.Join(err, s.instanceLock.Close())
@@ -322,6 +353,9 @@ func (s *Server) Run(ctx context.Context) (runErr error) {
 	// when PID 1 returns.
 	defer s.killChildren()
 
+	if err := s.restoreDeleteRegistration(); err != nil {
+		return fmt.Errorf("recover delete registration: %w", err)
+	}
 	if err := s.runStartupDuties(ctx); err != nil {
 		return fmt.Errorf("startup: %w", err)
 	}
@@ -333,6 +367,28 @@ func (s *Server) Run(ctx context.Context) (runErr error) {
 	walLn, controlLn, err := listenAPISockets(s.cfg)
 	if err != nil {
 		return err
+	}
+
+	deleteLn, err := listenUnix(backup.DeleteLifetimeSocket(s.cfg.ControlSocket))
+	if err != nil {
+		walLn.Close()
+		controlLn.Close()
+		return err
+	}
+	defer deleteLn.Close()
+	go s.serveDeleteRegistrations(deleteLn)
+	mapping := ""
+	if s.configured() {
+		_, repos := s.held()
+		mapping, err = s.cfg.repoSpool(repos)
+	}
+	if err == nil {
+		err = s.updateWALCutover(mapping)
+	}
+	if err != nil {
+		walLn.Close()
+		controlLn.Close()
+		return fmt.Errorf("initialize WAL cutover identity: %w", err)
 	}
 
 	if err := s.startCreds(ctx); err != nil {
@@ -353,15 +409,18 @@ func (s *Server) Run(ctx context.Context) (runErr error) {
 		{Handler: walMux, ReadHeaderTimeout: 10 * time.Second},
 		{Handler: controlMux, ReadHeaderTimeout: 10 * time.Second},
 	}
+	s.serveMu.Lock()
+	s.serveCancel = cancel
+	s.serveMu.Unlock()
+	defer func() { s.serveMu.Lock(); s.serveCancel = nil; s.serveMu.Unlock() }()
 	errCh := make(chan error, len(servers))
 	for i, ln := range []net.Listener{walLn, controlLn} {
 		go func() { errCh <- servers[i].Serve(ln) }()
 	}
 
-	s.serveMu.Lock()
-	s.serveCancel = cancel
-	s.serveMu.Unlock()
-	defer func() { s.serveMu.Lock(); s.serveCancel = nil; s.serveMu.Unlock() }()
+	if s.testAfterListenersStarted != nil {
+		s.testAfterListenersStarted()
+	}
 	select {
 	case <-ctx.Done():
 	case runErr = <-errCh:
@@ -391,6 +450,9 @@ func (s *Server) Run(ctx context.Context) (runErr error) {
 	if s.deleteLatched() {
 		// Exit non-zero so the container restarts.
 		runErr = errors.Join(runErr, errDeleteUnprovenExit)
+	}
+	if reason := s.restartReason.Load(); reason != nil {
+		runErr = errors.Join(runErr, *reason)
 	}
 	return runErr
 }

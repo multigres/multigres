@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,7 @@ func (s *Server) registerControl(mux *http.ServeMux) {
 	path, h := pgbackrestdserviceconnect.NewPgBackRestdHandler(&controlService{s: s},
 		connect.WithReadMaxBytes(maxControlRequestBytes))
 	mux.Handle(path, h)
+	mux.HandleFunc("POST /delete-settle/{instance}/{run}", s.handleCancelDelete)
 }
 
 type controlService struct{ s *Server }
@@ -92,6 +94,14 @@ func (c *controlService) Shutdown(_ context.Context, req *connect.Request[pb.Shu
 }
 
 func (c *controlService) Configure(_ context.Context, req *connect.Request[pb.ConfigureRequest]) (*connect.Response[pb.ConfigureResponse], error) {
+	if got := req.Header().Get("X-Multigres-Repository-Scope"); (got != "" || c.s.scope != "") && got != "scope:"+c.s.scope {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("repository scope mismatch"))
+	}
+
+	if peer := req.Header().Get(backup.ConfigurePeerInstance); peer != "" && peer != c.s.incarnation {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Configure peer instance changed"))
+	}
+
 	resp, err := c.s.configure(req.Msg)
 	if err != nil {
 		return nil, err
@@ -137,6 +147,16 @@ func (s *Server) waitConfigure(ctx context.Context) error {
 }
 
 func (c *controlService) Run(ctx context.Context, req *connect.Request[pb.RunRequest], stream *connect.ServerStream[pb.RunOutput]) error {
+	if got := req.Header().Get("X-Multigres-Repository-Location"); got != "" && got != c.s.cfg.locationFingerprint() {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("repository location mismatch"))
+	}
+	if got := req.Header().Get("X-Multigres-Repository-Scope"); got != "" && got != "scope:"+c.s.scope {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("repository scope mismatch"))
+	}
+
+	if want := req.Msg.GetExpectedInstanceId(); want != "" && want != c.s.incarnation && req.Msg.GetCommand() != pb.Command_COMMAND_STANZA_DELETE {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("sidecar instance changed during bootstrap classification"))
+	}
 	out := newStreamSender(stream)
 	var exit int
 	var err error
@@ -150,11 +170,30 @@ func (c *controlService) Run(ctx context.Context, req *connect.Request[pb.RunReq
 		// returns; the graceful shutdown then waits for this response to be
 		// written (see exitAfterLatch).
 		defer c.s.exitAfterLatch()
+		var entry *registeredDelete
+		if req.Msg.GetCommand() == pb.Command_COMMAND_STANZA_DELETE {
+			var ok bool
+			entry, ok = c.s.claimDelete(deleteKey{req.Msg.GetExpectedInstanceId(), req.Msg.GetRunId()})
+			if !ok {
+				stream.ResponseTrailer().Set(backup.ChildSpawnedTrailer, backup.ChildSpawnedNone)
+				if c.s.deleteLatched() {
+					return deleteUnprovenError()
+				}
+				return connect.NewError(connect.CodeFailedPrecondition, errors.New("expected_instance_id or run_id has no live delete lifetime registration"))
+			}
+			ctx = withDeletePipes(ctx, entry.pipes)
+		}
 		var spawned bool
 		exit, spawned, err = c.s.runExclusive(ctx, req.Msg, out)
 		if req.Msg.GetCommand() == pb.Command_COMMAND_STANZA_DELETE {
-			// Set whatever the outcome, errors included: a caller that is told no
-			// delete child was spawned has nothing to wait for.
+			c.s.finishDelete(entry, !c.s.deleteLatched())
+			if !c.s.deleteLatched() && req.Msg.GetExpectedInstanceId() == c.s.incarnation {
+				run := req.Msg.GetRunId()
+				c.s.settledDelete.Store(&run)
+				stream.ResponseTrailer().Set(backup.DeleteSettledInstanceTrailer, c.s.incarnation)
+				stream.ResponseTrailer().Set(backup.DeleteSettledRunTrailer, run)
+			}
+			// Spawning is diagnostic. Only the exact settlement pair above is proof.
 			trailer := backup.ChildSpawnedNone
 			if spawned {
 				trailer = backup.ChildSpawnedYes
@@ -176,27 +215,14 @@ func (c *controlService) Run(ctx context.Context, req *connect.Request[pb.RunReq
 	return out.finish(final)
 }
 
-// configure replaces the repository list. It is serialized as a whole, and
-// either takes effect completely (snapshot, conf files, persisted state) or
-// not at all: a failed Configure leaves the previous generation list in
-// place, on disk and in memory. When that cannot be shown (the rollback itself
-// failed), the server stops admitting repository work until the next Configure;
-// see closeAfterFailedRollback.
-//
-// Configure is refused while a restore, a stanza delete or a spool reset holds
-// the gate, and a restore waits for
-// a running Configure: a repository remap under restore's helper processes
-// would change the conf they were started with. A Configure that remaps a
-// repository still does not reach pgBackRest workers already running (async
-// archive-push and archive-get): they drain with the conf and environment they
-// were forked with, which is accepted because multipooler serializes its own
-// actions and the backlog they hold is bounded.
+// Configure can refresh credentials in place but cannot move a live repository.
+// The next instance reads the staged mapping before it admits any work.
 func (s *Server) configure(req *pb.ConfigureRequest) (*pb.ConfigureResponse, error) {
-	release, ok := s.gate.TryEnter()
+	configDone, ok := s.configureGate.TryEnter()
 	if !ok {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the repository is quiesced"))
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("sidecar is retiring; Configure admission stopped"))
 	}
-	defer release()
+	defer configDone()
 	s.configureMu.Lock()
 	defer s.configureMu.Unlock()
 	busy := make(chan struct{})
@@ -239,33 +265,67 @@ func (s *Server) configure(req *pb.ConfigureRequest) (*pb.ConfigureResponse, err
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
+	oldSpool, err := s.cfg.repoSpool(oldRepos)
+	if err != nil {
+		return nil, err
+	}
+	newSpool, err := s.cfg.repoSpool(st.Repos)
+	if err != nil {
+		return nil, err
+	}
+	if s.restartReason.Load() != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errRepositoryRestart)
+	}
+	remap := s.configured() && oldSpool != newSpool
+	if id := req.GetExpectedInstanceId(); id != "" && (id != s.incarnation || !s.configured() || st.Revision != heldRev || remap) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("WAL authorization repair does not match the current sidecar instance, revision and mapping"))
+	}
+	if remap && st.Revision == heldRev {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("repository revision conflict at %d: held %v, requested %v", heldRev, oldRepos, st.Repos))
+	}
+
 	// The key file is read afresh so a rotated Secret takes effect here. A
 	// generation missing from it rejects the whole request.
 	snap, err := s.buildSnapshot(st.repoMap())
 	if err != nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		denied := connect.NewError(connect.CodeFailedPrecondition, err)
+		if missing, ok := errors.AsType[*missingCipherGeneration](err); ok {
+			denied.Meta().Set(backup.ConfigureMissingCipherKey, strconv.FormatUint(uint64(missing.generation), 10))
+		}
+		return nil, denied
 	}
 	if testHookConfigureSnapshotBuilt != nil {
 		testHookConfigureSnapshotBuilt()
 	}
 
+	if remap {
+		// Never render these targets into the running instance's configuration.
+		// Validate the replacement's rendered configuration before retiring this one.
+		if _, err := s.clientConfBody(st, snap); err != nil {
+			return nil, err
+		}
+		return nil, s.handoffRepository(heldRev, oldRepos, oldSpool, st)
+	}
+	release, ok := s.gate.TryEnter()
+	if !ok {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the repository is quiesced"))
+	}
+	defer release()
 	oldSnap := s.snapshot()
 	wasConfigured := s.configured()
-	// The snapshot is published before the conf. A child that starts between
-	// the two reads the old conf with the new environment: for a repository
-	// that stays as it was, nothing differs; for a repository remapped to
-	// another generation it gets the new passphrase with the old path and
-	// cipher-type, so it fails to decrypt or to start. That is transient and
-	// loud, and never a downgrade because cipher-type comes from the conf. The
-	// opposite order could start a child that reads a conf naming a repository
-	// whose passphrase it was not given.
+	// Publishing a credential snapshot before its conf can cause a transient
+	// credential failure, but neither can name a different physical target.
 	s.setRepoSnapshot(snap)
-	if err := s.applyConfigure(st, snap); err != nil {
+	applyErr := s.applyConfigure(st, snap)
+	if applyErr == nil && !s.walCutoverPublished() {
+		applyErr = s.updateWALCutover(newSpool)
+	}
+	if applyErr != nil {
 		s.setRepoSnapshot(*oldSnap)
 		if rbErr := s.rollbackConfigure(wasConfigured, heldRev, oldRepos, *oldSnap); rbErr != nil {
-			s.closeAfterFailedRollback(heldRev, err, rbErr)
+			s.closeAfterFailedRollback(heldRev, applyErr, rbErr)
 		}
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, connect.NewError(connect.CodeInternal, applyErr)
 	}
 
 	s.mu.Lock()
@@ -274,6 +334,7 @@ func (s *Server) configure(req *pb.ConfigureRequest) (*pb.ConfigureResponse, err
 	s.walSegBytes.Store(st.WALSegmentSizeBytes)
 	s.configuredFlag.Store(true)
 	s.setStateError("")
+	s.remapFailure.Store(nil)
 	s.warnTLSVerifyOff("configure")
 	return &pb.ConfigureResponse{Accepted: true, HeldRevision: st.Revision}, nil
 }
@@ -348,33 +409,88 @@ func (s *Server) rollbackConfigure(wasConfigured bool, rev int64, repos []repoGe
 	return nil
 }
 
-// closeAfterFailedRollback stops the server admitting repository work after a
-// Configure failed and its rollback could not be verified. From here the conf
-// a child would read may belong to a different generation list than the
-// environment it would be given, so no child may start: the server becomes
-// unconfigured, which answers WAL requests 503 (postgres keeps the segment)
-// and fails Run, exactly as after a start with no usable state. It is not a
-// dead end: multipooler configures an unconfigured sidecar on every sync pass,
-// and a Configure that can write its files makes all three agree again. A
-// restart repairs it too, by loading whichever complete state the file holds
-// and rendering the conf from it.
+type repositoryHandoffFailure struct {
+	stage, desired string
+	revision       int64
+}
+
+func (s *Server) handoffRepository(heldRev int64, held []repoGen, currentMapping string, next persistedState) error {
+	describe := fmt.Sprintf("revision %d %v to revision %d %v", heldRev, held, next.Revision, next.Repos)
+	fail := func(stage string, cause error) error {
+		s.remapFailure.Store(&repositoryHandoffFailure{stage: stage, desired: fmt.Sprint(next.Repos), revision: next.Revision})
+		err := fmt.Errorf("repository handoff %s failed for %s: %w", stage, describe, cause)
+		s.setStateError(err.Error())
+		s.logger.Error("repository handoff failed; keeping the current mapping", "error", err)
+		return connect.NewError(connect.CodeInternal, err)
+	}
+	// The gate is reversible until both filesystem operations have succeeded.
+	// Configure is serialized, and no new worker can observe another mapping.
+	reopen, err := s.gate.Close(s.backgroundCtx(), resetDrainWait)
+	if err != nil {
+		return fail("drain", err)
+	}
+	defer reopen()
+	// Hold the previous bytes for a possible post-rename staging error.
+	statePath := s.cfg.stateSub(fileGenerations)
+	previous, err := os.ReadFile(statePath)
+	if err != nil {
+		return fail("read current state", err)
+	}
+	if err := s.updateWALCutover(""); err != nil {
+		// Unlink may have succeeded just before the directory fsync failed.
+		// Refresh in that case; on an unlink failure the original file remains.
+		if _, statErr := os.Stat(backup.WALCutoverPath(s.cfg.WALSocket)); errors.Is(statErr, os.ErrNotExist) {
+			s.walCutover.Store(nil)
+			err = errors.Join(err, s.updateWALCutover(currentMapping))
+		}
+		return fail("revoke WAL token", err)
+	}
+	if err := s.writeState(next); err != nil {
+		if !fileHolds(statePath, previous) {
+			err = errors.Join(err, s.writeFile(statePath, previous, 0o600))
+		}
+		// We never apply next while serving. Even if restoring a post-rename
+		// failure is impossible, an independent restart must revoke this token
+		// durably before it reads any mapping from disk.
+		return fail("stage replacement state", errors.Join(err, s.updateWALCutover(currentMapping)))
+	}
+	reason := fmt.Errorf("%w: staged physical repository handoff %s", errRepositoryRestart, describe)
+	s.stopForRepositoryRestart(reason)
+	s.signalRepositoryRestart()
+	return connect.NewError(connect.CodeUnavailable, reason)
+}
+
+var errRepositoryRestart = errors.New("repository configuration requires a new pgbackrestd instance")
+
+func (s *Server) stopForRepositoryRestart(reason error) {
+	s.restartReason.CompareAndSwap(nil, &reason)
+	s.stopAdmission()
+}
+
+func (s *Server) signalRepositoryRestart() {
+	s.serveMu.Lock()
+	defer s.serveMu.Unlock()
+	if s.serveCancel != nil {
+		s.serveCancel()
+	}
+}
+
+// An unproven rollback cannot be repaired by the same instance. Retire its
+// authorization before a new process renders a coherent configuration.
 func (s *Server) closeAfterFailedRollback(floor int64, cause, rollbackErr error) {
+	reason := fmt.Errorf("%w: Configure failed (%w) and rollback failed (%w)", errRepositoryRestart, cause, rollbackErr)
+	s.stopForRepositoryRestart(reason)
 	s.configuredFlag.Store(false)
 	s.mu.Lock()
-	s.revision, s.repos = max(s.revision, floor), nil
+	s.revision = max(s.revision, floor)
 	s.mu.Unlock()
-	s.setStateError(fmt.Sprintf("a Configure failed (%v) and could not be rolled back (%v); waiting for a Configure", cause, rollbackErr))
-	s.logger.Error("a failed Configure could not be rolled back; refusing repository work until the next Configure",
-		"error", cause, "rollback_error", rollbackErr)
-	// Best effort, as at an unconfigured start: start and stop must read the
-	// minimal conf, not repositories whose keys no child is given.
-	if err := os.Remove(s.cfg.stateSub(fileClientConf)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.logger.Error("remove pgbackrest.conf after a failed rollback", "error", err)
-		return
+	s.setStateError(reason.Error())
+	if err := s.updateWALCutover(""); err != nil {
+		reason = errors.Join(reason, fmt.Errorf("revoke WAL authorization after failed rollback: %w", err))
+		s.restartReason.Store(&reason)
+		s.logger.Error("revoke WAL authorization after failed rollback", "error", err)
 	}
-	if err := writeMinimalConf(s.cfg); err != nil {
-		s.logger.Error("write the minimal pgbackrest.conf after a failed rollback", "error", err)
-	}
+	s.signalRepositoryRestart()
 }
 
 // applyConfigure writes everything a Configure changes on disk, and only what
@@ -457,22 +573,33 @@ func (s *Server) serverPort() uint32 {
 func (s *Server) status(ctx context.Context) *pb.StatusResponse {
 	rev, repos := s.held()
 	resp := &pb.StatusResponse{
-		Configured:           s.configured(),
-		Revision:             rev,
-		ServerUp:             s.serverUp(),
-		ServerPort:           s.serverPort(),
-		PgbackrestVersion:    s.pgbackrestVersion(),
-		LocationFingerprint:  s.cfg.locationFingerprint(),
-		RepositoryScope:      s.scope,
-		S3TlsVerifyDisabled:  s.cfg.LocationType == LocationS3 && s.cfg.S3SkipTLSVerify,
-		StateError:           s.stateError(),
-		RestoreStartPending:  s.startPending.Load() > 0,
-		RestoreInProgress:    s.restoreActive.Load() > 0,
-		LastRestoreSucceeded: s.lastRestoreOK.Load(),
-		ActiveCommands:       s.activeCommands(),
-		ActiveRuns:           s.activeRuns(),
-		DeleteUnproven:       s.deleteLatched(),
+		Configured:              s.configured(),
+		Revision:                rev,
+		ServerUp:                s.serverUp(),
+		ServerPort:              s.serverPort(),
+		PgbackrestVersion:       s.pgbackrestVersion(),
+		LocationFingerprint:     s.cfg.locationFingerprint(),
+		RepositoryScope:         s.scope,
+		S3TlsVerifyDisabled:     s.cfg.LocationType == LocationS3 && s.cfg.S3SkipTLSVerify,
+		StateError:              s.stateError(),
+		WalAuthorizationMissing: s.configured() && !s.walCutoverPublished(),
+		RestoreStartPending:     s.startPending.Load() > 0,
+		RestoreInProgress:       s.restoreActive.Load() > 0,
+		LastRestoreSucceeded:    s.lastRestoreOK.Load(),
+		ActiveCommands:          s.activeCommands(),
+		ActiveRuns:              s.activeRuns(),
+		DeleteUnproven:          s.deleteLatched(),
 	}
+	if resp.GetWalAuthorizationMissing() {
+		if resp.StateError != "" {
+			resp.StateError += "; "
+		}
+		resp.StateError += "WAL authorization token is not published for this instance"
+	}
+	if run := s.settledDelete.Load(); run != nil {
+		resp.SettledStanzaDeleteRunId = *run
+	}
+
 	if resp.DeleteUnproven {
 		resp.DeleteUnprovenReason = s.unprovenReason()
 	}
@@ -609,6 +736,9 @@ func (s *Server) run(ctx context.Context, req *pb.RunRequest, out *streamSender)
 		return 0, connect.NewError(connect.CodeUnavailable, errors.New("the repository is quiesced"))
 	}
 	defer release()
+	if cmd == pb.Command_COMMAND_STANZA_CREATE && s.deleteLatched() {
+		return 0, deleteUnprovenError()
+	}
 	argv := s.withFixedArgs(cmd, args)
 	if cmd == pb.Command_COMMAND_REPO_LS {
 		argv = append(argv, repoLsPath(req))
@@ -652,7 +782,7 @@ func (s *Server) withFixedArgs(cmd pb.Command, args []string) []string {
 // restoreCommand is the restore_command recovery fetches WAL with, rendered by
 // the function multipooler writes its own with.
 func (s *Server) restoreCommand() string {
-	return backup.SidecarRestoreCommand(s.cfg.WALSocket, s.cfg.RestorePIDFile)
+	return backup.RestoreWALCommand
 }
 
 func (s *Server) pause() func() {
@@ -807,7 +937,14 @@ func (s *Server) runStep(ctx context.Context, out *streamSender, timeout time.Du
 // timeline being replaced. PID 1 does this itself, through safefs because
 // children can plant links in spool/.
 func (s *Server) clearPrefetchQueue() error {
-	root, err := safefs.OpenRoot(s.cfg.stateSub(dirSpool))
+	spool, err := s.activeRepoSpool()
+	if err != nil {
+		return err
+	}
+	root, err := safefs.OpenRoot(spool)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

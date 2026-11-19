@@ -15,10 +15,14 @@
 package main
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -37,7 +41,9 @@ func TestMain(m *testing.M) {
 }
 
 func TestInstalledArchiveSurvivesPgctldRollback(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("/tmp", "pgwal-install-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ctl := filepath.Join(dir, "pgctld")
 	self, err := os.Executable()
 	require.NoError(t, err)
@@ -50,25 +56,45 @@ func TestInstalledArchiveSurvivesPgctldRollback(t *testing.T) {
 	require.NoError(t, os.WriteFile(ctl, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	t.Setenv(backup.WALPoolerDirEnv, dir)
 	t.Setenv(backup.WALBinDirEnv, dir)
+	t.Setenv(backup.WALSocketEnv, filepath.Join(dir, "wal.sock"))
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	file := filepath.Join(dir, "segment")
+	file := filepath.Join(dir, "00000001.history")
 	require.NoError(t, os.WriteFile(file, []byte("WAL contents"), 0o600))
 	dest := filepath.Join(dir, "archived")
-	t.Setenv("ARCHIVED", dest)
-	t.Setenv("WAL_EXIT", "37")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "pgbackrest"), []byte(`#!/bin/sh
-[ "$3" = --reset-archive-push-queue-max ] && [ "$4" = archive-push ] || exit 2
-[ "$WAL_EXIT" = 0 ] || exit "$WAL_EXIT"
-cp "$5" "$ARCHIVED"
-`), 0o755))
+	sock := filepath.Join(dir, "wal.sock")
+	identity := backup.SidecarWALIdentity("scope", "location", "instance")
+	cutover := strings.Repeat("a", 64)
+	require.NoError(t, os.WriteFile(backup.WALCutoverPath(sock), []byte(cutover), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, backup.WALIdentityFile), []byte(identity+"\n"+sock), 0o600))
+	var accept atomic.Bool
+	listener, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !accept.Load() || r.Method != http.MethodPost || r.URL.Path != "/wal/00000001.history" || r.Header.Get(backup.WALIdentityHeader) != identity || r.Header.Get(backup.WALCutoverHeader) != cutover {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if err := os.WriteFile(dest, []byte("WAL contents"), 0o600); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set(backup.WALIdentityHeader, identity)
+		w.Header().Set(backup.WALCutoverHeader, cutover)
+		w.WriteHeader(http.StatusOK)
+	}))
+	_ = server.Listener.Close()
+	server.Listener = listener
+	server.Start()
+	t.Cleanup(server.Close)
+
 	push := func() error {
 		return executil.Command(t.Context(), "sh", "-c", strings.ReplaceAll(backup.ArchiveWALCommand, "%p", "$1"), "sh", file).Run()
 	}
 	var exit *exec.ExitError
 	require.ErrorAs(t, push(), &exit)
-	require.Equal(t, 37, exit.ExitCode())
+	require.NotZero(t, exit.ExitCode())
 	require.NoFileExists(t, dest)
-	t.Setenv("WAL_EXIT", "0")
+	accept.Store(true)
 	require.NoError(t, push())
 	got, err := os.ReadFile(dest)
 	require.NoError(t, err)

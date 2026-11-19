@@ -15,6 +15,7 @@
 package command
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -57,6 +58,18 @@ func TestRunStart(t *testing.T) {
 			expectError:   false,
 		},
 		{
+			name: "cleanup outside the configured volume does not prevent start",
+			setupDataDir: func(baseDir string) string {
+				data := testutil.CreateDataDir(t, baseDir, true)
+				outside := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(outside, ".multigres-wal-keep"), nil, 0o600))
+				require.NoError(t, os.Symlink(outside, filepath.Join(data, "pg_wal")))
+				t.Cleanup(func() { require.FileExists(t, filepath.Join(outside, ".multigres-wal-keep")) })
+				return data
+			},
+			setupBinaries: true,
+		},
+		{
 			name: "server already running",
 			setupDataDir: func(pgDataDir string) string {
 				dataDir := testutil.CreateDataDir(t, pgDataDir, true)
@@ -65,7 +78,8 @@ func TestRunStart(t *testing.T) {
 				return dataDir
 			},
 			setupBinaries: true,
-			expectError:   false, // Should succeed but report already running
+			expectError:   true,
+			errorContains: "managed PostgreSQL restart is required",
 		},
 		{
 			name: "start refused while a restore sentinel is present",
@@ -333,6 +347,22 @@ func TestCheckPostgreSQLRunning_StaleLockRemovedWhenPostgresNotResponding(t *tes
 
 	_, statErr := os.Stat(filepath.Join(dataDir, "postmaster.pid"))
 	assert.True(t, os.IsNotExist(statErr), "the stale postmaster.pid should have been removed")
+}
+
+func TestCheckPostgreSQLRunning_LiveUnrelatedPIDIsStale(t *testing.T) {
+	baseDir := t.TempDir()
+	dataDir := testutil.CreateDataDir(t, baseDir, true)
+	bin := filepath.Join(baseDir, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	testutil.MockBinary(t, bin, "pg_isready", "exit 2")
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	pidfile := filepath.Join(dataDir, "postmaster.pid")
+	require.NoError(t, os.WriteFile(pidfile, fmt.Append(nil, os.Getpid()), 0o600))
+	require.False(t, postmasterMightOwnVolume(dataDir))
+	running, err := checkPostgreSQLRunning(t.Context(), slog.New(slog.DiscardHandler), checkPostgreSQLRunningTestConfig(t, baseDir, dataDir))
+	require.NoError(t, err)
+	require.False(t, running)
+	require.NoFileExists(t, pidfile)
 }
 
 // TestProbePostgreSQLRunningAndReady_DoesNotRemoveStaleLock covers the

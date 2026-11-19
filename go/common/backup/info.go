@@ -16,6 +16,7 @@ package backup
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -24,9 +25,22 @@ import (
 
 // InfoStanza is one stanza of `pgbackrest info --output=json`.
 type InfoStanza struct {
-	Name   string           `json:"name"`
-	Backup []InfoBackup     `json:"backup"`
-	Repo   []InfoRepoStatus `json:"repo"`
+	Database []InfoDatabase   `json:"db"`
+	Name     string           `json:"name"`
+	Backup   []InfoBackup     `json:"backup"`
+	Repo     []InfoRepoStatus `json:"repo"`
+}
+
+// InfoDatabase identifies a PostgreSQL cluster within one pgBackRest repository.
+type InfoDatabase struct {
+	ID       int    `json:"id"`
+	RepoKey  int    `json:"repo-key"`
+	SystemID uint64 `json:"system-id"`
+}
+
+type InfoBackupDatabase struct {
+	ID      int `json:"id"`
+	RepoKey int `json:"repo-key"`
 }
 
 // InfoRepoStatus is the per-repository status pgbackrest reports for a stanza.
@@ -43,8 +57,25 @@ type InfoRepoStatus struct {
 // stanza path, no valid backups); anything else pgbackrest can't classify is
 // reported as code 99 ("other") with the full error detail in Message.
 type InfoRepoState struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code        int    `json:"code"`
+	Message     string `json:"message"`
+	CodePresent bool   `json:"-"`
+}
+
+// UnmarshalJSON distinguishes missing or null status codes from explicit zero.
+func (s *InfoRepoState) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Code    *int   `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*s = InfoRepoState{Message: wire.Message, CodePresent: wire.Code != nil}
+	if wire.Code != nil {
+		s.Code = *wire.Code
+	}
+	return nil
 }
 
 // Known-benign pgbackrest repo status codes: the repository was evaluated
@@ -64,13 +95,14 @@ const (
 
 // InfoBackup is a single backup in the info output.
 type InfoBackup struct {
-	Label      string            `json:"label"`
-	Type       string            `json:"type"`
-	Error      bool              `json:"error"`
-	Timestamp  InfoTimestamp     `json:"timestamp"`
-	Annotation map[string]string `json:"annotation,omitempty"`
-	LSN        *InfoLSN          `json:"lsn,omitempty"`
-	Info       *InfoSizeInfo     `json:"info,omitempty"`
+	Database   InfoBackupDatabase `json:"database"`
+	Label      string             `json:"label"`
+	Type       string             `json:"type"`
+	Error      bool               `json:"error"`
+	Timestamp  InfoTimestamp      `json:"timestamp"`
+	Annotation map[string]string  `json:"annotation,omitempty"`
+	LSN        *InfoLSN           `json:"lsn,omitempty"`
+	Info       *InfoSizeInfo      `json:"info,omitempty"`
 }
 
 // InfoSizeInfo is the size information for a backup.
@@ -130,6 +162,25 @@ func RepoStatusError(infoData []InfoStanza) error {
 			default:
 				return mterrors.New(mtrpcpb.Code_INTERNAL,
 					fmt.Sprintf("pgbackrest repo %d status: %s", repo.Key, repo.Status.Message))
+			}
+		}
+	}
+	return nil
+}
+
+// RequireKnownBackupInventory rejects absent backup.info or omitted repository
+// status. These are neither proof of emptiness nor safe reset authorization.
+func RequireKnownBackupInventory(stanzas []InfoStanza) error {
+	if len(stanzas) == 0 {
+		return errors.New("pgbackrest returned no stanza inventory")
+	}
+	for _, st := range stanzas {
+		if len(st.Repo) == 0 {
+			return errors.New("pgbackrest returned no repository status")
+		}
+		for _, repo := range st.Repo {
+			if !repo.Status.CodePresent || repo.Status.Code == RepoStatusMissingStanzaData {
+				return fmt.Errorf("repository %d backup inventory is unknown", repo.Key)
 			}
 		}
 	}

@@ -16,60 +16,68 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
+	"path/filepath"
 
-	commonbackup "github.com/multigres/multigres/go/common/backup"
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
-// RestoreCommand returns the archive restore_command, or an error if the
-// pgbackrest config has not been generated.
-func (e *Engine) RestoreCommand(wrappers bool, dir string) (string, error) {
-	config, err := e.requireConfigPath()
-	if err != nil {
-		return "", err
-	}
-	_, restore := commonbackup.WALCommands(wrappers, config, dir)
-	return restore, nil
+// RestoreCommand returns the archive restore_command, run through
+// `pgctld restore-wrapper` so that consensus operations can stop archive replay
+// by killing the PID the wrapper records in the pooler directory.
+func (e *Engine) RestoreCommand(poolerDir string) string {
+	return e.settings.RestoreCommand(filepath.Join(poolerDir, constants.RestoreCommandPIDFile))
 }
 
 // Restore runs pgbackrest restore to recreate PGDATA from the given backup.
 // The manager orchestrates the surrounding PG lifecycle (archive config,
 // starting postgres, reopening the pooler).
-func (e *Engine) Restore(ctx context.Context, backupID string, wrappers bool, dir string) error {
+func (e *Engine) Restore(ctx context.Context, backupID, poolerDir string) error {
 	defer e.listCache.Invalidate()
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return mterrors.Wrap(err, "pgbackrest config not found")
+	if RestoreOperationFromContext(ctx) == nil {
+		op, err := e.NewRestoreOperation(ctx, false)
+		if err != nil {
+			return err
+		}
+		ctx = WithRestoreOperation(ctx, op)
 	}
-
-	restoreCtx, cancel := context.WithTimeout(ctx, commonbackup.RestoreTimeout)
+	// The sidecar's restore child gets RestoreTimeout only after it has drained
+	// and quiesced, so this side must outlast that or a slow restore always
+	// fails here first while the child is still writing.
+	restoreCtx, cancel := context.WithTimeout(ctx, sidecarRestoreDeadline())
 	defer cancel()
 
-	_, restore := commonbackup.WALCommands(wrappers, configPath, dir)
 	args := []string{
 		"--stanza=" + stanzaName,
-		"--config=" + configPath,
 		"--type=standby",
-		"--recovery-option=restore_command=" + strings.ReplaceAll(restore, "'", "''"),
 	}
-
 	if backupID != "" {
 		args = append(args, "--set="+backupID)
 	}
 
 	args = append(args, "restore")
 
-	cmd := e.pgbackrestCmd(restoreCtx, args...)
+	cmd := e.pgbackrestCmd(args...)
 	e.health.RestoreStarted()
 	defer e.health.RestoreFinished()
-	output, err := safeCombinedOutput(cmd)
+	output, err := e.output(restoreCtx, cmd)
+	var terminalExit *sidecarExitError
+	if err != nil && !errors.As(err, &terminalExit) && !errors.Is(err, ErrRunNotDelivered) {
+		// The restore runs on in the sidecar after the call that began it has
+		// failed, so the caller may only clean up once it has ended.
+		err = e.settleSidecarRestore(ctx, err, output, cmd.args)
+	}
 	if err != nil {
+		if errors.Is(err, ErrRestoreUnsettled) || errors.Is(err, ErrRunNotDelivered) {
+			return err
+		}
 		return mterrors.New(mtrpcpb.Code_INTERNAL,
 			fmt.Sprintf("pgbackrest restore failed: %v\nOutput: %s", err, output))
 	}
+	e.awaitRestoreStart(ctx)
 
 	return nil
 }

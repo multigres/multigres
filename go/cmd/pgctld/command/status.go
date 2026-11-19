@@ -63,6 +63,7 @@ type StatusResult struct {
 	Port          int
 	Host          string
 	Ready         bool
+	Present       bool
 	Message       string
 }
 
@@ -133,6 +134,7 @@ func GetStatusWithResult(ctx context.Context, logger *slog.Logger, config *pgctl
 		result.Message = "PostgreSQL server is stopped"
 		return result, nil
 	}
+	result.Present = true
 	result.Ready = ready
 	if !ready {
 		result.Status = statusStopped

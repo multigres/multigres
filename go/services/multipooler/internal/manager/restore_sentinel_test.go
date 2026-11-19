@@ -23,16 +23,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/multigres/multigres/go/common/sandbox"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
-	commonbackup "github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
-	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
 	backupengine "github.com/multigres/multigres/go/services/multipooler/internal/manager/backup"
-	"github.com/multigres/multigres/go/test/utils"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
@@ -54,23 +53,18 @@ func TestDiscoverPostgresState_RestoreSentinel(t *testing.T) {
 		assert.False(t, state.restoreSentinelPresent)
 	})
 
-	t.Run("sentinel with a backup to restore from", func(t *testing.T) {
-		pm, _, _ := newAutoRestoreTestManager(t, printCompleteBackupInfo, "")
+	t.Run("sentinel does not read the repository", func(t *testing.T) {
+		// The sidecar closes info while its restore runs, so the read would fail
+		// and the tick would be skipped, hiding a wait that must age toward
+		// quarantine. restoreAndStartPostgres lists the backups itself once the
+		// sidecar has confirmed that no restore runs.
+		pm, _, _ := newAutoRestoreTestManager(t, `echo "ERROR: [104]: unable to reach repository"; exit 1`, "")
 
 		state, err := pm.discoverPostgresState(t.Context())
 		require.NoError(t, err)
 		assert.True(t, state.dirInitialized, "the partial restore holds PG_VERSION")
 		assert.True(t, state.restoreSentinelPresent)
-		assert.True(t, state.backupsAvailable)
-	})
-
-	t.Run("sentinel with an unreachable repository skips the tick", func(t *testing.T) {
-		// A skipped tick takes no action, so a backup repository outage does not
-		// count toward quarantining the node as unrecoverable.
-		pm, _, _ := newAutoRestoreTestManager(t, `echo "ERROR: [104]: unable to reach repository"; exit 1`, "")
-
-		_, err := pm.discoverPostgresState(t.Context())
-		require.ErrorContains(t, err, "check for complete backups")
+		assert.False(t, state.backupsAvailable)
 	})
 
 	t.Run("sentinel with postgres running does not check backups", func(t *testing.T) {
@@ -88,8 +82,9 @@ func TestDiscoverPostgresState_RestoreSentinel(t *testing.T) {
 }
 
 // TestDiscoverPostgresState_UnreadableRestoreSentinel verifies an unreadable
-// sentinel makes the monitor skip the tick rather than treating it as absent and
-// possibly starting postgres on a partial restore.
+// sentinel is treated as present (an unsettled restore), never as absent, so
+// postgres is not started on a possibly partial restore, and the tick is not
+// skipped, so the wait ages toward quarantine.
 func TestDiscoverPostgresState_UnreadableRestoreSentinel(t *testing.T) {
 	pm := NewTestMultipoolerManager(t)
 	pm.pgctldClient = &mockPgctldClient{
@@ -99,9 +94,9 @@ func TestDiscoverPostgresState_UnreadableRestoreSentinel(t *testing.T) {
 	// not-exist error.
 	require.NoError(t, os.Symlink(pm.restoreSentinel().path, pm.restoreSentinel().path))
 
-	_, err := pm.discoverPostgresState(t.Context())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "check restore sentinel")
+	state, err := pm.discoverPostgresState(t.Context())
+	require.NoError(t, err)
+	assert.True(t, state.restoreSentinelPresent)
 }
 
 // diskStatusPgctldClient reports STOPPED or NOT_INITIALIZED based on whether
@@ -114,9 +109,9 @@ type diskStatusPgctldClient struct {
 
 func (c *diskStatusPgctldClient) Status(context.Context, *pgctldpb.StatusRequest, ...grpc.CallOption) (*pgctldpb.StatusResponse, error) {
 	if _, err := os.Stat(filepath.Join(postgresDataDir(), "PG_VERSION")); err == nil {
-		return &pgctldpb.StatusResponse{WalWrapperVersion: commonbackup.WALWrapperVersion, Status: pgctldpb.ServerStatus_STOPPED}, nil
+		return &pgctldpb.StatusResponse{Status: pgctldpb.ServerStatus_STOPPED}, nil
 	}
-	return &pgctldpb.StatusResponse{WalWrapperVersion: commonbackup.WALWrapperVersion, Status: pgctldpb.ServerStatus_NOT_INITIALIZED}, nil
+	return &pgctldpb.StatusResponse{Status: pgctldpb.ServerStatus_NOT_INITIALIZED}, nil
 }
 
 // plantPartialRestore creates the on-disk state an interrupted restore leaves
@@ -161,7 +156,6 @@ func newAutoRestoreTestManager(t *testing.T, infoScript, restoreScript string) (
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, filepath.Join(tmpDir, "backups"))
-	pm.backup.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
 	pm.pgctldClient = &diskStatusPgctldClient{}
 
 	dataDir := plantPartialRestore(t, pm)
@@ -300,7 +294,7 @@ func TestRestoreAndStartPostgres_NoSentinelKeepsInitializedDataDir(t *testing.T)
 	pm := newSentinelTestManager(t)
 	dataDir := plantPartialRestore(t, pm)
 	pm.pgctldClient = &diskStatusPgctldClient{}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = newStubEngine(pm.logger, pm.record, backupengine.Settings{})
 
 	withLock(t, pm, func(ctx context.Context) {
 		require.NoError(t, pm.restoreAndStartPostgres(ctx), "an initialized data directory skips the restore")
@@ -340,7 +334,7 @@ func TestRestoreAndStartPostgres_UnreadableRestoreSentinel(t *testing.T) {
 	withLock(t, pm, func(ctx context.Context) {
 		err := pm.restoreAndStartPostgres(ctx)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to check restore sentinel")
+		assert.Contains(t, err.Error(), "cannot read the restore marker")
 	})
 }
 
@@ -349,15 +343,15 @@ func TestRestoreAndStartPostgres_UnreadableRestoreSentinel(t *testing.T) {
 func newRestoreTestManager(t *testing.T, poolerDir string) *MultipoolerManager {
 	t.Helper()
 	pm := &MultipoolerManager{
-		pgctldClient: &mockPgctldClient{},
-		logger:       slog.Default(),
-		actionLock:   actionlock.NewActionLock(),
+		logger:     slog.Default(),
+		actionLock: actionlock.NewActionLock(),
 		record: newRecordFromProto(&clustermetadatapb.Multipooler{
 			PoolerDir: poolerDir,
 		}),
 	}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = newStubEngine(pm.logger, pm.record, backupengine.Settings{})
 	pm.stateManager = NewStateManager(pm.logger, pm.record, func() *clustermetadatapb.ConsensusStatus { return nil })
+	useAnsweringSidecar(t, pm)
 	return pm
 }
 
@@ -386,8 +380,8 @@ func TestRestoreFromBackupLocked_KeepsSentinelWhenPartialDataDirRemovalFails(t *
 }
 
 // TestRestoreFromBackupLocked_SentinelWriteFailureAbortsRestore verifies the
-// restore never runs unprotected: if the sentinel can't be written, it aborts
-// before pgbackrest touches PGDATA.
+// restore never runs unprotected: if the sentinel can't be read or written, it
+// aborts before pgbackrest touches PGDATA.
 func TestRestoreFromBackupLocked_SentinelWriteFailureAbortsRestore(t *testing.T) {
 	t.Setenv(constants.PgDataDirEnvVar, filepath.Join(t.TempDir(), "pg_data"))
 	pm := newRestoreTestManager(t, filepath.Join(t.TempDir(), "no", "such", "dir"))
@@ -395,7 +389,7 @@ func TestRestoreFromBackupLocked_SentinelWriteFailureAbortsRestore(t *testing.T)
 	withLock(t, pm, func(ctx context.Context) {
 		err := pm.restoreFromBackupLocked(ctx, "some-backup-id")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to write restore sentinel")
+		assert.Contains(t, err.Error(), "restore marker")
 	})
 }
 
@@ -418,113 +412,41 @@ func newMockPgbackrestRestoreManager(t *testing.T, restoreScript string) (*Multi
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(mockScript), 0o755))
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
-	configPath := filepath.Join(tmpDir, "pgbackrest.conf")
-	require.NoError(t, os.WriteFile(configPath, []byte("[global]\n"), 0o600))
-
 	pm := newRestoreTestManager(t, poolerDir)
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{PgDataDir: dataDir})
-	cfg, err := commonbackup.NewConfig(utils.FilesystemBackupLocation(filepath.Join(tmpDir, "backups")))
-	require.NoError(t, err)
-	pm.backup.SetBackupConfig(cfg)
-	pm.backup.SetConfigPath(configPath)
 	return pm, dataDir
 }
 
-const restoredArchiveConfig = `# inherited from the backup
-archive_mode = 'on'
-archive_command = 'source archive command'
-restore_command = 'provisional restore command'
-`
-
-const completeRestoreScript = `mkdir -p "$PGDATA" && echo 17 > "$PGDATA/PG_VERSION"
-cat > "$PGDATA/postgresql.auto.conf" <<'EOF'
-` + restoredArchiveConfig + `EOF
-`
-
-type restoreFinalizationPgctld struct {
-	mockPgctldClient
-	status  func(*pgctldpb.StatusRequest) (*pgctldpb.StatusResponse, error)
-	restart func(*pgctldpb.RestartRequest)
-}
-
-func (c *restoreFinalizationPgctld) Status(_ context.Context, req *pgctldpb.StatusRequest, _ ...grpc.CallOption) (*pgctldpb.StatusResponse, error) {
-	return c.status(req)
-}
-
-func (c *restoreFinalizationPgctld) Restart(_ context.Context, req *pgctldpb.RestartRequest, _ ...grpc.CallOption) (*pgctldpb.RestartResponse, error) {
-	c.restart(req)
-	return nil, errors.New("test stops at restart")
-}
-
-func TestRestoreFromBackupLocked_FinalizesBeforeRestart(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		version  uint32
-		probeErr error
-	}{{name: "wrappers available", version: commonbackup.WALWrapperVersion}, {name: "legacy daemon"}, {name: "probe failed", probeErr: errors.New("test status unavailable")}} {
-		t.Run(tc.name, func(t *testing.T) {
-			pm, dataDir := newMockPgbackrestRestoreManager(t, completeRestoreScript)
-			pm.config = &Config{WALCommandWrappers: true}
-			conf := filepath.Join(dataDir, "postgresql.auto.conf")
-			dir := pm.record.PoolerDir()
-			statusCalls := 0
-			pm.pgctldClient = &restoreFinalizationPgctld{
-				status: func(req *pgctldpb.StatusRequest) (*pgctldpb.StatusResponse, error) {
-					statusCalls++
-					require.True(t, req.GetRecheckWalWrappers())
-					require.FileExists(t, pm.restoreSentinel().path)
-					got, err := os.ReadFile(conf)
-					require.NoError(t, err)
-					require.Equal(t, restoredArchiveConfig, string(got), "capability check precedes any config edits")
-					return &pgctldpb.StatusResponse{WalWrapperVersion: tc.version, PoolerDir: dir}, tc.probeErr
-				},
-				restart: func(req *pgctldpb.RestartRequest) {
-					require.True(t, req.GetAsStandby())
-					require.NoFileExists(t, pm.restoreSentinel().path)
-					got, err := os.ReadFile(conf)
-					require.NoError(t, err)
-					archive, restore := commonbackup.WALCommands(tc.version != 0, filepath.Join(filepath.Dir(dir), "pgbackrest.conf"), dir)
-					archiveValue, err := ast.QuoteConfValue(archive)
-					require.NoError(t, err)
-					restoreValue, err := ast.QuoteConfValue(restore)
-					require.NoError(t, err)
-					require.Contains(t, string(got), "archive_command = "+archiveValue+"\nrestore_command = "+restoreValue+"\n")
-					require.NotContains(t, string(got), "source archive command")
-					require.NotContains(t, string(got), "provisional restore command")
-				},
-			}
-			withLock(t, pm, func(ctx context.Context) {
-				require.ErrorContains(t, pm.restoreFromBackupLocked(ctx, "some-backup-id"), "test stops at restart")
-			})
-			assert.Equal(t, 1, statusCalls)
-			assert.FileExists(t, filepath.Join(dataDir, "PG_VERSION"))
-		})
-	}
-}
-
-func TestRestoreFromBackupLocked_FinalizationFailureKeepsSentinel(t *testing.T) {
+// TestRestoreFromBackupLocked_SentinelCoversOnlyTheRestore verifies the sentinel
+// is on disk while pgbackrest restore runs and stays until the steps after it
+// ran, so a failure in a later step costs a redundant restore on the next
+// attempt and never a postgres that skipped the archive reconfiguration, and
+// does not get the restored data discarded.
+func TestRestoreFromBackupLocked_SentinelCoversOnlyTheRestore(t *testing.T) {
+	observedFile := filepath.Join(t.TempDir(), "sentinel_during_restore")
+	t.Setenv("OBSERVED", observedFile)
+	// Records whether the sentinel exists while the restore runs, then
+	// "restores" by writing PG_VERSION into PGDATA.
 	pm, dataDir := newMockPgbackrestRestoreManager(t, `
-[[ -f "$SENTINEL" ]] || exit 1
-`+completeRestoreScript+`
-mv "$PGDATA/postgresql.auto.conf" "$PGDATA/original"
-ln -s original "$PGDATA/postgresql.auto.conf"
-`)
-	client := &mockPgctldClient{}
-	pm.pgctldClient = client
+[[ -f "$SENTINEL" ]] && echo present > "$OBSERVED"
+mkdir -p "$PGDATA" && echo 17 > "$PGDATA/PG_VERSION"`)
+
 	withLock(t, pm, func(ctx context.Context) {
-		require.ErrorContains(t, pm.restoreFromBackupLocked(ctx, "some-backup-id"), "failed to finalize restored WAL configuration")
+		// The engine has no data directory configured, so the step after the
+		// restore (reconfiguring the archive settings) fails.
+		err := pm.restoreFromBackupLocked(ctx, "some-backup-id")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "convert restored WAL configuration")
 	})
-	assert.False(t, client.restartCalled)
-	assert.FileExists(t, pm.restoreSentinel().path, "startup must still be blocked")
-	assert.FileExists(t, filepath.Join(dataDir, "PG_VERSION"))
-	got, err := os.ReadFile(filepath.Join(dataDir, "original"))
-	require.NoError(t, err)
-	assert.Equal(t, restoredArchiveConfig, string(got))
+
+	assert.FileExists(t, observedFile, "the sentinel must be on disk while pgbackrest restore runs")
+	assert.FileExists(t, pm.restoreSentinel().path, "the sentinel stays until the post-restore steps completed")
+	assert.FileExists(t, filepath.Join(dataDir, "PG_VERSION"),
+		"a failure after a successful restore must not discard the restored data")
 }
 
-// TestRestoreFromBackupLocked_SentinelRemovalFails covers a sentinel that can't
-// be cleared. The mock pgbackrest swaps the sentinel for a non-empty directory,
-// which os.Remove can't delete.
+// TestRestoreFromBackupLocked_SentinelRemovalFails covers a failed restore whose
+// sentinel is not a plain file: nothing is deleted and the restore error is
+// returned. The mock pgbackrest swaps the sentinel for a non-empty directory.
 func TestRestoreFromBackupLocked_SentinelRemovalFails(t *testing.T) {
 	const swapSentinel = `rm -f "$SENTINEL" && mkdir "$SENTINEL" && touch "$SENTINEL/child"`
 
@@ -539,16 +461,20 @@ func TestRestoreFromBackupLocked_SentinelRemovalFails(t *testing.T) {
 
 		assert.DirExists(t, pm.restoreSentinel().path, "the sentinel could not be removed")
 	})
+}
 
-	t.Run("after a successful restore the attempt fails so it is redone", func(t *testing.T) {
-		pm, dataDir := newMockPgbackrestRestoreManager(t, swapSentinel+"\n"+completeRestoreScript)
-
-		withLock(t, pm, func(ctx context.Context) {
-			err := pm.restoreFromBackupLocked(ctx, "some-backup-id")
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "failed to remove restore sentinel after restore")
-		})
-
-		assert.FileExists(t, filepath.Join(dataDir, "PG_VERSION"), "the restored data is kept")
+func TestTerminalRestoreDoesNotDownloadAgain(t *testing.T) {
+	pm, dataDir := newMockPgbackrestRestoreManager(t, `
+mkdir -p "$PGDATA"
+printf "archive_command = 'unmanaged archive'\n" > "$PGDATA/postgresql.auto.conf"
+`)
+	pm.config = &Config{DataVolumeRoot: pm.record.PoolerDir(), DataVolumeAnchor: sandbox.AnchorDir}
+	withLock(t, pm, func(ctx context.Context) {
+		require.ErrorContains(t, pm.restoreFromBackupLocked(ctx, "unsafe-backup"), "wal_command_unrecognized")
+		require.FileExists(t, pm.restoreSentinel().path)
+		require.FileExists(t, filepath.Join(pm.record.PoolerDir(), restoreTerminalFile))
+		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "preserve"), nil, 0o600))
+		require.ErrorContains(t, pm.restoreAndStartPostgres(ctx), "unsafe-backup")
+		require.FileExists(t, filepath.Join(dataDir, "preserve"))
 	})
 }

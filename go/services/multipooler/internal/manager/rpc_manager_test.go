@@ -30,6 +30,7 @@ import (
 	"github.com/multigres/multigres/go/cmd/pgctld/testutil"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/sandbox"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/common/topoclient"
 	"github.com/multigres/multigres/go/common/topoclient/memorytopo"
@@ -453,6 +454,7 @@ func TestReplicationStatus(t *testing.T) {
 			PgctldAddr: pgctldAddr,
 		}
 		mockQueryService := mock.NewQueryService()
+		addSidecarsInPlace(mockQueryService)
 		// The committed consensus position names self as leader, so the derived
 		// routing role is PRIMARY (with postgres out of recovery below), matching the
 		// seeded PRIMARY label rather than the monitor reconciling it to REPLICA.
@@ -467,8 +469,6 @@ func TestReplicationStatus(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { pm.ShutdownForTest(context.Background()) })
 
-		// Becoming the serving primary ensures the sidecar schemas first.
-		addSidecarsInPlace(mockQueryService)
 		// Status() calls postgresMode() to determine role
 		// pg_is_in_recovery returns false (not in recovery = primary)
 		mockQueryService.AddQueryPattern("SELECT pg_is_in_recovery",
@@ -549,6 +549,7 @@ func TestReplicationStatus(t *testing.T) {
 			HeartbeatIntervalMs: 20,
 		}
 		mockQueryService := mock.NewQueryService()
+		addSidecarsInPlace(mockQueryService)
 		pm, err := NewMultipoolerManagerForTesting(t, logger, multipooler, config,
 			withMockController(&mockPoolerController{queryService: mockQueryService}),
 			withFakeRules(&fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{
@@ -560,8 +561,6 @@ func TestReplicationStatus(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { pm.ShutdownForTest(context.Background()) })
 
-		// Becoming the serving primary ensures the sidecar schemas first.
-		addSidecarsInPlace(mockQueryService)
 		mockQueryService.AddQueryPattern("SELECT pg_is_in_recovery",
 			mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"f"}}))
 		mockQueryService.AddQueryPattern("SELECT pg_current_wal_lsn",
@@ -1547,11 +1546,15 @@ func restartAsStandbyNoRewindForTest(t *testing.T, manager *MultipoolerManager, 
 	return err
 }
 
+// restartTestOption adjusts the config, mock pgctld or fixtures of
+// newRestartAsStandbyTestManager before the manager is built.
+type restartTestOption func(cfg *Config, mockPgctld *testutil.MockPgCtldService, poolerDir string)
+
 // newRestartAsStandbyTestManager builds the manager + mock pgctld boilerplate
 // shared by the pre-start conninfo file-write tests: a REPLICA pooler with a
 // seeded postgresql.auto.conf and a RestartFunc snapshot capturing the file
 // content at the moment pgctld is asked to restart postgres.
-func newRestartAsStandbyTestManager(t *testing.T, mockQueryService *mock.QueryService, seedAutoConf string) (manager *MultipoolerManager, autoConfPath string, autoConfAtRestart *string) {
+func newRestartAsStandbyTestManager(t *testing.T, mockQueryService *mock.QueryService, seedAutoConf string, opts ...restartTestOption) (manager *MultipoolerManager, autoConfPath string, autoConfAtRestart *string) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -1576,10 +1579,15 @@ func newRestartAsStandbyTestManager(t *testing.T, mockQueryService *mock.QuerySe
 	}
 
 	mockPgctld := &testutil.MockPgCtldService{}
+	cfg := &Config{TopoClient: ts}
+	for _, opt := range opts {
+		opt(cfg, mockPgctld, poolerDir)
+	}
 	pgctldAddr, cleanupPgctld := testutil.StartMockPgctldServer(t, mockPgctld)
 	t.Cleanup(cleanupPgctld)
+	cfg.PgctldAddr = pgctldAddr
 
-	manager, err := NewMultipoolerManagerForTesting(t, logger, multipooler, &Config{TopoClient: ts, PgctldAddr: pgctldAddr},
+	manager, err := NewMultipoolerManagerForTesting(t, logger, multipooler, cfg,
 		withMockController(&mockPoolerController{queryService: mockQueryService}))
 	require.NoError(t, err)
 	t.Cleanup(func() { manager.ShutdownForTest(t.Context()) })
@@ -1633,7 +1641,7 @@ func TestRestartAsStandby_ManualStopSkipsConnInfoFileWrite(t *testing.T) {
 }
 
 // TestRestartAsStandby_FileWriteFailureFallsBackToSQL: the pre-start file write
-// is best-effort — when it fails (a symlink in place of auto.conf here), the restart still
+// is best-effort — when it fails (unwritable auto.conf here), the restart still
 // proceeds and the post-start SQL path establishes the conninfo, preserving the
 // helper's "working standby of source on return" contract for nodes that can
 // accept connections.
@@ -1659,11 +1667,11 @@ func TestRestartAsStandby_FileWriteFailureFallsBackToSQL(t *testing.T) {
 	const stale = "primary_conninfo = 'host=old-leader port=5432 user=postgres application_name=stale'\n"
 	manager, autoConfPath, autoConfAtRestart := newRestartAsStandbyTestManager(t, mockQueryService, stale)
 
-	// An atomic rename can still replace a read-only file. Use a symlink to
-	// trigger refusal to replace a non-regular file, even when running as root.
-	target := autoConfPath + ".real"
-	require.NoError(t, os.Rename(autoConfPath, target))
-	require.NoError(t, os.Symlink(target, autoConfPath))
+	// Make the directory unwritable so the pre-start write fails (logged, not
+	// fatal). The write is a temp file plus rename, so the file's own mode no
+	// longer matters.
+	require.NoError(t, os.Chmod(filepath.Dir(autoConfPath), 0o500))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(autoConfPath), 0o700) })
 
 	err := restartAsStandbyNoRewindForTest(t, manager, "source-host", 5433)
 	require.NoError(t, err, "restart must succeed despite the failed file write")
@@ -1688,7 +1696,7 @@ func TestSetAutoConfSetting(t *testing.T) {
 		t.Setenv(constants.PgDataDirEnvVar, dir)
 		autoConfPath = filepath.Join(dir, "postgresql.auto.conf")
 		require.NoError(t, os.WriteFile(autoConfPath, []byte(content), 0o600))
-		return &MultipoolerManager{logger: slog.Default()}, autoConfPath
+		return &MultipoolerManager{logger: slog.Default(), config: &Config{DataVolumeRoot: dir, DataVolumeAnchor: sandbox.AnchorDir}}, autoConfPath
 	}
 	read := func(t *testing.T, path string) string {
 		t.Helper()

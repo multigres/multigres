@@ -274,7 +274,9 @@ type Store interface {
 	// backup exists. See bootstrap_marker.go.
 	MarkBootstrapInProgress(ctx context.Context, shardRef *clustermetadatapb.ShardRef, holder string) error
 	BootstrapInProgress(ctx context.Context, shardRef *clustermetadatapb.ShardRef) (bool, error)
-	ClearBootstrapMarker(ctx context.Context, shardRef *clustermetadatapb.ShardRef) error
+	ReadBootstrapAttempt(ctx context.Context, shardRef *clustermetadatapb.ShardRef) (BootstrapAttempt, Version, error)
+	WriteBootstrapAttempt(ctx context.Context, shardRef *clustermetadatapb.ShardRef, attempt BootstrapAttempt, prior Version) (Version, error)
+	ClearBootstrapMarker(ctx context.Context, shardRef *clustermetadatapb.ShardRef, version Version) error
 
 	// RevokeBackup forcefully removes the backup lock for the specified shard.
 	// See backup_lock.go for full documentation.

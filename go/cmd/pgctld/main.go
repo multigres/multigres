@@ -17,6 +17,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -41,7 +42,11 @@ func main() {
 	case backup.ArchiveWALExecutable, backup.RestoreWALExecutable:
 		if err := command.RunWALCommand(name, os.Args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1) //nolint:forbidigo // main returns failure to the archiver.
+			code := 1
+			if name == backup.RestoreWALExecutable && !errors.Is(err, command.ErrWALNotFound) {
+				code = 2
+			}
+			os.Exit(code) //nolint:forbidigo // Keep restore failures nonfatal to PostgreSQL.
 		}
 		return
 	}

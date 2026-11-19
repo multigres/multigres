@@ -28,6 +28,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/multigres/multigres/go/common/backup"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,6 +51,7 @@ func newWALServer(t *testing.T, mutate func(*Config)) (*Server, *httptest.Server
 	t.Helper()
 	s := newTestServer(t, mutate)
 	s.configuredFlag.Store(true)
+	require.NoError(t, s.updateWALCutover("test-repo"))
 	mux := http.NewServeMux()
 	s.registerWAL(mux)
 	ts := httptest.NewServer(mux)
@@ -56,10 +59,14 @@ func newWALServer(t *testing.T, mutate func(*Config)) (*Server, *httptest.Server
 	return s, ts
 }
 
-func do(t *testing.T, method, url string) (int, string, http.Header) {
+func do(t *testing.T, s *Server, method, url string) (int, string, http.Header) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, url, nil)
 	require.NoError(t, err)
+	req.Header.Set(backup.WALIdentityHeader, backup.SidecarWALIdentity(s.scope, s.cfg.locationFingerprint(), s.incarnation))
+	if token := s.walCutover.Load(); token != nil {
+		req.Header.Set(backup.WALCutoverHeader, *token)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -98,9 +105,9 @@ func TestWAL_RejectsBadNamesThroughHandler(t *testing.T) {
 }
 
 func TestWAL_OtherPathsAre404(t *testing.T) {
-	_, ts := newWALServer(t, nil)
+	s, ts := newWALServer(t, nil)
 	for _, p := range []string{"/", "/wal", "/wal/", "/wal/" + testSegment + "/x", "/other"} {
-		code, _, _ := do(t, http.MethodGet, ts.URL+p)
+		code, _, _ := do(t, s, http.MethodGet, ts.URL+p)
 		assert.Equal(t, http.StatusNotFound, code, p)
 	}
 }
@@ -111,7 +118,7 @@ func TestWAL_503BeforeConfigure(t *testing.T) {
 	fakeBin(t, "exit 0")
 
 	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		code, body, _ := do(t, method, ts.URL+"/wal/"+testSegment)
+		code, body, _ := do(t, s, method, ts.URL+"/wal/"+testSegment)
 		assert.Equal(t, http.StatusServiceUnavailable, code, method)
 		assert.Equal(t, "not configured\n", body, method)
 	}
@@ -124,13 +131,13 @@ func TestWAL_503WhenGateClosed(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, method := range []string{http.MethodPost, http.MethodGet} {
-		code, body, _ := do(t, method, ts.URL+"/wal/"+testSegment)
+		code, body, _ := do(t, s, method, ts.URL+"/wal/"+testSegment)
 		assert.Equal(t, http.StatusServiceUnavailable, code, method)
 		assert.Equal(t, "restore in progress\n", body, method)
 	}
 
 	reopen()
-	code, _, _ := do(t, http.MethodPost, ts.URL+"/wal/"+testSegment)
+	code, _, _ := do(t, s, http.MethodPost, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusOK, code)
 }
 
@@ -140,7 +147,7 @@ func TestWAL_PushMapsExitCodes(t *testing.T) {
 		argsFile := filepath.Join(t.TempDir(), "args")
 		fakeBin(t, `echo "$@" > `+argsFile+"\nexit 0")
 
-		code, _, _ := do(t, http.MethodPost, ts.URL+"/wal/"+testSegment)
+		code, _, _ := do(t, s, http.MethodPost, ts.URL+"/wal/"+testSegment)
 		assert.Equal(t, http.StatusOK, code)
 		args, err := os.ReadFile(argsFile)
 		require.NoError(t, err)
@@ -149,10 +156,10 @@ func TestWAL_PushMapsExitCodes(t *testing.T) {
 
 	for _, exit := range []string{"1", "62", "103"} {
 		t.Run("exit "+exit, func(t *testing.T) {
-			_, ts := newWALServer(t, nil)
+			s, ts := newWALServer(t, nil)
 			fakeBin(t, "echo 'ERROR: [103]: boom' >&2\nexit "+exit)
 
-			code, body, hdr := do(t, http.MethodPost, ts.URL+"/wal/"+testSegment)
+			code, body, hdr := do(t, s, http.MethodPost, ts.URL+"/wal/"+testSegment)
 			assert.Equal(t, http.StatusInternalServerError, code)
 			assert.Contains(t, body, "ERROR: [103]: boom")
 			assert.Contains(t, hdr.Get("Content-Type"), "text/plain")
@@ -161,10 +168,10 @@ func TestWAL_PushMapsExitCodes(t *testing.T) {
 }
 
 func TestWAL_PushErrorBodyIsCapped(t *testing.T) {
-	_, ts := newWALServer(t, nil)
+	s, ts := newWALServer(t, nil)
 	fakeBin(t, "head -c 200000 /dev/zero | tr '\\0' x >&2\nexit 103")
 
-	code, body, _ := do(t, http.MethodPost, ts.URL+"/wal/"+testSegment)
+	code, body, _ := do(t, s, http.MethodPost, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusInternalServerError, code)
 	assert.Len(t, body, maxErrBody)
 }
@@ -173,7 +180,7 @@ func TestWAL_FetchServesFileWithContentLength(t *testing.T) {
 	s, ts := newWALServer(t, nil)
 	fakeBin(t, `printf 'segment-bytes' > "$TMP"`+"\nexit 0")
 
-	code, body, hdr := do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+	code, body, hdr := do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "segment-bytes", body)
 	assert.Equal(t, strconv.Itoa(len("segment-bytes")), hdr.Get("Content-Length"))
@@ -182,19 +189,19 @@ func TestWAL_FetchServesFileWithContentLength(t *testing.T) {
 
 func TestWAL_FetchNotFoundIs404(t *testing.T) {
 	t.Run("exit 1 is a missing segment", func(t *testing.T) {
-		_, ts := newWALServer(t, nil)
+		s, ts := newWALServer(t, nil)
 		fakeBin(t, "echo 'ERROR: [001]: unable to find' >&2\nexit 1")
 
-		code, _, _ := do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+		code, _, _ := do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 		assert.Equal(t, http.StatusNotFound, code)
 	})
 
 	// A repository error must never read as "no more WAL".
 	t.Run("exit 103 is a server error", func(t *testing.T) {
-		_, ts := newWALServer(t, nil)
+		s, ts := newWALServer(t, nil)
 		fakeBin(t, "echo 'ERROR: [103]: no archive.info' >&2\nexit 103")
 
-		code, body, _ := do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+		code, body, _ := do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 		assert.Equal(t, http.StatusInternalServerError, code)
 		assert.Contains(t, body, "[103]")
 	})
@@ -216,7 +223,7 @@ func TestWAL_FetchRemovesTmpOnSuccessAndFailure(t *testing.T) {
 			s, ts := newWALServer(t, nil)
 			fakeBin(t, tc.script)
 
-			code, body, _ := do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+			code, body, _ := do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 			assert.Equal(t, tc.status, code)
 			assert.NotContains(t, body, "root:")
 			assert.Empty(t, tmpEntries(t, s))
@@ -237,16 +244,16 @@ func TestWAL_FetchLimit(t *testing.T) {
 	var firstCode int
 	go func() {
 		defer wg.Done()
-		firstCode, _, _ = do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+		firstCode, _, _ = do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 	}()
 	require.Eventually(t, func() bool { _, err := os.Stat(ready); return err == nil }, 10*time.Second, 20*time.Millisecond)
 
-	code, body, _ := do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+	code, body, _ := do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusServiceUnavailable, code)
 	assert.Equal(t, "fetch limit\n", body)
 
 	// The slots are full, and a push must not be held up by them.
-	code, _, _ = do(t, http.MethodPost, ts.URL+"/wal/"+testSegment)
+	code, _, _ = do(t, s, http.MethodPost, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusOK, code, "push blocked by full fetch slots")
 
 	require.NoError(t, os.WriteFile(release, nil, 0o600))
@@ -255,16 +262,16 @@ func TestWAL_FetchLimit(t *testing.T) {
 	assert.Empty(t, tmpEntries(t, s))
 
 	// The slot is returned once the fetch ends.
-	code, _, _ = do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+	code, _, _ = do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusOK, code)
 }
 
 func TestWAL_HeadIsRejectedAndRunsNothing(t *testing.T) {
-	_, ts := newWALServer(t, nil)
+	s, ts := newWALServer(t, nil)
 	marker := filepath.Join(t.TempDir(), "ran")
 	fakeBin(t, "touch "+marker+"\nexit 0")
 
-	code, _, hdr := do(t, http.MethodHead, ts.URL+"/wal/"+testSegment)
+	code, _, hdr := do(t, s, http.MethodHead, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusMethodNotAllowed, code)
 	assert.Equal(t, "GET, POST", hdr.Get("Allow"))
 	_, err := os.Stat(marker)
@@ -279,6 +286,10 @@ func TestWAL_FetchOfPlantedFIFODoesNotBlock(t *testing.T) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/wal/"+testSegment, nil)
 	require.NoError(t, err)
+	req.Header.Set(backup.WALIdentityHeader, backup.SidecarWALIdentity(s.scope, s.cfg.locationFingerprint(), s.incarnation))
+	if token := s.walCutover.Load(); token != nil {
+		req.Header.Set(backup.WALCutoverHeader, *token)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err, "request blocked on the FIFO")
 	resp.Body.Close()
@@ -287,7 +298,7 @@ func TestWAL_FetchOfPlantedFIFODoesNotBlock(t *testing.T) {
 
 	// Neither the fetch slot nor the gate was pinned.
 	fakeBin(t, `printf ok > "$TMP"`+"\nexit 0")
-	code, _, _ := do(t, http.MethodGet, ts.URL+"/wal/"+testSegment)
+	code, _, _ := do(t, s, http.MethodGet, ts.URL+"/wal/"+testSegment)
 	assert.Equal(t, http.StatusOK, code)
 	reopen, err := s.gate.Close(t.Context(), time.Second)
 	require.NoError(t, err)
@@ -306,6 +317,10 @@ func TestWAL_DisconnectKillsChild(t *testing.T) {
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, method, ts.URL+"/wal/"+testSegment, nil)
 			require.NoError(t, err)
+			req.Header.Set(backup.WALIdentityHeader, backup.SidecarWALIdentity(s.scope, s.cfg.locationFingerprint(), s.incarnation))
+			if token := s.walCutover.Load(); token != nil {
+				req.Header.Set(backup.WALCutoverHeader, *token)
+			}
 			errCh := make(chan error, 1)
 			go func() {
 				resp, err := http.DefaultClient.Do(req)
@@ -342,4 +357,54 @@ func TestWAL_DisconnectKillsChild(t *testing.T) {
 			assert.Empty(t, tmpEntries(t, s))
 		})
 	}
+}
+
+func TestWALRefusesAnotherSidecarIdentity(t *testing.T) {
+	a, _ := newWALServer(t, nil)
+	b, target := newWALServer(t, nil)
+	b.incarnation = "replacement"
+	a.incarnation = "original"
+	for _, method := range []string{http.MethodPost, http.MethodGet} {
+		req, err := http.NewRequestWithContext(t.Context(), method, target.URL+"/wal/"+testSegment, nil)
+		require.NoError(t, err)
+		req.Header.Set(backup.WALIdentityHeader, backup.SidecarWALIdentity(a.scope, a.cfg.locationFingerprint(), a.incarnation))
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusPreconditionFailed, resp.StatusCode)
+	}
+}
+
+func TestWALSpoolDoesNotReuseAnotherRepositoryAck(t *testing.T) {
+	s, _ := newWALServer(t, nil)
+	cfg := s.cfg
+	old := filepath.Join(testConfigRepoSpool(t, cfg), testSegment+".ok")
+	require.NoError(t, os.MkdirAll(filepath.Dir(old), 0o700))
+	require.NoError(t, os.WriteFile(old, nil, 0o600))
+	cfg.FSRepoPath = filepath.Join(cfg.StateDir, "different-repository")
+	require.NoFileExists(t, filepath.Join(testConfigRepoSpool(t, cfg), testSegment+".ok"))
+	require.FileExists(t, old)
+}
+
+func TestCanceledWALChildCannotAcknowledge(t *testing.T) {
+	s, _ := newWALServer(t, nil)
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		w := httptest.NewRecorder()
+		s.childFailed(w, t.Context(), cmdArchivePush, err, &limitedBuffer{})
+		require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	}
+}
+
+func testConfigRepoSpool(t *testing.T, cfg Config) string {
+	t.Helper()
+	p, err := cfg.repoSpool(nil)
+	require.NoError(t, err)
+	return p
+}
+
+func testActiveRepoSpool(t *testing.T, s *Server) string {
+	t.Helper()
+	p, err := s.activeRepoSpool()
+	require.NoError(t, err)
+	return p
 }

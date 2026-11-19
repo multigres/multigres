@@ -32,7 +32,7 @@ func testConfig(t *testing.T) Config {
 	t.Helper()
 	dataVolume := t.TempDir()
 	return Config{
-		WALSocket:          "/run/pgbackrest-wal/wal.sock",
+		WALSocket:          t.TempDir() + "/wal.sock",
 		ControlSocket:      "/run/pgbackrest-control/control.sock",
 		RestorePIDFile:     "/var/lib/pooler/restore.pid",
 		StateDir:           t.TempDir(),

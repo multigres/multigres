@@ -58,18 +58,20 @@ type Status struct {
 // BackupStatusView is the formatted, template-ready view of the backup-health
 // snapshot. Durations are pre-formatted here (not in the template).
 type BackupStatusView struct {
-	HasBackup     bool   `json:"has_backup"`
-	LastBackupAt  string `json:"last_backup_at"`  // formatted; empty if none
-	LastBackupAge string `json:"last_backup_age"` // e.g. "2h13m"; empty if none
-	CompleteCount int64  `json:"complete_count"`
-	FailuresSince int64  `json:"failures_since"`
-	InProgress    bool   `json:"in_progress"`
-	InProgressFor string `json:"in_progress_for"`
-	Ready         bool   `json:"ready"`
-	ReadyReason   string `json:"ready_reason"`
-	WALArchiveLag string `json:"wal_archive_lag"` // empty when unknown / standby
-	LeaseHeld     bool   `json:"lease_held"`
-	LastFailure   string `json:"last_failure"` // err + timestamp; empty if none
+	BootstrapMarkerProblem string `json:"bootstrap_marker_problem,omitempty"`
+	StanzaDeleteProblem    string `json:"stanza_delete_problem,omitempty"`
+	HasBackup              bool   `json:"has_backup"`
+	LastBackupAt           string `json:"last_backup_at"`  // formatted; empty if none
+	LastBackupAge          string `json:"last_backup_age"` // e.g. "2h13m"; empty if none
+	CompleteCount          int64  `json:"complete_count"`
+	FailuresSince          int64  `json:"failures_since"`
+	InProgress             bool   `json:"in_progress"`
+	InProgressFor          string `json:"in_progress_for"`
+	Ready                  bool   `json:"ready"`
+	ReadyReason            string `json:"ready_reason"`
+	WALArchiveLag          string `json:"wal_archive_lag"` // empty when unknown / standby
+	LeaseHeld              bool   `json:"lease_held"`
+	LastFailure            string `json:"last_failure"` // err + timestamp; empty if none
 	// LastRefreshed is when the poller last refreshed this snapshot, formatted
 	// as "<timestamp> (<age> ago)"; empty before the first poll. Rendered as a
 	// freshness note on the status page.
@@ -163,15 +165,17 @@ func (mp *Multipooler) backupStatusView() BackupStatusView {
 // directly unit-testable.
 func buildBackupStatusView(snap backupengine.Snapshot) BackupStatusView {
 	view := BackupStatusView{
-		HasBackup:     !snap.LastSuccessStop.IsZero(),
-		CompleteCount: snap.CompleteCount,
-		FailuresSince: snap.FailuresSinceSuccess,
-		InProgress:    !snap.InProgressStart.IsZero(),
-		InProgressFor: formatAge(snap.InProgressStart),
-		Ready:         snap.Ready,
-		ReadyReason:   snap.Reason,
-		WALArchiveLag: formatAge(snap.LastArchived),
-		LeaseHeld:     snap.LeaseHeld,
+		HasBackup:              !snap.LastSuccessStop.IsZero(),
+		CompleteCount:          snap.CompleteCount,
+		FailuresSince:          snap.FailuresSinceSuccess,
+		InProgress:             !snap.InProgressStart.IsZero(),
+		InProgressFor:          formatAge(snap.InProgressStart),
+		Ready:                  snap.Ready,
+		ReadyReason:            snap.Reason,
+		WALArchiveLag:          formatAge(snap.LastArchived),
+		LeaseHeld:              snap.LeaseHeld,
+		StanzaDeleteProblem:    snap.StanzaDeleteProblem,
+		BootstrapMarkerProblem: snap.BootstrapMarkerProblem,
 	}
 	if view.HasBackup {
 		view.LastBackupAt = snap.LastSuccessStop.Format(time.RFC3339)

@@ -130,6 +130,14 @@ func (s *Server) clientConfBody(st persistedState, snap RepoSnapshot) ([]byte, e
 		retention[prefix+"retention-history"] = backup.RetentionHistory
 	}
 
+	spool, err := s.cfg.repoSpool(st.Repos)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(spool, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create physical-repository WAL spool: %w", err)
+	}
+
 	tmpl, err := template.New("pgbackrest").Parse(config.PgBackRestConfigTmpl)
 	if err != nil {
 		return nil, fmt.Errorf("parse pgbackrest config template: %w", err)
@@ -137,7 +145,7 @@ func (s *Server) clientConfBody(st persistedState, snap RepoSnapshot) ([]byte, e
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
 		"LogPath":         s.cfg.stateSub(dirLog),
-		"SpoolPath":       s.cfg.stateSub(dirSpool),
+		"SpoolPath":       spool,
 		"LockPath":        s.cfg.stateSub(dirLock),
 		"RetentionConfig": retention,
 		"RepoConfig":      repoConfig,
@@ -250,11 +258,6 @@ func (s *Server) serverConfBody() ([]byte, error) {
 	return []byte(out), nil
 }
 
-// pgpassField escapes the two characters the pgpass format treats specially.
-func pgpassField(v string) string {
-	return strings.NewReplacer(`\`, `\\`, ":", `\:`).Replace(v)
-}
-
 // writePgpass renders <state>/pgpass from the password file. The file the
 // children read always exists (a sandbox rule on a missing path is an error),
 // so an absent --pg-password-file leaves it as startup created it.
@@ -280,7 +283,8 @@ func (s *Server) pgpassBody() (body []byte, ok bool, err error) {
 	if pw == "" {
 		return nil, false, errors.New("postgres password file is empty")
 	}
-	return fmt.Appendf(nil, "*:*:*:%s:%s\n", pgpassField(s.cfg.PGUser), pgpassField(pw)), true, nil
+	body, err = backup.EncodePgpass(s.cfg.PGUser, pw)
+	return body, err == nil, err
 }
 
 // fileHolds reports whether path already contains exactly body.

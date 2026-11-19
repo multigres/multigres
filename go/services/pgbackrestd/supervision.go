@@ -47,7 +47,7 @@ import (
 // which is only true of a supervisor that writes Accepted before it starts
 // one. Change the name whenever the spec, an event, or the order of the
 // events changes.
-const SupervisorSubcommand = "worker-supervisor-v2"
+const SupervisorSubcommand = "worker-supervisor-v3"
 
 var (
 	workerStopWait = backup.WorkerStopWait
@@ -57,8 +57,9 @@ var (
 )
 
 type workerSpec struct {
-	Argv   []string
-	Marker string
+	Argv           []string
+	Marker         string
+	DeleteLifetime bool
 }
 type workerEvent struct {
 	// Accepted is the supervisor's first event: it holds the complete worker
@@ -162,7 +163,7 @@ func (s *Server) runOwned(ctx context.Context, child *exec.Cmd, stdout, stderr i
 		return -1, err
 	}
 	s.workersMu.Lock()
-	if s.workersClosing {
+	if s.workersClosing || s.restartReason.Load() != nil {
 		s.workersMu.Unlock()
 		return -1, errors.New("worker admission closed")
 	}
@@ -225,6 +226,12 @@ func (s *Server) runOwned(ctx context.Context, child *exec.Cmd, stdout, stderr i
 	cmd.SysProcAttr = supervisorSysProcAttr()
 	cmd.Env = child.Env
 	cmd.ExtraFiles = []*os.File{controlR, eventsW, s.instanceLock, outW, errW}
+	deleteLifetime, hasDeleteLifetime := ctx.Value(deletePipesKey{}).(deletePipes)
+	if hasDeleteLifetime && command == cmdStanzaDelete {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, deleteLifetime.stop, deleteLifetime.proof)
+	} else {
+		hasDeleteLifetime = false
+	}
 	cmd.Stderr = os.Stderr
 	err = cmd.Start()
 	controlR.Close()
@@ -351,7 +358,7 @@ func (s *Server) runOwned(ctx context.Context, child *exec.Cmd, stdout, stderr i
 	// writing a single event, and keeps it if the supervisor wrote any.
 	handoffErr := controlW.SetWriteDeadline(time.Now().Add(workerStopWait))
 	if handoffErr == nil {
-		handoffErr = json.NewEncoder(controlW).Encode(workerSpec{Argv: child.Args, Marker: marker})
+		handoffErr = json.NewEncoder(controlW).Encode(workerSpec{Argv: child.Args, Marker: marker, DeleteLifetime: hasDeleteLifetime})
 		handoffErr = errors.Join(handoffErr, controlW.SetWriteDeadline(time.Time{}))
 	}
 	s.workersMu.Unlock()
@@ -470,6 +477,34 @@ func SupervisorMain() error {
 	// Decode may leave encoder whitespace buffered or still in the pipe.
 	// Only EOF/read failure ends ownership, never a successful one-byte read.
 	stopping := watchWorkerLifetime(io.MultiReader(decoder.Buffered(), control))
+	var directProof, direct *os.File
+	if spec.DeleteLifetime {
+		syscall.CloseOnExec(8)
+		syscall.CloseOnExec(9)
+		direct = os.NewFile(8, "delete-lifetime")
+		directProof = os.NewFile(9, "delete-quiet")
+		defer direct.Close()
+		defer directProof.Close()
+		directStop := watchWorkerLifetime(direct)
+		either, done := make(chan struct{}), make(chan struct{})
+		defer close(done)
+		sidecarStop := stopping
+		go func() {
+			select {
+			case <-sidecarStop:
+			case <-directStop:
+			case <-done:
+			}
+			close(either)
+		}()
+		stopping = either
+	}
+	emitProof := func() {
+		if directProof != nil {
+			_, _ = directProof.Write([]byte{backup.DeleteQuiet})
+		}
+	}
+
 	encoder := json.NewEncoder(events)
 	// Accepted goes out before anything below can start a worker. If it cannot
 	// be written, nothing is started. The sidecar treats a supervisor that
@@ -478,7 +513,11 @@ func SupervisorMain() error {
 		// Nobody is reading: the sidecar is gone, and with it the reader that
 		// would have retired the marker. This process holds the complete spec
 		// and has started nothing, so the marker records no worker.
-		return errors.Join(err, retireWorkerMarker(spec.Marker))
+		retireErr := retireWorkerMarker(spec.Marker)
+		if retireErr == nil {
+			emitProof()
+		}
+		return errors.Join(err, retireErr)
 	}
 	neverSpawned := func(cause error) error {
 		code := -1
@@ -486,6 +525,7 @@ func SupervisorMain() error {
 		if err := retireWorkerMarker(spec.Marker); err != nil {
 			return err
 		}
+		emitProof()
 		return encoder.Encode(workerEvent{Quiet: true})
 	}
 	// This live supervisor has decoded the complete spec and knows it has not
@@ -494,6 +534,13 @@ func SupervisorMain() error {
 	case <-stopping:
 		return neverSpawned(errors.New("sidecar stopped before worker spawn"))
 	default:
+	}
+	if direct != nil {
+		fds := []unix.PollFd{{Fd: int32(direct.Fd()), Events: unix.POLLIN}}
+		_, err := unix.Poll(fds, 0)
+		if err != nil || fds[0].Revents != 0 {
+			return neverSpawned(errors.New("delete caller withdrew before worker spawn"))
+		}
 	}
 	// This process owns all reaping through Wait4, not executil.Wait.
 	child := exec.Command(spec.Argv[0], spec.Argv[1:]...)
@@ -550,6 +597,7 @@ func SupervisorMain() error {
 			if err := retireWorkerMarker(spec.Marker); err != nil {
 				return err
 			}
+			emitProof()
 			return encoder.Encode(workerEvent{Quiet: true})
 		}
 		if err != nil {

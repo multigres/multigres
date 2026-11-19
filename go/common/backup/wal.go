@@ -15,6 +15,8 @@
 package backup
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -31,7 +33,9 @@ import (
 const (
 	ArchiveWALExecutable = "pgbackrest-archive-wal"
 	RestoreWALExecutable = "pgbackrest-restore-wal"
-	WALWrapperVersion    = 1
+	WALWrapperVersion    = 2
+	WALSocketEnv         = constants.SidecarWALSocketEnv
+	WALSocketDefault     = "/run/pgbackrest-wal/wal.sock"
 	WALBinDirEnv         = "MULTIGRES_WAL_BIN_DIR"
 	walCommandPrefix     = `"${` + WALBinDirEnv + `:?}"/`
 	ArchiveWALCommand    = walCommandPrefix + ArchiveWALExecutable + ` "%p"`
@@ -39,6 +43,29 @@ const (
 	WALStanza            = "multigres"
 	WALPoolerDirEnv      = "MULTIGRES_WAL_POOLER_DIR"
 )
+
+const (
+	WALIdentityHeader = "X-Multigres-WAL-Identity"
+	WALIdentityFile   = "wal-sidecar-identity"
+	WALCutoverHeader  = "X-Multigres-WAL-Cutover"
+)
+
+// WALCutoverPath is on the WAL socket volume, writable by pgbackrestd.
+func WALCutoverPath(socket string) string { return socket + ".cutover" }
+
+// SidecarWALIdentity binds an endpoint to the validated repository and serving process.
+func SidecarWALIdentity(scope, location, instance string) string {
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q %q %q", scope, location, instance)))
+}
+
+// EncodePgpass encodes a libpq password-file record for one PostgreSQL user.
+func EncodePgpass(user, password string) ([]byte, error) {
+	if strings.ContainsAny(user+password, "\r\n\x00") {
+		return nil, errors.New("PostgreSQL credentials contain an unrepresentable pgpass character")
+	}
+	escape := strings.NewReplacer(`\`, `\\`, ":", `\:`)
+	return []byte("*:*:*:" + escape.Replace(user) + ":" + escape.Replace(password) + "\n"), nil
+}
 
 func ClientConfigPath(poolerDir string) string {
 	return filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf")

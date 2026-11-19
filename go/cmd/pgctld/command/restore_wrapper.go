@@ -15,6 +15,7 @@
 package command
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -66,6 +67,19 @@ func runRestoreWrapper(cmd *cobra.Command, args []string) error {
 		pidfile = args[0]
 		args = args[1:]
 	}
+	var publish func() error
+	if len(args) > 0 && args[0] == "--rename" {
+		if len(args) < 4 {
+			return errors.New("usage: pgctld restore-wrapper <pidfile> [--rename <temp> <destination>] -- <command> [args...]")
+		}
+		tmp, dest := args[1], args[2]
+		args = args[3:]
+		defer os.Remove(tmp)
+		publish = func() error {
+			//nolint:gosec // G703: the CLI caller supplies both files explicitly.
+			return os.Rename(tmp, dest)
+		}
+	}
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
@@ -73,7 +87,7 @@ func runRestoreWrapper(cmd *cobra.Command, args []string) error {
 		return errors.New("usage: pgctld restore-wrapper <pidfile> -- <command> [args...]")
 	}
 
-	err := runTrackedRestore(pidfile, args)
+	err := runTrackedRestoreWithPublish(pidfile, args, publish)
 	if errors.Is(err, errRestoreCanceled) {
 		return nil
 	} // Preserve restore-wrapper's original cancellation contract.
@@ -82,7 +96,7 @@ func runRestoreWrapper(cmd *cobra.Command, args []string) error {
 
 var errRestoreCanceled = errors.New("WAL restore canceled")
 
-func runTrackedRestore(pidfile string, args []string) error {
+func runTrackedRestoreWithPublish(pidfile string, args []string, publish func() error) error {
 	// Install the handler before publishing our PID so StopRestoreCommand cannot
 	// terminate the wrapper in the gap between discovering it and signal.Notify.
 	// SIGQUIT is how postgres's immediate shutdown reaches this process group;
@@ -99,7 +113,59 @@ func runTrackedRestore(pidfile string, args []string) error {
 	}
 	defer releasePidfile(pidfile, lock)
 
-	return runWrappedCommand(args[0], args[1:], sigCh)
+	if err := runWrappedCommand(args[0], args[1:], sigCh); err != nil {
+		return err
+	}
+	if publish != nil {
+		select {
+		case <-sigCh:
+			return errRestoreCanceled
+		default:
+			return publishIfOwner(pidfile, lock, publish)
+		}
+	}
+	return nil
+}
+
+// publishIfOwner serializes ownership validation and publication against a
+// subsequent wrapper replacing the PID file.
+func publishIfOwner(path string, f *os.File, publish func() error) error {
+	unlock, err := lockPidfileGuard(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ours, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	//nolint:gosec // G703: path is the caller supplied PID file, only inspected.
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(ours, current) {
+		return errors.New("restore invocation no longer owns the PID file")
+	}
+	return publish()
+}
+
+func runTrackedRestoreRequest(pidfile string, fetch func(context.Context) error, publish func() error) error {
+	ctx, stop := signal.NotifyContext(context.TODO(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	lock, err := publishPidfileContext(ctx, pidfile, os.Getpid())
+	if err != nil {
+		return err
+	}
+	defer releasePidfile(pidfile, lock)
+	if err := fetch(ctx); err != nil {
+		return err
+	}
+	return publishIfOwner(pidfile, lock, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return publish()
+	})
 }
 
 // pidfileGuardPath is the sibling file whose lock serializes the steps that
@@ -117,17 +183,32 @@ var pidfileGuardContended func()
 // never for a wrapper's lifetime, so StopRestoreCommand, which locks the
 // pidfile itself and never the guard, is unaffected by it.
 func lockPidfileGuard(path string) (func(), error) {
+	return lockPidfileGuardContext(context.TODO(), path)
+}
+
+func lockPidfileGuardContext(ctx context.Context, path string) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	//nolint:gosec // G304: the guard sits next to the caller-supplied restore_command pidfile.
-	g, err := os.OpenFile(pidfileGuardPath(path), os.O_RDONLY|os.O_CREATE, 0o644)
+	g, err := os.OpenFile(pidfileGuardPath(path), os.O_RDONLY|os.O_CREATE|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	err = syscall.Flock(int(g.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
-		if pidfileGuardContended != nil {
+
+	for notified := false; ; notified = true {
+		err = syscall.Flock(int(g.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			break
+		}
+		if !notified && pidfileGuardContended != nil {
 			pidfileGuardContended()
 		}
-		err = syscall.Flock(int(g.Fd()), syscall.LOCK_EX)
+		select {
+		case <-ctx.Done():
+			_ = g.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	if err != nil {
 		_ = g.Close()
@@ -154,19 +235,23 @@ func lockPidfileGuard(path string) (func(), error) {
 // The rename itself runs under the path's guard so it cannot land between
 // another wrapper's check that it still owns the pidfile and its removal.
 func publishPidfile(path string, pid int) (*os.File, error) {
+	return publishPidfileContext(context.TODO(), path, pid)
+}
+
+func publishPidfileContext(ctx context.Context, path string, pid int) (*os.File, error) {
 	tmp := fmt.Sprintf("%s.tmp-%d", path, pid)
 	//nolint:gosec // G304: tmp sits next to the caller-supplied restore_command pidfile.
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err == nil {
 		_, err = f.WriteString(strconv.Itoa(pid))
 	}
 	if err == nil {
 		var unlock func()
-		if unlock, err = lockPidfileGuard(path); err == nil {
+		if unlock, err = lockPidfileGuardContext(ctx, path); err == nil {
 			//nolint:gosec // G703: the caller deliberately supplies the restore_command pidfile path.
 			err = os.Rename(tmp, path)
 			unlock()

@@ -16,7 +16,9 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -28,7 +30,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/safefs"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/services/pgctld"
 )
@@ -140,6 +144,9 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 		return nil, fmt.Errorf("failed to check if PostgreSQL is running: %w", err)
 	}
 	if running {
+		if err := requireSidecarPostmaster(config.PostgresDataDir); err != nil {
+			return nil, err
+		}
 		logger.Info("Postgres is already running") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		result := &StartResult{AlreadyRunning: true, Message: "PostgreSQL is already running"}
 
@@ -171,14 +178,30 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 		logger.InfoContext(ctx, "ensured Unix socket directory exists", "socket_dir", config.UnixSocketDirectories)
 	}
 
+	// pgctld has adjudicated and removed any stale postmaster lock. Do not
+	// convert from multipooler before this point: its PID namespace is different.
+	root, err := safefs.OpenRoot(config.PostgresDataDir)
+	if err != nil {
+		return nil, err
+	}
+	convertErr := backup.ConvertStoppedWALCommands(ctx, root, "postgresql.auto.conf", config.PoolerDir)
+	root.Close()
+	if convertErr != nil {
+		return nil, convertErr
+	}
+
 	// Enforce PGDATA permission invariant before pg_ctl start
 	if err := ensurePGDATAPermissions(logger, config.PostgresDataDir); err != nil {
 		return nil, fmt.Errorf("PGDATA permission check failed: %w", err)
 	}
 
+	if err := sweepWALFetchTemps(config.PostgresDataDir, config.PoolerDir); err != nil {
+		logger.WarnContext(ctx, "failed to sweep stale WAL fetch temporary files; continuing PostgreSQL start", "error", err)
+	}
+
 	// Start PostgreSQL
 	logger.InfoContext(ctx, "starting Postgres server", "data_dir", config.PostgresDataDir)
-	if err := startPostgreSQLWithConfig(logger, config); err != nil {
+	if err := startPostgreSQLWithConfig(ctx, logger, config); err != nil {
 		return nil, fmt.Errorf("failed to start PostgreSQL: %w", err)
 	}
 
@@ -294,14 +317,24 @@ func checkPostgreSQLRunning(ctx context.Context, logger *slog.Logger, config *pg
 
 	dataDir := config.PostgresDataDir
 	pidFile := filepath.Join(dataDir, constants.PostmasterPIDFile)
-	if _, statErr := os.Stat(pidFile); statErr != nil {
-		// No lock file to begin with — e.g. a normal start against a freshly
-		// initialized data directory — so there is nothing stale to report or
-		// remove.
-		return false, nil //nolint:nilerr
+	info, err := os.Lstat(pidFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-
-	pid, _ := readPostmasterPID(dataDir) // best effort, for the log line below only
+	if err != nil {
+		return false, err
+	}
+	if postmasterMightOwnVolume(dataDir) {
+		return false, errors.New("postmaster.pid may still belong to a live PostgreSQL process that is not responding")
+	}
+	current, err := os.Lstat(pidFile)
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(info, current) {
+		return false, errors.New("postmaster.pid changed during stale-lock check")
+	}
+	pid, _ := readPostmasterPID(dataDir)
 	removeStalePostmasterPID(logger, pidFile, pid)
 	return false, nil
 }
@@ -351,11 +384,155 @@ func removeStalePostmasterPID(logger *slog.Logger, pidFile string, pid int) {
 	}
 }
 
-func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlConfig) error {
+// sweepWALFetchTemps runs only before a managed start, not in a live
+// postmaster's working directory. The old invocation's rename will fail if
+// it still holds an unlinked temp file.
+func sweepWALFetchTemps(dataDir, poolerDir string) error {
+	// PostgreSQL permits pg_wal itself to be a link to another volume. Root
+	// at the resolved WAL directory, never at an individual entry within it.
+	target, err := filepath.EvalSymlinks(filepath.Join(dataDir, "pg_wal"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	base, err := filepath.EvalSymlinks(poolerDir)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return errors.New("pg_wal is outside the configured pooler directory; refusing cleanup")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	wal, err := root.OpenRoot(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer wal.Close()
+	f, err := wal.Open(".")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		entries, err := f.ReadDir(128)
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".multigres-wal-") && !entry.IsDir() {
+				if e := wal.Remove(entry.Name()); e != nil && !errors.Is(e, os.ErrNotExist) {
+					return e
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+const sidecarPostmasterOption = "multigres.wal_backend=sidecar-v2"
+
+// requireSidecarPostmaster checks PostgreSQL's own launch record, which a
+// previous-release postmaster writes without the sidecar launch option.
+func requireSidecarPostmaster(dataDir string) error {
+	opts, err := readPostmasterRecord(dataDir, "postmaster.opts")
+	if err != nil || !strings.Contains(string(opts), `"`+sidecarPostmasterOption+`"`) {
+		return errors.New("PostgreSQL was not started with sidecar WAL wrappers; a managed PostgreSQL restart is required")
+	}
+	return nil
+}
+
+// readPostmasterRecord uses a nonblocking, bounded read of a regular file.
+func readPostmasterRecord(dataDir, name string) ([]byte, error) {
+	root, err := safefs.OpenRoot(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(name)
+}
+
+// postmasterMightOwnVolume is conservative when readiness is unavailable.
+// A dead PID is not an owner; an unreadable record or a live PID is ambiguous.
+func postmasterMightOwnVolume(dataDir string) bool {
+	record, err := readPostmasterRecord(dataDir, constants.PostmasterPIDFile)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	lines := strings.Split(string(record), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil || pid == 0 {
+		return true
+	}
+	// A negative first line is PostgreSQL's single-user backend lock.
+	if pid < 0 {
+		pid = -pid
+	}
+	if pid <= 0 {
+		return true
+	}
+	if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		return false
+	}
+	var started int64
+	if len(lines) > 2 {
+		started, _ = strconv.ParseInt(strings.TrimSpace(lines[2]), 10, 64)
+	}
+	return processMightBePostmaster(pid, dataDir, started)
+}
+
+func verifyWALSettings(ctx context.Context, config *pgctld.PostgresCtlConfig) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var configured bool
+	for _, setting := range []struct{ name, expected string }{
+		{"archive_library", ""},
+		{"archive_command", backup.ArchiveWALCommand},
+		{"restore_command", backup.RestoreWALCommand},
+	} {
+		//nolint:gocritic // This subprocess must use the caller's deadline.
+		cmd := exec.CommandContext(ctx, "postgres", "-D", config.PostgresDataDir, "-c", "config_file="+config.PostgresConfigFile, "-C", setting.name)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.Output()
+		if err != nil {
+			return false, fmt.Errorf("cannot verify effective %s before PostgreSQL start: %w", setting.name, err)
+		}
+		value := strings.TrimSuffix(string(out), "\n")
+		if setting.name == "archive_command" && value == "(disabled)" {
+			continue
+		}
+		if value != "" && value != setting.expected {
+			return false, fmt.Errorf("refusing PostgreSQL start with non-sidecar %s; convert WAL commands on the preceding release first", setting.name)
+		}
+		configured = configured || value != ""
+	}
+	return configured, nil
+}
+
+func startPostgreSQLWithConfig(ctx context.Context, logger *slog.Logger, config *pgctld.PostgresCtlConfig) error {
+	configured, err := verifyWALSettings(ctx, config)
+	if err != nil {
+		return err
+	}
+	env := walChildEnv(config.PoolerDir)
+	if configured && env[0] == backup.WALBinDirEnv+"=" {
+		return errors.New("refusing PostgreSQL start without verified sidecar WAL executables")
+	}
 	// Use pg_ctl to start PostgreSQL properly as a daemon
 	// Pass port, listen_addresses, and unix_socket_directories as command-line parameters for portability
-	postgresOpts := fmt.Sprintf("-c config_file=%s -c port=%d -c listen_addresses=%s -c unix_socket_directories=%s",
-		config.PostgresConfigFile, config.Port, config.ListenAddresses, config.UnixSocketDirectories)
+	postgresOpts := fmt.Sprintf("-c config_file=%s -c port=%d -c listen_addresses=%s -c unix_socket_directories=%s -c %s",
+		config.PostgresConfigFile, config.Port, config.ListenAddresses, config.UnixSocketDirectories, sidecarPostmasterOption)
 
 	args := []string{
 		"start",
@@ -365,10 +542,10 @@ func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlCo
 		"-W", // don't wait - we'll check readiness ourselves
 	}
 
-	logger.Info("starting Postgres with configuration", "port", config.Port, "data_dir", config.PostgresDataDir, "config_file", config.PostgresConfigFile)
+	logger.InfoContext(ctx, "starting Postgres with configuration", "port", config.Port, "data_dir", config.PostgresDataDir, "config_file", config.PostgresConfigFile)
 
 	cmd := exec.Command("pg_ctl", args...)
-	cmd.Env = append(os.Environ(), walChildEnv(config.PoolerDir)...)
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -379,7 +556,7 @@ func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlCo
 	// If orphan detection environment variables are set, spawn a watchdog process
 	// that will stop postgres if the test parent dies or testdata dir is deleted
 	if servenv.IsTestOrphanDetectionEnabled() {
-		logger.Info("spawning watchdog process for orphan detection")
+		logger.InfoContext(ctx, "spawning watchdog process for orphan detection")
 		watchdogCmd := exec.Command(
 			"run_command_if_parent_dies.sh",
 			"pg_ctl", "stop",
@@ -394,10 +571,10 @@ func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlCo
 		}
 		// Environment variables automatically inherit
 		if err := watchdogCmd.Start(); err != nil {
-			logger.Warn("failed to start watchdog process", "error", err)
+			logger.WarnContext(ctx, "failed to start watchdog process", "error", err)
 			// Don't fail the start operation if watchdog fails to start
 		} else {
-			logger.Info("watchdog process started", "pid", watchdogCmd.Process.Pid)
+			logger.InfoContext(ctx, "watchdog process started", "pid", watchdogCmd.Process.Pid)
 		}
 	}
 
@@ -509,8 +686,7 @@ func waitForPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtl
 // non-atomic write(), so a torn read that yields a good first line and
 // nothing else must still succeed for callers that need nothing but the PID.
 func readPostmasterPID(dataDir string) (int, error) {
-	pidFile := filepath.Join(dataDir, constants.PostmasterPIDFile)
-	content, err := os.ReadFile(pidFile)
+	content, err := readPostmasterRecord(dataDir, constants.PostmasterPIDFile)
 	if err != nil {
 		return 0, err
 	}

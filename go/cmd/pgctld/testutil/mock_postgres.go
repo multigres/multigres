@@ -127,6 +127,8 @@ exit 0
 
 	// Mock postgres
 	MockBinary(t, binDir, "postgres", `
+if [[ "$*" == *"-C archive_"* || "$*" == *"-C restore_command"* || "$*" == *"--single"* ]]; then exit 0; fi
+
 if [[ "$*" == *"--help"* ]]; then
     echo "postgres is the PostgreSQL database server."
     exit 0
@@ -224,6 +226,7 @@ case "$1" in
             sleep 3600 >/dev/null 2>&1 &
             MOCK_PID=$!
             echo "$MOCK_PID" >> "$DATADIR/mock-postgres.pids"
+            printf '"multigres.wal_backend=sidecar-v2"\n' > "$DATADIR/postmaster.opts"
             echo "$MOCK_PID" > "$DATADIR/postmaster.pid"
             echo "$DATADIR" >> "$DATADIR/postmaster.pid"
             echo "$(date +%s)" >> "$DATADIR/postmaster.pid"
@@ -265,6 +268,7 @@ case "$1" in
             sleep 3600 >/dev/null 2>&1 &
             MOCK_PID=$!
             echo "$MOCK_PID" >> "$DATADIR/mock-postgres.pids"
+            printf '"multigres.wal_backend=sidecar-v2"\n' > "$DATADIR/postmaster.opts"
             echo "$MOCK_PID" > "$DATADIR/postmaster.pid"
             echo "$DATADIR" >> "$DATADIR/postmaster.pid"
             echo "$(date +%s)" >> "$DATADIR/postmaster.pid"

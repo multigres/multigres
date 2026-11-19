@@ -29,6 +29,7 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connpoolmanager"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
+	backupengine "github.com/multigres/multigres/go/services/multipooler/internal/manager/backup"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 	"github.com/multigres/multigres/go/tools/telemetry"
@@ -156,6 +157,7 @@ type postgresState struct {
 	// the monitor uses the sentinel to force the restore path rather than starting
 	// postgres on it.
 	restoreSentinelPresent bool
+	restoreTerminal        bool
 	// rewindSourceReady is true when this pooler is a primary whose last completed
 	// checkpoint is on its current running timeline, so it is safe to pg_rewind
 	// from. False on standbys and on a freshly promoted primary that has not yet
@@ -176,7 +178,7 @@ func postgresStateEqual(a, b postgresState) bool {
 		a.rewindSentinelPresent == b.rewindSentinelPresent &&
 		a.rewindAttemptPresent == b.rewindAttemptPresent &&
 		a.rewindTaintedPresent == b.rewindTaintedPresent &&
-		a.restoreSentinelPresent == b.restoreSentinelPresent &&
+		a.restoreSentinelPresent == b.restoreSentinelPresent && a.restoreTerminal == b.restoreTerminal &&
 		a.rewindSourceReady == b.rewindSourceReady
 }
 
@@ -235,6 +237,29 @@ func remedialActionTimeout(action remedialAction) time.Duration {
 	}
 	return defaultRemedialActionTimeout
 }
+
+// remedialActionTimeout is the package function with the sidecar's restore
+// budget applied: its deadline is longer than RestoreTimeout (it adds the
+// sidecar's drain and margin), and a parent that is shorter would cap it.
+func (pm *MultipoolerManager) remedialActionTimeout(action remedialAction) time.Duration {
+	t := remedialActionTimeout(action)
+	// The steps after the restore (archive config, start, reopen) need time on
+	// the same context.
+	restore := backupengine.SidecarRestoreDeadline() + sidecarPostRestoreBudget
+	switch action {
+	case remedialActionRestoreFromBackup:
+		t = max(t, restore)
+	case remedialActionCreateFirstBackup:
+		// A pooler that loses the bootstrap race restores the winner's backup
+		// on this same context, after its own initdb and schema work.
+		t = max(t, commonbackup.BackupTimeout+restore)
+	}
+	return t
+}
+
+// sidecarPostRestoreBudget is what a restore action keeps for the steps after
+// the restore itself.
+const sidecarPostRestoreBudget = 10 * time.Minute
 
 // remedialAction represents actions the postgres monitor can take
 type remedialAction int
@@ -397,6 +422,12 @@ func (pm *MultipoolerManager) monitorPostgresIteration(noTimeoutCtx context.Cont
 		return postgresState{}, err
 	}
 
+	// Retry marker confirmation after a successful restore, even if the
+	// original bootstrap PostgreSQL data directory no longer exists.
+	if currentState.dirInitialized && !currentState.bootstrapSentinelPresent && !currentState.restoreSentinelPresent {
+		pm.retryBootstrapMarkerInBackground(noTimeoutCtx)
+	}
+
 	// Refresh the migration serving gate from the replicated multigres.migration
 	// table before the drift check reads it, so a shard still importing does not
 	// serve. Runs on primary and standbys; outside any lock. Uses the bounded
@@ -457,7 +488,7 @@ func (pm *MultipoolerManager) monitorPostgresIteration(noTimeoutCtx context.Cont
 	// takeRemedialAction's implementation later forgets to. Actions needing
 	// more than the default get it via remedialActionTimeout/
 	// remedialActionTimeouts, not by reaching past this bound.
-	actionCtx, actionCancel := context.WithTimeout(lockCtx, remedialActionTimeout(action))
+	actionCtx, actionCancel := context.WithTimeout(lockCtx, pm.remedialActionTimeout(action))
 	actionErr := pm.takeRemedialAction(actionCtx, action, currentState)
 	actionCancel()
 
@@ -598,21 +629,33 @@ func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgr
 
 	restoreSentinelPresent, err := pm.restoreSentinel().present()
 	if err != nil {
-		// An unreadable sentinel leaves the "was a restore interrupted?" question
-		// ambiguous, so skip the tick rather than risk starting postgres on a
-		// possibly partial restore.
-		return state, fmt.Errorf("check restore sentinel: %w", err)
+		// The read goes through an anchored root and has more ways to fail, and
+		// skipping every tick would neither age the marker toward quarantine nor
+		// let a running postgres be remediated. An unreadable marker is an
+		// unsettled restore: never deleted, never started, aged by
+		// restoreMarkerAge, and ignored by the branches of a running postgres.
+		restoreSentinelPresent = true
 	}
+	if restoreSentinelPresent && err == nil {
+		if err := pm.terminalRestoreError(); err != nil {
+			state.restoreTerminal = true
+			pm.setMonitorReason(ctx, "restore_terminal", err.Error())
+		}
+	}
+
 	state.restoreSentinelPresent = restoreSentinelPresent
 
-	// Check if backups are available: when the directory is not initialized, or
-	// when it holds an interrupted restore (restore sentinel present, postgres
-	// down), which takes the restore path too. A read failure here is unknown
-	// state, not "no backups" — surface it so the monitor skips this tick
-	// instead of bootstrapping a fresh stanza over a repository it cannot read
-	// (e.g. a cipher-key mismatch), or counting a restore that cannot reach the
-	// repository as a failed recovery attempt.
-	if !state.dirInitialized || (state.restoreSentinelPresent && !state.postgresRunning) {
+	// Check whether a usable backup exists when the directory is not initialized.
+	// A read failure here is unknown state, not "no backups": surface it so the
+	// monitor skips this tick instead of bootstrapping a fresh stanza over a
+	// repository it cannot read (e.g. a cipher-key mismatch).
+	//
+	// A restore marker skips the check: the sidecar closes info while its restore
+	// runs and may be unreachable, so the read would fail and the tick would be
+	// skipped, which hides a wait that must age toward quarantine.
+	// restoreAndStartPostgres lists the backups itself once the sidecar has
+	// confirmed that no restore runs.
+	if !state.restoreSentinelPresent && !state.dirInitialized {
 		repoState, err := pm.repositoryBackupState(ctx)
 		if err != nil {
 			return state, fmt.Errorf("check for complete backups: %w", err)
@@ -649,6 +692,9 @@ func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgr
 		return state, fmt.Errorf("check rewind attempt marker: %w", err)
 	}
 	state.rewindAttemptPresent = rewindAttemptPresent
+
+	// Refreshes the marker age gauge and the rate-limited wait warning. The decision itself is state.restoreSentinelPresent.
+	_ = pm.restoreSettled(ctx)
 
 	return state, nil
 }
@@ -1338,6 +1384,9 @@ func (pm *MultipoolerManager) shouldMarkRewindReady(state postgresState, role co
 // determinePostgresNotRunningAction decides how to bring postgres up when it is
 // not running.
 func (pm *MultipoolerManager) determinePostgresNotRunningAction(state postgresState) remedialAction {
+	if state.restoreTerminal {
+		return remedialActionNone
+	}
 	// A sentinel from a prior first-backup attempt means bootstrap crashed
 	// mid-flight. Any on-disk pg_data is stale — force the create-first-backup
 	// path so createFirstBackupAndInitializeLocked can clean up and retry.
@@ -1347,7 +1396,9 @@ func (pm *MultipoolerManager) determinePostgresNotRunningAction(state postgresSt
 	// A sentinel from a prior restore attempt means the restore was interrupted
 	// and any on-disk pg_data is a partial restore that may already contain
 	// PG_VERSION, so it would look initialized. Force the restore path so
-	// restoreAndStartPostgres can remove it and restore again.
+	// restoreAndStartPostgres can remove it and restore again. The same sentinel
+	// is the restore marker (see restoreSettled), and restoreAndStartPostgres waits for a restore the sidecar may still be
+	// running before it removes anything.
 	if state.restoreSentinelPresent {
 		return remedialActionRestoreFromBackup
 	}
@@ -1580,6 +1631,19 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to set action", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
 		if err := pm.restoreAndStartPostgres(ctx); err != nil {
+			if isRestoreWaiting(err) {
+				if pm.restoreWaitCounts(err) {
+					// A wait that has outlived every bound is a node to replace: count
+					// it, still deleting and starting nothing.
+					pm.logger.ErrorContext(ctx, "MonitorPostgres: "+restoreWaitCountsReason(err)+"; counting this as a failed recovery",
+						"marker_age_seconds", pm.markerAgeSec.Load(), "error", err)
+					return err
+				}
+				// Waiting for a restore is not a failed recovery, so it must not
+				// reach trackRecoveryOutcome as one.
+				pm.logRestoreWaiting(ctx, err)
+				return nil
+			}
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to restore from backup, will retry", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			return err
 		}
@@ -1721,6 +1785,9 @@ func (pm *MultipoolerManager) startPostgres(ctx context.Context) error {
 	if pm.pgctldClient == nil {
 		return errors.New("pgctld client not available")
 	}
+	if !pm.restoreSettled(ctx) {
+		return errors.New("MonitorPostgres: not starting PostgreSQL while a sidecar restore is unsettled")
+	}
 
 	// If we already suspect divergence, bring postgres up "held": clear
 	// primary_conninfo first so the node does not stream from a leader it hasn't
@@ -1737,10 +1804,6 @@ func (pm *MultipoolerManager) startPostgres(ctx context.Context) error {
 		if err := pm.dropAutoConfSettings(ctx, "primary_conninfo"); err != nil {
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to clear primary_conninfo before held start", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
-	}
-
-	if err := pm.migrateStoppedWALCommands(ctx); err != nil {
-		pm.logger.WarnContext(ctx, "could not migrate WAL commands before start; continuing with existing settings", "error", err)
 	}
 
 	// Recover and start via pgctld. AllowCrashRecovery lets pgctld recover a node
@@ -1853,7 +1916,16 @@ func (pm *MultipoolerManager) restoreAndStartPostgres(ctx context.Context) error
 	// restoreFromBackupLocked completes a restore.
 	sentinelPresent, err := pm.restoreSentinel().present()
 	if err != nil {
-		return fmt.Errorf("failed to check restore sentinel: %w", err)
+		// Neither deleting nor restoring is safe while the marker cannot be
+		// read; waiting counts toward quarantine once the marker is older than
+		// any restore can take.
+		return &restoreWaitError{reason: fmt.Errorf("%w: %w", errRestoreMarkerUnreadable, err)}
+	}
+
+	if sentinelPresent {
+		if err := pm.terminalRestoreError(); err != nil {
+			return err
+		}
 	}
 
 	// Re-check status to ensure conditions haven't changed
@@ -1898,6 +1970,12 @@ func (pm *MultipoolerManager) restoreAndStartPostgres(ctx context.Context) error
 		}
 	}
 
+	// A restore running in the sidecar closes its gate to info, and a sidecar
+	// that cannot be asked proves nothing: wait instead of racing either.
+	if err := pm.sidecarRestoreEnded(ctx); err != nil {
+		return err
+	}
+
 	// Get the latest complete backup. ListBackups returns backups
 	// newest-first.
 	backups, err := pm.backup.ListBackups(ctx)
@@ -1910,15 +1988,8 @@ func (pm *MultipoolerManager) restoreAndStartPostgres(ctx context.Context) error
 		return errors.New("no complete backups available")
 	}
 
-	// Remove the partial data directory only now that there is a backup to
-	// restore from. If the backup repository is unreachable, the node keeps both
-	// its data directory and the sentinel, and the next attempt tries again.
-	if sentinelPresent {
-		pm.logger.WarnContext(ctx, "MonitorPostgres: restore sentinel from an interrupted restore detected; removing partial data directory before retry") //nolint:sloglint // message intentionally starts with an operation name or proper noun
-		if err := pm.removeDataDirectory(); err != nil {
-			return fmt.Errorf("failed to remove partial data directory from interrupted restore: %w", err)
-		}
-	}
+	// The sidecar performs interrupted-data cleanup atomically with fenced
+	// admission. Idle Status/list completion cannot authorize local deletion.
 
 	pm.logger.InfoContext(ctx, "MonitorPostgres: restoring from backup", //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		"backup_id", latestBackup.BackupId)

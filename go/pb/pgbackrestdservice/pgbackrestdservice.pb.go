@@ -179,8 +179,11 @@ type ConfigureRequest struct {
 	// setting is not configured, and neither is one whose caller compared
 	// nothing.
 	LocationFingerprint string `protobuf:"bytes,4,opt,name=location_fingerprint,json=locationFingerprint,proto3" json:"location_fingerprint,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// When set, repair only the mapping already held at this exact revision
+	// by this instance. Never initialize or remap a sidecar from this request.
+	ExpectedInstanceId string `protobuf:"bytes,5,opt,name=expected_instance_id,json=expectedInstanceId,proto3" json:"expected_instance_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ConfigureRequest) Reset() {
@@ -237,6 +240,13 @@ func (x *ConfigureRequest) GetWalSegmentSizeBytes() uint32 {
 func (x *ConfigureRequest) GetLocationFingerprint() string {
 	if x != nil {
 		return x.LocationFingerprint
+	}
+	return ""
+}
+
+func (x *ConfigureRequest) GetExpectedInstanceId() string {
+	if x != nil {
+		return x.ExpectedInstanceId
 	}
 	return ""
 }
@@ -561,10 +571,12 @@ func (x *ActiveRun) GetRunId() string {
 }
 
 type ShutdownRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	InstanceId    string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	InstanceId string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	// A delete that lost its lease. If unsettled, exit non-zero.
+	UnsettledDeleteRunId string `protobuf:"bytes,2,opt,name=unsettled_delete_run_id,json=unsettledDeleteRunId,proto3" json:"unsettled_delete_run_id,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ShutdownRequest) Reset() {
@@ -600,6 +612,13 @@ func (*ShutdownRequest) Descriptor() ([]byte, []int) {
 func (x *ShutdownRequest) GetInstanceId() string {
 	if x != nil {
 		return x.InstanceId
+	}
+	return ""
+}
+
+func (x *ShutdownRequest) GetUnsettledDeleteRunId() string {
+	if x != nil {
+		return x.UnsettledDeleteRunId
 	}
 	return ""
 }
@@ -764,9 +783,13 @@ type StatusResponse struct {
 	// sidecar's location_fingerprint with the backup location it expects can
 	// send it back in a Configure at that revision; the sidecar refuses any
 	// lower revision.
-	SetAsideRepos []*RepoGeneration `protobuf:"bytes,24,rep,name=set_aside_repos,json=setAsideRepos,proto3" json:"set_aside_repos,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SetAsideRepos            []*RepoGeneration `protobuf:"bytes,24,rep,name=set_aside_repos,json=setAsideRepos,proto3" json:"set_aside_repos,omitempty"`
+	SettledStanzaDeleteRunId string            `protobuf:"bytes,26,opt,name=settled_stanza_delete_run_id,json=settledStanzaDeleteRunId,proto3" json:"settled_stanza_delete_run_id,omitempty"`
+	// The configured mapping lacks a matching durable WAL token. Configure
+	// must retry publication even when the same revision and repos are held.
+	WalAuthorizationMissing bool `protobuf:"varint,27,opt,name=wal_authorization_missing,json=walAuthorizationMissing,proto3" json:"wal_authorization_missing,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
@@ -967,6 +990,20 @@ func (x *StatusResponse) GetSetAsideRepos() []*RepoGeneration {
 	return nil
 }
 
+func (x *StatusResponse) GetSettledStanzaDeleteRunId() string {
+	if x != nil {
+		return x.SettledStanzaDeleteRunId
+	}
+	return ""
+}
+
+func (x *StatusResponse) GetWalAuthorizationMissing() bool {
+	if x != nil {
+		return x.WalAuthorizationMissing
+	}
+	return false
+}
+
 // Restore admission is a compare-and-swap on predecessor within one incarnation.
 // Replaying an identical admitted operation never executes it twice. The most
 // recent result is retained durably, including across restart. Superseded
@@ -1138,12 +1175,13 @@ const file_pgbackrestdservice_proto_rawDesc = "" +
 	"generation\x18\x01 \x01(\rR\n" +
 	"generation\x12\x1f\n" +
 	"\vrepo_number\x18\x02 \x01(\rR\n" +
-	"repoNumber\"\xd0\x01\n" +
+	"repoNumber\"\x82\x02\n" +
 	"\x10ConfigureRequest\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x03R\brevision\x128\n" +
 	"\x05repos\x18\x02 \x03(\v2\".pgbackrestdservice.RepoGenerationR\x05repos\x123\n" +
 	"\x16wal_segment_size_bytes\x18\x03 \x01(\rR\x13walSegmentSizeBytes\x121\n" +
-	"\x14location_fingerprint\x18\x04 \x01(\tR\x13locationFingerprint\"T\n" +
+	"\x14location_fingerprint\x18\x04 \x01(\tR\x13locationFingerprint\x120\n" +
+	"\x14expected_instance_id\x18\x05 \x01(\tR\x12expectedInstanceId\"T\n" +
 	"\x11ConfigureResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12#\n" +
 	"\rheld_revision\x18\x02 \x01(\x03R\fheldRevision\"\x98\x02\n" +
@@ -1165,15 +1203,15 @@ const file_pgbackrestdservice_proto_rawDesc = "" +
 	"\x05chunk\"Y\n" +
 	"\tActiveRun\x125\n" +
 	"\acommand\x18\x01 \x01(\x0e2\x1b.pgbackrestdservice.CommandR\acommand\x12\x15\n" +
-	"\x06run_id\x18\x02 \x01(\tR\x05runId\"2\n" +
+	"\x06run_id\x18\x02 \x01(\tR\x05runId\"i\n" +
 	"\x0fShutdownRequest\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
-	"instanceId\".\n" +
+	"instanceId\x125\n" +
+	"\x17unsettled_delete_run_id\x18\x02 \x01(\tR\x14unsettledDeleteRunId\".\n" +
 	"\x10ShutdownResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\"8\n" +
 	"\rStatusRequest\x12'\n" +
-	"\x0fafter_configure\x18\x01 \x01(\bR\x0eafterConfigure\"\xc4\n" +
-	"\n" +
+	"\x0fafter_configure\x18\x01 \x01(\bR\x0eafterConfigure\"\xd6\v\n" +
 	"\x0eStatusResponse\x12\x1e\n" +
 	"\n" +
 	"configured\x18\x01 \x01(\bR\n" +
@@ -1205,10 +1243,12 @@ const file_pgbackrestdservice_proto_rawDesc = "" +
 	"\x0fdelete_unproven\x18\x15 \x01(\bR\x0edeleteUnproven\x124\n" +
 	"\x16delete_unproven_reason\x18\x16 \x01(\tR\x14deleteUnprovenReason\x123\n" +
 	"\x16s3_tls_verify_disabled\x18\x17 \x01(\bR\x13s3TlsVerifyDisabled\x12J\n" +
-	"\x0fset_aside_repos\x18\x18 \x03(\v2\".pgbackrestdservice.RepoGenerationR\rsetAsideRepos\x1aI\n" +
+	"\x0fset_aside_repos\x18\x18 \x03(\v2\".pgbackrestdservice.RepoGenerationR\rsetAsideRepos\x12>\n" +
+	"\x1csettled_stanza_delete_run_id\x18\x1a \x01(\tR\x18settledStanzaDeleteRunId\x12:\n" +
+	"\x19wal_authorization_missing\x18\x1b \x01(\bR\x17walAuthorizationMissing\x1aI\n" +
 	"\x1bGenerationFingerprintsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9c\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x19\x10\x1aR\x0eowned_state_id\"\x9c\x01\n" +
 	"\x10RestoreOperation\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12 \n" +
 	"\vpredecessor\x18\x02 \x01(\tR\vpredecessor\x12 \n" +

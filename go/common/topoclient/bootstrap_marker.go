@@ -16,6 +16,7 @@ package topoclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path"
 
@@ -50,9 +51,51 @@ func (ts *store) BootstrapInProgress(ctx context.Context, shardRef *clustermetad
 	}
 }
 
-// ClearBootstrapMarker removes the shard's bootstrap marker. A missing marker is not an error.
-func (ts *store) ClearBootstrapMarker(ctx context.Context, shardRef *clustermetadatapb.ShardRef) error {
-	err := ts.globalTopo.Delete(ctx, bootstrapMarkerPath(shardRef), nil)
+// BootstrapAttempt identifies the producer independently of its retained PGDATA.
+// Legacy markers have no job evidence and can guard a retry, but cannot be
+// cleared as a completed attempt.
+type BootstrapAttempt struct {
+	Holder   string `json:"holder"`
+	JobID    string `json:"job_id,omitempty"`
+	SystemID uint64 `json:"system_id,omitempty"`
+}
+
+func (ts *store) ReadBootstrapAttempt(ctx context.Context, shardRef *clustermetadatapb.ShardRef) (BootstrapAttempt, Version, error) {
+	raw, ver, err := ts.globalTopo.Get(ctx, bootstrapMarkerPath(shardRef))
+	if errors.Is(err, &TopoError{Code: NoNode}) {
+		return BootstrapAttempt{}, nil, nil
+	}
+	if err != nil {
+		return BootstrapAttempt{}, nil, err
+	}
+	var attempt BootstrapAttempt
+	if err := json.Unmarshal(raw, &attempt); err != nil {
+		attempt = BootstrapAttempt{Holder: string(raw)}
+	}
+	return attempt, ver, nil
+}
+
+// WriteBootstrapAttempt creates a marker when prior is nil, otherwise replaces
+// only the observed version. A new holder cannot be overwritten by an old one.
+func (ts *store) WriteBootstrapAttempt(ctx context.Context, shardRef *clustermetadatapb.ShardRef, attempt BootstrapAttempt, prior Version) (Version, error) {
+	raw, err := json.Marshal(attempt)
+	if err != nil {
+		return nil, err
+	}
+	key := bootstrapMarkerPath(shardRef)
+	if prior == nil {
+		return ts.globalTopo.Create(ctx, key, raw)
+	}
+	return ts.globalTopo.Update(ctx, key, raw, prior)
+}
+
+// ClearBootstrapMarker removes only the version that was verified or rolled
+// back. A superseding attempt is never removed.
+func (ts *store) ClearBootstrapMarker(ctx context.Context, shardRef *clustermetadatapb.ShardRef, version Version) error {
+	if version == nil {
+		return errors.New("bootstrap marker revision is required")
+	}
+	err := ts.globalTopo.Delete(ctx, bootstrapMarkerPath(shardRef), version)
 	if err != nil && !errors.Is(err, &TopoError{Code: NoNode}) {
 		return mterrors.Wrapf(err, "failed to clear bootstrap marker for %s", types.FormatShardRef(shardRef))
 	}

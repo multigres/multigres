@@ -33,7 +33,7 @@ FROM postgres:17.7
 
 # Install pgBackRest from PostgreSQL APT repository and procps.
 # The pgBackRest version is pinned exactly to match the sidecar, and curl stays
-# because archive_command is a curl call to the sidecar's WAL socket. The live
+# because the WAL executables use curl to dial the sidecar socket. The live
 # PGDG index keeps only the newest release, so the pgdg-archive source keeps
 # the pin resolvable later.
 RUN apt-get update && \

@@ -146,7 +146,7 @@ func TestState_WriteIsAtomicAndSorted(t *testing.T) {
 		readFile(t, s.cfg.stateSub(fileGenerations)))
 	entries, err := os.ReadDir(s.cfg.stateSub(dirState))
 	require.NoError(t, err)
-	assert.Len(t, entries, 1, "no temp file left beside the state file")
+	assert.Len(t, entries, 1, "only the generation file remains")
 }
 
 // The floor and the reason survive any number of restarts, and a later

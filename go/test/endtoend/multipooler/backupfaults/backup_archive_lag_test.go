@@ -370,7 +370,7 @@ func logWALState(t *testing.T, setup *shardsetup.ShardSetup, primaryName string)
 
 	for name, inst := range setup.Multipoolers {
 		socketDir := filepath.Join(inst.Pgctld.PoolerDir, "pg_sockets")
-		db, err := sql.Open("postgres", fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres sslmode=disable", socketDir, inst.Pgctld.PgPort))
+		db, err := sql.Open("postgres", fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres sslmode=disable password=%s", socketDir, inst.Pgctld.PgPort, shardsetup.TestPostgresPassword))
 		if err != nil {
 			t.Logf("WAL state %s: connect error: %v", name, err)
 			continue

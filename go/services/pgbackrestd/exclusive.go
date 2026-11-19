@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -48,7 +49,7 @@ var (
 // errDeleteUnproven is the refusal every path that could lift the stop file, or
 // run another destructive sequence, returns while a stanza delete is unproven.
 // The sidecar restarts itself, so the window is short.
-const errDeleteUnproven = "an earlier stanza delete is not proven settled: archiving stays stopped and no start, restore, stanza delete or spool reset runs until the sidecar has restarted"
+const errDeleteUnproven = "an earlier stanza delete is not proven settled: archiving stays stopped and no start, restore, stanza create, stanza delete or spool reset runs until the sidecar has restarted"
 
 func deleteUnprovenError() error {
 	return connect.NewError(connect.CodeFailedPrecondition, errors.New(errDeleteUnproven))
@@ -170,10 +171,9 @@ func (s *Server) runExclusive(ctx context.Context, req *pb.RunRequest, out *stre
 	}
 
 	// Visible to Status from acceptance on. A delete stays listed until its
-	// owned worker is positively settled (see settleDeleteEntry), so a caller
-	// that waits for the run to leave Status knows the delete is gone when it
-	// does. It is not a fence: a caller that loses its backup lease while the
-	// worker is unsettled is not protected from the next holder by this.
+	// owned worker is positively settled (see settleDeleteEntry). Only an
+	// exact settlement report is proof for the caller; absence of an active
+	// entry is not proof, since a request could be in flight.
 	lc := s.trackRun(ctx, cmd, req.GetRunId())
 	var untrack sync.Once
 	dropActive := func() { untrack.Do(func() { s.untrackChild(lc) }) }
@@ -246,6 +246,10 @@ func (s *Server) runExclusive(ctx context.Context, req *pb.RunRequest, out *stre
 			}
 		}
 		s.settleDeleteEntry(deleteWorker.Load(), dropActive)
+		if req.GetRunId() != "" {
+			run := req.GetRunId()
+			s.settledDelete.Store(&run)
+		}
 		if derr != nil || code != 0 {
 			return code, didSpawn(), derr
 		}
@@ -339,8 +343,8 @@ func (s *Server) requireNoBackups(ctx context.Context) error {
 	if err := backup.RepoStatusError(info); err != nil {
 		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("refusing to delete the stanza: %w", err))
 	}
-	if len(info) == 0 {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("refusing to delete the stanza: pgbackrest info reported no stanza entry"))
+	if err := backup.RequireKnownBackupInventory(info); err != nil {
+		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("refusing to delete the stanza: %w", err))
 	}
 	if !backup.StanzaExists(info) {
 		return nil
@@ -362,7 +366,14 @@ func (s *Server) requireNoBackups(ctx context.Context) error {
 // through safefs because children can plant links in spool/, and only after the
 // worker barrier proved no worker is alive. An absent directory is fine.
 func (s *Server) clearArchiveSpool() error {
-	root, err := safefs.OpenRoot(s.cfg.stateSub(dirSpool))
+	spool, err := s.activeRepoSpool()
+	if err != nil {
+		return err
+	}
+	root, err := safefs.OpenRoot(spool)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

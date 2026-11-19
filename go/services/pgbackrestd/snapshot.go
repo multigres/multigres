@@ -90,6 +90,12 @@ func (s *Server) secretsNow() Secrets {
 	return Secrets{RepoSnapshot: *s.snapshot(), CredsToken: s.token}
 }
 
+type missingCipherGeneration struct{ repo, generation uint32 }
+
+func (e *missingCipherGeneration) Error() string {
+	return fmt.Sprintf("repository %d uses cipher generation %d, absent from the cipher key file", e.repo, e.generation)
+}
+
 // buildSnapshot reads the cipher key file and the static key directory afresh
 // and returns the snapshot for repos (repository number to generation). A
 // repository whose generation is absent from the key file is an error:
@@ -108,7 +114,7 @@ func (s *Server) buildSnapshot(repos map[uint32]uint32) (RepoSnapshot, error) {
 		maps.Copy(snap.CipherPass, keys)
 		for n, gen := range repos {
 			if _, ok := snap.CipherPass[gen]; !ok {
-				return RepoSnapshot{}, fmt.Errorf("repository %d uses cipher generation %d, absent from the cipher key file", n, gen)
+				return RepoSnapshot{}, &missingCipherGeneration{repo: n, generation: gen}
 			}
 		}
 	}

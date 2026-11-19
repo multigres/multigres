@@ -28,6 +28,11 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/multigres/multigres/go/common/backup"
+	"github.com/multigres/multigres/go/tools/fileutil"
 )
 
 const (
@@ -78,6 +83,59 @@ func (s *Server) registerWAL(mux *http.ServeMux) {
 	})
 }
 
+// updateWALCutover runs before admission opens at startup, or under the
+// initial Configure. The mapping is immutable for an admitted instance.
+func (s *Server) updateWALCutover(mapping string) error {
+	path := backup.WALCutoverPath(s.cfg.WALSocket)
+	if mapping == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		dir, err := os.Open(filepath.Dir(path))
+		if err == nil {
+			defer dir.Close()
+			if err = dir.Sync(); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		s.walCutover.Store(nil)
+		return nil
+	}
+
+	token := backup.SidecarWALIdentity(mapping, s.cfg.locationFingerprint(), s.incarnation)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	if err := fileutil.AtomicWriteFile(path, []byte(token), 0o644); err != nil {
+		return err
+	}
+	s.walCutover.Store(&token)
+	return nil
+}
+
+// walCutoverPublished checks both the in-memory authorization and the file the
+// wrapper actually reads. Open without following links or waiting on a FIFO.
+func (s *Server) walCutoverPublished() bool {
+	token := s.walCutover.Load()
+	if token == nil {
+		return false
+	}
+	fd, err := unix.Open(backup.WALCutoverPath(s.cfg.WALSocket), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(fd), "wal-cutover")
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(f, int64(len(*token))+1))
+	return err == nil && string(body) == *token
+}
+
 // admit applies the checks both verbs share. On success the caller owns the
 // returned release and must call it when the child is done.
 func (s *Server) admit(w http.ResponseWriter, r *http.Request) (name string, release func(), ok bool) {
@@ -86,6 +144,11 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) (name string, rel
 		http.Error(w, "invalid WAL name", http.StatusBadRequest)
 		return "", nil, false
 	}
+	if r.Header.Get(backup.WALIdentityHeader) != backup.SidecarWALIdentity(s.scope, s.cfg.locationFingerprint(), s.incarnation) {
+		http.Error(w, "WAL sidecar identity mismatch", http.StatusPreconditionFailed)
+		return "", nil, false
+	}
+
 	if !s.configured() {
 		http.Error(w, "not configured", http.StatusServiceUnavailable)
 		return "", nil, false
@@ -95,6 +158,14 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request) (name string, rel
 		http.Error(w, "restore in progress", http.StatusServiceUnavailable)
 		return "", nil, false
 	}
+	token := s.walCutover.Load()
+	if token == nil || r.Header.Get(backup.WALCutoverHeader) != *token {
+		release()
+		http.Error(w, "WAL repository cutover mismatch", http.StatusPreconditionFailed)
+		return "", nil, false
+	}
+	w.Header().Set(backup.WALCutoverHeader, *token)
+	w.Header().Set(backup.WALIdentityHeader, r.Header.Get(backup.WALIdentityHeader))
 	return name, release, true
 }
 
@@ -208,6 +279,7 @@ func (s *Server) streamTmp(w http.ResponseWriter, tmpDir, tmpName string) error 
 // left to answer.
 func (s *Server) childFailed(w http.ResponseWriter, ctx context.Context, command string, err error, out *limitedBuffer) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		http.Error(w, "WAL operation canceled before success", http.StatusServiceUnavailable)
 		return
 	}
 	s.logger.ErrorContext(ctx, "run pgbackrest", "command", command, "error", err)

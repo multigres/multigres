@@ -98,7 +98,7 @@ func TestRestoreCommand_MatchesTheSharedRendererForTrickyPaths(t *testing.T) {
 			c.WALSocket = dir + "/wal.sock"
 			c.RestorePIDFile = dir + "/restore.pid"
 		})
-		want := backup.SidecarRestoreCommand(dir+"/wal.sock", dir+"/restore.pid")
+		want := backup.RestoreWALCommand
 		assert.Equal(t, want, s.restoreCommand(), dir)
 		assert.Contains(t, s.withFixedArgs(pb.Command_COMMAND_RESTORE, nil)[0], "--recovery-option=restore_command=", dir)
 	}

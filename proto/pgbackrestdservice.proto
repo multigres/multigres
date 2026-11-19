@@ -44,6 +44,9 @@ message ConfigureRequest {
   // setting is not configured, and neither is one whose caller compared
   // nothing.
   string location_fingerprint = 4;
+  // When set, repair only the mapping already held at this exact revision
+  // by this instance. Never initialize or remap a sidecar from this request.
+  string expected_instance_id = 5;
 }
 
 message ConfigureResponse {
@@ -115,6 +118,8 @@ message ActiveRun {
 
 message ShutdownRequest {
   string instance_id = 1;
+  // A delete that lost its lease. If unsettled, exit non-zero.
+  string unsettled_delete_run_id = 2;
 }
 message ShutdownResponse {
   bool accepted = 1;
@@ -196,6 +201,12 @@ message StatusResponse {
   // send it back in a Configure at that revision; the sidecar refuses any
   // lower revision.
   repeated RepoGeneration set_aside_repos = 24;
+  reserved 25;
+  reserved "owned_state_id";
+  string settled_stanza_delete_run_id = 26;
+  // The configured mapping lacks a matching durable WAL token. Configure
+  // must retry publication even when the same revision and repos are held.
+  bool wal_authorization_missing = 27;
 }
 
 // Restore admission is a compare-and-swap on predecessor within one incarnation.
