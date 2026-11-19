@@ -40,7 +40,12 @@ func TestInitRegistersThePoolerOnceTheGrpcServerServes(t *testing.T) {
 		"--table-group=migrateTG", "--shard=0-inf", "--tablegroup-id=5",
 	}))
 	require.NoError(t, mp.Init(t.Context(), ts))
-	t.Cleanup(func() { mp.Shutdown(context.WithoutCancel(t.Context())) })
+	// Shut down as SIGTERM does, before the topology closes: an unmanaged pooler is its shard's
+	// routing primary once registered, so its fence reader runs until the manager shuts down.
+	t.Cleanup(func() {
+		mp.GracefulShutdown()
+		mp.Shutdown(context.WithoutCancel(t.Context()))
+	})
 
 	require.NoError(t, mp.senv.FireRunHooks())
 	registered := func() bool {
