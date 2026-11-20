@@ -266,10 +266,6 @@ type MultipoolerManager struct {
 	migrationCoord         *migration.Coordinator
 	migrationSchemaEnsured bool
 
-	// connectionDir replaces the sharding catalog as the directory of backing connections
-	// the default primary serves. Nil outside tests.
-	connectionDir connectionDirectory
-
 	// fenceGateEnabled is set unless the pooler has nothing to fence (a
 	// static leader: Minigres). It arms the query server's fence gate and
 	// enables the fence reader (fence_refresh.go). Immutable.
@@ -378,7 +374,7 @@ func newMultipoolerManager(logger *slog.Logger, multipooler *clustermetadatapb.M
 	// holds cluster metadata: it would take over the whole shard as far as
 	// gateways and the orchestrator are concerned.
 	if unmanaged {
-		if err := ValidateUnmanagedTableGroup(multipooler.GetShardRef().GetTableGroup()); err != nil {
+		if err := validateUnmanagedTableGroup(multipooler.GetShardRef().GetTableGroup()); err != nil {
 			return nil, err
 		}
 	}
