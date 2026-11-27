@@ -90,10 +90,10 @@ type PoolerController interface {
 	// reset (the pooler became primary) or closed.
 	FenceGateChanged() <-chan struct{}
 
-	// FenceReadState reports what the fence gate of a primary needs: unread,
+	// FenceReadState reports the epoch together with what a primary needs: a nonzero unreadSince,
 	// a fence read before it admits work; closed, a periodic re-read for a
-	// missed unfence. Both are false on a replica.
-	FenceReadState() (unread, closed bool)
+	// missed unfence. Neither read is needed on a replica.
+	FenceReadState() (unreadSince time.Time, closed bool, epoch uint64)
 
 	// FenceClosedOnPrimary reports whether the pooler is routing primary and
 	// its fence gate closed, drained, in epoch: when the fences read in epoch
