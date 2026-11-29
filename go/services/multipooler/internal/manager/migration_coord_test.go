@@ -389,7 +389,9 @@ func TestMigrationReconcileEnsuresBeforeLoading(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				pm, qs := newTestManagerWithMock(t, tc.tableGroup, "0-inf")
+				// Reconcile only uses the query service. A fake sidecar's socket
+				// listeners would prevent the synctest clock from advancing.
+				pm, qs := newTestManagerWithMockNoSidecar(t, tc.tableGroup, "0-inf")
 				t.Cleanup(func() { require.NoError(t, pm.topoClient.Close()) })
 				qs.AddQueryPattern("SELECT pg_is_in_recovery", mock.MakeQueryResult([]string{"recovery"}, [][]any{{false}}))
 				addShardRefEnsure(qs, nil)
