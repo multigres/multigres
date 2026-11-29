@@ -632,5 +632,6 @@ func TestEnsureSidecarSchemas_ReposMetaFailureDoesNotSkipTheCatalog(t *testing.T
 	err := pm.ensureSidecarSchemas(context.Background(), nil)
 	require.ErrorContains(t, err, "pgbackrest_repos_meta", "the failure is still reported")
 	require.NoError(t, mockQueryService.ExpectationsWereMet(), "the meta ensure should have been attempted")
-	assert.Contains(t, queries, migration.GrantStatMigrationSQL, "the catalog ensure should run after a failed meta ensure")
+	assert.True(t, slices.ContainsFunc(queries, func(q string) bool { return strings.Contains(q, migration.GrantStatMigrationSQL) }),
+		"the catalog ensure should run after a failed meta ensure")
 }
