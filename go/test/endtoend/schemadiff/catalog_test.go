@@ -36,9 +36,14 @@ import (
 // "== table" or "== seed" line.
 //
 // legacy is the pre-versioning catalog that format 1 drops; the prNNNN files
-// are catalog_schema.golden as the pull request that changed it left it; and
-// current is catalog_schema.golden itself, so a catalog change is diffed
-// against every earlier shape the moment it is made.
+// are catalog_schema.golden as the pull request that changed it left it, in
+// the order they merged; and current is catalog_schema.golden itself, so a
+// catalog change is diffed against every earlier shape the moment it is made.
+// Only the frozen snapshots have their diffs pinned (EachReleaseDiff), so a
+// catalog change elsewhere fails these tests only when it stops converging or
+// stops being additive. Freeze a snapshot here when a pull request changes
+// the catalog. Introspect models tables only, so a release that adds only
+// views or functions (pr1677) diffs to nothing.
 var catalogSnapshots = []struct {
 	name string
 	path string
@@ -48,6 +53,9 @@ var catalogSnapshots = []struct {
 	{"pr1604", "testdata/catalog/pr1604.golden"},
 	{"pr1684", "testdata/catalog/pr1684.golden"},
 	{"pr1689", "testdata/catalog/pr1689.golden"},
+	{"pr1693", "testdata/catalog/pr1693.golden"},
+	{"pr1732", "testdata/catalog/pr1732.golden"},
+	{"pr1677", "testdata/catalog/pr1677.golden"},
 	{"current", "../../../services/multipooler/internal/manager/testdata/catalog_schema.golden"},
 }
 
@@ -247,7 +255,8 @@ func TestCatalogHistory_SnapshotIsItsOwnFixpoint(t *testing.T) {
 // TestCatalogHistory_UpgradesAreAdditive upgrades a seeded catalog of every
 // versioned snapshot to every later one. The catalog only ever appends tables
 // and nullable or defaulted columns, so every upgrade must apply over the
-// seed rows, keep them, and contain no breaking change.
+// seed rows, keep them, and contain no breaking change. An upgrade may be
+// empty: a release can change only what the model does not hold.
 func TestCatalogHistory_UpgradesAreAdditive(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)[1:] // without legacy
@@ -257,7 +266,6 @@ func TestCatalogHistory_UpgradesAreAdditive(t *testing.T) {
 			t.Run(from.name+"_to_"+to.name, func(t *testing.T) {
 				c := s.createDB(t, ctx, "have", append(from.tables, from.seed...)...)
 				changes := requireConverges(t, ctx, c, s.want[to.name], schemadiff.Options{})
-				require.NotEmpty(t, changes)
 				for _, ch := range changes {
 					assert.False(t, ch.Breaking, ch.SQL)
 				}
@@ -269,8 +277,9 @@ func TestCatalogHistory_UpgradesAreAdditive(t *testing.T) {
 	}
 }
 
-// TestCatalogHistory_EachReleaseDiff pins the diff of each catalog release to
-// the next, seeded.
+// TestCatalogHistory_EachReleaseDiff pins the diff of each frozen catalog
+// snapshot to the next, seeded. current is left out: its diff changes with
+// every catalog change.
 func TestCatalogHistory_EachReleaseDiff(t *testing.T) {
 	want := map[string][]string{
 		"pr1597_to_pr1604": {
@@ -295,7 +304,7 @@ func TestCatalogHistory_EachReleaseDiff(t *testing.T) {
 			"ALTER TABLE connections ADD COLUMN conninfo jsonb",
 			"ALTER TABLE connections ADD CONSTRAINT connections_conninfo_servers CHECK (conninfo IS NULL OR\nCASE\n    WHEN COALESCE(jsonb_typeof(conninfo) = 'object'::text, false) AND COALESCE(jsonb_typeof(conninfo -> 'host'::text) = 'array'::text, false) AND COALESCE(jsonb_typeof(conninfo -> 'port'::text) = 'array'::text, false) THEN jsonb_array_length(conninfo -> 'host'::text) >= 1 AND jsonb_array_length(conninfo -> 'port'::text) >= 1 AND NOT jsonb_path_exists(conninfo, 'strict $.\"host\"[*]?(@.type() != \"string\" || @ == \"\")'::jsonpath) AND NOT jsonb_path_exists(conninfo, 'strict $.\"port\"[*]?(((@.type() != \"number\" || @ < 1) || @ > 65535) || @ != @.floor())'::jsonpath) AND (jsonb_array_length(conninfo -> 'port'::text) = 1 OR jsonb_array_length(conninfo -> 'port'::text) = jsonb_array_length(conninfo -> 'host'::text))\n    ELSE false\nEND)",
 		},
-		"pr1689_to_current": {
+		"pr1689_to_pr1693": {
 			"CREATE TABLE admission_fence (\n\tfence_id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,\n\toperation_id uuid NOT NULL,\n\ttablegroup_id bigint NOT NULL,\n\tshard_id bigint,\n\tstate text NOT NULL,\n\tversion bigint NOT NULL\n)",
 			"ALTER TABLE admission_fence ADD CONSTRAINT admission_fence_pkey PRIMARY KEY (fence_id)",
 			"ALTER TABLE admission_fence ADD CONSTRAINT admission_fence_state_check CHECK (state = ANY (ARRAY['FENCING'::text, 'FENCED'::text]))",
@@ -303,9 +312,15 @@ func TestCatalogHistory_EachReleaseDiff(t *testing.T) {
 			"ALTER TABLE admission_fence ADD CONSTRAINT admission_fence_shard_id_fkey FOREIGN KEY (shard_id) REFERENCES shard(shard_id)",
 			"ALTER TABLE admission_fence ADD CONSTRAINT admission_fence_tablegroup_id_fkey FOREIGN KEY (tablegroup_id) REFERENCES tablegroup(tablegroup_id)",
 		},
+		"pr1693_to_pr1732": {
+			"ALTER TABLE catalog_state ADD COLUMN definition_hash text",
+		},
+		// pr1677 adds a view and a function, which the model does not hold.
+		"pr1732_to_pr1677": {},
 	}
 	ctx := t.Context()
-	snaps := readCatalogSnapshots(t)[1:] // without legacy
+	all := readCatalogSnapshots(t)
+	snaps := all[1 : len(all)-1] // without legacy and current
 	s := startCatalogServer(t, ctx, snaps)
 	for i := range len(snaps) - 1 {
 		from, to := snaps[i], snaps[i+1]
