@@ -445,8 +445,8 @@ type Query struct {
 	SetOperations       Node               // Set operation tree - parsenodes.h:219
 	ConstraintDeps      []Oid              // Constraint dependencies - parsenodes.h:226
 	WithCheckOptions    *NodeList          // WITH CHECK OPTIONS - parsenodes.h:228
-	StmtLocation        int                // Start location - postgres/src/include/nodes/parsenodes.h:239
-	StmtLen             int                // Length in bytes - postgres/src/include/nodes/parsenodes.h:240
+	StmtLocation        ParseLoc           // Start location - postgres/src/include/nodes/parsenodes.h:239
+	StmtLen             ParseLoc           // Length in bytes - postgres/src/include/nodes/parsenodes.h:240
 }
 
 // NewQuery creates a new Query node.
