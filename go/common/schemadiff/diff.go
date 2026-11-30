@@ -82,9 +82,11 @@ const (
 // table in name order, except columns, which come in to's column order.
 //
 // A changed constraint or index is dropped and created again. A foreign key
-// depends on the unique index of the table it references, so when Diff drops
-// a primary key, unique or exclusion constraint, or an index, of a table, it
-// also drops and adds again every foreign key that references that table.
+// depends on the unique index of the table it references, and on the types of
+// that index's columns, so when Diff drops a primary key, unique or exclusion
+// constraint, or an index, of a table, or changes the type of one of its
+// columns, it also drops and adds again every foreign key that references
+// that table.
 // Column order is not compared, since PostgreSQL cannot reorder columns.
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
@@ -215,8 +217,16 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 }
 
 // rekeyedTables returns the tables both schemas have of which Diff drops a
-// primary key, unique or exclusion constraint, or an index: the ones a foreign
-// key referencing them may depend on.
+// primary key, unique or exclusion constraint, or an index, or changes the
+// type of a column: the changes a foreign key referencing the table may not
+// survive. Postgres re-checks a foreign key when the type of a column it uses
+// changes, and refuses the ALTER when the two ends are left incompatible, as
+// they are between two ALTERs that each change one end.
+//
+// A foreign key out of a table needs no rebuild of its own: to's foreign keys
+// are valid for to's types, so when only the referencing column changes type
+// the foreign key still matches the key it references, and when the
+// referenced column changes too, that table is rekeyed.
 func rekeyedTables(from, to *Schema) map[string]bool {
 	rekeyed := map[string]bool{}
 	for name, want := range to.Tables {
@@ -234,6 +244,11 @@ func rekeyedTables(from, to *Schema) map[string]bool {
 		}
 		for iname, def := range have.Indexes {
 			if want.Indexes[iname] != def {
+				rekeyed[name] = true
+			}
+		}
+		for _, col := range have.Columns {
+			if c := want.column(col.Name); c != nil && c.Type != col.Type {
 				rekeyed[name] = true
 			}
 		}
@@ -276,6 +291,12 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 
 	prefix := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s ", quote(table), quote(col.Name))
 	var changes []Change
+	// No USING: the column is converted with its assignment cast, so Postgres
+	// refuses a type it cannot convert to that way (text to integer) or a value
+	// that does not fit (a string longer than a narrower varchar), where an
+	// explicit cast would silently truncate or round. Such a change is a
+	// migration. The default is converted with the same cast, so it needs no
+	// statement of its own before the TYPE.
 	if old.Type != col.Type {
 		changes = append(changes, Change{Table: table, SQL: prefix + "TYPE " + col.Type, Breaking: true})
 	}

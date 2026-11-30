@@ -165,6 +165,32 @@ func TestDiffConverges(t *testing.T) {
 				"ALTER TABLE t ADD CONSTRAINT t_p_id_fkey FOREIGN KEY (p_id) REFERENCES p(id) ON DELETE SET NULL",
 			},
 		},
+		{
+			name: "key column type change rebuilds the foreign keys referencing it",
+			have: `CREATE TABLE p (id integer PRIMARY KEY);
+				CREATE TABLE c (pid integer REFERENCES p, other integer REFERENCES p)`,
+			want: `CREATE TABLE p (id text PRIMARY KEY);
+				CREATE TABLE c (pid text REFERENCES p, other text REFERENCES p)`,
+			changes: []string{
+				"ALTER TABLE c DROP CONSTRAINT c_other_fkey",
+				"ALTER TABLE c DROP CONSTRAINT c_pid_fkey",
+				"ALTER TABLE c ALTER COLUMN pid TYPE text",
+				"ALTER TABLE c ALTER COLUMN other TYPE text",
+				"ALTER TABLE p ALTER COLUMN id TYPE text",
+				"ALTER TABLE c ADD CONSTRAINT c_other_fkey FOREIGN KEY (other) REFERENCES p(id)",
+				"ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p(id)",
+			},
+		},
+		{
+			name: "referencing column type change keeps its foreign key",
+			have: `CREATE TABLE p (id bigint PRIMARY KEY);
+				CREATE TABLE c (pid integer REFERENCES p)`,
+			want: `CREATE TABLE p (id bigint PRIMARY KEY);
+				CREATE TABLE c (pid bigint REFERENCES p)`,
+			changes: []string{
+				"ALTER TABLE c ALTER COLUMN pid TYPE bigint",
+			},
+		},
 	}
 
 	ctx := t.Context()

@@ -271,6 +271,34 @@ func TestDiff_RefusesToCreateASerialColumn(t *testing.T) {
 	assert.Empty(t, changes)
 }
 
+func TestDiff_KeyColumnTypeChangeRebuildsTheForeignKeysReferencingIt(t *testing.T) {
+	fk := &Constraint{Name: "c_pid_fkey", Type: ast.CONSTR_FOREIGN, Definition: "FOREIGN KEY (pid) REFERENCES p(id)", References: "p"}
+	pkey := &Constraint{Name: "p_pkey", Type: ast.CONSTR_PRIMARY, Definition: "PRIMARY KEY (id)"}
+	from := schema(
+		table("c", []*Column{{Name: "pid", Type: "integer"}}, []*Constraint{fk}, nil),
+		table("p", []*Column{{Name: "id", Type: "integer", NotNull: true}}, []*Constraint{pkey}, nil))
+	to := schema(
+		table("c", []*Column{{Name: "pid", Type: "text"}}, []*Constraint{fk}, nil),
+		table("p", []*Column{{Name: "id", Type: "text", NotNull: true}}, []*Constraint{pkey}, nil))
+
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"ALTER TABLE c DROP CONSTRAINT c_pid_fkey",
+		"ALTER TABLE c ALTER COLUMN pid TYPE text",
+		"ALTER TABLE p ALTER COLUMN id TYPE text",
+		"ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p(id)",
+	}, sqls(changes))
+
+	// Only the referencing column changing type leaves the foreign key alone.
+	to = schema(
+		table("c", []*Column{{Name: "pid", Type: "bigint"}}, []*Constraint{fk}, nil),
+		table("p", []*Column{{Name: "id", Type: "integer", NotNull: true}}, []*Constraint{pkey}, nil))
+	changes, err = Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE c ALTER COLUMN pid TYPE bigint"}, sqls(changes))
+}
+
 func TestDiff_VirtualGeneratedColumn(t *testing.T) {
 	cols := []*Column{
 		{Name: "a", Type: "integer"},
