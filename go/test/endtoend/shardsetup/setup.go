@@ -67,24 +67,25 @@ type SetupConfig struct {
 	TableGroup                      string
 	Shard                           string
 	CellName                        string
-	DurabilityPolicy                string   // Durability policy (e.g., "AT_LEAST_2")
-	SkipInitialization              bool     // Start processes but don't initialize postgres (for bootstrap tests)
-	DeferMultipoolerStart           bool     // Start pgctld only; test starts multipooler itself
-	RequireFailureSafeInitialCohort bool     // Reject bootstrapping a cohort that can't survive losing any member (default: false — tests allow it for speed/small pooler counts)
-	S3BackupBucket                  string   // S3 bucket name (empty = use filesystem)
-	S3BackupRegion                  string   // S3 region
-	S3BackupEndpoint                string   // S3 endpoint (empty = use AWS, otherwise s3mock/custom)
-	RequireBackupEncryption         bool     // Generate a cipher key file and require initial-repo encryption
-	EnableMultigatewayReplicaPort   bool     // Enable replica-reads port on multigateway
-	MultigatewayExtraArgs           []string // Extra CLI flags for multigateway (e.g., buffer config)
-	MultipoolerExtraArgs            []string // Extra CLI flags appended to every multipooler (e.g., connpool capacity/timeout flags)
-	OTelCollectorEndpoint           string   // OTLP HTTP endpoint for multigateway span export (empty = disabled)
-	EnableMetricsExport             bool     // Enable Prometheus metrics export on all services
-	LogLevel                        string   // --log-level for multipooler/multiorch/multigateway (empty = "debug")
-	InitdbSQLFiles                  []string // Paths to .sql files executed on each pgctld after initdb against the target database
-	InitdbSQLDirs                   []string // role:path entries; each dir's .sql files run under SET SESSION AUTHORIZATION <role> after initdb
-	PgInitdbArgs                    string   // Extra args forwarded to pgctld --pg-initdb-args (e.g., "--no-locale --encoding=SQL_ASCII" for pgregress)
-	PgInitdbExtraConfFiles          []string // postgresql.conf snippets live-included via --pg-initdb-extra-conf (e.g., locale overrides for pgregress)
+	DurabilityPolicy                string           // Durability policy (e.g., "AT_LEAST_2")
+	SkipInitialization              bool             // Start processes but don't initialize postgres (for bootstrap tests)
+	DeferMultipoolerStart           bool             // Start pgctld only; test starts multipooler itself
+	RequireFailureSafeInitialCohort bool             // Reject bootstrapping a cohort that can't survive losing any member (default: false — tests allow it for speed/small pooler counts)
+	S3BackupBucket                  string           // S3 bucket name (empty = use filesystem)
+	S3BackupRegion                  string           // S3 region
+	S3BackupEndpoint                string           // S3 endpoint (empty = use AWS, otherwise s3mock/custom)
+	RequireBackupEncryption         bool             // Generate a cipher key file and require initial-repo encryption
+	EnableMultigatewayReplicaPort   bool             // Enable replica-reads port on multigateway
+	MultigatewayExtraArgs           []string         // Extra CLI flags for multigateway (e.g., buffer config)
+	MultipoolerExtraArgs            []string         // Extra CLI flags appended to every multipooler (e.g., connpool capacity/timeout flags)
+	OTelCollectorEndpoint           string           // OTLP HTTP endpoint for multigateway span export (empty = disabled)
+	EnableMetricsExport             bool             // Enable Prometheus metrics export on all services
+	LogLevel                        string           // --log-level for multipooler/multiorch/multigateway (empty = "debug")
+	InitdbSQLFiles                  []string         // Paths to .sql files executed on each pgctld after initdb against the target database
+	InitdbSQLDirs                   []string         // role:path entries; each dir's .sql files run under SET SESSION AUTHORIZATION <role> after initdb
+	PgInitdbArgs                    string           // Extra args forwarded to pgctld --pg-initdb-args (e.g., "--no-locale --encoding=SQL_ASCII" for pgregress)
+	PgInitdbExtraConfFiles          []string         // postgresql.conf snippets live-included via --pg-initdb-extra-conf (e.g., locale overrides for pgregress)
+	TableGroups                     []TableGroupSpec // Tablegroups to create and provision once the catalog shard is up (see WithTableGroup)
 }
 
 // SetupOption is a function that configures setup creation.
@@ -536,6 +537,12 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	}
 
 	setup := &ShardSetup{
+		database: config.Database,
+		provisionConfig: provisionConfig{
+			multipoolerExtraArgs:            config.MultipoolerExtraArgs,
+			logLevel:                        config.LogLevel,
+			requireFailureSafeInitialCohort: config.RequireFailureSafeInitialCohort,
+		},
 		TempDir:            tempDir,
 		TempDirCleanup:     tempDirCleanup,
 		EtcdClientAddr:     etcdClientAddr,
@@ -690,6 +697,9 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 
 	// For uninitialized mode (bootstrap tests), we're done - leave nodes uninitialized
 	if config.SkipInitialization {
+		if len(config.TableGroups) > 0 {
+			t.Fatalf("WithTableGroup needs an initialized catalog shard; it cannot be combined with WithoutInitialization or WithDeferredMultipoolerStart")
+		}
 		t.Logf("Shard setup complete (uninitialized): %d multipoolers, %d multiorchs",
 			config.MultipoolerCount, config.MultiorchCount)
 		return setup
@@ -701,6 +711,12 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	// Verify multigateway can execute queries (if enabled)
 	if config.EnableMultigateway {
 		setup.WaitForMultigatewayQueryServing(t)
+	}
+
+	// Create and provision the tablegroups now that the catalog primary
+	// serves. AddTableGroups also waits for the gateway to install them.
+	if len(config.TableGroups) > 0 {
+		setup.AddTableGroups(t, config.TableGroups...)
 	}
 
 	t.Logf("Shard setup complete: %d multipoolers, %d multiorchs, multigateway: %v",
@@ -1413,6 +1429,10 @@ func startMultipoolerInstances(ctx context.Context, t *testing.T, instances []*M
 //   - Standbys: in recovery, GUCs match baseline, wal_replay not paused, type=REPLICA
 //   - Multiorch: NOT running (multiorch starts in SetupTest and stops in cleanup)
 //
+// These rules are for the catalog shard. Each provisioned shard must instead be
+// serving under its own multiorch, which runs for the life of the setup (see
+// ProvisionedShard.validateCleanState).
+//
 // Note: Term is NOT validated. It can increase across tests and there's no safe
 // way to reset it. Tests should work with whatever term they start with.
 //
@@ -1498,12 +1518,22 @@ func (s *ShardSetup) ValidateCleanState() error {
 		// whatever term they start with and use relative term values.
 	}
 
+	// Provisioned shards have their own clean state: see
+	// ProvisionedShard.validateCleanState.
+	for _, sh := range s.provisionedShards() {
+		if err := sh.validateCleanState(ctx); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
 // ResetToCleanState resets all multipoolers to the baseline clean state.
 // This restores GUCs to baseline values, pooler types to PRIMARY/REPLICA,
-// resumes WAL replay, and stops multiorch instances.
+// resumes WAL replay, and stops multiorch instances. On provisioned shards it
+// resumes WAL replay and restarts a multiorch that is not running, leaving the
+// rest to it.
 // Note: Term is NOT reset. It can only increase and tests should handle any starting term.
 func (s *ShardSetup) ResetToCleanState(t *testing.T) {
 	t.Helper()
@@ -1546,6 +1576,10 @@ func (s *ShardSetup) ResetToCleanState(t *testing.T) {
 		// safe way to reset it without an RPC. Tests should handle any starting term.
 
 		client.Close()
+	}
+
+	for _, sh := range s.provisionedShards() {
+		sh.resetToCleanState(ctx, t, s.runningCtx)
 	}
 }
 
@@ -1611,6 +1645,12 @@ func (s *ShardSetup) ReinitializeCluster(t *testing.T) {
 
 	ctx := context.Background()
 	gracePeriod := 5 * time.Second
+
+	// Reinitializing wipes the catalog shard, and with it the catalog that
+	// records the provisioned tablegroups; their shards would be orphaned.
+	if len(s.TableGroups) > 0 {
+		t.Fatalf("ReinitializeCluster: not supported on a setup with provisioned tablegroups (%d)", len(s.TableGroups))
+	}
 
 	t.Logf("ReinitializeCluster: tearing down cluster...")
 
@@ -1925,6 +1965,13 @@ func (s *ShardSetup) KillPostgres(t *testing.T, name string) {
 		t.Fatalf("node %s not found", name)
 		return // unreachable, but needed for linter
 	}
+	killPostgres(t, inst)
+}
+
+// killPostgres sends SIGKILL to inst's postmaster.
+func killPostgres(t *testing.T, inst *MultipoolerInstance) {
+	t.Helper()
+	name := inst.Name
 
 	// Read the PID from postmaster.pid file
 	pgDataDir := filepath.Join(inst.Pgctld.PoolerDir, "pg_data")
