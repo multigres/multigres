@@ -310,10 +310,16 @@ answers every question about its role:
   restores from the backup. This guarantees a backup and a proven restore path
   before the first query, at the cost of one restore of an empty database.
 - **The rule store is not written.** The pooler does not write its rule to
-  `multigres.current_rule`, so the `Status` RPC reports term 0 and no leader
-  while the routing role is PRIMARY. The write waits for a single-pooler
-  durability policy: with `AT_LEAST_2`, the rule would make
-  `synchronous_standby_names` wait for a standby that cannot exist.
+  `multigres.current_rule`, which keeps only the bootstrap rule (term 0, no
+  leader). Nothing reads it for a static leader: routing, the monitor and the
+  `Status` RPC (Multiadmin `GetPoolerStatus`, `multigres getpoolerstatus`) all
+  report a fixed rule naming this pooler leader in term 1. The database's
+  durability policy (`AT_LEAST_2`, the lowest the CLI accepts) is therefore
+  copied into the bootstrap rule but never applied, and
+  `synchronous_standby_names` stays empty. Writing a real rule only matters if
+  a Minigres database is later handed to Multiorch with replicas; that work
+  would also pick the policy (`AT_LEAST_1`, which the policy code already
+  supports, or `AT_LEAST_2`).
 
 ## Backups
 
