@@ -782,3 +782,24 @@ func TestPoolerRecord_Recovery_LeavesOperatorMarkedShutdownRecordUntouched(t *te
 	testpoll.Never(t, func() bool { return !proto.Equal(marked, ts.stored()) || ts.createCount() > 0 }, 50*time.Millisecond, 5*time.Millisecond)
 	assert.Equal(t, int32(1), ts.calls.Load(), "recovery must not re-register over a SHUTDOWN record")
 }
+
+// A write that waits for the write lock gives up when its context ends, instead of waiting out the
+// holder and then writing with an expired context.
+func TestPoolerRecord_LockWrite_HonorsContext(t *testing.T) {
+	ts := &fakeTopoStore{}
+	r := mustNewPoolerRecord(t, ts, newTestPoolerProto(clustermetadatapb.PoolerType_PRIMARY, clustermetadatapb.PoolerServingStatus_SERVING))
+
+	require.NoError(t, r.writeSem.Acquire(t.Context(), 1))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, r.writeSem.Acquire(ctx, 1), context.DeadlineExceeded)
+
+	// publishIfNeeded skips the write rather than blocking or writing with an expired ctx.
+	r.publishIfNeeded(ctx)
+	assert.Zero(t, ts.calls.Load())
+
+	r.writeSem.Release(1)
+	require.NoError(t, r.writeSem.Acquire(t.Context(), 1))
+	r.writeSem.Release(1)
+}
