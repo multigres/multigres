@@ -125,6 +125,12 @@ const (
 	// PostgresExecutable is the name of the PostgreSQL server binary.
 	PostgresExecutable = "postgres"
 
+	// MultigresSchema is the schema that holds the objects Multigres creates in
+	// PostgreSQL: the gateway-provided functions (e.g. `multigres.version()`),
+	// namespaced so they do not shadow PostgreSQL's own built-ins of the same
+	// name, and the sidecar tables the multipooler maintains.
+	MultigresSchema = "multigres"
+
 	// MultigresMarkerDirectory is the name of the directory used by pgctld to
 	// mark a PostgreSQL data directory as managed by pgctld. This is also where
 	// all marker files are stored, such as the file indicating that the cluster
