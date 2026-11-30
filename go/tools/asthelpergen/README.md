@@ -66,7 +66,8 @@ Code generation solves this by:
 
 - `equals_gen.go`: Equals generator
   - Generates deep equality functions
-  - Uses a type's own `Equal(T) bool` method when it has one
+  - Uses a type's own `Equal(T) bool` method when it has one (e.g.
+    `Const`, which ignores the value of a NULL constant)
   - Creates public `EqualsNode()` API
 
 - `main/main.go`: CLI entry point

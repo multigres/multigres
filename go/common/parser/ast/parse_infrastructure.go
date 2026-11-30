@@ -451,6 +451,17 @@ type A_Const struct {
 	Isnull bool  // SQL NULL constant
 }
 
+// Equal reports whether c and o are the same constant - ported from
+// _equalA_Const (postgres/src/backend/nodes/equalfuncs.c:134-144). Val is not
+// compared when the constant is NULL, since it is not valid then. The generated
+// EqualsRefOfA_Const calls this method instead of comparing field by field.
+func (c A_Const) Equal(o A_Const) bool {
+	if !EqualsBaseNode(c.BaseNode, o.BaseNode) || c.Isnull != o.Isnull {
+		return false
+	}
+	return c.Isnull || EqualsValue(c.Val, o.Val)
+}
+
 // NewA_Const creates a new A_Const node.
 func NewA_Const(val Value, location int) *A_Const {
 	aConst := &A_Const{

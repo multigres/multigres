@@ -122,7 +122,8 @@ it needs.
   tree.
 - `ast.EqualsNode(a, b)` and the per-type `EqualsRefOf<Type>` functions compare
   two trees field by field. Like PostgreSQL's `equal()`, they ignore source
-  positions (`ParseLoc` fields) and `CoercionForm` fields.
+  positions (`ParseLoc` fields), `CoercionForm` fields, and the value of a NULL
+  `Const` or `A_Const`.
 
 The traversal in `ast_rewrite.go`, the copies in `ast_clone.go` and the
 comparisons in `ast_equals.go` are generated

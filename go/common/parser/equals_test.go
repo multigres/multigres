@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/parser/ast"
+	"github.com/multigres/multigres/go/common/parser/datum"
 )
 
 // locationFields names the ast.ParseLoc fields. ParseLoc is an alias of int, so
@@ -29,8 +30,9 @@ import (
 var locationFields = map[string]bool{"Loc": true, "StmtLocation": true, "StmtLen": true, "NameLocation": true}
 
 // normalizeForEquals returns a copy of n with every field that EqualsNode
-// ignores reset: source positions and CoercionForm fields. reflect.DeepEqual
-// over normalized trees is then an independent oracle for EqualsNode.
+// ignores reset: source positions, CoercionForm fields, and the value of a NULL
+// Const or A_Const. reflect.DeepEqual over normalized trees is then an
+// independent oracle for EqualsNode.
 func normalizeForEquals(n ast.Node) ast.Node {
 	n = ast.CloneNode(n)
 	zeroEqualIgnored(reflect.ValueOf(n))
@@ -48,6 +50,18 @@ func zeroEqualIgnored(v reflect.Value) {
 			zeroEqualIgnored(v.Index(i))
 		}
 	case reflect.Struct:
+		if v.CanAddr() {
+			switch c := v.Addr().Interface().(type) {
+			case *ast.Const:
+				if c.Constisnull {
+					c.Constvalue = ast.Datum{}
+				}
+			case *ast.A_Const:
+				if c.Isnull {
+					c.Val = nil
+				}
+			}
+		}
 		for i := range v.NumField() {
 			f := v.Type().Field(i)
 			if !f.IsExported() {
@@ -153,7 +167,7 @@ func TestEqualsNodeDetectsChanges(t *testing.T) {
 }
 
 // TestEqualsNodeIgnoresFields checks the fields PostgreSQL's equal() ignores:
-// source positions and CoercionForm fields.
+// source positions, CoercionForm fields, and the value of a NULL constant.
 func TestEqualsNodeIgnoresFields(t *testing.T) {
 	parseOne := func(sql string) ast.Stmt {
 		stmts, err := ParseSQL(sql)
@@ -179,5 +193,28 @@ func TestEqualsNodeIgnoresFields(t *testing.T) {
 		fc := b.TargetList.Items[0].(*ast.ResTarget).Val.(*ast.FuncCall)
 		fc.Funcformat = ast.COERCE_EXPLICIT_CAST
 		assert.True(t, ast.EqualsNode(a, b))
+	})
+
+	t.Run("NULL Const ignores its value", func(t *testing.T) {
+		a := ast.NewConst(ast.INT4OID, datum.Int32GetDatum(1), true)
+		b := ast.NewConst(ast.INT4OID, datum.Int32GetDatum(2), true)
+		assert.True(t, ast.EqualsNode(a, b))
+
+		b.Consttype = ast.INT8OID
+		assert.False(t, ast.EqualsNode(a, b), "the type still has to match")
+
+		a.Constisnull, b.Constisnull = false, false
+		b.Consttype = ast.INT4OID
+		assert.False(t, ast.EqualsNode(a, b), "a non-NULL value is compared")
+	})
+
+	t.Run("NULL A_Const ignores its value", func(t *testing.T) {
+		a := ast.NewA_ConstNull(0)
+		b := ast.NewA_ConstNull(0)
+		b.Val = ast.NewInteger(1)
+		assert.True(t, ast.EqualsNode(a, b))
+
+		a.Isnull, b.Isnull = false, false
+		assert.False(t, ast.EqualsNode(a, b), "a non-NULL value is compared")
 	})
 }

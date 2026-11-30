@@ -1783,9 +1783,7 @@ func EqualsRefOfA_Const(a, b *A_Const) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Isnull == b.Isnull &&
-		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
-		EqualsValue(a.Val, b.Val)
+	return a.Equal(*b)
 }
 
 // EqualsRefOfA_Expr does a deep equality check between the two inputs.
@@ -2873,14 +2871,7 @@ func EqualsRefOfConst(a, b *Const) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Consttype == b.Consttype &&
-		a.Consttypmod == b.Consttypmod &&
-		a.Constcollid == b.Constcollid &&
-		a.Constlen == b.Constlen &&
-		a.Constisnull == b.Constisnull &&
-		a.Constbyval == b.Constbyval &&
-		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
-		a.Constvalue.Equal(b.Constvalue)
+	return a.Equal(*b)
 }
 
 // EqualsRefOfConstraint does a deep equality check between the two inputs.
