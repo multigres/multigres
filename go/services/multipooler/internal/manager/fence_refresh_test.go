@@ -668,10 +668,14 @@ func TestFenceReads_RetryAFailedAck(t *testing.T) {
 	require.Eventually(t, func() bool { return len(env.acks()) >= 2 }, 5*time.Second, 10*time.Millisecond, "the reader retries the ack")
 	env.requireFenced(t)
 
+	// Wait for the pooler to record the ack as sent: no read after that sends
+	// it again.
 	env.client.SetAckFencesError(nil)
 	require.Eventually(t, func() bool {
-		return env.snapshotReads() > 0 && !strings.HasPrefix(env.client.GetCallLog()[len(env.client.GetCallLog())-1], "AckFences(")
-	}, 5*time.Second, 10*time.Millisecond, "the reader goes on rechecking once the ack is recorded")
+		env.pm.fenceAcks.mu.Lock()
+		defer env.pm.fenceAcks.mu.Unlock()
+		return env.pm.fenceAcks.acked[9]
+	}, 5*time.Second, 10*time.Millisecond, "the reader retries the ack")
 	sent := len(env.acks())
 	reads := env.snapshotReads()
 	require.Eventually(t, func() bool { return env.snapshotReads() >= reads+3 }, 5*time.Second, 10*time.Millisecond, "the reader rechecks")
