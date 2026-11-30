@@ -967,7 +967,7 @@ func (c *Coordinator) drainCurrent(ctx context.Context, m *Migration, dir Direct
 				return abort(err)
 			}
 		}
-		lsn, err := src.CurrentLSN()
+		lsn, err := src.BarrierLSN()
 		if err != nil {
 			return abort(err)
 		}
