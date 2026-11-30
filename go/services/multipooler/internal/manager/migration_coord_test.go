@@ -93,6 +93,30 @@ func TestRunMigrationReconcile(t *testing.T) {
 	}
 }
 
+// TestRunMigrationReconcile_StandbyDoesNotUpgradeTheMigrationTable: the migration table's
+// upgrade writes, so it runs only on a primary. On a standby no tick reads the table's
+// columns or alters it, and the schema stays unensured for the primary tenure that follows.
+func TestRunMigrationReconcile_StandbyDoesNotUpgradeTheMigrationTable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pm, qs := newTestManagerWithMock(t, "default", "0-inf")
+		t.Cleanup(func() { require.NoError(t, pm.topoClient.Close()) })
+		require.False(t, pm.migrationSchemaEnsured)
+		for range 3 {
+			qs.AddQueryPatternOnce("SELECT pg_is_in_recovery", mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{true}}))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		go pm.runMigrationReconcile(ctx, 10*time.Millisecond)
+		time.Sleep(35 * time.Millisecond)
+		cancel()
+		synctest.Wait()
+
+		require.Equal(t, 3, qs.AdminQueryCount(), "only the recovery probes ran: no column read, no ALTER")
+		assert.False(t, pm.migrationSchemaEnsured)
+		assert.Nil(t, pm.migrationCoord)
+		require.NoError(t, qs.ExpectationsWereMet())
+	})
+}
+
 func TestMigrationCoordinatorIfPrimary_StandbyStillRejected(t *testing.T) {
 	pm, qs := newTestManagerWithMock(t, "default", "0-inf")
 	t.Cleanup(func() { require.NoError(t, pm.topoClient.Close()) })

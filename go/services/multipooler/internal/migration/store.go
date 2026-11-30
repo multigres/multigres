@@ -26,10 +26,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/shardref"
+	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
 )
 
 // ErrNotFound is returned by Store.Get when no migration with the given id
@@ -67,9 +69,10 @@ func NewStore(qs executor.InternalQueryService) *Store {
 	return &Store{qs: qs}
 }
 
-// EnsureSchema creates the migration tables if they do not already exist. It is
-// idempotent and safe to call on every coordinator start, covering shards
-// bootstrapped before the tables were added to createSidecarSchema.
+// EnsureSchema creates the migration tables if they do not already exist, and adds
+// the multigres.migration columns that a shard bootstrapped by an older release
+// lacks. It is idempotent and safe to call on every coordinator start, covering
+// shards bootstrapped before the tables were added to createSidecarSchema.
 // The shared multigres.shard_ref type (see package shardref) is ensured first:
 // migration.migration_target and stat_migration.migration_target both
 // store/cast into it. Every shard also ensures it with its sidecar schema, but
@@ -93,6 +96,9 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 		if _, err := s.qs.QueryAdmin(ctx, sql); err != nil {
 			return fmt.Errorf("ensure migration schema: %w", err)
 		}
+	}
+	if err := tableschema.AddMissingColumns(ctx, s.qs, constants.MultigresSchema, "migration", migrationUpgradeColumns); err != nil {
+		return fmt.Errorf("ensure migration schema: %w", err)
 	}
 	res, err := s.qs.QueryAdmin(ctx, connectionsPresentSQL)
 	if err != nil {
@@ -134,6 +140,7 @@ var (
 func SchemaSQL() []string {
 	out := []string{shardref.CreateTypeSQL}
 	out = append(out, schemaTableSQL...)
+	out = append(out, tableschema.AddColumnsSQL(constants.MultigresSchema, "migration", migrationUpgradeColumns)...)
 	for _, s := range schemaConnectionsSQL {
 		out = append(out, s.sql)
 	}

@@ -38,6 +38,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/pubsub"
 	"github.com/multigres/multigres/go/services/multipooler/internal/servingstate"
 	"github.com/multigres/multigres/go/services/multipooler/internal/shardref"
+	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -146,6 +147,18 @@ func addMigrationTableCreate(m *mock.QueryService) {
 	m.AddQueryPatternOnce("CREATE INDEX IF NOT EXISTS migration_journal_migration_id_idx", mock.MakeQueryResult(nil, nil))
 }
 
+// currentMigrationColumns is the column list of an up-to-date multigres.migration,
+// so the store's upgrade finds nothing to add.
+var currentMigrationColumns = [][]any{
+	{"migration_id"},
+	{"owner_role"},
+	{"quiesce_roles"},
+	{"public_had_connect"},
+	{"quiesce_applied"},
+	{"quiesce_role_conn_limits"},
+	{"quiesce_roles_had_connect"},
+}
+
 // addCatalogMigrationEnsure registers the migration store's EnsureSchema that
 // ensureSidecarSchemas runs on the catalog shard after the catalog
 // (ensureCatalogMigrationSchema), with multigres.connections present. A
@@ -157,6 +170,7 @@ func addCatalogMigrationEnsure(m *mock.QueryService, fkErr error) {
 	} {
 		m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 	}
+	m.AddQueryPatternOnce(exactPattern(tableschema.ColumnNamesSQL), mock.MakeQueryResult([]string{"attname"}, currentMigrationColumns))
 	m.AddQueryPatternOnce(connectionsProbePattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}))
 	if fkErr != nil {
 		m.AddQueryPatternOnceWithError(exactPattern(migration.AddConnectionForeignKeySQL), fkErr)
