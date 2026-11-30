@@ -255,6 +255,9 @@ type fakeTarget struct {
 	currentLSN    string
 	currentLSNErr error
 
+	applyProgress    *ApplyProgress
+	applyProgressErr error
+
 	createSlotErr  error
 	advanceSlotErr error
 	dropSlotErr    error
@@ -396,6 +399,16 @@ func (t *fakeTarget) PublicationExists(context.Context, string) (bool, error) {
 	return t.pubExists, t.pubExistsErr
 }
 
+func (t *fakeTarget) ApplyProgress(context.Context, string) (*ApplyProgress, error) {
+	if t.applyProgressErr != nil {
+		return nil, t.applyProgressErr
+	}
+	if t.applyProgress != nil {
+		return t.applyProgress, nil
+	}
+	return &ApplyProgress{}, nil
+}
+
 func (t *fakeTarget) CurrentLSN(context.Context) (string, error) {
 	if t.currentLSN == "" {
 		return "0/0", t.currentLSNErr
@@ -462,6 +475,11 @@ type fakeSource struct {
 	setSessionROErr error
 	currentLSNErr   error
 	currentLSN      string
+
+	walPositions    *WALPositions
+	walPositionsErr error
+	slotProgress    *SlotProgress
+	slotProgressErr error
 
 	lag        uint64
 	lagSeconds float64
@@ -617,6 +635,26 @@ func (s *fakeSource) RolesHadConnect(roles []string) (map[string]bool, error) {
 	return s.rolesHadConnect, s.rolesHadConnectErr
 }
 func (s *fakeSource) checkQuiesceRoles([]string) error { return s.checkRolesErr }
+func (s *fakeSource) WALPositions() (*WALPositions, error) {
+	if s.walPositionsErr != nil {
+		return nil, s.walPositionsErr
+	}
+	if s.walPositions != nil {
+		return s.walPositions, nil
+	}
+	return &WALPositions{}, nil
+}
+
+func (s *fakeSource) SlotProgress(string) (*SlotProgress, error) {
+	if s.slotProgressErr != nil {
+		return nil, s.slotProgressErr
+	}
+	if s.slotProgress != nil {
+		return s.slotProgress, nil
+	}
+	return &SlotProgress{}, nil
+}
+
 func (s *fakeSource) CurrentLSN() (string, error) {
 	if s.currentLSN == "" {
 		return "0/0", s.currentLSNErr

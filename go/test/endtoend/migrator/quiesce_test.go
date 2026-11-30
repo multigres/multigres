@@ -25,11 +25,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
+	"github.com/multigres/multigres/go/tools/executil"
 )
 
 // TestActivateHardQuiesceCutsOffSourceWriter proves the hardened source quiesce at
@@ -97,6 +99,12 @@ func TestActivateHardQuiesceCutsOffSourceWriter(t *testing.T) {
 	w := &sourceWriter{port: srcPort, user: appRole, pass: appPass}
 	w.start(ctx)
 	defer w.stop()
+	var cutoverReturnedAt time.Time
+	defer func() {
+		if t.Failed() {
+			dumpQuiesceDiagnostics(t, srcPort, primary, targetDB, w, cutoverReturnedAt)
+		}
+	}()
 
 	// The writer must actually be committing before we proceed, so the cut-off later
 	// is meaningful.
@@ -116,6 +124,7 @@ func TestActivateHardQuiesceCutsOffSourceWriter(t *testing.T) {
 	// Once the switch has returned, the source is a subscriber and the app role is
 	// fenced: no further write may succeed. Snapshot successes, let the writer keep
 	// trying, then assert it made no progress and observed the cut-off.
+	cutoverReturnedAt = time.Now()
 	okAtCutover := w.stats().ok
 	time.Sleep(3 * time.Second)
 	after := w.stats()
@@ -287,10 +296,22 @@ type sourceWriter struct {
 	mu      sync.Mutex
 	ok      int
 	lastErr string
+	commits []writerCommit
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
+}
+
+// writerCommit is one acknowledged insert. insertLSN is the source's WAL insert
+// position read before the commit (inside the INSERT statement) and afterLSN the
+// one read right after the acknowledgement, so the commit record lies between
+// them. They are compared with the barrier LSN the migrator logs.
+type writerCommit struct {
+	id        string
+	ackedAt   time.Time
+	insertLSN string
+	afterLSN  string
 }
 
 type writerStats struct {
@@ -304,10 +325,17 @@ func (w *sourceWriter) stats() writerStats {
 	return writerStats{ok: w.ok, lastErr: w.lastErr}
 }
 
-func (w *sourceWriter) recordOK() {
+func (w *sourceWriter) recordOK(c writerCommit) {
 	w.mu.Lock()
 	w.ok++
+	w.commits = append(w.commits, c)
 	w.mu.Unlock()
+}
+
+func (w *sourceWriter) commitLog() []writerCommit {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]writerCommit(nil), w.commits...)
 }
 
 func (w *sourceWriter) recordErr(err error) {
@@ -350,11 +378,20 @@ func (w *sourceWriter) start(ctx context.Context) {
 					return
 				default:
 				}
-				if _, err := conn.Query(ctx, "INSERT INTO public.orders (v) VALUES ('w')"); err != nil {
+				res, err := conn.Query(ctx, "INSERT INTO public.orders (v) VALUES ('w') RETURNING id, pg_current_wal_insert_lsn()::text")
+				if err != nil {
 					w.recordErr(err)
 					break // drop the connection and try to reconnect
 				}
-				w.recordOK()
+				c := writerCommit{ackedAt: time.Now()}
+				if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0].Values) == 2 {
+					c.id = string(res[0].Rows[0].Values[0])
+					c.insertLSN = string(res[0].Rows[0].Values[1])
+				}
+				if after, err := conn.Query(ctx, "SELECT pg_current_wal_insert_lsn()::text"); err == nil && len(after) > 0 && len(after[0].Rows) > 0 {
+					c.afterLSN = string(after[0].Rows[0].Values[0])
+				}
+				w.recordOK(c)
 				if !sleepOrStop(w.stopCh, 50*time.Millisecond) {
 					conn.Close()
 					return
@@ -418,4 +455,71 @@ func contentSig(ctx context.Context, conn *client.Conn, table string) (string, b
 		return "", false
 	}
 	return sig, true
+}
+
+// dumpQuiesceDiagnostics logs what is needed to tell, after a divergence, whether
+// the missing source rows were committed before or after the migrator's barrier
+// LSN: both sides' rows, the migration journal (the ACTIVATE entry's from_lsn is
+// the barrier), the source's WAL positions and WAL tail, and each acknowledged
+// insert with the WAL insert position around its commit. Best effort: it only
+// logs, and runs after the test has already failed.
+func dumpQuiesceDiagnostics(t *testing.T, srcPort int, primary *shardsetup.MultipoolerInstance, targetDB string, w *sourceWriter, cutoverReturnedAt time.Time) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	query := func(c *client.Conn, sql string) string {
+		res, err := c.Query(ctx, sql)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		if len(res) == 0 {
+			return ""
+		}
+		var rows []string
+		for _, r := range res[0].Rows {
+			cols := make([]string, len(r.Values))
+			for i, v := range r.Values {
+				cols[i] = string(v)
+			}
+			rows = append(rows, strings.Join(cols, "|"))
+		}
+		return strings.Join(rows, "\n    ")
+	}
+
+	sc, err := client.Connect(ctx, ctx, &client.Config{Host: "127.0.0.1", Port: srcPort, User: "postgres", Password: sourcePassword, Database: "postgres", SSLMode: client.SSLModeDisable, DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Logf("DIAG source dial failed: %v", err)
+		return
+	}
+	defer sc.Close()
+
+	t.Logf("DIAG source rows (id|v|xmin):\n    %s", query(sc, "SELECT id, v, xmin::text FROM public.orders ORDER BY id"))
+	t.Logf("DIAG source WAL write|insert|flush: %s", query(sc, "SELECT pg_current_wal_lsn()::text, pg_current_wal_insert_lsn()::text, pg_current_wal_flush_lsn()::text"))
+	t.Logf("DIAG source slots (name|confirmed_flush|restart):\n    %s", query(sc, "SELECT slot_name, confirmed_flush_lsn::text, restart_lsn::text FROM pg_replication_slots"))
+	t.Logf("DIAG source settings (synchronous_commit|wal_writer_delay): %s", query(sc, "SELECT current_setting('synchronous_commit'), current_setting('wal_writer_delay')"))
+
+	var lines []string
+	for _, c := range w.commitLog() {
+		lines = append(lines, fmt.Sprintf("id=%s acked=%s insert_lsn=%s after_lsn=%s", c.id, c.ackedAt.Format("15:04:05.000"), c.insertLSN, c.afterLSN))
+	}
+	t.Logf("DIAG writer commits (WAL insert position before and after each acked commit); cutover returned %s:\n    %s",
+		cutoverReturnedAt.Format("15:04:05.000"), strings.Join(lines, "\n    "))
+
+	if dd := query(sc, "SHOW data_directory"); !strings.HasPrefix(dd, "error") {
+		walDir := dd + "/pg_wal"
+		out, err := executil.Command(ctx, "sh", "-c",
+			"pg_waldump -p '"+walDir+"' $(ls '"+walDir+"' | grep -E '^[0-9A-F]{24}$' | head -1) 2>&1 | grep -E 'INSERT|COMMIT|LOGICAL_MESSAGE|CHECKPOINT' | tail -40").CombinedOutput()
+		t.Logf("DIAG source WAL tail (err=%v):\n%s", err, out)
+	}
+
+	tc, err := client.Connect(ctx, ctx, &client.Config{Host: "localhost", Port: primary.Pgctld.PgPort, User: constants.DefaultPostgresUser, Password: shardsetup.TestPostgresPassword, Database: targetDB, SSLMode: client.SSLModeDisable, DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Logf("DIAG target dial failed: %v", err)
+		return
+	}
+	defer tc.Close()
+	t.Logf("DIAG target rows (id|v|xmin):\n    %s", query(tc, "SELECT id, v, xmin::text FROM public.orders ORDER BY id"))
+	t.Logf("DIAG migration journal (seq|event|from_lsn|to_lsn):\n    %s", query(tc, "SELECT seq, event, from_lsn, to_lsn FROM multigres.migration_journal ORDER BY seq"))
+	t.Logf("DIAG target replication origins (name|remote_lsn|local_lsn):\n    %s", query(tc, "SELECT external_id, remote_lsn::text, local_lsn::text FROM pg_replication_origin_status"))
 }
