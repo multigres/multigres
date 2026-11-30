@@ -599,6 +599,43 @@ func (t *target) SubscriptionStatus(ctx context.Context, name string) (*Subscrip
 	return st, nil
 }
 
+// ApplyProgress is how far a subscription's apply worker has received and
+// durably applied the publisher's stream.
+type ApplyProgress struct {
+	OriginRemoteLSN string
+	OriginLocalLSN  string
+	ReceivedLSN     string
+	LatestEndLSN    string
+}
+
+const applyProgressSQL = `SELECT coalesce(os.remote_lsn::text, ''),
+		coalesce(os.local_lsn::text, ''),
+		coalesce(ss.received_lsn::text, ''),
+		coalesce(ss.latest_end_lsn::text, '')
+	FROM pg_subscription s
+	LEFT JOIN pg_replication_origin_status os ON os.external_id = 'pg_' || s.oid::text
+	LEFT JOIN pg_stat_subscription ss ON ss.subid = s.oid AND ss.relid IS NULL
+	WHERE s.subname = $1`
+
+// ApplyProgress reads the subscription's replication-origin position
+// (OriginRemoteLSN is the last publisher LSN whose commit was applied here)
+// next to the apply worker's received position. Diagnostic only; an absent
+// subscription yields the zero value.
+func (t *target) ApplyProgress(ctx context.Context, name string) (*ApplyProgress, error) {
+	res, err := t.qs.QueryAdminArgs(ctx, applyProgressSQL, name)
+	if err != nil {
+		return nil, fmt.Errorf("read subscription apply progress: %w", err)
+	}
+	p := &ApplyProgress{}
+	if res == nil || len(res.Rows) == 0 {
+		return p, nil
+	}
+	if err := executor.ScanSingleRow(res, &p.OriginRemoteLSN, &p.OriginLocalLSN, &p.ReceivedLSN, &p.LatestEndLSN); err != nil {
+		return nil, fmt.Errorf("scan subscription apply progress: %w", err)
+	}
+	return p, nil
+}
+
 // SubscriptionExists reports whether a subscription with the given name exists on
 // the local Postgres. Used to make the direction switch idempotent on resume.
 func (t *target) SubscriptionExists(ctx context.Context, name string) (bool, error) {

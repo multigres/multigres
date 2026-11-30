@@ -974,6 +974,8 @@ func (c *Coordinator) drainCurrent(ctx context.Context, m *Migration, dir Direct
 		if err := src.WaitSlotConfirmed(m.SubscriptionName(), lsn); err != nil {
 			return abort(err)
 		}
+		c.logBarrierCaptured(ctx, m, src, lsn, hard)
+		c.logBarrierConfirmed(ctx, m, src, lsn)
 		return lsn, nil
 	}
 	// EXPORT: the target is the publisher. Its GUC is not flipped (it would
@@ -997,6 +999,55 @@ func (c *Coordinator) drainCurrent(ctx context.Context, m *Migration, dir Direct
 		return "", err
 	}
 	return lsn, nil
+}
+
+// logBarrierCaptured records the source's WAL positions next to the barrier LSN.
+// It runs after the slot confirmed the barrier so a slow diagnostic cannot delay
+// the required wait, and a failed read is logged, never returned: this is
+// diagnostics for a cutover that must not fail because of it.
+func (c *Coordinator) logBarrierCaptured(ctx context.Context, m *Migration, src migrationSource, barrierLSN string, hard bool) {
+	pos, err := src.WALPositions()
+	if err != nil {
+		c.logger.WarnContext(ctx, "migration barrier captured; WAL positions unavailable", "id", m.ID, "barrier_lsn", barrierLSN, "hard", hard, "error", err)
+		return
+	}
+	c.logger.InfoContext(ctx, "migration barrier captured",
+		"id", m.ID, "barrier_lsn", barrierLSN, "hard", hard,
+		"wal_write_lsn", pos.Write, "wal_insert_lsn", pos.Insert, "wal_flush_lsn", pos.Flush)
+}
+
+// logBarrierConfirmed records how far the migration slot and its walsender are
+// once the barrier is reported confirmed.
+func (c *Coordinator) logBarrierConfirmed(ctx context.Context, m *Migration, src migrationSource, barrierLSN string) {
+	p, err := src.SlotProgress(m.SubscriptionName())
+	if err != nil {
+		c.logger.WarnContext(ctx, "migration barrier confirmed; slot progress unavailable", "id", m.ID, "barrier_lsn", barrierLSN, "error", err)
+		return
+	}
+	c.logger.InfoContext(ctx, "migration barrier confirmed",
+		"id", m.ID, "barrier_lsn", barrierLSN,
+		"confirmed_flush_lsn", p.ConfirmedFlushLSN, "restart_lsn", p.RestartLSN,
+		"walsender_flush_lsn", p.WalsenderFlushLSN, "walsender_replay_lsn", p.WalsenderReplay,
+		"slot_active", p.Active)
+}
+
+// logApplyProgressBeforeDrop records the target apply worker's position just
+// before the forward subscription is dropped, so it can be compared with the
+// last commit the source made. The barrier is a logical message that pgoutput
+// does not send, so origin_remote_lsn tracks the last applied commit and can
+// legitimately stay below the barrier LSN; it is not a cutover failure by itself.
+// The query is capped at diagnosticTimeout so it cannot hold up the drop.
+func (c *Coordinator) logApplyProgressBeforeDrop(ctx context.Context, m *Migration) {
+	ctx, cancel := context.WithTimeout(ctx, diagnosticTimeout)
+	defer cancel()
+	p, err := c.target.ApplyProgress(ctx, m.SubscriptionName())
+	if err != nil {
+		c.logger.WarnContext(ctx, "forward subscription apply progress unavailable before drop", "id", m.ID, "error", err)
+		return
+	}
+	c.logger.InfoContext(ctx, "dropping forward subscription",
+		"id", m.ID, "origin_remote_lsn", p.OriginRemoteLSN, "origin_local_lsn", p.OriginLocalLSN,
+		"received_lsn", p.ReceivedLSN, "latest_end_lsn", p.LatestEndLSN)
 }
 
 // captureQuiesceState re-validates the quiesce roles, records the source's
@@ -1843,6 +1894,7 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 		if err := c.target.AdvanceSequences(ctx, m.Tables, m.SequenceMargin); err != nil {
 			return "", err
 		}
+		c.logApplyProgressBeforeDrop(ctx, m)
 		if err := c.target.DropSubscription(ctx, sub); err != nil {
 			return "", err
 		}
