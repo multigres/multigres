@@ -23,6 +23,10 @@ and automatically generates:
      by type: `ParseLoc` (source positions) and `CoercionForm` (display format)
    - Values of different concrete types are never equal
    - A nil slice equals an empty one
+   - A field whose type comes from another package is compared with `==` if
+     it is basic, its `Equal(T) bool` method if it has one, or otherwise the
+     `EqualsX` function generated in its own package (e.g. `ast.EqualsStmt`
+     for `PLpgSQL_expr.Parsed`); generation fails if there is none
 
 ## Why Code Generation?
 

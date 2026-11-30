@@ -15,6 +15,7 @@
 package asthelpergen
 
 import (
+	"fmt"
 	"go/types"
 	"strings"
 
@@ -33,11 +34,13 @@ const equalsName = "Equals"
 //
 // A type with an `Equal(T) bool` method is compared with that method instead of
 // field by field. This is how values whose fields are not visible to the
-// generated package (e.g. datum.Datum, aliased into ast) take part.
+// generated package (e.g. datum.Datum, aliased into ast) take part, and how a
+// type with a hand-written comparison in PostgreSQL (e.g. Const) gets one here.
 type equalsGen struct {
-	// pkgPath is the import path of the package being generated. Fields whose
-	// type is defined in a different package belong to another AST hierarchy
-	// and are skipped, matching how clone and rewrite treat that boundary.
+	// pkgPath is the import path of the package being generated. A field whose
+	// type is defined in a different package is compared with ==, its Equal
+	// method, or that package's own EqualsX function; generation fails if it
+	// has none of them.
 	pkgPath string
 	file    *jen.File
 }
@@ -136,7 +139,11 @@ func (e *equalsGen) structMethod(t types.Type, strct *types.Struct, spi generato
 		e.addFunc(funcName, funcDecl.Block(jen.Return(jen.Id("a").Dot("Equal").Call(jen.Id("b")))))
 		return nil
 	}
-	e.addFunc(funcName, funcDecl.Block(jen.Return(e.compareAllStructFields(strct, spi))))
+	cmp, err := e.compareAllStructFields(t, strct, spi)
+	if err != nil {
+		return err
+	}
+	e.addFunc(funcName, funcDecl.Block(jen.Return(cmp)))
 	return nil
 }
 
@@ -148,7 +155,10 @@ func (e *equalsGen) ptrToStructMethod(t types.Type, strct *types.Struct, spi gen
 	if hasEqualMethod(elem) {
 		cmp = jen.Id("a").Dot("Equal").Call(jen.Op("*").Id("b"))
 	} else {
-		cmp = e.compareAllStructFields(strct, spi)
+		var err error
+		if cmp, err = e.compareAllStructFields(elem, strct, spi); err != nil {
+			return err
+		}
 	}
 	funcDecl, funcName := e.declareFunc(t, "a", "b")
 	e.addFunc(funcName, funcDecl.Block(
@@ -159,23 +169,31 @@ func (e *equalsGen) ptrToStructMethod(t types.Type, strct *types.Struct, spi gen
 	return nil
 }
 
-// compareAllStructFields builds `a.F1 == b.F1 && EqualsX(a.F2, b.F2) && ...`,
-// with the cheap basic-typed comparisons first so mismatches short-circuit
-// before any recursion.
-func (e *equalsGen) compareAllStructFields(strct *types.Struct, spi generatorSPI) jen.Code {
+// compareAllStructFields builds `a.F1 == b.F1 && EqualsX(a.F2, b.F2) && ...`
+// for the struct type t, with the cheap basic-typed comparisons first so
+// mismatches short-circuit before any recursion.
+func (e *equalsGen) compareAllStructFields(t types.Type, strct *types.Struct, spi generatorSPI) (jen.Code, error) {
 	var basics, others []*jen.Statement
 	for field := range strct.Fields() {
 		if strings.HasPrefix(field.Name(), "_") || isEqualIgnoredType(field.Type()) {
 			continue
 		}
-		// Foreign-package fields belong to another AST hierarchy whose
-		// implementations this package cannot see (e.g.
-		// plpgsqlast.PLpgSQL_expr.Parsed is an ast.Stmt). They are excluded
-		// from the comparison, the same boundary clone and rewrite draw.
-		if fp := typePackagePath(field.Type()); fp != "" && fp != e.pkgPath {
-			continue
+		a, b := jen.Id("a").Dot(field.Name()), jen.Id("b").Dot(field.Name())
+		var pred *jen.Statement
+		if pkg := typePackage(field.Type()); pkg != nil && pkg.Path() != e.pkgPath &&
+			!isBasic(field.Type()) && !hasEqualMethod(field.Type()) {
+			// A foreign-package type belongs to another AST hierarchy whose
+			// implementations this package cannot see (e.g.
+			// plpgsqlast.PLpgSQL_expr.Parsed is an ast.Stmt), so it is compared
+			// with the EqualsX function generated in its own package.
+			funcName, err := foreignEqualsFunc(pkg, field.Type())
+			if err != nil {
+				return nil, fmt.Errorf("cannot compare %s.%s: %w", types.TypeString(t, noQualifier), field.Name(), err)
+			}
+			pred = jen.Qual(pkg.Path(), funcName).Call(a, b)
+		} else {
+			pred = e.compareValueType(field.Type(), a, b, true, spi)
 		}
-		pred := e.compareValueType(field.Type(), jen.Id("a").Dot(field.Name()), jen.Id("b").Dot(field.Name()), true, spi)
 		if isBasic(field.Type()) {
 			basics = append(basics, pred)
 		} else {
@@ -192,9 +210,9 @@ func (e *equalsGen) compareAllStructFields(strct *types.Struct, spi generatorSPI
 		}
 	}
 	if ret == nil {
-		return jen.True()
+		return jen.True(), nil
 	}
-	return ret
+	return ret, nil
 }
 
 // ptrToBasicMethod handles pointers to basic types by comparing the pointees.
@@ -226,6 +244,24 @@ func (e *equalsGen) sliceMethod(t types.Type, slice *types.Slice, spi generatorS
 
 // basicMethod emits nothing: basic values are compared inline with ==.
 func (e *equalsGen) basicMethod(types.Type, *types.Basic, generatorSPI) error { return nil }
+
+// foreignEqualsFunc returns the name of the `EqualsX(a, b X) bool` function
+// that pkg defines for t, or an error if pkg has none.
+func foreignEqualsFunc(pkg *types.Package, t types.Type) (string, error) {
+	funcName := equalsName + printableTypeName(t)
+	fn, ok := pkg.Scope().Lookup(funcName).(*types.Func)
+	if !ok {
+		return "", fmt.Errorf("type %s is defined in package %s, which has no %s function", t, pkg.Path(), funcName)
+	}
+	sig := fn.Type().(*types.Signature)
+	if sig.Params().Len() != 2 || sig.Results().Len() != 1 ||
+		!types.Identical(sig.Params().At(0).Type(), t) ||
+		!types.Identical(sig.Params().At(1).Type(), t) ||
+		!types.Identical(sig.Results().At(0).Type(), types.Typ[types.Bool]) {
+		return "", fmt.Errorf("%s.%s does not have the signature func(%s, %s) bool", pkg.Path(), funcName, t, t)
+	}
+	return funcName, nil
+}
 
 // isEqualIgnoredType reports whether fields of type t are left out of the
 // comparison, mirroring the types PostgreSQL's equal() ignores: ParseLoc (a
