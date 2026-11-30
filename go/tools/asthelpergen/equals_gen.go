@@ -27,8 +27,9 @@ const equalsName = "Equals"
 // starts from the root interface and discovers every type it has to compare
 // along the way, emitting one EqualsX(a, b X) bool function per type.
 //
-// The comparison is structural: every field is compared, source positions
-// included. Callers that need semantic equality must normalize the trees first.
+// Every field is compared except the ones PostgreSQL's equal() ignores by type
+// (see gen_node_support.pl): ParseLoc fields, which hold source positions, and
+// CoercionForm fields, which only affect how a node is displayed.
 //
 // A type with an `Equal(T) bool` method is compared with that method instead of
 // field by field. This is how values whose fields are not visible to the
@@ -164,7 +165,7 @@ func (e *equalsGen) ptrToStructMethod(t types.Type, strct *types.Struct, spi gen
 func (e *equalsGen) compareAllStructFields(strct *types.Struct, spi generatorSPI) jen.Code {
 	var basics, others []*jen.Statement
 	for field := range strct.Fields() {
-		if strings.HasPrefix(field.Name(), "_") {
+		if strings.HasPrefix(field.Name(), "_") || isEqualIgnoredType(field.Type()) {
 			continue
 		}
 		// Foreign-package fields belong to another AST hierarchy whose
@@ -225,6 +226,20 @@ func (e *equalsGen) sliceMethod(t types.Type, slice *types.Slice, spi generatorS
 
 // basicMethod emits nothing: basic values are compared inline with ==.
 func (e *equalsGen) basicMethod(types.Type, *types.Basic, generatorSPI) error { return nil }
+
+// isEqualIgnoredType reports whether fields of type t are left out of the
+// comparison, mirroring the types PostgreSQL's equal() ignores: ParseLoc (a
+// source position, declared as an alias so the field keeps its int type) and
+// CoercionForm (display format only).
+func isEqualIgnoredType(t types.Type) bool {
+	switch t := t.(type) {
+	case *types.Alias:
+		return t.Obj().Name() == "ParseLoc"
+	case *types.Named:
+		return t.Obj().Name() == "CoercionForm"
+	}
+	return false
+}
 
 // hasEqualMethod reports whether values of t have an `Equal(T) bool` method.
 func hasEqualMethod(t types.Type) bool {

@@ -19,7 +19,8 @@ and automatically generates:
    - Handles pointers, slices, and interfaces correctly
 
 3. **Equals Methods** (`ast_equals.go`): Deep equality for all AST types
-   - Structural: every field is compared, source positions included
+   - Every field is compared except the ones PostgreSQL's `equal()` ignores
+     by type: `ParseLoc` (source positions) and `CoercionForm` (display format)
    - Values of different concrete types are never equal
    - A nil slice equals an empty one
 

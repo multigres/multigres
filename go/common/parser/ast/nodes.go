@@ -975,7 +975,9 @@ type BaseNode struct {
 }
 
 // ParseLoc is a byte offset into the source text, or -1 when unknown - ported
-// from postgres/src/include/nodes/nodes.h:240.
+// from postgres/src/include/nodes/nodes.h:240. The generated EqualsX functions
+// skip ParseLoc fields, as PostgreSQL's equal() does, so trees that differ only
+// in where they were written compare equal.
 type ParseLoc = int
 
 // NodeTag returns the node's type tag.

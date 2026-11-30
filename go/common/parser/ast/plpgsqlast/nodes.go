@@ -38,7 +38,11 @@
 // one way (plpgsqlast -> ast), so there is no import cycle.
 package plpgsqlast
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/multigres/multigres/go/common/parser/ast"
+)
 
 // NodeTag identifies the concrete type of a PL/pgSQL AST node. It is independent
 // of ast.NodeTag — the two hierarchies have separate tag spaces.
@@ -209,8 +213,8 @@ type Node interface {
 // BaseNode is embedded by every PL/pgSQL node to supply the common tag and
 // location plumbing, mirroring ast.BaseNode.
 type BaseNode struct {
-	Tag NodeTag // Node type tag
-	Loc int     // Source location in bytes (-1 if unavailable)
+	Tag NodeTag      // Node type tag
+	Loc ast.ParseLoc // Source location in bytes (-1 if unavailable)
 }
 
 // NodeTag returns the node's type tag.

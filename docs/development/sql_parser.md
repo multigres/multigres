@@ -121,8 +121,8 @@ it needs.
 - `ast.CloneNode(n)` and the per-type `CloneRefOf<Type>` functions deep-copy a
   tree.
 - `ast.EqualsNode(a, b)` and the per-type `EqualsRefOf<Type>` functions compare
-  two trees field by field. The comparison is structural: callers that need
-  semantic equality must normalize both trees first.
+  two trees field by field. Like PostgreSQL's `equal()`, they ignore source
+  positions (`ParseLoc` fields) and `CoercionForm` fields.
 
 The traversal in `ast_rewrite.go`, the copies in `ast_clone.go` and the
 comparisons in `ast_equals.go` are generated

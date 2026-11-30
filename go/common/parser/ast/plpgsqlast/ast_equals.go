@@ -301,8 +301,7 @@ func EqualsRefOfBaseNode(a, b *BaseNode) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Tag == b.Tag &&
-		a.Loc == b.Loc
+	return a.Tag == b.Tag
 }
 
 // EqualsDatum does a deep equality check between the two inputs.
@@ -1125,8 +1124,7 @@ func EqualsStmt(inA, inB Stmt) bool {
 
 // EqualsBaseNode does a deep equality check between the two inputs.
 func EqualsBaseNode(a, b BaseNode) bool {
-	return a.Tag == b.Tag &&
-		a.Loc == b.Loc
+	return a.Tag == b.Tag
 }
 
 // EqualsSliceOfStmt does a deep equality check between the two inputs.

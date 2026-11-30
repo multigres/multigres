@@ -2472,7 +2472,6 @@ func EqualsRefOfArrayCoerceExpr(a, b *ArrayCoerceExpr) bool {
 	return a.Resulttype == b.Resulttype &&
 		a.Resulttypmod == b.Resulttypmod &&
 		a.Resultcollid == b.Resultcollid &&
-		a.Coerceformat == b.Coerceformat &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
 		EqualsExpression(a.Arg, b.Arg) &&
 		EqualsExpression(a.Elemexpr, b.Elemexpr)
@@ -2513,8 +2512,7 @@ func EqualsRefOfBaseNode(a, b *BaseNode) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Tag == b.Tag &&
-		a.Loc == b.Loc
+	return a.Tag == b.Tag
 }
 
 // EqualsRefOfBitString does a deep equality check between the two inputs.
@@ -2718,7 +2716,6 @@ func EqualsRefOfCoerceToDomain(a, b *CoerceToDomain) bool {
 	return a.Resulttype == b.Resulttype &&
 		a.Resulttypmod == b.Resulttypmod &&
 		a.Resultcollid == b.Resultcollid &&
-		a.Coercionformat == b.Coercionformat &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
 		EqualsExpression(a.Arg, b.Arg)
 }
@@ -2747,7 +2744,6 @@ func EqualsRefOfCoerceViaIO(a, b *CoerceViaIO) bool {
 	}
 	return a.Resulttype == b.Resulttype &&
 		a.Resultcollid == b.Resultcollid &&
-		a.Coerceformat == b.Coerceformat &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
 		EqualsExpression(a.Arg, b.Arg)
 }
@@ -2950,7 +2946,6 @@ func EqualsRefOfConvertRowtypeExpr(a, b *ConvertRowtypeExpr) bool {
 		return false
 	}
 	return a.Resulttype == b.Resulttype &&
-		a.Convertformat == b.Convertformat &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
 		EqualsExpression(a.Arg, b.Arg)
 }
@@ -4861,7 +4856,6 @@ func EqualsRefOfFuncCall(a, b *FuncCall) bool {
 		a.AggStar == b.AggStar &&
 		a.AggDistinct == b.AggDistinct &&
 		a.FuncVariadic == b.FuncVariadic &&
-		a.Funcformat == b.Funcformat &&
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsRefOfNodeList(a.Funcname, b.Funcname) &&
 		EqualsRefOfNodeList(a.Args, b.Args) &&
@@ -4882,7 +4876,6 @@ func EqualsRefOfFuncExpr(a, b *FuncExpr) bool {
 		a.Funcresulttype == b.Funcresulttype &&
 		a.Funcretset == b.Funcretset &&
 		a.Funcvariadic == b.Funcvariadic &&
-		a.Funcformat == b.Funcformat &&
 		a.Funccollid == b.Funccollid &&
 		a.Inputcollid == b.Inputcollid &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
@@ -5525,7 +5518,6 @@ func EqualsRefOfJsonTablePathSpec(a, b *JsonTablePathSpec) bool {
 		return false
 	}
 	return a.Name == b.Name &&
-		a.NameLocation == b.NameLocation &&
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsNode(a.StringExpr, b.StringExpr)
 }
@@ -6099,8 +6091,6 @@ func EqualsRefOfQuery(a, b *Query) bool {
 		a.Override == b.Override &&
 		a.GroupDistinct == b.GroupDistinct &&
 		a.LimitOption == b.LimitOption &&
-		a.StmtLocation == b.StmtLocation &&
-		a.StmtLen == b.StmtLen &&
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsNode(a.UtilityStmt, b.UtilityStmt) &&
 		EqualsSliceOfRefOfCommonTableExpr(a.CteList, b.CteList) &&
@@ -6322,9 +6312,7 @@ func EqualsRefOfRawStmt(a, b *RawStmt) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.StmtLocation == b.StmtLocation &&
-		a.StmtLen == b.StmtLen &&
-		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
+	return EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsStmt(a.Stmt, b.Stmt)
 }
 
@@ -6393,7 +6381,6 @@ func EqualsRefOfRelabelType(a, b *RelabelType) bool {
 	return a.Resulttype == b.Resulttype &&
 		a.Resulttypmod == b.Resulttypmod &&
 		a.Resultcollid == b.Resultcollid &&
-		a.Relabelformat == b.Relabelformat &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
 		EqualsExpression(a.Arg, b.Arg)
 }
@@ -6500,7 +6487,6 @@ func EqualsRefOfRowExpr(a, b *RowExpr) bool {
 		return false
 	}
 	return a.RowTypeid == b.RowTypeid &&
-		a.RowFormat == b.RowFormat &&
 		EqualsBaseExpr(a.BaseExpr, b.BaseExpr) &&
 		EqualsRefOfNodeList(a.Args, b.Args) &&
 		EqualsRefOfNodeList(a.Colnames, b.Colnames)
@@ -8216,8 +8202,7 @@ func EqualsRefOfXmlSerialize(a, b *XmlSerialize) bool {
 
 // EqualsBaseNode does a deep equality check between the two inputs.
 func EqualsBaseNode(a, b BaseNode) bool {
-	return a.Tag == b.Tag &&
-		a.Loc == b.Loc
+	return a.Tag == b.Tag
 }
 
 // EqualsBaseExpr does a deep equality check between the two inputs.

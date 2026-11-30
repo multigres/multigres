@@ -24,12 +24,53 @@ import (
 	"github.com/multigres/multigres/go/common/parser/ast"
 )
 
+// locationFields names the ast.ParseLoc fields. ParseLoc is an alias of int, so
+// reflection cannot tell these fields apart from other ints by type.
+var locationFields = map[string]bool{"Loc": true, "StmtLocation": true, "StmtLen": true, "NameLocation": true}
+
+// normalizeForEquals returns a copy of n with every field that EqualsNode
+// ignores reset: source positions and CoercionForm fields. reflect.DeepEqual
+// over normalized trees is then an independent oracle for EqualsNode.
+func normalizeForEquals(n ast.Node) ast.Node {
+	n = ast.CloneNode(n)
+	zeroEqualIgnored(reflect.ValueOf(n))
+	return n
+}
+
+func zeroEqualIgnored(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			zeroEqualIgnored(v.Elem())
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			zeroEqualIgnored(v.Index(i))
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			f := v.Type().Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			fv := v.Field(i)
+			if f.Type == reflect.TypeFor[ast.CoercionForm]() || (locationFields[f.Name] && f.Type.Kind() == reflect.Int) {
+				if fv.CanSet() {
+					fv.SetZero()
+				}
+				continue
+			}
+			zeroEqualIgnored(fv)
+		}
+	}
+}
+
 // TestEqualsNodeMatchesDeepEqual checks the generated ast.EqualsNode against
-// reflect.DeepEqual over the parser corpora. Every query is parsed twice, so
-// equality is decided over two independently built trees rather than one
-// pointer compared with itself. Each statement is also compared with the
-// statement of the previous case, which in these files is usually a close
-// variant, so the unequal branch is exercised too.
+// reflect.DeepEqual of normalized trees over the parser corpora. Every query is
+// parsed twice, so equality is decided over two independently built trees
+// rather than one pointer compared with itself. Each statement is also compared
+// with the statement of the previous case, which in these files is usually a
+// close variant, so the unequal branch is exercised too.
 func TestEqualsNodeMatchesDeepEqual(t *testing.T) {
 	files := []string{
 		"select_cases.json",
@@ -59,9 +100,11 @@ func TestEqualsNodeMatchesDeepEqual(t *testing.T) {
 						"two parses of the same query are not equal\nquery: %s", tcase.Query)
 					assert.Truef(t, ast.EqualsNode(stmt, ast.CloneNode(stmt)),
 						"a statement is not equal to its clone\nquery: %s", tcase.Query)
+					assert.Truef(t, ast.EqualsNode(stmt, normalizeForEquals(stmt)),
+						"a statement is not equal to its normalized copy\nquery: %s", tcase.Query)
 
 					if prev != nil {
-						assert.Equalf(t, reflect.DeepEqual(prev, stmt), ast.EqualsNode(prev, stmt),
+						assert.Equalf(t, reflect.DeepEqual(normalizeForEquals(prev), normalizeForEquals(stmt)), ast.EqualsNode(prev, stmt),
 							"EqualsNode disagrees with reflect.DeepEqual\nprevious: %s\nquery:    %s",
 							prev.SqlString(), tcase.Query)
 					}
@@ -73,7 +116,7 @@ func TestEqualsNodeMatchesDeepEqual(t *testing.T) {
 }
 
 // TestEqualsNodeDetectsChanges checks that a change anywhere in the tree,
-// including a nested list element or a source position, makes trees unequal.
+// including a nested list element, makes trees unequal.
 func TestEqualsNodeDetectsChanges(t *testing.T) {
 	parseOne := func(sql string) ast.Stmt {
 		stmts, err := ParseSQL(sql)
@@ -94,12 +137,6 @@ func TestEqualsNodeDetectsChanges(t *testing.T) {
 		{"missing constraint", parseOne("CREATE TABLE t (a int PRIMARY KEY, b text DEFAULT 'x')")},
 		{"extra column", parseOne("CREATE TABLE t (a int PRIMARY KEY, b text NOT NULL DEFAULT 'x', c int)")},
 		{"different statement type", parseOne("DROP TABLE t")},
-		{"different source position", func() ast.Stmt {
-			// Positions are compared like any other field.
-			c := ast.CloneNode(base).(*ast.CreateStmt)
-			c.Loc++
-			return c
-		}()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -112,5 +149,35 @@ func TestEqualsNodeDetectsChanges(t *testing.T) {
 		assert.True(t, ast.EqualsNode(nil, nil))
 		assert.False(t, ast.EqualsNode(base, nil))
 		assert.False(t, ast.EqualsNode(nil, base))
+	})
+}
+
+// TestEqualsNodeIgnoresFields checks the fields PostgreSQL's equal() ignores:
+// source positions and CoercionForm fields.
+func TestEqualsNodeIgnoresFields(t *testing.T) {
+	parseOne := func(sql string) ast.Stmt {
+		stmts, err := ParseSQL(sql)
+		require.NoError(t, err)
+		require.Len(t, stmts, 1)
+		return stmts[0]
+	}
+
+	t.Run("source positions", func(t *testing.T) {
+		a := parseOne("SELECT f(1)")
+		b := ast.CloneNode(a).(*ast.SelectStmt)
+		b.Loc = 7
+		rt := b.TargetList.Items[0].(*ast.ResTarget)
+		rt.Loc = 9
+		rt.Val.(*ast.FuncCall).Loc = 11
+		require.False(t, reflect.DeepEqual(a, b))
+		assert.True(t, ast.EqualsNode(a, b))
+	})
+
+	t.Run("CoercionForm", func(t *testing.T) {
+		a := parseOne("SELECT f(1)")
+		b := ast.CloneNode(a).(*ast.SelectStmt)
+		fc := b.TargetList.Items[0].(*ast.ResTarget).Val.(*ast.FuncCall)
+		fc.Funcformat = ast.COERCE_EXPLICIT_CAST
+		assert.True(t, ast.EqualsNode(a, b))
 	})
 }
