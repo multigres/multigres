@@ -163,9 +163,10 @@ func TestDiff_UnsupportedColumnChanges(t *testing.T) {
 	}{
 		{"becomes identity", Column{Type: "bigint", NotNull: true}, Column{Type: "bigint", NotNull: true, Identity: ast.ATTRIBUTE_IDENTITY_ALWAYS}},
 		{"identity kind", Column{Type: "bigint", NotNull: true, Identity: ast.ATTRIBUTE_IDENTITY_ALWAYS}, Column{Type: "bigint", NotNull: true, Identity: ast.ATTRIBUTE_IDENTITY_BY_DEFAULT}},
-		{"becomes generated", Column{Type: "integer", Default: "1"}, Column{Type: "integer", Default: "1", Generated: true}},
+		{"becomes generated", Column{Type: "integer", Default: "1"}, Column{Type: "integer", Default: "1", Generated: ast.ATTRIBUTE_GENERATED_STORED}},
 		{"becomes serial", Column{Type: "bigint", NotNull: true, Default: "nextval('s'::regclass)"}, Column{Type: "bigint", NotNull: true, Default: "nextval('s'::regclass)", Serial: true}},
-		{"generation expression", Column{Type: "integer", Default: "(a + 1)", Generated: true}, Column{Type: "integer", Default: "(a + 2)", Generated: true}},
+		{"stored becomes virtual", Column{Type: "integer", Default: "(a + 1)", Generated: ast.ATTRIBUTE_GENERATED_STORED}, Column{Type: "integer", Default: "(a + 1)", Generated: ast.ATTRIBUTE_GENERATED_VIRTUAL}},
+		{"generation expression", Column{Type: "integer", Default: "(a + 1)", Generated: ast.ATTRIBUTE_GENERATED_STORED}, Column{Type: "integer", Default: "(a + 2)", Generated: ast.ATTRIBUTE_GENERATED_STORED}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -268,4 +269,14 @@ func TestDiff_RefusesToCreateASerialColumn(t *testing.T) {
 	changes, err := Diff(s, s, Options{})
 	require.NoError(t, err)
 	assert.Empty(t, changes)
+}
+
+func TestDiff_VirtualGeneratedColumn(t *testing.T) {
+	cols := []*Column{
+		{Name: "a", Type: "integer"},
+		{Name: "b", Type: "integer", Default: "a + 1", Generated: ast.ATTRIBUTE_GENERATED_VIRTUAL},
+	}
+	changes, err := Diff(schema(), schema(table("t", cols, nil, nil)), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE t (\n\ta integer,\n\tb integer GENERATED ALWAYS AS (a + 1) VIRTUAL\n)"}, sqls(changes))
 }

@@ -267,7 +267,7 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 	if old.Identity != col.Identity {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "column %s.%s changes its identity, which schemadiff does not support", table, col.Name)
 	}
-	if old.Generated != col.Generated || (col.Generated && old.Default != col.Default) {
+	if old.Generated != col.Generated || (col.Generated != 0 && old.Default != col.Default) {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "column %s.%s changes its generation, which schemadiff does not support", table, col.Name)
 	}
 	if old.Serial != col.Serial {
@@ -279,7 +279,7 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 	if old.Type != col.Type {
 		changes = append(changes, Change{Table: table, SQL: prefix + "TYPE " + col.Type, Breaking: true})
 	}
-	if !col.Generated && old.Default != col.Default {
+	if col.Generated == 0 && old.Default != col.Default {
 		sql := prefix + "DROP DEFAULT"
 		if col.Default != "" {
 			sql = prefix + "SET DEFAULT " + col.Default
@@ -311,11 +311,15 @@ func createTableSQL(t *Table) string {
 // COLUMN take it.
 func columnSQL(c *Column) string {
 	sql := quote(c.Name) + " " + c.Type
-	switch {
-	case c.Generated:
+	switch c.Generated {
+	case ast.ATTRIBUTE_GENERATED_STORED:
 		sql += " GENERATED ALWAYS AS (" + c.Default + ") STORED"
-	case c.Default != "":
-		sql += " DEFAULT " + c.Default
+	case ast.ATTRIBUTE_GENERATED_VIRTUAL:
+		sql += " GENERATED ALWAYS AS (" + c.Default + ") VIRTUAL"
+	default:
+		if c.Default != "" {
+			sql += " DEFAULT " + c.Default
+		}
 	}
 	switch c.Identity {
 	case ast.ATTRIBUTE_IDENTITY_ALWAYS:

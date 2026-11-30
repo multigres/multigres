@@ -182,7 +182,7 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 				Type:      v[0],
 				NotNull:   v[1] == "true",
 				Identity:  firstByte(v[2]),
-				Generated: v[3] != "",
+				Generated: firstByte(v[3]),
 				Default:   v[4],
 				Serial:    v[5] == "true",
 			})
