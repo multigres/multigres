@@ -14,6 +14,14 @@
 
 package heartbeat
 
+import (
+	"context"
+
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
+	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
+)
+
 // CreateTableSQL creates the table the Writer and Reader share. It is defined here, next
 // to the queries that use it, so the multipooler's schema setup and the tests build
 // exactly the same table.
@@ -24,6 +32,19 @@ const CreateTableSQL = `CREATE TABLE multigres.heartbeat (
 		quorum_commit_lsn pg_lsn,
 		quorum_commit_ts TIMESTAMPTZ
 	)`
+
+// upgradableColumns are the columns added after the original table. Each must stay
+// nullable: the Writer and Reader already treat NULL as "no value yet".
+var upgradableColumns = []tableschema.Column{
+	{Name: "quorum_commit_lsn", Type: "pg_lsn"},
+	{Name: "quorum_commit_ts", Type: "TIMESTAMPTZ"},
+}
+
+// UpgradeSchema adds the columns an older release's heartbeat table lacks. It writes
+// nothing when none are missing.
+func UpgradeSchema(ctx context.Context, qs executor.InternalQueryService) error {
+	return tableschema.AddMissingColumns(ctx, qs, constants.MultigresSchema, "heartbeat", upgradableColumns)
+}
 
 // ProbeRole is the role an external availability probe logs in as.
 const ProbeRole = "multigres_probe"
