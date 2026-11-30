@@ -1040,6 +1040,25 @@ func (s *source) CurrentLSN() (string, error) {
 	return lsn, nil
 }
 
+// BarrierLSN returns an LSN at or beyond every commit already inserted into the
+// source's WAL. CurrentLSN is not enough for this: it is the WAL write position,
+// which trails the insert position for a transaction committed with
+// synchronous_commit=off (or a session that sets it), so a commit acknowledged to
+// a client just before the quiesce can sit past it and never be covered by a drain
+// that waits for the slot to confirm it. The barrier instead emits a
+// non-transactional logical message: it is inserted after every earlier record, so
+// its LSN covers them. The three-argument form is used because the flush argument
+// only exists from PostgreSQL 17 and the slot cannot confirm the barrier before the
+// walsender has the WAL flushed anyway. pgoutput ignores the message, and it is
+// allowed on a read-only session and for any role.
+func (s *source) BarrierLSN() (string, error) {
+	var lsn string
+	if err := s.conn.QueryRow(s.ctx, "SELECT pg_logical_emit_message(false, 'multigres.barrier', '')::text").Scan(&lsn); err != nil {
+		return "", fmt.Errorf("emit source barrier: %w", err)
+	}
+	return lsn, nil
+}
+
 // diagnosticTimeout caps how long one diagnostic query may run. It is enforced
 // by the server (statement_timeout inside a transaction), which leaves the
 // shared connection usable, unlike cancelling the client context, which closes it.

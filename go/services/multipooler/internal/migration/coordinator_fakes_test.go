@@ -525,6 +525,9 @@ type fakeSource struct {
 	roleConnLimitsErr   error
 	checkRolesErr       error
 
+	barrierLSN    string
+	barrierLSNErr error
+
 	closed int
 }
 
@@ -655,6 +658,14 @@ func (s *fakeSource) SlotProgress(string) (*SlotProgress, error) {
 	return &SlotProgress{}, nil
 }
 
+func (s *fakeSource) BarrierLSN() (string, error) {
+	s.record("BarrierLSN")
+	if s.barrierLSN != "" {
+		return s.barrierLSN, s.barrierLSNErr
+	}
+	return s.CurrentLSN()
+}
+
 func (s *fakeSource) CurrentLSN() (string, error) {
 	if s.currentLSN == "" {
 		return "0/0", s.currentLSNErr
@@ -676,7 +687,12 @@ func (s *fakeSource) SubscriptionExists(string) (bool, error) {
 func (s *fakeSource) PublicationExists(string) (bool, error) {
 	return s.pubExists, s.pubExistsErr
 }
-func (s *fakeSource) WaitSlotConfirmed(string, string) error { return s.waitSlotErr }
+
+func (s *fakeSource) WaitSlotConfirmed(_, lsn string) error {
+	s.record("WaitSlotConfirmed(" + lsn + ")")
+	return s.waitSlotErr
+}
+
 func (s *fakeSource) AdvanceSequences([]string, int64) error {
 	s.record("AdvanceSequences")
 	return s.advSeqErr

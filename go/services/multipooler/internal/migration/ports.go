@@ -97,6 +97,7 @@ type migrationSource interface {
 	RoleConnLimits(roles []string) (map[string]int32, error)
 	checkQuiesceRoles(roles []string) error
 	CurrentLSN() (string, error)
+	BarrierLSN() (string, error)
 	WALPositions() (*WALPositions, error)
 	SlotProgress(slot string) (*SlotProgress, error)
 	ReplicationLag(slot string) (lagBytes uint64, lagSeconds float64, present bool, err error)

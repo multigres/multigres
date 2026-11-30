@@ -673,6 +673,61 @@ func TestActivate_HardQuiesceFencesRolesAndTerminates(t *testing.T) {
 	require.Less(t, terminate, dropPub, "the write-cut must precede the switch")
 }
 
+func TestActivate_BarrierProtectsCutoverOrdering(t *testing.T) {
+	const barrier = "0/B4221E"
+
+	newCoord := func(t *testing.T) (*testCoord, *Migration) {
+		tc := newTestCoord(t)
+		tc.c.now = time.Now
+		m := tc.seed(&Migration{Phase: PhaseImporting, QuiesceRoles: []string{"app"}})
+		tc.src.lagPresent = true
+		tc.src.currentLSN = "0/A0"
+		tc.src.barrierLSN = barrier
+		tc.tgt.subExists = true
+		return tc, m
+	}
+	activate := func(tc *testCoord, m *Migration) error {
+		_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionExport, ActivateOptions{MaxLagBytes: 1024, WaitTimeout: time.Second})
+		return err
+	}
+
+	t.Run("slot confirms the exact barrier before the forward subscription is dropped", func(t *testing.T) {
+		tc, m := newCoord(t)
+		require.NoError(t, activate(tc, m))
+
+		terminate := logIndex(tc.log, "source.TerminateClientBackends")
+		emit := logIndex(tc.log, "source.BarrierLSN")
+		confirm := logIndex(tc.log, "source.WaitSlotConfirmed("+barrier+")")
+		drop := logIndex(tc.log, "target.DropSubscription")
+		require.NotEqual(t, -1, terminate, "backends must be terminated")
+		require.NotEqual(t, -1, emit, "the barrier must be emitted")
+		require.NotEqual(t, -1, confirm, "the slot must confirm the emitted barrier, not the write position")
+		require.NotEqual(t, -1, drop, "the forward subscription must be dropped")
+		require.Less(t, terminate, emit, "the barrier must be taken after the write-cut")
+		require.Less(t, emit, confirm)
+		require.Less(t, confirm, drop, "the forward subscription must not be dropped before the barrier is confirmed")
+	})
+
+	t.Run("an unconfirmed barrier keeps the forward subscription", func(t *testing.T) {
+		tc, m := newCoord(t)
+		tc.src.waitSlotErr = errors.New("slot never confirmed")
+		require.Error(t, activate(tc, m))
+		require.NotEqual(t, -1, logIndex(tc.log, "source.WaitSlotConfirmed("+barrier+")"))
+		require.NotContains(t, tc.log, "target.DropSubscription")
+	})
+
+	t.Run("a failed barrier emit never waits on the slot", func(t *testing.T) {
+		tc, m := newCoord(t)
+		tc.src.barrierLSNErr = errors.New("emit failed")
+		tc.src.barrierLSN = barrier
+		require.Error(t, activate(tc, m))
+		for _, e := range tc.log {
+			require.NotContains(t, e, "source.WaitSlotConfirmed")
+		}
+		require.NotContains(t, tc.log, "target.DropSubscription")
+	})
+}
+
 // TestActivate_RevokeQueriesAndPersistsPublicHadConnect covers the finding this
 // test guards against: GrantConnect at a later rollback/teardown must only
 // restore PUBLIC's CONNECT when PUBLIC genuinely had it before this
