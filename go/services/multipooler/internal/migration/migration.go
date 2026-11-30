@@ -31,6 +31,8 @@ package migration
 import (
 	"strconv"
 	"time"
+
+	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
 )
 
 // Ref addresses a migration by numeric id, or by name when ID == 0.
@@ -321,6 +323,20 @@ const CreateMigrationSQL = `CREATE TABLE IF NOT EXISTS multigres.migration (
 	reverse_link_error TEXT NOT NULL DEFAULT '',
 	streaming_since TIMESTAMPTZ NULL
 )`
+
+// migrationUpgradeColumns are the columns CreateMigrationSQL gained after the
+// table first shipped. CREATE TABLE IF NOT EXISTS leaves an existing table as it
+// is, so a shard bootstrapped by an older release lacks them. Append a column
+// here when you add one to CreateMigrationSQL; it must be nullable or have a
+// default, so existing rows stay valid.
+var migrationUpgradeColumns = []tableschema.Column{
+	{Name: "owner_role", Type: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "quiesce_roles", Type: "TEXT NOT NULL DEFAULT '[]'"},
+	{Name: "public_had_connect", Type: "BOOLEAN NOT NULL DEFAULT true"},
+	{Name: "quiesce_applied", Type: "BOOLEAN NOT NULL DEFAULT false"},
+	{Name: "quiesce_role_conn_limits", Type: "TEXT NOT NULL DEFAULT '{}'"},
+	{Name: "quiesce_roles_had_connect", Type: "TEXT NOT NULL DEFAULT '{}'"},
+}
 
 // AddConnectionForeignKeySQL adds the foreign key from migration.connection_id
 // into multigres.connections, on the catalog shard (the store runs it only where
