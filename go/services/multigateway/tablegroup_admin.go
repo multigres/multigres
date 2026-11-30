@@ -86,6 +86,16 @@ func (a *tableGroupAdmin) CreateTableGroup(ctx context.Context, database string,
 	return c.CreateTableGroup(ctx, req)
 }
 
+func (a *tableGroupAdmin) CreateForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error) {
+	c, err := a.client(database)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, tableGroupAdminCallTimeout)
+	defer cancel()
+	return c.CreateForeignTableGroup(ctx, req)
+}
+
 func (a *tableGroupAdmin) DropTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	c, err := a.client(database)
 	if err != nil {
@@ -94,6 +104,16 @@ func (a *tableGroupAdmin) DropTableGroup(ctx context.Context, database string, r
 	ctx, cancel := context.WithTimeout(ctx, tableGroupAdminCallTimeout)
 	defer cancel()
 	return c.DropTableGroup(ctx, req)
+}
+
+func (a *tableGroupAdmin) DropForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error) {
+	c, err := a.client(database)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, tableGroupAdminCallTimeout)
+	defer cancel()
+	return c.DropForeignTableGroup(ctx, req)
 }
 
 func (a *tableGroupAdmin) GetOperation(ctx context.Context, database, operationID string) (*multipoolermanagerdatapb.Operation, error) {

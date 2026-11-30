@@ -350,7 +350,7 @@ type ImportQual struct {
 %type <stmt>         SelectStmt PreparableStmt select_no_parens select_with_parens select_clause simple_select
 %type <stmt>         InsertStmt UpdateStmt DeleteStmt MergeStmt CopyStmt
 %type <stmt>         CreateStmt IndexStmt AlterTableStmt DropStmt RenameStmt CreateAsStmt CreateAssertionStmt RuleStmt
-%type <stmt>         CreateTableGroupStmt AlterTableGroupStmt
+%type <stmt>         CreateTableGroupStmt CreateForeignTableGroupStmt AlterTableGroupStmt
 %type <list>         opt_tablegroup_shards shard_range_list
 %type <stmt>         ClusterStmt ReindexStmt CheckPointStmt DiscardStmt
 %type <stmt>         DeclareCursorStmt FetchStmt ClosePortalStmt PrepareStmt ExecuteStmt DeallocateStmt
@@ -670,6 +670,7 @@ stmt:
 		|	AlterTableStmt							{ $$ = $1 }
 		|	AlterTableGroupStmt						{ $$ = $1 }
 		|	CreateTableGroupStmt					{ $$ = $1 }
+		|	CreateForeignTableGroupStmt				{ $$ = $1 }
 		|	DropStmt								{ $$ = $1 }
 		|	RenameStmt								{ $$ = $1 }
 		|	CreateFunctionStmt						{ $$ = $1 }
@@ -7725,9 +7726,10 @@ OptTableSpace:
  *		Multigres tablegroup DDL (docs/sharding/ddl.md)
  *
  *		CREATE TABLEGROUP [IF NOT EXISTS] name [SHARDS ('range', ...)]
+ *		CREATE FOREIGN TABLEGROUP [IF NOT EXISTS] name CONNECTION name
  *		ALTER TABLEGROUP name RENAME TO name
  *		ALTER TABLEGROUP name RESHARD ('range', ...) INTO ('range', ...)
- *		DROP TABLEGROUP is an alternative of DropStmt.
+ *		DROP [FOREIGN] TABLEGROUP is an alternative of DropStmt.
  *
  *****************************************************************************/
 
@@ -7739,6 +7741,17 @@ CreateTableGroupStmt:
 		|	CREATE TABLEGROUP IF_P NOT EXISTS name opt_tablegroup_shards
 				{
 					$$ = ast.NewCreateTableGroupStmt($6, $7, true)
+				}
+		;
+
+CreateForeignTableGroupStmt:
+			CREATE FOREIGN TABLEGROUP name CONNECTION name
+				{
+					$$ = ast.NewCreateForeignTableGroupStmt($4, $6, false)
+				}
+		|	CREATE FOREIGN TABLEGROUP IF_P NOT EXISTS name CONNECTION name
+				{
+					$$ = ast.NewCreateForeignTableGroupStmt($7, $9, true)
 				}
 		;
 
@@ -8573,6 +8586,27 @@ DropStmt:	DROP object_type_any_name IF_P EXISTS any_name_list opt_drop_behavior
 					n.MissingOk = true
 					n.Objects = ast.NewNodeList(ast.NewNodeList(ast.NewString($5)))
 					n.Behavior = $6
+					$$ = n
+				}
+			| DROP FOREIGN TABLEGROUP name opt_drop_behavior
+				{
+					n := &ast.DropStmt{
+						BaseNode: ast.BaseNode{Tag: ast.T_DropStmt},
+					}
+					n.RemoveType = ast.OBJECT_FOREIGN_TABLEGROUP
+					n.Objects = ast.NewNodeList(ast.NewNodeList(ast.NewString($4)))
+					n.Behavior = $5
+					$$ = n
+				}
+			| DROP FOREIGN TABLEGROUP IF_P EXISTS name opt_drop_behavior
+				{
+					n := &ast.DropStmt{
+						BaseNode: ast.BaseNode{Tag: ast.T_DropStmt},
+					}
+					n.RemoveType = ast.OBJECT_FOREIGN_TABLEGROUP
+					n.MissingOk = true
+					n.Objects = ast.NewNodeList(ast.NewNodeList(ast.NewString($6)))
+					n.Behavior = $7
 					$$ = n
 				}
 			| DROP object_type_any_name any_name_list opt_drop_behavior
