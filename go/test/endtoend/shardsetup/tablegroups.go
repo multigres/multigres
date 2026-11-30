@@ -277,6 +277,32 @@ func (s *ShardSetup) ProvisionTableGroup(t *testing.T, tg *multipoolermanagerdat
 	return s.provision(t, []provisionRequest{{tableGroup: tg, poolersPerShard: poolersPerShard}})[0]
 }
 
+// RemoveTableGroup tears the provisioned tablegroup name down the way the
+// operator does for a DROPPING one: it stops each shard's multiorch and
+// poolers, deletes the poolers' records from topology (a multiorch deregisters
+// itself on a graceful stop; a pooler record stays until the provisioner
+// deletes it, which is what the drop waits on), and releases the claim last.
+// The tablegroup leaves ShardSetup.TableGroups, so Cleanup and the clean-state
+// checks no longer cover it.
+func (s *ShardSetup) RemoveTableGroup(t *testing.T, name string) {
+	t.Helper()
+	g := s.TableGroup(t, name)
+	for _, sh := range g.Shards {
+		if sh.Multiorch != nil {
+			sh.Multiorch.TerminateGracefully(t.Logf, 5*time.Second)
+		}
+		terminateMultipoolers(t.Logf, sh.Multipoolers)
+	}
+	for _, sh := range g.Shards {
+		for _, inst := range sh.poolerList() {
+			id := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: s.CellName, Name: inst.Name}
+			require.NoError(t, s.TopoServer.UnregisterMultipooler(t.Context(), id), "delete the record of %s", inst.Name)
+		}
+	}
+	require.NoError(t, s.TopoServer.ReleaseTableGroupProvisioning(t.Context(), s.database, g.ID))
+	delete(s.TableGroups, name)
+}
+
 type provisionRequest struct {
 	tableGroup      *multipoolermanagerdatapb.TableGroup
 	poolersPerShard int

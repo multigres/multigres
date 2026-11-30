@@ -185,9 +185,9 @@ type JsonFuncExpr struct {
 // Ported from postgres/src/include/nodes/parsenodes.h:1807-1815
 type JsonTablePathSpec struct {
 	BaseNode
-	StringExpr   Node   // JSON path string expression
-	Name         string // optional path name
-	NameLocation int    // location of 'name'
+	StringExpr   Node     // JSON path string expression
+	Name         string   // optional path name
+	NameLocation ParseLoc // location of 'name'
 }
 
 // JsonTableColumnType represents enumeration of JSON_TABLE column types

@@ -235,8 +235,9 @@ func replicaName(t *testing.T, setup *shardsetup.ShardSetup) string {
 }
 
 // provisioner stands in for the Kubernetes operator's view of the catalog: it
-// reads desired tablegroups from multiadmin's REST API. Provisioning itself is
-// shardsetup's (ShardSetup.ProvisionTableGroup).
+// reads desired tablegroups from multiadmin's REST API. Provisioning and
+// teardown are shardsetup's (ShardSetup.ProvisionTableGroup and
+// RemoveTableGroup).
 type provisioner struct {
 	setup    *shardsetup.ShardSetup
 	contract validator.Validator

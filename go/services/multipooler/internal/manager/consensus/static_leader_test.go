@@ -15,6 +15,7 @@
 package consensus
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,6 +65,23 @@ func TestCachedConsensusStatus_StaticLeader(t *testing.T) {
 
 	static := newTestConsensusManager(t, id, true)
 	assert.True(t, commonconsensus.IsActiveLeader(static.CachedConsensusStatus()))
+}
+
+func TestInconsistentConsensusStatus_StaticLeader(t *testing.T) {
+	id := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "self"}
+	ctx := t.Context()
+
+	cm := newTestConsensusManager(t, id, false)
+	status, err := cm.InconsistentConsensusStatus(ctx)
+	require.NoError(t, err)
+	assert.False(t, commonconsensus.IsActiveLeader(status), "without a static leader, the bootstrap rule names no leader")
+
+	static := newTestConsensusManager(t, id, true)
+	status, err = static.InconsistentConsensusStatus(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsActiveLeader(status))
+	assert.Equal(t, int64(1), status.GetCurrentPosition().GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
+	assert.Equal(t, bootstrapLsn, status.GetCurrentPosition().GetLsn(), "the LSN still comes from the fresh read")
 }
 
 func TestStartsAsPrimary(t *testing.T) {
@@ -124,14 +142,27 @@ func TestResignGuard(t *testing.T) {
 	assert.Contains(t, err.Error(), "static leader")
 }
 
+// bootstrapLsn is the LSN fakeRuleStoreForStaticLeaderTest reports.
+const bootstrapLsn = "0/3000060"
+
 // fakeRuleStoreForStaticLeaderTest is a RuleStorer with no cached position, so
-// CachedConsensusStatus's non-static branch returns nil (no one is leader) —
-// this test file only needs that one behavior, not the full fakeRuleStore
-// used by manager_test.go.
+// CachedConsensusStatus's non-static branch returns nil (no one is leader), and
+// whose fresh read returns only the bootstrap rule (term 0, no leader), as the
+// rule store of a static leader does. This test file only needs those two
+// behaviors, not the full fakeRuleStore used by manager_test.go.
 type fakeRuleStoreForStaticLeaderTest struct {
 	RuleStorer
 }
 
 func (fakeRuleStoreForStaticLeaderTest) CachedPosition() *clustermetadatapb.PoolerPosition {
 	return nil
+}
+
+func (fakeRuleStoreForStaticLeaderTest) ObservePosition(context.Context) (*clustermetadatapb.PoolerPosition, error) {
+	return &clustermetadatapb.PoolerPosition{
+		Position: &clustermetadatapb.RulePosition{
+			Decision: &clustermetadatapb.ShardRule{RuleNumber: &clustermetadatapb.RuleNumber{}},
+		},
+		Lsn: bootstrapLsn,
+	}, nil
 }

@@ -37,6 +37,25 @@ func TestCloneSharesParsedBoundary(t *testing.T) {
 	assert.True(t, e.Parsed == cloned.Parsed, "Parsed is shared (shallow boundary), not deep cloned")
 }
 
+// EqualsNode compares PLpgSQL_expr.Parsed with the SQL hierarchy's own
+// ast.EqualsStmt, so the embedded SQL counts even though it is another
+// package's tree.
+func TestEqualsComparesParsedAcrossBoundary(t *testing.T) {
+	withParsed := func(parsed ast.Stmt) *PLpgSQL_expr {
+		e := NewPLpgSQL_expr("SELECT 1")
+		e.Parsed = parsed
+		return e
+	}
+	distinctSelect := ast.NewSelectStmt()
+	distinctSelect.DistinctClause = ast.NewNodeList()
+
+	assert.True(t, EqualsNode(withParsed(nil), withParsed(nil)))
+	assert.True(t, EqualsNode(withParsed(ast.NewSelectStmt()), withParsed(ast.NewSelectStmt())),
+		"separately built but equal SQL trees compare equal")
+	assert.False(t, EqualsNode(withParsed(ast.NewSelectStmt()), withParsed(nil)))
+	assert.False(t, EqualsNode(withParsed(ast.NewSelectStmt()), withParsed(distinctSelect)))
+}
+
 // Owned PL/pgSQL nodes are genuinely deep-cloned.
 func TestCloneFunctionIsDeep(t *testing.T) {
 	fn := NewPLpgSQL_function()
