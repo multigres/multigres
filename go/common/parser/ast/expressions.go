@@ -184,6 +184,27 @@ func NewConst(consttype Oid, constvalue Datum, constisnull bool) *Const {
 	}
 }
 
+// Equal reports whether c and o are the same constant - ported from _equalConst
+// (postgres/src/backend/nodes/equalfuncs.c:96-114). All NULL constants of the
+// same type are equal: the value is compared only when the constant is not
+// NULL, since a NULL's value is meaningless. The generated EqualsRefOfConst
+// calls this method instead of comparing field by field.
+func (c Const) Equal(o Const) bool {
+	if !EqualsBaseExpr(c.BaseExpr, o.BaseExpr) ||
+		c.Consttype != o.Consttype ||
+		c.Consttypmod != o.Consttypmod ||
+		c.Constcollid != o.Constcollid ||
+		c.Constlen != o.Constlen ||
+		c.Constisnull != o.Constisnull ||
+		c.Constbyval != o.Constbyval {
+		return false
+	}
+	if c.Constisnull {
+		return true
+	}
+	return c.Constvalue.Equal(o.Constvalue)
+}
+
 func (c *Const) ExpressionType() string {
 	return "Const"
 }

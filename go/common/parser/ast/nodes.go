@@ -970,9 +970,15 @@ type Node interface {
 // Other node types should embed this to get default implementations.
 // Ported from postgres base node structure concept
 type BaseNode struct {
-	Tag NodeTag // Node type tag - ported from postgres/src/include/nodes/nodes.h:130
-	Loc int     // Source location in bytes - ported from postgres/src/include/nodes/parsenodes.h:6-12
+	Tag NodeTag  // Node type tag - ported from postgres/src/include/nodes/nodes.h:130
+	Loc ParseLoc // Source location in bytes - ported from postgres/src/include/nodes/parsenodes.h:6-12
 }
+
+// ParseLoc is a byte offset into the source text, or -1 when unknown - ported
+// from postgres/src/include/nodes/nodes.h:240. The generated EqualsX functions
+// skip ParseLoc fields, as PostgreSQL's equal() does, so trees that differ only
+// in where they were written compare equal.
+type ParseLoc = int
 
 // NodeTag returns the node's type tag.
 func (n *BaseNode) NodeTag() NodeTag {
