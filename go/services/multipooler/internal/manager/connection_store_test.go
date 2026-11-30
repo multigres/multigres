@@ -17,6 +17,7 @@ package manager
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -146,6 +147,7 @@ func TestBackingConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
 	t.Run("a connection that is not valid is refused", func(t *testing.T) {
 		_, err := read(t, bound("host=h", `{"host":["h"],"port":[5432],"dbname":"app","user":"u","sslmode":"prefer"}`))
 		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
+		require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "named once: %v", err)
 	})
 	t.Run("a connection a pooler cannot front is refused by the rules of the pooler", func(t *testing.T) {
 		for name, conninfo := range map[string]string{
@@ -155,7 +157,7 @@ func TestBackingConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				_, err := read(t, bound("host=h", conninfo))
 				require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
-				require.ErrorContains(t, err, `connection "src"`)
+				require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "named once: %v", err)
 			})
 		}
 	})
@@ -164,6 +166,39 @@ func TestBackingConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
 		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
 		require.NotContains(t, err.Error(), "s3cr3t")
 	})
+}
+
+// backingFromColumns serves a connection read by its columns, for a foreign tablegroup, by the
+// rules BackingConnection serves one by: every refusal is FAILED_PRECONDITION, naming the
+// connection once and no value of it.
+func TestBackingFromColumns(t *testing.T) {
+	const secret = "s3cr3t"
+	t.Run("a connection a pooler can front", func(t *testing.T) {
+		conn, err := backingFromColumns("src", `{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"`+secret+`","sslmode":"prefer"}`)
+		require.NoError(t, err)
+		require.Equal(t, "src", conn.GetName())
+		require.Equal(t, []string{"h"}, conn.GetHosts())
+		require.Equal(t, "app", conn.GetDatabase())
+	})
+	for name, tc := range map[string]struct {
+		conninfo string
+		msg      string
+	}{
+		"no conninfo":                    {"", "stored connection cannot be read"},
+		"an undecodable conninfo":        {"{", "stored connection cannot be read"},
+		"a conninfo of a later version":  {`{"host":["h"],"password":"` + secret + `","future":true}`, "stored connection cannot be read"},
+		"a connection that is not valid": {`{"host":["h"],"port":[5432],"dbname":"app","user":"u","sslmode":"prefer"}`, "invalid connection"},
+		"more than one server":           {`{"host":["a","b"],"port":[5432],"dbname":"app","user":"u","password":"` + secret + `","sslmode":"prefer"}`, "more than one server"},
+		"a parameter it does not carry":  {`{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"` + secret + `","sslmode":"prefer","params":{"application_name":"x"}}`, "application_name"},
+	} {
+		t.Run(name+" is refused", func(t *testing.T) {
+			_, err := backingFromColumns("src", tc.conninfo)
+			require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
+			require.ErrorContains(t, err, tc.msg)
+			require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "%v", err)
+			require.NotContains(t, err.Error(), secret)
+		})
+	}
 }
 
 // TestTheCatalogIsTheDefaultDirectory: a manager with no directory of its own reads

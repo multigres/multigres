@@ -180,6 +180,7 @@ func TestReconcileTableGroups_FailsACancelledCreationAndDropsIt(t *testing.T) {
 	env.expectDropFences()
 	env.expectShardNames()
 	env.expect("DELETE FROM multigres.shard", nil, nil)
+	env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 	env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 	env.expect("UPDATE multigres.operation SET state = \\$3", nil, nil)
 
@@ -322,13 +323,14 @@ func TestReconcileTableGroups_ADroppingTableGroupWaitsForTheClaim(t *testing.T) 
 	env.expectDropFences()
 	env.expectShardNames("0-80", "80-inf")
 	env.expect("DELETE FROM multigres.shard", nil, nil)
+	env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 	env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 	env.expect("UPDATE multigres.operation SET state = \\$3", []string{"operation_id"}, [][]any{{testDropOpID}})
 	env.expectOperationFencesDeleted()
 	pending, err = env.pm.reconcileTableGroups(t.Context())
 	require.NoError(t, err)
 	assert.Zero(t, pending)
-	assert.Len(t, env.queriesMatching("DELETE"), 3, "its shards, its row and its drop operation's fences")
+	assert.Len(t, env.queriesMatching("DELETE"), 4, "its shards, its foreign_tablegroup row (none here), its row and its drop operation's fences")
 	assert.Contains(t, env.queries, "UPDATE multigres.operation SET state = $3, last_error = NULL, updated_at = now() WHERE kind = $1 AND state = $2 AND (request->>'tablegroup_id')::bigint = $4 RETURNING operation_id::text")
 	assert.Contains(t, env.queries, deleteOperationFencesSQL, "the finished drop operation's fences go with it")
 	assert.Contains(t, env.queries, advanceRoutingVersionSQL)
@@ -350,6 +352,7 @@ func TestReconcileTableGroups_ADroppingTableGroupChecksItsFences(t *testing.T) {
 	env.expectDropFences()
 	env.expectShardNames()
 	env.expect("DELETE FROM multigres.shard", nil, nil)
+	env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 	env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 	env.expect("UPDATE multigres.operation SET state = \\$3", nil, nil)
 	env.expectCommit()
@@ -360,6 +363,7 @@ func TestReconcileTableGroups_ADroppingTableGroupChecksItsFences(t *testing.T) {
 	assert.Equal(t, []string{
 		droppingTableGroupFenceHolderSQL,
 		"DELETE FROM multigres.shard WHERE tablegroup_id = $1 AND EXISTS (SELECT 1 FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2)",
+		"DELETE FROM multigres.foreign_tablegroup WHERE tablegroup_id = $1 AND EXISTS (SELECT 1 FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2)",
 		"DELETE FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2 RETURNING tablegroup_id",
 	}, append(env.queriesMatching("admission_fence f\n"), env.queriesMatching("DELETE")...))
 }
@@ -395,6 +399,7 @@ func TestReconcileTableGroups_ADeletedTableGroupIsLeftAlone(t *testing.T) {
 	env.expectDropFences()
 	env.expectShardNames("0-inf")
 	env.expect("DELETE FROM multigres.shard", nil, nil)
+	env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 	env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, nil)
 	claimer := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIORCH, Cell: "cell1", Name: "orch"}
 	won, _, err := env.ts.ClaimShardInitialization(t.Context(), commerceShard("0-inf"), claimer, nil)
@@ -432,6 +437,7 @@ func TestReconcileTableGroups_AClaimThatCannotBeDeletedKeepsTheDropPending(t *te
 	env.expectDropFences()
 	env.expectShardNames("0-inf")
 	env.expect("DELETE FROM multigres.shard", nil, nil)
+	env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 	env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 	env.expect("UPDATE multigres.operation SET state = \\$3", nil, nil)
 	env.expect("UPDATE multigres.operation SET last_error = \\$2", nil, nil)
@@ -477,6 +483,7 @@ func TestReconcileTableGroups_ADropRolledBackAfterItsClaimsAreDeletedIsRetried(t
 		env.expectDropFences()
 		env.expectShardNames("0-inf")
 		env.expect("DELETE FROM multigres.shard", nil, nil)
+		env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 		env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 		env.expect("UPDATE multigres.operation SET state = \\$3", nil, nil)
 	}
@@ -741,6 +748,7 @@ func TestReconcileTableGroups_EveryStatementOfATransactionIsChecked(t *testing.T
 		env.expectDropFences()
 		env.expectShardNames()
 		env.expect("DELETE FROM multigres.shard", nil, nil)
+		env.expect("DELETE FROM multigres.foreign_tablegroup", nil, nil)
 		env.expect("DELETE FROM multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 		env.expect("UPDATE multigres.operation SET state = \\$3", []string{"operation_id"}, [][]any{{testDropOpID}})
 		env.expectOperationFencesDeleted()
@@ -755,6 +763,7 @@ func TestReconcileTableGroups_EveryStatementOfATransactionIsChecked(t *testing.T
 		"FROM multigres.admission_fence f\nJOIN",
 		"DELETE FROM multigres.admission_fence",
 		"SELECT shard_name FROM multigres.shard",
+		"DELETE FROM multigres.foreign_tablegroup",
 		"DELETE FROM multigres.tablegroup",
 		"UPDATE multigres.operation SET state = \\$3",
 		"UPDATE multigres.catalog_state SET routing_version",

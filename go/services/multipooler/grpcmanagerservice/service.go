@@ -443,6 +443,24 @@ func (s *managerService) CreateTableGroup(ctx context.Context, req *multipoolerm
 	return resp, nil
 }
 
+// CreateForeignTableGroup records the intent to create a foreign tablegroup in the catalog.
+func (s *managerService) CreateForeignTableGroup(ctx context.Context, req *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error) {
+	resp, err := s.manager.CreateForeignTableGroup(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// DropForeignTableGroup records the intent to drop a foreign tablegroup.
+func (s *managerService) DropForeignTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error) {
+	resp, err := s.manager.DropForeignTableGroup(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // DropTableGroup records the intent to drop a tablegroup.
 func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	resp, err := s.manager.DropTableGroup(ctx, req)
