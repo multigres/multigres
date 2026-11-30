@@ -38,28 +38,43 @@ type Querier interface {
 	QueryArgs(ctx context.Context, query string, args ...any) (*sqltypes.Result, error)
 }
 
-// The catalog queries take the schema name as $1. Every rendering function
-// runs in pretty mode, the only mode in which pg_get_indexdef leaves the
-// table name unqualified when it is visible.
-const (
-	selectTablesSQL = `SELECT c.relname, c.relkind
+// selectSchemaSQL reads everything Introspect models about the schema named
+// $1 in one statement, so that every row comes from the same snapshot: under
+// READ COMMITTED, separate statements could each see a different catalog.
+// Each row is (kind, table, ordinal, name, v1..v6), all text:
+//
+//   - kind 0, a table: v1 is relkind.
+//   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
+//     collation when not the type's default), NOT NULL, attidentity,
+//     attgenerated, the default expression, and whether the column owns a
+//     sequence (a serial column).
+//   - kind 2, a constraint: v1..v3 are contype, the definition, and the
+//     referenced table when it is in the same schema.
+//   - kind 3, an index that backs no constraint: v1 is its definition.
+//
+// Every rendering function runs in pretty mode, the only mode in which
+// pg_get_indexdef leaves the table name unqualified when it is visible. The
+// sort keys are qualified: unqualified, ORDER BY would sort by the text output
+// columns of the same names, putting attnum 10 before attnum 2.
+const selectSchemaSQL = `SELECT kind::text, tbl, ord::text, name, v1, v2, v3, v4, v5, v6 FROM (
+SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text AS v1,
+	NULL::text AS v2, NULL::text AS v3, NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
-ORDER BY c.relname`
-
-	selectColumnsSQL = `SELECT c.relname, a.attname,
+UNION ALL
+SELECT 1, c.relname, a.attnum, a.attname,
 	pg_catalog.format_type(a.atttypid, a.atttypmod)
 		|| CASE WHEN a.attcollation <> t.typcollation THEN ' COLLATE ' || pg_catalog.quote_ident(co.collname) ELSE '' END,
-	a.attnotnull, a.attidentity::text, a.attgenerated::text,
+	a.attnotnull::text, a.attidentity::text, a.attgenerated::text,
 	coalesce(pg_catalog.pg_get_expr(d.adbin, d.adrelid, true), ''),
-	a.attidentity = '' AND EXISTS (
+	(a.attidentity = '' AND EXISTS (
 		SELECT 1 FROM pg_catalog.pg_depend dep
 		JOIN pg_catalog.pg_class seq ON seq.oid = dep.objid
 		WHERE dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
 			AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
 			AND dep.refobjid = a.attrelid AND dep.refobjsubid = a.attnum
-			AND dep.deptype = 'a' AND seq.relkind = 'S')
+			AND dep.deptype = 'a' AND seq.relkind = 'S'))::text
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -67,18 +82,16 @@ JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE n.nspname = $1 AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
-ORDER BY c.relname, a.attnum`
-
-	selectConstraintsSQL = `SELECT c.relname, con.conname, con.contype::text, pg_catalog.pg_get_constraintdef(con.oid, true),
-	CASE WHEN r.relnamespace = c.relnamespace THEN r.relname ELSE '' END
+UNION ALL
+SELECT 2, c.relname, 0, con.conname, con.contype::text, pg_catalog.pg_get_constraintdef(con.oid, true),
+	CASE WHEN r.relnamespace = c.relnamespace THEN r.relname::text ELSE '' END, NULL, NULL, NULL
 FROM pg_catalog.pg_constraint con
 JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_class r ON r.oid = con.confrelid
 WHERE n.nspname = $1 AND c.relkind = 'r' AND con.contype IN ('p', 'u', 'c', 'f', 'x')
-ORDER BY c.relname, con.conname`
-
-	selectIndexesSQL = `SELECT c.relname, i.relname, pg_catalog.pg_get_indexdef(x.indexrelid, 0, true)
+UNION ALL
+SELECT 3, c.relname, 0, i.relname, pg_catalog.pg_get_indexdef(x.indexrelid, 0, true), NULL, NULL, NULL, NULL, NULL
 FROM pg_catalog.pg_index x
 JOIN pg_catalog.pg_class c ON c.oid = x.indrelid
 JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
@@ -87,7 +100,15 @@ WHERE n.nspname = $1 AND c.relkind = 'r'
 	AND NOT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_constraint con
 		WHERE con.conrelid = x.indrelid AND con.conindid = x.indexrelid AND con.contype IN ('p', 'u', 'x'))
-ORDER BY c.relname, i.relname`
+) rows
+ORDER BY rows.kind, rows.tbl, rows.ord, rows.name`
+
+// The kinds of row selectSchemaSQL returns.
+const (
+	rowTable      = "0"
+	rowColumn     = "1"
+	rowConstraint = "2"
+	rowIndex      = "3"
 )
 
 // Introspect reads the ordinary tables of schema. A schema that does not
@@ -134,60 +155,59 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "introspection must run inside a transaction: the search_path it set did not hold for its next query")
 	}
 
+	rows, err := queryRows(ctx, q, selectSchemaSQL, schema, 10)
+	if err != nil {
+		return nil, mterrors.Wrapf(err, "failed to read schema %s", schema)
+	}
 	s := &Schema{Tables: map[string]*Table{}}
-
-	rows, err := queryRows(ctx, q, selectTablesSQL, schema, 2)
-	if err != nil {
-		return nil, mterrors.Wrapf(err, "failed to read tables of schema %s", schema)
-	}
 	for _, r := range rows {
-		if r[1] == "p" {
-			return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[0])
+		kind, name, v := r[0], r[3], r[4:]
+		if kind == rowTable {
+			if v[0] == "p" {
+				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[1])
+			}
+			s.Tables[r[1]] = &Table{Name: r[1], Constraints: map[string]*Constraint{}, Indexes: map[string]string{}}
+			continue
 		}
-		s.Tables[r[0]] = &Table{Name: r[0], Constraints: map[string]*Constraint{}, Indexes: map[string]string{}}
-	}
-
-	rows, err = queryRows(ctx, q, selectColumnsSQL, schema, 8)
-	if err != nil {
-		return nil, mterrors.Wrapf(err, "failed to read columns of schema %s", schema)
-	}
-	for _, r := range rows {
-		t := s.Tables[r[0]]
-		var identity byte
-		if r[4] != "" {
-			identity = r[4][0]
+		// Tables sort first, and every row comes from the same snapshot, so
+		// the table is always there.
+		t := s.Tables[r[1]]
+		if t == nil {
+			return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "schema %s: %s of unknown table %s", schema, name, r[1])
 		}
-		t.Columns = append(t.Columns, &Column{
-			Name:      r[1],
-			Type:      r[2],
-			NotNull:   r[3] == "t",
-			Identity:  identity,
-			Generated: r[5] != "",
-			Default:   r[6],
-			Serial:    r[7] == "t",
-		})
-	}
-
-	rows, err = queryRows(ctx, q, selectConstraintsSQL, schema, 5)
-	if err != nil {
-		return nil, mterrors.Wrapf(err, "failed to read constraints of schema %s", schema)
-	}
-	for _, r := range rows {
-		typ, ok := constraintTypes[r[2]]
-		if !ok {
-			return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "constraint %s of table %s.%s has unexpected type %q", r[1], schema, r[0], r[2])
+		switch kind {
+		case rowColumn:
+			t.Columns = append(t.Columns, &Column{
+				Name:      name,
+				Type:      v[0],
+				NotNull:   v[1] == "true",
+				Identity:  firstByte(v[2]),
+				Generated: v[3] != "",
+				Default:   v[4],
+				Serial:    v[5] == "true",
+			})
+		case rowConstraint:
+			typ, ok := constraintTypes[v[0]]
+			if !ok {
+				return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "constraint %s of table %s.%s has unexpected type %q", name, schema, r[1], v[0])
+			}
+			t.Constraints[name] = &Constraint{Name: name, Type: typ, Definition: v[1], References: v[2]}
+		case rowIndex:
+			t.Indexes[name] = v[0]
+		default:
+			return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "schema %s: unexpected row kind %q", schema, kind)
 		}
-		s.Tables[r[0]].Constraints[r[1]] = &Constraint{Name: r[1], Type: typ, Definition: r[3], References: r[4]}
-	}
-
-	rows, err = queryRows(ctx, q, selectIndexesSQL, schema, 3)
-	if err != nil {
-		return nil, mterrors.Wrapf(err, "failed to read indexes of schema %s", schema)
-	}
-	for _, r := range rows {
-		s.Tables[r[0]].Indexes[r[1]] = r[2]
 	}
 	return s, nil
+}
+
+// firstByte returns the first byte of a "char" column's text, or 0 for the
+// empty string, as an unset attidentity or attgenerated reads.
+func firstByte(s string) byte {
+	if s == "" {
+		return 0
+	}
+	return s[0]
 }
 
 // queryRows runs query with schema as $1 and returns its rows as strings, a
