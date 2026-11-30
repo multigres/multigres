@@ -34,11 +34,6 @@ const (
 	// multigres.direct_connection.
 	DirectConnectionParam = "multigres.direct_connection"
 
-	// MultigresSchema is the schema used to namespace gateway-provided functions
-	// (e.g. `multigres.version()`) so they do not shadow PostgreSQL's own
-	// built-ins of the same name.
-	MultigresSchema = "multigres"
-
 	// MultigresVersionFunction is the name of the gateway function
 	// `multigres.version()`, which reports the running multigateway's full build
 	// string. It doubles as the default output column label, matching
