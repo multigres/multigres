@@ -791,6 +791,42 @@ message CreateTableGroupResponse {
   bool already_exists = 3;
 }
 
+// CreateForeignTableGroupRequest records the intent to create a foreign
+// tablegroup: one served by an external PostgreSQL rather than by postgres
+// instances of its own. It has one shard, 0-inf, served by the connection.
+message CreateForeignTableGroupRequest {
+  // name is the tablegroup name as written in SQL.
+  string name = 1;
+  // connection names the connection (in the catalog's connections table) of
+  // the external PostgreSQL that serves the tablegroup. Fixed at creation.
+  string connection = 2;
+  // if_not_exists makes an already-active foreign tablegroup of this name and
+  // connection a no-op (already_exists is set on the response) instead of an
+  // error, and joins its creation if it is in flight. A tablegroup of the name
+  // that is managed, or foreign on another connection, is an error either way.
+  bool if_not_exists = 3;
+  // caller_role is the PostgreSQL role the gateway's SQL client is connected
+  // as. When set, the connection must be one the role may use (its owner_role,
+  // or a role it is a member of), the same check the migrator applies to
+  // CreateMigrationRequest.caller_role; a connection it may not use is
+  // reported as not existing. Empty on a path with no SQL identity, which
+  // skips the check.
+  string caller_role = 4;
+}
+
+// CreateForeignTableGroupResponse identifies the operation that creates the
+// foreign tablegroup.
+message CreateForeignTableGroupResponse {
+  // operation_id is the operation to poll with GetOperation. Empty when
+  // already_exists is set.
+  string operation_id = 1;
+  // tablegroup_id is the catalog identity of the tablegroup.
+  int64 tablegroup_id = 2;
+  // already_exists is set when the foreign tablegroup was already active and
+  // if_not_exists was requested; nothing was changed.
+  bool already_exists = 3;
+}
+
 // GetOperationRequest looks up one catalog operation.
 message GetOperationRequest {
   // operation_id is the operation's UUID, as returned by CreateTableGroup or
@@ -899,6 +935,28 @@ message DropTableGroupResponse {
   bool cancelled_creation = 4;
 }
 
+// DropForeignTableGroupRequest records the intent to drop a foreign
+// tablegroup. Its fields are those of DropTableGroupRequest.
+message DropForeignTableGroupRequest {
+  // name is the tablegroup name as written in SQL.
+  string name = 1;
+  // if_exists makes a missing tablegroup a no-op (not_found is set on the
+  // response) instead of an error.
+  bool if_exists = 2;
+  // tablegroup_id, when set, pins the drop to that incarnation of the name
+  // (see DropTableGroupRequest.tablegroup_id).
+  int64 tablegroup_id = 3;
+}
+
+// DropForeignTableGroupResponse identifies the operation to wait on, as
+// DropTableGroupResponse does.
+message DropForeignTableGroupResponse {
+  string operation_id = 1;
+  int64 tablegroup_id = 2;
+  bool not_found = 3;
+  bool cancelled_creation = 4;
+}
+
 // ListTableGroupsRequest lists the tablegroups the provisioner should have
 // and the ones it should remove.
 message ListTableGroupsRequest {
@@ -927,6 +985,10 @@ message TableGroup {
   shardingcatalog.TableGroupState state = 3;
   // shards is the shard layout in canonical order.
   repeated string shards = 4;
+  // connection is the name of the connection that serves a foreign
+  // tablegroup (its one shard, from the external PostgreSQL the connection
+  // names); empty for a managed tablegroup.
+  string connection = 5;
 }
 
 // GetRoutingSnapshotRequest asks the catalog primary for the sharding catalog.

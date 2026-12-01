@@ -17,6 +17,7 @@ package migration
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -268,4 +269,36 @@ func TestAConnectionWithNoConnInfoIsUnreadable(t *testing.T) {
 	_, err = conn.Conn()
 	require.ErrorIs(t, err, ErrConnectionUnreadable)
 	require.Empty(t, conn.Rendering())
+}
+
+// ConnFromColumns reads a row of multigres.connections by its columns as Connection.Conn reads a
+// stored connection: valid and named, and refused, naming the connection once and no value of it.
+func TestConnFromColumns(t *testing.T) {
+	const secret = "s3cr3t"
+	t.Run("a valid conninfo is the connection, named", func(t *testing.T) {
+		conn, err := ConnFromColumns("src", `{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"`+secret+`","sslmode":"prefer"}`)
+		require.NoError(t, err)
+		require.Equal(t, "src", conn.Name)
+		require.Equal(t, []string{"h"}, conn.Hosts)
+		require.Equal(t, "u", conn.User)
+	})
+	for name, conninfo := range map[string]string{
+		"no conninfo":                 "",
+		"a conninfo that is not JSON": "{",
+		"a field of a later version":  `{"host":["h"],"password":"` + secret + `","future":true}`,
+	} {
+		t.Run(name+" is unreadable", func(t *testing.T) {
+			_, err := ConnFromColumns("src", conninfo)
+			require.ErrorIs(t, err, ErrConnectionUnreadable)
+			require.NotErrorIs(t, err, ErrInvalidConnection)
+			require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "%v", err)
+			require.NotContains(t, err.Error(), secret)
+		})
+	}
+	t.Run("a connection that is not valid is refused", func(t *testing.T) {
+		// No password: Validate refuses a connection that would read one from elsewhere.
+		_, err := ConnFromColumns("src", `{"host":["h"],"port":[5432],"dbname":"app","user":"u","sslmode":"prefer"}`)
+		require.ErrorIs(t, err, ErrInvalidConnection)
+		require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "%v", err)
+	})
 }

@@ -396,6 +396,18 @@ var catalogTables = []string{
 	acked_at         timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (fence_id, shard_id)
 )`,
+	// A foreign tablegroup is served by the external PostgreSQL its connection
+	// names rather than by postgres instances of its own. Its row in
+	// multigres.tablegroup is like any other; this row holds what only a
+	// foreign tablegroup has, as pg_foreign_table does for a foreign table's
+	// pg_class row. A tablegroup without one is managed. Written by the
+	// creation, never updated, and deleted with the tablegroup. A connection
+	// serves at most one foreign tablegroup, so one database has one pooler in
+	// front of it. Appended because it references connections.
+	`CREATE TABLE IF NOT EXISTS multigres.foreign_tablegroup (
+	tablegroup_id bigint PRIMARY KEY REFERENCES multigres.tablegroup (tablegroup_id),
+	connection_id bigint NOT NULL UNIQUE REFERENCES multigres.connections (connection_id)
+)`,
 }
 
 // catalogSeed inserts the catalog's initial rows. Every insert is idempotent

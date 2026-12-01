@@ -17,8 +17,8 @@ package manager
 import (
 	"context"
 	"errors"
-	"fmt"
 
+	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/mterrors"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolerservicepb "github.com/multigres/multigres/go/pb/multipoolerservice"
@@ -69,7 +69,7 @@ func (s *connectionStore) BackingConnection(ctx context.Context, name string) (*
 	}
 	reply, err := backingFromStored(stored)
 	if err != nil {
-		return nil, false, mterrors.Wrap(err, fmt.Sprintf("connection %q", name))
+		return nil, false, err
 	}
 	return reply, true, nil
 }
@@ -84,13 +84,37 @@ func errUnusableConnection(format string, args ...any) error {
 
 // backingFromStored returns a stored connection as the reply, refused unless a pooler can front it
 // (Conn.ForPooler), so that the default primary never serves a connection that the pooler refuses.
+// A refusal names the connection once.
 func backingFromStored(c *migration.Connection) (*multipoolerservicepb.BackingConnection, error) {
 	conn, err := c.Conn()
-	if err == nil {
-		err = conn.ForPooler()
-	}
 	if err != nil {
+		// Conn's errors name the connection already.
 		return nil, errUnusableConnection("%s", err)
 	}
+	return backingReply(conn)
+}
+
+// backingReply returns a valid connection as the reply, refused, naming the connection, unless a
+// pooler can front it.
+func backingReply(conn *backingconn.Conn) (*multipoolerservicepb.BackingConnection, error) {
+	if err := conn.ForPooler(); err != nil {
+		return nil, errUnusableConnection("connection %q: %s", conn.Name, err)
+	}
 	return conn.ToProto(), nil
+}
+
+// backingFromColumns returns the connection of a row of multigres.connections, read by its
+// columns, as the reply. A refusal names the connection once: one that cannot be read is
+// FAILED_PRECONDITION, as BackingConnection reports it, and so is one that is not valid or that a
+// pooler cannot front.
+func backingFromColumns(name, conninfo string) (*multipoolerservicepb.BackingConnection, error) {
+	conn, err := migration.ConnFromColumns(name, conninfo)
+	switch {
+	case errors.Is(err, migration.ErrConnectionUnreadable):
+		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, err.Error())
+	case err != nil:
+		// ConnFromColumns's errors name the connection already.
+		return nil, errUnusableConnection("%s", err)
+	}
+	return backingReply(conn)
 }

@@ -466,6 +466,12 @@ func (pm *MultipoolerManager) finishDropTableGroup(ctx context.Context, name str
 			id, tableGroupStateDropping); err != nil {
 			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to delete shards")
 		}
+		// A foreign tablegroup's row goes with it, which releases its connection.
+		if _, err := tx.QueryArgs(ctx,
+			"DELETE FROM multigres.foreign_tablegroup WHERE tablegroup_id = $1 AND EXISTS (SELECT 1 FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2)",
+			id, tableGroupStateDropping); err != nil {
+			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to delete foreign tablegroup")
+		}
 		res, err = tx.QueryArgs(ctx,
 			"DELETE FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2 RETURNING tablegroup_id",
 			id, tableGroupStateDropping)
