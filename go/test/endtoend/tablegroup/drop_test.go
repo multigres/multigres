@@ -61,12 +61,12 @@ func TestTableGroupDrop(t *testing.T) {
 	})
 
 	// Create and activate a single-shard tablegroup. The processes provisioned
-	// here are stopped by remove below, and by this test's cleanup otherwise.
+	// here are stopped by RemoveTableGroup below, and by this test's cleanup otherwise.
 	created, err := manager.CreateTableGroup(ctx, &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "commerce"})
 	require.NoError(t, err)
 	tg := prov.find(t, "commerce")
 	require.NotNil(t, tg)
-	prov.provision(t, tg)
+	setup.ProvisionTableGroup(t, tg, shardsetup.DefaultPoolersPerShard)
 	require.Eventually(t, func() bool {
 		return getOperation(t, manager, created.GetOperationId()).GetState() == multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE
 	}, provisionTimeout, time.Second, "the creation never completed")
@@ -129,7 +129,7 @@ func TestTableGroupDrop(t *testing.T) {
 	})
 
 	t.Run("the provisioner's teardown completes the drop", func(t *testing.T) {
-		prov.remove(t, tg.GetTablegroupId())
+		setup.RemoveTableGroup(t, tg.GetName())
 		require.Eventually(t, func() bool {
 			return getOperation(t, manager, dropOp).GetState() == multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE
 		}, provisionTimeout, time.Second, "the drop never completed")
