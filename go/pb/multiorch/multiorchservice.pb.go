@@ -819,7 +819,7 @@ var File_multiorchservice_proto protoreflect.FileDescriptor
 
 const file_multiorchservice_proto_rawDesc = "" +
 	"\n" +
-	"\x16multiorchservice.proto\x12\tmultiorch\x1a\x15clustermetadata.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"L\n" +
+	"\x16multiorchservice.proto\x12\tmultiorch\x1a\x15clustermetadata.proto\x1a\x15consensus_state.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"L\n" +
 	"\x12ShardStatusRequest\x126\n" +
 	"\tshard_ref\x18\x01 \x01(\v2\x19.clustermetadata.ShardRefR\bshardRef\"\x8d\x01\n" +
 	"\x13ShardStatusResponse\x126\n" +

@@ -19,8 +19,9 @@
 
 import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialMessage, PlainMessage } from "@bufbuild/protobuf";
 import { Duration, Message, proto3, protoInt64, Timestamp } from "@bufbuild/protobuf";
-import { ConsensusStatus, ID, PoolerPosition, PoolerType, RoutingRole, RuleNumber } from "./clustermetadata_pb";
+import { ID, PoolerType, RoutingRole, RuleNumber } from "./clustermetadata_pb";
 import { AvailabilityStatus } from "./pooler_signals_pb";
+import { ConsensusStatus, PoolerPosition } from "./consensus_state_pb";
 import { Snapshot, TableGroupState } from "./shardingcatalog_pb";
 
 /**

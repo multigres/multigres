@@ -17,6 +17,7 @@ syntax = "proto3";
 package multipoolermanagerdata;
 
 import "clustermetadata.proto";
+import "consensus_state.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "pooler_signals.proto";
