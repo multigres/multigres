@@ -1828,15 +1828,25 @@ func TestPromoteGrantsHeartbeatToProbe(t *testing.T) {
 		return m, err
 	}
 
+	// Promote starts the unlogged-table sweep in a goroutine that can still be
+	// running when it returns, and expectLeaderPromoteMocks expects its query, so
+	// wait for the expectations rather than checking once.
+	expectationsMet := func(t *testing.T, m *mock.QueryService, msg string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return m.ExpectationsWereMet() == nil
+		}, 30*time.Second, 10*time.Millisecond, msg)
+	}
+
 	t.Run("grants on promotion", func(t *testing.T) {
 		m, err := runPromote(t, nil)
 		require.NoError(t, err)
-		assert.NoError(t, m.ExpectationsWereMet(), "promotion should grant the probe read access")
+		expectationsMet(t, m, "promotion should grant the probe read access")
 	})
 
 	t.Run("failed grant does not fail promotion", func(t *testing.T) {
 		m, err := runPromote(t, errors.New("grant failed"))
 		require.NoError(t, err, "the probe is optional, so a failed grant must not fail the promotion")
-		assert.NoError(t, m.ExpectationsWereMet(), "promotion should attempt the grant")
+		expectationsMet(t, m, "promotion should attempt the grant")
 	})
 }
