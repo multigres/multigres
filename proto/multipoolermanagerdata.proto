@@ -19,6 +19,7 @@ package multipoolermanagerdata;
 import "clustermetadata.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "pooler_signals.proto";
 import "shardingcatalog.proto";
 
 option go_package = "github.com/multigres/multigres/go/pb/multipoolermanagerdata";

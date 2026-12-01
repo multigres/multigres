@@ -12,8 +12,8 @@ export type {
   Multipooler,
   Multiorch,
   ConsensusStatus,
-  AvailabilityStatus,
 } from "./generated/clustermetadata_pb";
+export type { AvailabilityStatus } from "./generated/pooler_signals_pb";
 export {
   ID_ComponentType,
   PoolerType,

@@ -17,6 +17,7 @@ syntax = "proto3";
 package consensusdata;
 
 import "clustermetadata.proto";
+import "pooler_signals.proto";
 
 option go_package = "github.com/multigres/multigres/go/pb/consensusdata";
 
