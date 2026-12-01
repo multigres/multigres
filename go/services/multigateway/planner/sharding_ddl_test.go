@@ -58,6 +58,8 @@ func TestAnalyzeStatementTableGroupDDL(t *testing.T) {
 	for _, sql := range []string{
 		"CREATE TABLEGROUP commerce",
 		"CREATE TABLEGROUP IF NOT EXISTS commerce SHARDS ('0-80', '80-inf')",
+		"CREATE FOREIGN TABLEGROUP srctg CONNECTION ext",
+		"DROP FOREIGN TABLEGROUP srctg",
 		"DROP TABLEGROUP commerce",
 		"DROP TABLEGROUP IF EXISTS commerce",
 	} {
@@ -104,7 +106,15 @@ func (nopTableGroupAdmin) CreateTableGroup(context.Context, string, *multipooler
 	return nil, nil
 }
 
+func (nopTableGroupAdmin) CreateForeignTableGroup(context.Context, string, *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error) {
+	return nil, nil
+}
+
 func (nopTableGroupAdmin) DropTableGroup(context.Context, string, *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
+	return nil, nil
+}
+
+func (nopTableGroupAdmin) DropForeignTableGroup(context.Context, string, *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error) {
 	return nil, nil
 }
 
@@ -125,6 +135,10 @@ func TestPlanTableGroupDDL(t *testing.T) {
 	for sql, want := range map[string]string{
 		"CREATE TABLEGROUP commerce":                                         "TableGroupDDL(CREATE TABLEGROUP commerce shards=[] if_not_exists=false)",
 		"CREATE TABLEGROUP IF NOT EXISTS commerce SHARDS ('80-inf', '0-80')": "TableGroupDDL(CREATE TABLEGROUP commerce shards=[80-inf 0-80] if_not_exists=true)",
+		"CREATE FOREIGN TABLEGROUP srctg CONNECTION ext":                     "TableGroupDDL(CREATE FOREIGN TABLEGROUP srctg connection=ext if_not_exists=false)",
+		"CREATE FOREIGN TABLEGROUP IF NOT EXISTS srctg CONNECTION ext":       "TableGroupDDL(CREATE FOREIGN TABLEGROUP srctg connection=ext if_not_exists=true)",
+		"DROP FOREIGN TABLEGROUP srctg":                                      "TableGroupDDL(DROP FOREIGN TABLEGROUP srctg if_exists=false)",
+		"DROP FOREIGN TABLEGROUP IF EXISTS srctg":                            "TableGroupDDL(DROP FOREIGN TABLEGROUP srctg if_exists=true)",
 		"DROP TABLEGROUP commerce":                                           "TableGroupDDL(DROP TABLEGROUP commerce if_exists=false)",
 		"DROP TABLEGROUP IF EXISTS commerce RESTRICT":                        "TableGroupDDL(DROP TABLEGROUP commerce if_exists=true)",
 	} {

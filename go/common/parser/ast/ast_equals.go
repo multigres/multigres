@@ -575,6 +575,12 @@ func EqualsNode(inA, inB Node) bool {
 			return false
 		}
 		return EqualsRefOfCreateForeignServerStmt(a, b)
+	case *CreateForeignTableGroupStmt:
+		b, ok := inB.(*CreateForeignTableGroupStmt)
+		if !ok {
+			return false
+		}
+		return EqualsRefOfCreateForeignTableGroupStmt(a, b)
 	case *CreateForeignTableStmt:
 		b, ok := inB.(*CreateForeignTableStmt)
 		if !ok {
@@ -3119,6 +3125,20 @@ func EqualsRefOfCreateForeignServerStmt(a, b *CreateForeignServerStmt) bool {
 		a.IfNotExists == b.IfNotExists &&
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsRefOfNodeList(a.Options, b.Options)
+}
+
+// EqualsRefOfCreateForeignTableGroupStmt does a deep equality check between the two inputs.
+func EqualsRefOfCreateForeignTableGroupStmt(a, b *CreateForeignTableGroupStmt) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Name == b.Name &&
+		a.Connection == b.Connection &&
+		a.IfNotExists == b.IfNotExists &&
+		EqualsBaseNode(a.BaseNode, b.BaseNode)
 }
 
 // EqualsRefOfCreateForeignTableStmt does a deep equality check between the two inputs.
@@ -7061,6 +7081,12 @@ func EqualsStmt(inA, inB Stmt) bool {
 			return false
 		}
 		return EqualsRefOfCreateForeignServerStmt(a, b)
+	case *CreateForeignTableGroupStmt:
+		b, ok := inB.(*CreateForeignTableGroupStmt)
+		if !ok {
+			return false
+		}
+		return EqualsRefOfCreateForeignTableGroupStmt(a, b)
 	case *CreateForeignTableStmt:
 		b, ok := inB.(*CreateForeignTableStmt)
 		if !ok {

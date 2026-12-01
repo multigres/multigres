@@ -27,6 +27,11 @@ func TestTableGroupStmts(t *testing.T) {
 	assert.Equal(t, "CREATE TABLEGROUP", create.StatementType())
 	assert.Equal(t, "CREATE TABLEGROUP g", create.SqlString())
 
+	foreign := NewCreateForeignTableGroupStmt("g", "ext", false)
+	assert.Equal(t, "CREATE FOREIGN TABLEGROUP", foreign.StatementType())
+	assert.Equal(t, "CREATE FOREIGN TABLEGROUP g CONNECTION ext", foreign.SqlString())
+	assert.Equal(t, `CREATE FOREIGN TABLEGROUP IF NOT EXISTS g CONNECTION "Source DB"`, NewCreateForeignTableGroupStmt("g", "Source DB", true).SqlString())
+
 	alter := NewAlterTableGroupRename("g", "h")
 	assert.Equal(t, "ALTER TABLEGROUP", alter.StatementType())
 	assert.Equal(t, "ALTER TABLEGROUP g RENAME TO h", alter.SqlString())
@@ -35,5 +40,7 @@ func TestTableGroupStmts(t *testing.T) {
 	assert.Equal(t, "ALTER TABLEGROUP g", alter.SqlString())
 
 	assert.True(t, IsTableGroupDDL(create))
+	assert.True(t, IsTableGroupDDL(foreign))
+	assert.True(t, IsTableGroupDDL(&DropStmt{RemoveType: OBJECT_FOREIGN_TABLEGROUP}))
 	assert.False(t, IsTableGroupDDL(&DropStmt{RemoveType: OBJECT_TABLE}))
 }

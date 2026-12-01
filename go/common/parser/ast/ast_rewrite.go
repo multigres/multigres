@@ -204,6 +204,8 @@ func (a *application) rewriteNode(parent Node, node Node, replacer replacerFunc)
 		return a.rewriteRefOfCreateFdwStmt(parent, node, replacer)
 	case *CreateForeignServerStmt:
 		return a.rewriteRefOfCreateForeignServerStmt(parent, node, replacer)
+	case *CreateForeignTableGroupStmt:
+		return a.rewriteRefOfCreateForeignTableGroupStmt(parent, node, replacer)
 	case *CreateForeignTableStmt:
 		return a.rewriteRefOfCreateForeignTableStmt(parent, node, replacer)
 	case *CreateFunctionStmt:
@@ -4102,6 +4104,37 @@ func (a *application) rewriteRefOfCreateForeignServerStmt(parent Node, node *Cre
 		a.cur.replacer = replacer
 		a.cur.parent = parent
 		a.cur.node = node
+		if !a.post(&a.cur) {
+			return false
+		}
+	}
+	return true
+}
+
+// Function Generation Source: PtrToStructMethod
+func (a *application) rewriteRefOfCreateForeignTableGroupStmt(parent Node, node *CreateForeignTableGroupStmt, replacer replacerFunc) bool {
+	if node == nil {
+		return true
+	}
+	if a.pre != nil {
+		a.cur.replacer = replacer
+		a.cur.parent = parent
+		a.cur.node = node
+		kontinue := !a.pre(&a.cur)
+		if a.cur.revisit {
+			a.cur.revisit = false
+			return a.rewriteNode(parent, a.cur.node, replacer)
+		}
+		if kontinue {
+			return true
+		}
+	}
+	if a.post != nil {
+		if a.pre == nil {
+			a.cur.replacer = replacer
+			a.cur.parent = parent
+			a.cur.node = node
+		}
 		if !a.post(&a.cur) {
 			return false
 		}
@@ -11412,6 +11445,8 @@ func (a *application) rewriteStmt(parent Node, node Stmt, replacer replacerFunc)
 		return a.rewriteRefOfCreateFdwStmt(parent, node, replacer)
 	case *CreateForeignServerStmt:
 		return a.rewriteRefOfCreateForeignServerStmt(parent, node, replacer)
+	case *CreateForeignTableGroupStmt:
+		return a.rewriteRefOfCreateForeignTableGroupStmt(parent, node, replacer)
 	case *CreateForeignTableStmt:
 		return a.rewriteRefOfCreateForeignTableStmt(parent, node, replacer)
 	case *CreateFunctionStmt:

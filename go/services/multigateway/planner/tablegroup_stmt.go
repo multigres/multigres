@@ -43,23 +43,33 @@ func (p *Planner) planCreateTableGroup(sql string, stmt *ast.CreateTableGroupStm
 	return p.tableGroupPlan(sql, prim), nil
 }
 
+func (p *Planner) planCreateForeignTableGroup(sql string, stmt *ast.CreateForeignTableGroupStmt) (*engine.Plan, error) {
+	if p.tableGroups == nil {
+		return nil, errTableGroupDDLDisabled()
+	}
+	prim := engine.NewCreateForeignTableGroup(p.tableGroups, sql, stmt.Name, stmt.Connection, stmt.IfNotExists)
+	return p.tableGroupPlan(sql, prim), nil
+}
+
 func (p *Planner) planDropTableGroup(sql string, stmt *ast.DropStmt) (*engine.Plan, error) {
 	if p.tableGroups == nil {
 		return nil, errTableGroupDDLDisabled()
 	}
+	foreign := stmt.RemoveType == ast.OBJECT_FOREIGN_TABLEGROUP
+	statement := "DROP " + stmt.RemoveType.String()
 	if stmt.Behavior == ast.DropCascade {
-		return nil, mterrors.NewFeatureNotSupported("DROP TABLEGROUP ... CASCADE is not supported; drop or move the tablegroup's tables first")
+		return nil, mterrors.NewFeatureNotSupported(statement + " ... CASCADE is not supported; drop or move the tablegroup's tables first")
 	}
 	name, ok := dropTableGroupName(stmt)
 	if !ok {
-		return nil, mterrors.NewFeatureNotSupported("DROP TABLEGROUP takes exactly one tablegroup name")
+		return nil, mterrors.NewFeatureNotSupported(statement + " takes exactly one tablegroup name")
 	}
-	prim := engine.NewDropTableGroup(p.tableGroups, sql, name, stmt.MissingOk)
+	prim := engine.NewDropTableGroup(p.tableGroups, sql, name, foreign, stmt.MissingOk)
 	return p.tableGroupPlan(sql, prim), nil
 }
 
 // dropTableGroupName returns the single name the grammar puts in a DROP
-// TABLEGROUP: one list holding one string.
+// [FOREIGN] TABLEGROUP: one list holding one string.
 func dropTableGroupName(stmt *ast.DropStmt) (string, bool) {
 	if stmt.Objects == nil || stmt.Objects.Len() != 1 {
 		return "", false
