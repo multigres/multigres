@@ -17,10 +17,11 @@ package ast
 import "strings"
 
 // Multigres tablegroup DDL: CREATE TABLEGROUP, ALTER TABLEGROUP and DROP
-// TABLEGROUP (the last is a DropStmt with OBJECT_TABLEGROUP). See
+// TABLEGROUP (the last is a DropStmt with OBJECT_TABLEGROUP), and CREATE and
+// DROP FOREIGN TABLEGROUP (a DropStmt with OBJECT_FOREIGN_TABLEGROUP). See
 // docs/sharding/ddl.md for the syntax. These statements are parsed and
-// deparsed here; the gateway executes CREATE and DROP TABLEGROUP itself and
-// never forwards any of them to postgres (IsTableGroupDDL below).
+// deparsed here; the gateway executes the CREATE and DROP statements itself
+// and never forwards any of them to postgres (IsTableGroupDDL below).
 
 // CreateTableGroupStmt is CREATE TABLEGROUP [IF NOT EXISTS] name
 // [SHARDS ('range', ...)]. Shards is nil when the clause is omitted: a
@@ -48,6 +49,31 @@ func (c *CreateTableGroupStmt) SqlString() string {
 		s += " SHARDS " + shardRangeListSql(c.Shards)
 	}
 	return s
+}
+
+// CreateForeignTableGroupStmt is CREATE FOREIGN TABLEGROUP [IF NOT EXISTS]
+// name CONNECTION connection: a tablegroup served by the external database a
+// connection names, rather than by postgres instances of its own. It has no
+// shards clause; its one shard is 0-inf.
+type CreateForeignTableGroupStmt struct {
+	BaseNode
+	Name        string
+	Connection  string
+	IfNotExists bool
+}
+
+func NewCreateForeignTableGroupStmt(name, connection string, ifNotExists bool) *CreateForeignTableGroupStmt {
+	return &CreateForeignTableGroupStmt{BaseNode: BaseNode{Tag: T_CreateForeignTableGroupStmt}, Name: name, Connection: connection, IfNotExists: ifNotExists}
+}
+
+func (c *CreateForeignTableGroupStmt) StatementType() string { return "CREATE FOREIGN TABLEGROUP" }
+
+func (c *CreateForeignTableGroupStmt) SqlString() string {
+	s := "CREATE FOREIGN TABLEGROUP "
+	if c.IfNotExists {
+		s += "IF NOT EXISTS "
+	}
+	return s + QuoteIdentifier(c.Name) + " CONNECTION " + QuoteIdentifier(c.Connection)
 }
 
 // AlterTableGroupAction selects the ALTER TABLEGROUP form.
@@ -102,16 +128,17 @@ func shardRangeListSql(l *NodeList) string {
 	return "(" + strings.Join(parts, ", ") + ")"
 }
 
-// IsTableGroupDDL reports whether stmt is a CREATE, ALTER or DROP TABLEGROUP.
+// IsTableGroupDDL reports whether stmt is a CREATE, ALTER or DROP TABLEGROUP,
+// or a CREATE or DROP FOREIGN TABLEGROUP.
 // None of them is PostgreSQL syntax, so the gateway handles every one itself
 // rather than forwarding it to postgres, where it would fail with a syntax
 // error.
 func IsTableGroupDDL(stmt Stmt) bool {
 	switch s := stmt.(type) {
-	case *CreateTableGroupStmt, *AlterTableGroupStmt:
+	case *CreateTableGroupStmt, *CreateForeignTableGroupStmt, *AlterTableGroupStmt:
 		return true
 	case *DropStmt:
-		return s.RemoveType == OBJECT_TABLEGROUP
+		return s.RemoveType == OBJECT_TABLEGROUP || s.RemoveType == OBJECT_FOREIGN_TABLEGROUP
 	}
 	return false
 }

@@ -2941,6 +2941,142 @@ export class CreateTableGroupResponse extends Message<CreateTableGroupResponse> 
 }
 
 /**
+ * CreateForeignTableGroupRequest records the intent to create a foreign
+ * tablegroup: one served by an external PostgreSQL rather than by postgres
+ * instances of its own. It has one shard, 0-inf, served by the connection.
+ *
+ * @generated from message multipoolermanagerdata.CreateForeignTableGroupRequest
+ */
+export class CreateForeignTableGroupRequest extends Message<CreateForeignTableGroupRequest> {
+  /**
+   * name is the tablegroup name as written in SQL.
+   *
+   * @generated from field: string name = 1;
+   */
+  name = "";
+
+  /**
+   * connection names the connection (in the catalog's connections table) of
+   * the external PostgreSQL that serves the tablegroup. Fixed at creation.
+   *
+   * @generated from field: string connection = 2;
+   */
+  connection = "";
+
+  /**
+   * if_not_exists makes an already-active foreign tablegroup of this name and
+   * connection a no-op (already_exists is set on the response) instead of an
+   * error, and joins its creation if it is in flight. A tablegroup of the name
+   * that is managed, or foreign on another connection, is an error either way.
+   *
+   * @generated from field: bool if_not_exists = 3;
+   */
+  ifNotExists = false;
+
+  /**
+   * caller_role is the PostgreSQL role the gateway's SQL client is connected
+   * as. When set, the connection must be one the role may use (its owner_role,
+   * or a role it is a member of), the same check the migrator applies to
+   * CreateMigrationRequest.caller_role; a connection it may not use is
+   * reported as not existing. Empty on a path with no SQL identity, which
+   * skips the check.
+   *
+   * @generated from field: string caller_role = 4;
+   */
+  callerRole = "";
+
+  constructor(data?: PartialMessage<CreateForeignTableGroupRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.CreateForeignTableGroupRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "connection", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "if_not_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 4, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CreateForeignTableGroupRequest {
+    return new CreateForeignTableGroupRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CreateForeignTableGroupRequest {
+    return new CreateForeignTableGroupRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CreateForeignTableGroupRequest {
+    return new CreateForeignTableGroupRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CreateForeignTableGroupRequest | PlainMessage<CreateForeignTableGroupRequest> | undefined, b: CreateForeignTableGroupRequest | PlainMessage<CreateForeignTableGroupRequest> | undefined): boolean {
+    return proto3.util.equals(CreateForeignTableGroupRequest, a, b);
+  }
+}
+
+/**
+ * CreateForeignTableGroupResponse identifies the operation that creates the
+ * foreign tablegroup.
+ *
+ * @generated from message multipoolermanagerdata.CreateForeignTableGroupResponse
+ */
+export class CreateForeignTableGroupResponse extends Message<CreateForeignTableGroupResponse> {
+  /**
+   * operation_id is the operation to poll with GetOperation. Empty when
+   * already_exists is set.
+   *
+   * @generated from field: string operation_id = 1;
+   */
+  operationId = "";
+
+  /**
+   * tablegroup_id is the catalog identity of the tablegroup.
+   *
+   * @generated from field: int64 tablegroup_id = 2;
+   */
+  tablegroupId = protoInt64.zero;
+
+  /**
+   * already_exists is set when the foreign tablegroup was already active and
+   * if_not_exists was requested; nothing was changed.
+   *
+   * @generated from field: bool already_exists = 3;
+   */
+  alreadyExists = false;
+
+  constructor(data?: PartialMessage<CreateForeignTableGroupResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.CreateForeignTableGroupResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "operation_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 3, name: "already_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CreateForeignTableGroupResponse {
+    return new CreateForeignTableGroupResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CreateForeignTableGroupResponse {
+    return new CreateForeignTableGroupResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CreateForeignTableGroupResponse {
+    return new CreateForeignTableGroupResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CreateForeignTableGroupResponse | PlainMessage<CreateForeignTableGroupResponse> | undefined, b: CreateForeignTableGroupResponse | PlainMessage<CreateForeignTableGroupResponse> | undefined): boolean {
+    return proto3.util.equals(CreateForeignTableGroupResponse, a, b);
+  }
+}
+
+/**
  * GetOperationRequest looks up one catalog operation.
  *
  * @generated from message multipoolermanagerdata.GetOperationRequest
@@ -3113,6 +3249,16 @@ export class Operation extends Message<Operation> {
    */
   poolersRegistered = 0;
 
+  /**
+   * claim_held is, for a drop that is not done, whether a provisioner still
+   * holds its claim on the tablegroup (TableGroupProvisionClaim), read at call
+   * time. A drop with no pooler records and the claim held is waiting for the
+   * provisioner to finish removing what it provisioned. False for a creation.
+   *
+   * @generated from field: bool claim_held = 13;
+   */
+  claimHeld = false;
+
   constructor(data?: PartialMessage<Operation>) {
     super();
     proto3.util.initPartial(data, this);
@@ -3133,6 +3279,7 @@ export class Operation extends Message<Operation> {
     { no: 10, name: "created_at", kind: "message", T: Timestamp },
     { no: 11, name: "updated_at", kind: "message", T: Timestamp },
     { no: 12, name: "poolers_registered", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 13, name: "claim_held", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Operation {
@@ -3173,6 +3320,17 @@ export class DropTableGroupRequest extends Message<DropTableGroupRequest> {
    */
   ifExists = false;
 
+  /**
+   * tablegroup_id, when set, pins the drop to that incarnation of the name:
+   * a tablegroup of the name with another id is treated as missing. A caller
+   * repeating a drop (the gateway after cancelling a creation) sets it from
+   * the first response, so it never acts on a tablegroup another session
+   * created under the same name in between.
+   *
+   * @generated from field: int64 tablegroup_id = 3;
+   */
+  tablegroupId = protoInt64.zero;
+
   constructor(data?: PartialMessage<DropTableGroupRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -3183,6 +3341,7 @@ export class DropTableGroupRequest extends Message<DropTableGroupRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 2, name: "if_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 3, name: "tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): DropTableGroupRequest {
@@ -3271,6 +3430,124 @@ export class DropTableGroupResponse extends Message<DropTableGroupResponse> {
 
   static equals(a: DropTableGroupResponse | PlainMessage<DropTableGroupResponse> | undefined, b: DropTableGroupResponse | PlainMessage<DropTableGroupResponse> | undefined): boolean {
     return proto3.util.equals(DropTableGroupResponse, a, b);
+  }
+}
+
+/**
+ * DropForeignTableGroupRequest records the intent to drop a foreign
+ * tablegroup. Its fields are those of DropTableGroupRequest.
+ *
+ * @generated from message multipoolermanagerdata.DropForeignTableGroupRequest
+ */
+export class DropForeignTableGroupRequest extends Message<DropForeignTableGroupRequest> {
+  /**
+   * name is the tablegroup name as written in SQL.
+   *
+   * @generated from field: string name = 1;
+   */
+  name = "";
+
+  /**
+   * if_exists makes a missing tablegroup a no-op (not_found is set on the
+   * response) instead of an error.
+   *
+   * @generated from field: bool if_exists = 2;
+   */
+  ifExists = false;
+
+  /**
+   * tablegroup_id, when set, pins the drop to that incarnation of the name
+   * (see DropTableGroupRequest.tablegroup_id).
+   *
+   * @generated from field: int64 tablegroup_id = 3;
+   */
+  tablegroupId = protoInt64.zero;
+
+  constructor(data?: PartialMessage<DropForeignTableGroupRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.DropForeignTableGroupRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "if_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 3, name: "tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): DropForeignTableGroupRequest {
+    return new DropForeignTableGroupRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): DropForeignTableGroupRequest {
+    return new DropForeignTableGroupRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): DropForeignTableGroupRequest {
+    return new DropForeignTableGroupRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: DropForeignTableGroupRequest | PlainMessage<DropForeignTableGroupRequest> | undefined, b: DropForeignTableGroupRequest | PlainMessage<DropForeignTableGroupRequest> | undefined): boolean {
+    return proto3.util.equals(DropForeignTableGroupRequest, a, b);
+  }
+}
+
+/**
+ * DropForeignTableGroupResponse identifies the operation to wait on, as
+ * DropTableGroupResponse does.
+ *
+ * @generated from message multipoolermanagerdata.DropForeignTableGroupResponse
+ */
+export class DropForeignTableGroupResponse extends Message<DropForeignTableGroupResponse> {
+  /**
+   * @generated from field: string operation_id = 1;
+   */
+  operationId = "";
+
+  /**
+   * @generated from field: int64 tablegroup_id = 2;
+   */
+  tablegroupId = protoInt64.zero;
+
+  /**
+   * @generated from field: bool not_found = 3;
+   */
+  notFound = false;
+
+  /**
+   * @generated from field: bool cancelled_creation = 4;
+   */
+  cancelledCreation = false;
+
+  constructor(data?: PartialMessage<DropForeignTableGroupResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.DropForeignTableGroupResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "operation_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 3, name: "not_found", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 4, name: "cancelled_creation", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): DropForeignTableGroupResponse {
+    return new DropForeignTableGroupResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): DropForeignTableGroupResponse {
+    return new DropForeignTableGroupResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): DropForeignTableGroupResponse {
+    return new DropForeignTableGroupResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: DropForeignTableGroupResponse | PlainMessage<DropForeignTableGroupResponse> | undefined, b: DropForeignTableGroupResponse | PlainMessage<DropForeignTableGroupResponse> | undefined): boolean {
+    return proto3.util.equals(DropForeignTableGroupResponse, a, b);
   }
 }
 
@@ -3387,6 +3664,15 @@ export class TableGroup extends Message<TableGroup> {
    */
   shards: string[] = [];
 
+  /**
+   * connection is the name of the connection that serves a foreign
+   * tablegroup (its one shard, from the external PostgreSQL the connection
+   * names); empty for a managed tablegroup.
+   *
+   * @generated from field: string connection = 5;
+   */
+  connection = "";
+
   constructor(data?: PartialMessage<TableGroup>) {
     super();
     proto3.util.initPartial(data, this);
@@ -3399,6 +3685,7 @@ export class TableGroup extends Message<TableGroup> {
     { no: 2, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 3, name: "state", kind: "enum", T: proto3.getEnumType(TableGroupState) },
     { no: 4, name: "shards", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 5, name: "connection", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): TableGroup {
@@ -4184,6 +4471,150 @@ export class RefreshFencesResponse extends Message<RefreshFencesResponse> {
 
   static equals(a: RefreshFencesResponse | PlainMessage<RefreshFencesResponse> | undefined, b: RefreshFencesResponse | PlainMessage<RefreshFencesResponse> | undefined): boolean {
     return proto3.util.equals(RefreshFencesResponse, a, b);
+  }
+}
+
+/**
+ * FenceAck records that one shard's primary was drained for one admission
+ * fence.
+ *
+ * @generated from message multipoolermanagerdata.FenceAck
+ */
+export class FenceAck extends Message<FenceAck> {
+  /**
+   * fence_id is the catalog id of the fence (Fence.fence_id).
+   *
+   * @generated from field: int64 fence_id = 1;
+   */
+  fenceId = protoInt64.zero;
+
+  /**
+   * shard_id is the catalog id of the drained shard: the fence's own shard,
+   * or, for a fence on a whole tablegroup, a shard of that tablegroup.
+   *
+   * @generated from field: int64 shard_id = 2;
+   */
+  shardId = protoInt64.zero;
+
+  /**
+   * pooler_id is the sender's component id, for observability only.
+   *
+   * @generated from field: string pooler_id = 3;
+   */
+  poolerId = "";
+
+  /**
+   * consensus_rule is the routing rule the sender was primary under; unset
+   * for an unmanaged pooler, which has none. An ack never replaces one
+   * recorded under a newer rule.
+   *
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 4;
+   */
+  consensusRule?: RuleNumber;
+
+  constructor(data?: PartialMessage<FenceAck>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.FenceAck";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "fence_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "shard_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 3, name: "pooler_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "consensus_rule", kind: "message", T: RuleNumber },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): FenceAck {
+    return new FenceAck().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): FenceAck {
+    return new FenceAck().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): FenceAck {
+    return new FenceAck().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: FenceAck | PlainMessage<FenceAck> | undefined, b: FenceAck | PlainMessage<FenceAck> | undefined): boolean {
+    return proto3.util.equals(FenceAck, a, b);
+  }
+}
+
+/**
+ * AckFencesRequest records that the sender's shard is drained for each fence.
+ *
+ * @generated from message multipoolermanagerdata.AckFencesRequest
+ */
+export class AckFencesRequest extends Message<AckFencesRequest> {
+  /**
+   * acks are the fences to acknowledge: at least one.
+   *
+   * @generated from field: repeated multipoolermanagerdata.FenceAck acks = 1;
+   */
+  acks: FenceAck[] = [];
+
+  constructor(data?: PartialMessage<AckFencesRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.AckFencesRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "acks", kind: "message", T: FenceAck, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AckFencesRequest {
+    return new AckFencesRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AckFencesRequest {
+    return new AckFencesRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AckFencesRequest {
+    return new AckFencesRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AckFencesRequest | PlainMessage<AckFencesRequest> | undefined, b: AckFencesRequest | PlainMessage<AckFencesRequest> | undefined): boolean {
+    return proto3.util.equals(AckFencesRequest, a, b);
+  }
+}
+
+/**
+ * AckFencesResponse is empty: success means every ack of a fence that still
+ * exists is recorded.
+ *
+ * @generated from message multipoolermanagerdata.AckFencesResponse
+ */
+export class AckFencesResponse extends Message<AckFencesResponse> {
+  constructor(data?: PartialMessage<AckFencesResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.AckFencesResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AckFencesResponse {
+    return new AckFencesResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AckFencesResponse {
+    return new AckFencesResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AckFencesResponse {
+    return new AckFencesResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AckFencesResponse | PlainMessage<AckFencesResponse> | undefined, b: AckFencesResponse | PlainMessage<AckFencesResponse> | undefined): boolean {
+    return proto3.util.equals(AckFencesResponse, a, b);
   }
 }
 

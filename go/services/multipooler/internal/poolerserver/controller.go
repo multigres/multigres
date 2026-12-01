@@ -65,6 +65,11 @@ type PoolerController interface {
 	// ends an admitted request with Admission.Done.
 	StartRequest(target *query.Target, kind RequestKind) (Admission, error)
 
+	// EnsureDrained returns nil once a pooler that is not serving is drained,
+	// running its not-serving drain again if the last one could not end the
+	// work left; ErrDrainIncomplete if it still cannot. See pooler.go.
+	EnsureDrained(ctx context.Context) error
+
 	// EnableFenceGate arms the admission fence gate: a primary refuses new
 	// application work with MTF02 until a fence read is applied, and again
 	// after each promotion. See fence_gate.go.
@@ -89,6 +94,11 @@ type PoolerController interface {
 	// a fence read before it admits work; closed, a periodic re-read for a
 	// missed unfence. Both are false on a replica.
 	FenceReadState() (unread, closed bool)
+
+	// FenceClosedOnPrimary reports whether the pooler is routing primary and
+	// its fence gate closed, drained, in epoch: when the fences read in epoch
+	// may be acknowledged.
+	FenceClosedOnPrimary(epoch uint64) bool
 
 	// AwaitStateChange blocks until the pooler's routing role and serving status
 	// match the given targets, or ctx is cancelled. Used by the health streamer to

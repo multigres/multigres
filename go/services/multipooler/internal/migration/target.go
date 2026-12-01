@@ -94,6 +94,15 @@ func (t *target) CheckDropPrivilege(ctx context.Context, tables []string, caller
 		fmt.Sprintf("role %q lacks DROP privilege on existing target table(s): %s", callerRole, strings.Join(forbidden, ", ")), "")
 }
 
+// ConnectionUseDeniedSQL returns a row when role $1 may not use a connection
+// whose owner_role is $2: $1 is not $2 and has no USAGE on it through
+// membership, or $2 no longer exists. Callers skip it when either role is
+// empty. See CheckConnectionOwnership.
+const ConnectionUseDeniedSQL = `SELECT 1
+FROM (VALUES ($2::name)) AS t(owner)
+LEFT JOIN pg_roles r ON r.rolname = t.owner
+WHERE r.rolname IS NULL OR NOT pg_has_role($1::name, r.rolname, 'USAGE')`
+
 // CheckConnectionOwnership verifies that callerRole could use the connection
 // ownerRole created, under PostgreSQL's own privilege model — pg_has_role's
 // USAGE check covers both the creator itself and any role whose privileges
@@ -113,11 +122,7 @@ func (t *target) CheckDropPrivilege(ctx context.Context, tables []string, caller
 // feeds it NULL instead in that case, which the STRICT pg_has_role returns
 // NULL for rather than erroring, so the OR still treats it as denied.
 func (t *target) CheckConnectionOwnership(ctx context.Context, callerRole, ownerRole string) error {
-	sql := `SELECT 1
-FROM (VALUES ($2::name)) AS t(owner)
-LEFT JOIN pg_roles r ON r.rolname = t.owner
-WHERE r.rolname IS NULL OR NOT pg_has_role($1::name, r.rolname, 'USAGE')`
-	res, err := t.qs.QueryAdminArgs(ctx, sql, callerRole, ownerRole)
+	res, err := t.qs.QueryAdminArgs(ctx, ConnectionUseDeniedSQL, callerRole, ownerRole)
 	if err != nil {
 		return fmt.Errorf("check connection ownership: %w", err)
 	}

@@ -249,6 +249,16 @@ func refreshFences(ctx context.Context, pm *manager.MultipoolerManager, req *mul
 	return resp, nil
 }
 
+// AckFences records that the sender's shard is drained for each fence. Served by the catalog
+// primary, which is always managed, so unmanagedService does not serve it.
+func (s *managerService) AckFences(ctx context.Context, req *multipoolermanagerdatapb.AckFencesRequest) (*multipoolermanagerdatapb.AckFencesResponse, error) {
+	resp, err := s.manager.AckFences(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // ReloadConfig triggers a PostgreSQL configuration reload and confirms it took effect.
 func (s *managerService) ReloadConfig(ctx context.Context, req *multipoolermanagerdatapb.ReloadConfigRequest) (*multipoolermanagerdatapb.ReloadConfigResponse, error) {
 	resp, err := s.manager.ReloadConfig(ctx, req)
@@ -427,6 +437,33 @@ func (s *managerService) sendManagerHealthSnapshot(
 // CreateTableGroup records the intent to create a tablegroup in the catalog.
 func (s *managerService) CreateTableGroup(ctx context.Context, req *multipoolermanagerdatapb.CreateTableGroupRequest) (*multipoolermanagerdatapb.CreateTableGroupResponse, error) {
 	resp, err := s.manager.CreateTableGroup(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// CreateForeignTableGroup records the intent to create a foreign tablegroup in the catalog.
+func (s *managerService) CreateForeignTableGroup(ctx context.Context, req *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error) {
+	resp, err := s.manager.CreateForeignTableGroup(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// DropForeignTableGroup records the intent to drop a foreign tablegroup.
+func (s *managerService) DropForeignTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error) {
+	resp, err := s.manager.DropForeignTableGroup(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// DropTableGroup records the intent to drop a tablegroup.
+func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
+	resp, err := s.manager.DropTableGroup(ctx, req)
 	if err != nil {
 		return nil, mterrors.ToGRPC(err)
 	}

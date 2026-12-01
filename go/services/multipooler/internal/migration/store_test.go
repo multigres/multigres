@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,6 +32,7 @@ import (
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/shardref"
+	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
 )
 
 // fakeQS is an in-memory executor.InternalQueryService that records admin
@@ -147,6 +150,9 @@ func (t *fakeTx) QueryArgs(_ context.Context, query string, args ...any) (*sqlty
 
 func (t *fakeTx) Query(_ context.Context, query string) (*sqltypes.Result, error) {
 	t.calls = append(t.calls, qsArgCall{sql: query})
+	if err, ok := t.scriptedErrs[query]; ok {
+		return nil, err
+	}
 	return emptyResult(), nil
 }
 func (t *fakeTx) Commit(context.Context) error   { t.committed = true; return nil }
@@ -773,6 +779,9 @@ func TestStoreMapsTheConnectionsForeignKey(t *testing.T) {
 	t.Run("delete: a reference written while deleting is in use", func(t *testing.T) {
 		require.ErrorIs(t, deleteWith(fk), ErrConnectionInUse)
 	})
+	t.Run("delete: a connection a foreign tablegroup uses is in use", func(t *testing.T) {
+		require.ErrorIs(t, deleteWith(foreignKeyViolation(foreignTableGroupConnectionsFKey)), ErrConnectionInUse)
+	})
 	t.Run("insert: a connection deleted meanwhile is not found", func(t *testing.T) {
 		err := insertWith(fk)
 		require.ErrorIs(t, err, ErrConnectionNotFound)
@@ -847,4 +856,182 @@ func TestStoreConnectionQueriesReportAMissingConnectionsTable(t *testing.T) {
 		require.ErrorIs(t, err, boom)
 		require.NotErrorIs(t, err, ErrNoConnectionsTable)
 	})
+}
+
+// migrationColumnsResult is what tableschema.ColumnNamesSQL returns for a table
+// with the given columns.
+func migrationColumnsResult(names ...string) *sqltypes.Result {
+	res := &sqltypes.Result{}
+	for _, n := range names {
+		res.Rows = append(res.Rows, &sqltypes.Row{Values: []sqltypes.Value{sqltypes.Value(n)}})
+	}
+	return res
+}
+
+func upgradeColumnNames() []string {
+	names := make([]string, len(migrationUpgradeColumns))
+	for i, c := range migrationUpgradeColumns {
+		names[i] = c.Name
+	}
+	return names
+}
+
+// ensureSchemaWithColumns runs EnsureSchema on a shard where multigres.migration
+// has the given columns and multigres.connections is absent, as on a shard that
+// is not the catalog shard.
+func ensureSchemaWithColumns(t *testing.T, columns ...string) *fakeQS {
+	t.Helper()
+	qs := &fakeQS{scriptedResults: map[string]*sqltypes.Result{
+		shardref.CheckLegacyTypeSQL: noLegacyShardRefResult(),
+		tableschema.ColumnNamesSQL:  migrationColumnsResult(columns...),
+		connectionsPresentSQL:       boolResult(false),
+	}}
+	require.ErrorIs(t, NewStore(qs).EnsureSchema(context.Background()), ErrNoConnectionsTable)
+	return qs
+}
+
+func alterStatements(qs *fakeQS) []string {
+	var out []string
+	if qs.tx == nil {
+		return out
+	}
+	for _, c := range qs.tx.calls {
+		if strings.HasPrefix(c.sql, "ALTER TABLE") {
+			out = append(out, c.sql)
+		}
+	}
+	return out
+}
+
+// TestEnsureSchemaAddsAllUpgradeColumnsToAnOlderTable: a table from before the
+// quiesce columns lacks all of them, so each is added in one transaction.
+func TestEnsureSchemaAddsAllUpgradeColumnsToAnOlderTable(t *testing.T) {
+	qs := ensureSchemaWithColumns(t, "migration_id", "migration_name", "migration_phase")
+
+	alters := alterStatements(qs)
+	require.Len(t, alters, len(migrationUpgradeColumns))
+	for i, c := range migrationUpgradeColumns {
+		require.Contains(t, alters[i], c.Name+" "+c.Type)
+	}
+	require.True(t, qs.tx.committed)
+}
+
+// TestEnsureSchemaAddsOnlyTheMissingUpgradeColumns: a table that has some of the
+// columns gets just the others.
+func TestEnsureSchemaAddsOnlyTheMissingUpgradeColumns(t *testing.T) {
+	qs := ensureSchemaWithColumns(t, "migration_id", "owner_role", "quiesce_roles")
+
+	alters := alterStatements(qs)
+	require.Len(t, alters, len(migrationUpgradeColumns)-2)
+	joined := strings.Join(alters, "\n")
+	require.NotContains(t, joined, "owner_role")
+	require.NotContains(t, joined, "quiesce_roles ")
+	require.Contains(t, joined, "public_had_connect BOOLEAN NOT NULL DEFAULT true")
+	require.Contains(t, joined, "quiesce_roles_had_connect TEXT NOT NULL DEFAULT '{}'")
+	require.True(t, qs.tx.committed)
+}
+
+// TestEnsureSchemaLeavesACurrentTableAlone: with every column present nothing is
+// altered and no transaction starts, because ALTER TABLE locks the table even
+// when it changes nothing.
+func TestEnsureSchemaLeavesACurrentTableAlone(t *testing.T) {
+	qs := ensureSchemaWithColumns(t, append([]string{"migration_id"}, upgradeColumnNames()...)...)
+
+	require.Nil(t, qs.tx, "no transaction is begun")
+}
+
+// TestEnsureSchemaReadsTheColumnsOfTheMigrationTable: the column read names
+// multigres.migration, quoted once as a qualified name.
+func TestEnsureSchemaReadsTheColumnsOfTheMigrationTable(t *testing.T) {
+	qs := ensureSchemaWithColumns(t)
+
+	var reads [][]any
+	for _, a := range qs.adminArgs {
+		if a.sql == tableschema.ColumnNamesSQL {
+			reads = append(reads, a.args)
+		}
+	}
+	require.Equal(t, [][]any{{"multigres.migration"}}, reads)
+}
+
+// TestEnsureSchemaReportsAFailedUpgrade: a failed upgrade fails EnsureSchema, which
+// keeps the pooler from serving as the primary of a shard it cannot read.
+func TestEnsureSchemaReportsAFailedUpgrade(t *testing.T) {
+	boom := errors.New("lock timeout")
+
+	qs := &fakeQS{
+		scriptedResults: map[string]*sqltypes.Result{shardref.CheckLegacyTypeSQL: noLegacyShardRefResult()},
+		scriptedErrs:    map[string]error{tableschema.ColumnNamesSQL: boom},
+	}
+	require.ErrorIs(t, NewStore(qs).EnsureSchema(context.Background()), boom, "a failed column check")
+
+	alter := alterStatements(ensureSchemaWithColumns(t, "migration_id"))[0]
+	qs = &fakeQS{
+		scriptedResults: map[string]*sqltypes.Result{
+			shardref.CheckLegacyTypeSQL: noLegacyShardRefResult(),
+			tableschema.ColumnNamesSQL:  migrationColumnsResult("migration_id"),
+		},
+		tx: &fakeTx{scriptedErrs: map[string]error{alter: boom}},
+	}
+	require.ErrorIs(t, NewStore(qs).EnsureSchema(context.Background()), boom, "a failed ALTER")
+	require.False(t, qs.tx.committed)
+	require.True(t, qs.tx.rolledBack)
+}
+
+// originalMigrationColumns are the columns multigres.migration had when it first
+// shipped (b2137f9ba), which every shard has.
+var originalMigrationColumns = []string{
+	"migration_id", "migration_name", "created_at", "migration_phase", "migration_target",
+	"connection_id", "sequence_margin", "copy_data", "skip_schema_copy", "direction",
+	"last_error", "reverse_link_error", "streaming_since",
+}
+
+// createMigrationColumns returns the columns of CreateMigrationSQL, with their definitions.
+func createMigrationColumns(t *testing.T) map[string]string {
+	t.Helper()
+	body := CreateMigrationSQL[strings.Index(CreateMigrationSQL, "(\n")+2 : strings.LastIndex(CreateMigrationSQL, "\n)")]
+	cols := map[string]string{}
+	for line := range strings.SplitSeq(body, "\n") {
+		name, definition, ok := strings.Cut(strings.TrimSpace(line), " ")
+		require.True(t, ok, "column line %q", line)
+		cols[name] = strings.TrimSuffix(definition, ",")
+	}
+	return cols
+}
+
+// TestUpgradeColumnsAreTheColumnsAddedAfterTheOriginalTable keeps three things in step so
+// no shard's table can lack a column the store reads: every column CreateMigrationSQL has
+// beyond the original table is upgraded, with the same definition, and every column the
+// store's SELECT names is one CreateMigrationSQL creates.
+func TestUpgradeColumnsAreTheColumnsAddedAfterTheOriginalTable(t *testing.T) {
+	created := createMigrationColumns(t)
+
+	added := map[string]string{}
+	for name, definition := range created {
+		if !slices.Contains(originalMigrationColumns, name) {
+			added[name] = definition
+		}
+	}
+	upgraded := map[string]string{}
+	for _, c := range migrationUpgradeColumns {
+		upgraded[c.Name] = c.Type
+	}
+	require.Equal(t, added, upgraded,
+		"migrationUpgradeColumns must list exactly the columns CreateMigrationSQL has beyond the original table, as it defines them")
+
+	for _, m := range regexp.MustCompile(`\bm\.([a-z_]+)`).FindAllStringSubmatch(selectMigrationSQL, -1) {
+		require.Contains(t, created, m[1], "selectMigrationSQL names %s, which CreateMigrationSQL does not create", m[1])
+	}
+}
+
+// TestSchemaSQLChangesWithTheUpgradeColumns: adding an upgrade column changes SchemaSQL,
+// which the catalog definition hash covers, so shards redo the ensure and get the column.
+func TestSchemaSQLChangesWithTheUpgradeColumns(t *testing.T) {
+	before := strings.Join(SchemaSQL(), "\n")
+
+	original := migrationUpgradeColumns
+	t.Cleanup(func() { migrationUpgradeColumns = original })
+	migrationUpgradeColumns = append(slices.Clone(original), tableschema.Column{Name: "extra", Type: "TEXT"})
+
+	require.NotEqual(t, before, strings.Join(SchemaSQL(), "\n"))
 }

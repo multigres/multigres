@@ -26,10 +26,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/shardref"
+	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
 )
 
 // ErrNotFound is returned by Store.Get when no migration with the given id
@@ -67,9 +69,10 @@ func NewStore(qs executor.InternalQueryService) *Store {
 	return &Store{qs: qs}
 }
 
-// EnsureSchema creates the migration tables if they do not already exist. It is
-// idempotent and safe to call on every coordinator start, covering shards
-// bootstrapped before the tables were added to createSidecarSchema.
+// EnsureSchema creates the migration tables if they do not already exist, and adds
+// the multigres.migration columns that a shard bootstrapped by an older release
+// lacks. It is idempotent and safe to call on every coordinator start, covering
+// shards bootstrapped before the tables were added to createSidecarSchema.
 // The shared multigres.shard_ref type (see package shardref) is ensured first:
 // migration.migration_target and stat_migration.migration_target both
 // store/cast into it. Every shard also ensures it with its sidecar schema, but
@@ -89,14 +92,13 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 	if _, err := shardref.Ensure(ctx, s.qs); err != nil {
 		return fmt.Errorf("ensure migration schema: %w", err)
 	}
-	sqlList := []string{
-		CreateMigrationSQL, CreateMigrationTablesSQL, CreateMigrationJournalSQL,
-		MigrationNameUniqueIndexSQL, MigrationJournalMigrationIndexSQL,
-	}
-	for _, sql := range sqlList {
+	for _, sql := range schemaTableSQL {
 		if _, err := s.qs.QueryAdmin(ctx, sql); err != nil {
 			return fmt.Errorf("ensure migration schema: %w", err)
 		}
+	}
+	if err := tableschema.AddMissingColumns(ctx, s.qs, constants.MultigresSchema, "migration", migrationUpgradeColumns); err != nil {
+		return fmt.Errorf("ensure migration schema: %w", err)
 	}
 	res, err := s.qs.QueryAdmin(ctx, connectionsPresentSQL)
 	if err != nil {
@@ -109,16 +111,40 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 	if !haveConnections {
 		return ErrNoConnectionsTable
 	}
-	if _, err := s.qs.QueryAdmin(ctx, AddConnectionForeignKeySQL); err != nil {
-		return fmt.Errorf("ensure migration schema: add foreign key to connections: %w", err)
-	}
-	if _, err := s.qs.QueryAdmin(ctx, CreateStatMigrationViewSQL); err != nil {
-		return fmt.Errorf("ensure migration schema: create stat_migration view: %w", err)
-	}
-	if _, err := s.qs.QueryAdmin(ctx, GrantStatMigrationSQL); err != nil {
-		return fmt.Errorf("ensure migration schema: grant stat_migration: %w", err)
+	for _, stmt := range schemaConnectionsSQL {
+		if _, err := s.qs.QueryAdmin(ctx, stmt.sql); err != nil {
+			return fmt.Errorf("ensure migration schema: %s: %w", stmt.label, err)
+		}
 	}
 	return nil
+}
+
+// schemaTableSQL is what EnsureSchema runs on every shard, after the
+// shard_ref type, and schemaConnectionsSQL what it runs after them where
+// multigres.connections exists.
+var (
+	schemaTableSQL = []string{
+		CreateMigrationSQL, CreateMigrationTablesSQL, CreateMigrationJournalSQL,
+		MigrationNameUniqueIndexSQL, MigrationJournalMigrationIndexSQL,
+	}
+	schemaConnectionsSQL = []struct{ label, sql string }{
+		{"add foreign key to connections", AddConnectionForeignKeySQL},
+		{"create stat_migration view", CreateStatMigrationViewSQL},
+		{"grant stat_migration", GrantStatMigrationSQL},
+	}
+)
+
+// SchemaSQL returns every statement EnsureSchema can run, in order,
+// including the shard_ref type it ensures first. A caller that skips
+// EnsureSchema when the schema it last ensured is unchanged compares these.
+func SchemaSQL() []string {
+	out := []string{shardref.CreateTypeSQL}
+	out = append(out, schemaTableSQL...)
+	out = append(out, tableschema.AddColumnsSQL(constants.MultigresSchema, "migration", migrationUpgradeColumns)...)
+	for _, s := range schemaConnectionsSQL {
+		out = append(out, s.sql)
+	}
+	return out
 }
 
 // connectionsPresentSQL probes for multigres.connections, which exists on the
@@ -486,9 +512,9 @@ var ErrInvalidConnection = errors.New("invalid connection")
 // version does not know, or not JSON). Asking again does not help.
 var ErrConnectionUnreadable = errors.New("stored connection cannot be read")
 
-// ErrConnectionInUse is returned by DeleteConnection when a migration still
-// references the connection.
-var ErrConnectionInUse = errors.New("connection is referenced by a migration")
+// ErrConnectionInUse is returned by DeleteConnection when a migration or a
+// foreign tablegroup still references the connection.
+var ErrConnectionInUse = errors.New("connection is referenced by a migration or a foreign tablegroup")
 
 // connectionsErr wraps a failed connection query as "<op>: <err>", reporting
 // ErrNoConnectionsTable when PostgreSQL says undefined_table for
@@ -547,16 +573,23 @@ SELECT EXISTS (SELECT 1 FROM del), (SELECT referenced FROM ref)`
 // multigres.connections (see AddConnectionForeignKeySQL).
 const migrationConnectionsFKey = "migration_connections_fkey"
 
+// foreignTableGroupConnectionsFKey is the foreign key from
+// multigres.foreign_tablegroup.connection_id to multigres.connections. The
+// delete statement above does not check it, so the foreign key is what
+// refuses the delete.
+const foreignTableGroupConnectionsFKey = "foreign_tablegroup_connection_id_fkey"
+
 // isConnectionsFKViolation reports whether err is PostgreSQL's
-// foreign_key_violation on migrationConnectionsFKey, and no other constraint.
+// foreign_key_violation on one of the foreign keys that reference
+// multigres.connections, and no other constraint.
 func isConnectionsFKViolation(err error) bool {
 	var diag *mterrors.PgDiagnostic
 	return errors.As(err, &diag) && diag.Code == mterrors.PgSSForeignKeyViolation &&
-		diag.Constraint == migrationConnectionsFKey
+		(diag.Constraint == migrationConnectionsFKey || diag.Constraint == foreignTableGroupConnectionsFKey)
 }
 
 // DeleteConnection removes a connection row. It returns ErrConnectionInUse if
-// a migration references the connection, and ErrConnectionNotFound if there is
+// a migration or a foreign tablegroup references the connection, and ErrConnectionNotFound if there is
 // no such row. A migration inserted by another process while the delete runs is
 // not seen by the statement's own check: the delete waits for that insert, then
 // the foreign key refuses it, and that is reported as ErrConnectionInUse too.

@@ -204,6 +204,8 @@ func CloneNode(in Node) Node {
 		return CloneRefOfCreateFdwStmt(in)
 	case *CreateForeignServerStmt:
 		return CloneRefOfCreateForeignServerStmt(in)
+	case *CreateForeignTableGroupStmt:
+		return CloneRefOfCreateForeignTableGroupStmt(in)
 	case *CreateForeignTableStmt:
 		return CloneRefOfCreateForeignTableStmt(in)
 	case *CreateFunctionStmt:
@@ -1686,6 +1688,16 @@ func CloneRefOfCreateForeignServerStmt(n *CreateForeignServerStmt) *CreateForeig
 	out := *n
 	out.BaseNode = CloneBaseNode(n.BaseNode)
 	out.Options = CloneRefOfNodeList(n.Options)
+	return &out
+}
+
+// CloneRefOfCreateForeignTableGroupStmt creates a deep clone of the input.
+func CloneRefOfCreateForeignTableGroupStmt(n *CreateForeignTableGroupStmt) *CreateForeignTableGroupStmt {
+	if n == nil {
+		return nil
+	}
+	out := *n
+	out.BaseNode = CloneBaseNode(n.BaseNode)
 	return &out
 }
 
@@ -4208,6 +4220,8 @@ func CloneStmt(in Stmt) Stmt {
 		return CloneRefOfCreateFdwStmt(in)
 	case *CreateForeignServerStmt:
 		return CloneRefOfCreateForeignServerStmt(in)
+	case *CreateForeignTableGroupStmt:
+		return CloneRefOfCreateForeignTableGroupStmt(in)
 	case *CreateForeignTableStmt:
 		return CloneRefOfCreateForeignTableStmt(in)
 	case *CreateFunctionStmt:

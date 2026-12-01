@@ -45,9 +45,9 @@ import (
 // Ported from postgres/src/include/nodes/parsenodes.h:2017-2024
 type RawStmt struct {
 	BaseNode
-	Stmt         Stmt // The parsed statement tree
-	StmtLocation int  // Start location of stmt in original query string
-	StmtLen      int  // Length of stmt in original query string
+	Stmt         Stmt     // The parsed statement tree
+	StmtLocation ParseLoc // Start location of stmt in original query string
+	StmtLen      ParseLoc // Length of stmt in original query string
 }
 
 // NewRawStmt creates a new RawStmt node.
@@ -449,6 +449,17 @@ type A_Const struct {
 	BaseNode
 	Val    Value // The constant value (Integer, Float, String, BitString, Boolean, or Null)
 	Isnull bool  // SQL NULL constant
+}
+
+// Equal reports whether c and o are the same constant - ported from
+// _equalA_Const (postgres/src/backend/nodes/equalfuncs.c:134-144). Val is not
+// compared when the constant is NULL, since it is not valid then. The generated
+// EqualsRefOfA_Const calls this method instead of comparing field by field.
+func (c A_Const) Equal(o A_Const) bool {
+	if !EqualsBaseNode(c.BaseNode, o.BaseNode) || c.Isnull != o.Isnull {
+		return false
+	}
+	return c.Isnull || EqualsValue(c.Val, o.Val)
 }
 
 // NewA_Const creates a new A_Const node.

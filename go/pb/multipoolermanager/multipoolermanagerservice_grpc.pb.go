@@ -51,10 +51,13 @@ const (
 	MultipoolerManager_FenceScopes_FullMethodName                = "/multipoolermanager.MultipoolerManager/FenceScopes"
 	MultipoolerManager_UnfenceScopes_FullMethodName              = "/multipoolermanager.MultipoolerManager/UnfenceScopes"
 	MultipoolerManager_RefreshFences_FullMethodName              = "/multipoolermanager.MultipoolerManager/RefreshFences"
+	MultipoolerManager_AckFences_FullMethodName                  = "/multipoolermanager.MultipoolerManager/AckFences"
 	MultipoolerManager_ReloadConfig_FullMethodName               = "/multipoolermanager.MultipoolerManager/ReloadConfig"
 	MultipoolerManager_CreateTableGroup_FullMethodName           = "/multipoolermanager.MultipoolerManager/CreateTableGroup"
+	MultipoolerManager_CreateForeignTableGroup_FullMethodName    = "/multipoolermanager.MultipoolerManager/CreateForeignTableGroup"
 	MultipoolerManager_GetOperation_FullMethodName               = "/multipoolermanager.MultipoolerManager/GetOperation"
 	MultipoolerManager_DropTableGroup_FullMethodName             = "/multipoolermanager.MultipoolerManager/DropTableGroup"
+	MultipoolerManager_DropForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
 	MultipoolerManager_ListTableGroups_FullMethodName            = "/multipoolermanager.MultipoolerManager/ListTableGroups"
 	MultipoolerManager_GetRoutingSnapshot_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
 	MultipoolerManager_ManagerHealthStream_FullMethodName        = "/multipoolermanager.MultipoolerManager/ManagerHealthStream"
@@ -165,8 +168,12 @@ type MultipoolerManagerClient interface {
 	// first the open transactions finish while single queries continue, then
 	// single queries stop too and the in-flight ones finish. Each stage also
 	// waits for requests admitted before it that hold no connection yet. The
-	// call returns once the drain completes; at drain_timeout the remaining
-	// reserved connections are force-closed and their transactions get 40001.
+	// call returns once the drain completes. At drain_timeout the pooler ends
+	// the work left: it stops lending connections, terminates the backends
+	// still lent (their transactions get 40001) and confirms each exited, then
+	// waits until nothing admitted is left; an unmanaged pooler only waits. If
+	// it cannot, the call fails with UNAVAILABLE and the pooler stays closed to
+	// new work; a later call drains again. So success means drained.
 	// A call that finds a drain already running waits for that drain instead,
 	// bounded by its own deadline. A read that finds no fence on the scope
 	// reopens the gate, cancelling a running drain. A refresh that changes
@@ -179,7 +186,27 @@ type MultipoolerManagerClient interface {
 	// snapshot below min_routing_version returns FAILED_PRECONDITION. A drain
 	// that is cancelled by a concurrent unfence or a change of the pooler's
 	// role is followed by a new read, whose result is returned.
+	//
+	// A primary pooler whose gate the call closed, or found closed, records
+	// that it is drained for each fence on its scope (AckFences) before it
+	// returns. If the catalog primary cannot be reached, the call fails with
+	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+	// ack.
 	RefreshFences(ctx context.Context, in *multipoolermanagerdata.RefreshFencesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.RefreshFencesResponse, error)
+	// AckFences records that the sender's shard is drained for each fence: the
+	// sender is a routing-primary pooler whose fence gate closed after a drain,
+	// in the gate epoch in which it read the fences (see RefreshFences).
+	// Served only by the catalog primary; a pooler of the catalog shard that is
+	// not its elected primary answers UNAVAILABLE, for the sender to find the
+	// primary and ask again, and a pooler off the catalog shard answers
+	// FAILED_PRECONDITION.
+	//
+	// An ack replaces the one recorded for the same fence and shard, unless that
+	// one was sent under a newer consensus rule. An ack of a fence that no
+	// longer exists is skipped. An ack whose shard is not in the
+	// fence's scope fails the call with FAILED_PRECONDITION.
+	AckFences(ctx context.Context, in *multipoolermanagerdata.AckFencesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.AckFencesResponse, error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
 	// waiting for pg_conf_load_time() to advance. The returned config_load_time
@@ -193,6 +220,14 @@ type MultipoolerManagerClient interface {
 	// primary registered in topology. Idempotent on the name: a repeat while the
 	// tablegroup is still creating returns the existing operation.
 	CreateTableGroup(ctx context.Context, in *multipoolermanagerdata.CreateTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.CreateTableGroupResponse, error)
+	// CreateForeignTableGroup records the intent to create a foreign
+	// tablegroup, served by the external PostgreSQL a connection names: the
+	// same rows CreateTableGroup writes for one 0-inf shard, and a
+	// multigres.foreign_tablegroup row naming the connection. The provisioner
+	// starts a pooler for that shard in front of the external database, and
+	// the completion loop finishes the operation as for any tablegroup.
+	// Idempotent on the name and connection.
+	CreateForeignTableGroup(ctx context.Context, in *multipoolermanagerdata.CreateForeignTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.CreateForeignTableGroupResponse, error)
 	// GetOperation returns the current state of a catalog operation, with
 	// progress derived from topology for an in-flight tablegroup creation.
 	GetOperation(ctx context.Context, in *multipoolermanagerdata.GetOperationRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetOperationResponse, error)
@@ -202,10 +237,16 @@ type MultipoolerManagerClient interface {
 	// provisioner tears it down and releases its provision claim, and the
 	// completion loop deletes the catalog rows once no pooler record carrying
 	// its id and no claim for it remain in topology. A tablegroup still
-	// being created has that creation cancelled instead. The default tablegroup
-	// and tablegroups that contain tables cannot be dropped. Idempotent: a
-	// repeat while dropping returns the existing operation.
+	// being created has that creation cancelled instead. The default
+	// tablegroup, tablegroups that contain tables, and tablegroups a routing
+	// rule names as source or target cannot be dropped. Idempotent: a repeat
+	// while dropping returns the existing operation.
 	DropTableGroup(ctx context.Context, in *multipoolermanagerdata.DropTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DropTableGroupResponse, error)
+	// DropForeignTableGroup records the intent to drop a foreign tablegroup, as
+	// DropTableGroup does for a managed one, with the same lifecycle and
+	// refusals. Each refuses a tablegroup of the other kind with
+	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
+	DropForeignTableGroup(ctx context.Context, in *multipoolermanagerdata.DropForeignTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DropForeignTableGroupResponse, error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -414,6 +455,16 @@ func (c *multipoolerManagerClient) RefreshFences(ctx context.Context, in *multip
 	return out, nil
 }
 
+func (c *multipoolerManagerClient) AckFences(ctx context.Context, in *multipoolermanagerdata.AckFencesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.AckFencesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.AckFencesResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_AckFences_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerManagerClient) ReloadConfig(ctx context.Context, in *multipoolermanagerdata.ReloadConfigRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.ReloadConfigResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.ReloadConfigResponse)
@@ -434,6 +485,16 @@ func (c *multipoolerManagerClient) CreateTableGroup(ctx context.Context, in *mul
 	return out, nil
 }
 
+func (c *multipoolerManagerClient) CreateForeignTableGroup(ctx context.Context, in *multipoolermanagerdata.CreateForeignTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.CreateForeignTableGroupResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.CreateForeignTableGroupResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_CreateForeignTableGroup_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerManagerClient) GetOperation(ctx context.Context, in *multipoolermanagerdata.GetOperationRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetOperationResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.GetOperationResponse)
@@ -448,6 +509,16 @@ func (c *multipoolerManagerClient) DropTableGroup(ctx context.Context, in *multi
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.DropTableGroupResponse)
 	err := c.cc.Invoke(ctx, MultipoolerManager_DropTableGroup_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *multipoolerManagerClient) DropForeignTableGroup(ctx context.Context, in *multipoolermanagerdata.DropForeignTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DropForeignTableGroupResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.DropForeignTableGroupResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_DropForeignTableGroup_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -592,8 +663,12 @@ type MultipoolerManagerServer interface {
 	// first the open transactions finish while single queries continue, then
 	// single queries stop too and the in-flight ones finish. Each stage also
 	// waits for requests admitted before it that hold no connection yet. The
-	// call returns once the drain completes; at drain_timeout the remaining
-	// reserved connections are force-closed and their transactions get 40001.
+	// call returns once the drain completes. At drain_timeout the pooler ends
+	// the work left: it stops lending connections, terminates the backends
+	// still lent (their transactions get 40001) and confirms each exited, then
+	// waits until nothing admitted is left; an unmanaged pooler only waits. If
+	// it cannot, the call fails with UNAVAILABLE and the pooler stays closed to
+	// new work; a later call drains again. So success means drained.
 	// A call that finds a drain already running waits for that drain instead,
 	// bounded by its own deadline. A read that finds no fence on the scope
 	// reopens the gate, cancelling a running drain. A refresh that changes
@@ -606,7 +681,27 @@ type MultipoolerManagerServer interface {
 	// snapshot below min_routing_version returns FAILED_PRECONDITION. A drain
 	// that is cancelled by a concurrent unfence or a change of the pooler's
 	// role is followed by a new read, whose result is returned.
+	//
+	// A primary pooler whose gate the call closed, or found closed, records
+	// that it is drained for each fence on its scope (AckFences) before it
+	// returns. If the catalog primary cannot be reached, the call fails with
+	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+	// ack.
 	RefreshFences(context.Context, *multipoolermanagerdata.RefreshFencesRequest) (*multipoolermanagerdata.RefreshFencesResponse, error)
+	// AckFences records that the sender's shard is drained for each fence: the
+	// sender is a routing-primary pooler whose fence gate closed after a drain,
+	// in the gate epoch in which it read the fences (see RefreshFences).
+	// Served only by the catalog primary; a pooler of the catalog shard that is
+	// not its elected primary answers UNAVAILABLE, for the sender to find the
+	// primary and ask again, and a pooler off the catalog shard answers
+	// FAILED_PRECONDITION.
+	//
+	// An ack replaces the one recorded for the same fence and shard, unless that
+	// one was sent under a newer consensus rule. An ack of a fence that no
+	// longer exists is skipped. An ack whose shard is not in the
+	// fence's scope fails the call with FAILED_PRECONDITION.
+	AckFences(context.Context, *multipoolermanagerdata.AckFencesRequest) (*multipoolermanagerdata.AckFencesResponse, error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
 	// waiting for pg_conf_load_time() to advance. The returned config_load_time
@@ -620,6 +715,14 @@ type MultipoolerManagerServer interface {
 	// primary registered in topology. Idempotent on the name: a repeat while the
 	// tablegroup is still creating returns the existing operation.
 	CreateTableGroup(context.Context, *multipoolermanagerdata.CreateTableGroupRequest) (*multipoolermanagerdata.CreateTableGroupResponse, error)
+	// CreateForeignTableGroup records the intent to create a foreign
+	// tablegroup, served by the external PostgreSQL a connection names: the
+	// same rows CreateTableGroup writes for one 0-inf shard, and a
+	// multigres.foreign_tablegroup row naming the connection. The provisioner
+	// starts a pooler for that shard in front of the external database, and
+	// the completion loop finishes the operation as for any tablegroup.
+	// Idempotent on the name and connection.
+	CreateForeignTableGroup(context.Context, *multipoolermanagerdata.CreateForeignTableGroupRequest) (*multipoolermanagerdata.CreateForeignTableGroupResponse, error)
 	// GetOperation returns the current state of a catalog operation, with
 	// progress derived from topology for an in-flight tablegroup creation.
 	GetOperation(context.Context, *multipoolermanagerdata.GetOperationRequest) (*multipoolermanagerdata.GetOperationResponse, error)
@@ -629,10 +732,16 @@ type MultipoolerManagerServer interface {
 	// provisioner tears it down and releases its provision claim, and the
 	// completion loop deletes the catalog rows once no pooler record carrying
 	// its id and no claim for it remain in topology. A tablegroup still
-	// being created has that creation cancelled instead. The default tablegroup
-	// and tablegroups that contain tables cannot be dropped. Idempotent: a
-	// repeat while dropping returns the existing operation.
+	// being created has that creation cancelled instead. The default
+	// tablegroup, tablegroups that contain tables, and tablegroups a routing
+	// rule names as source or target cannot be dropped. Idempotent: a repeat
+	// while dropping returns the existing operation.
 	DropTableGroup(context.Context, *multipoolermanagerdata.DropTableGroupRequest) (*multipoolermanagerdata.DropTableGroupResponse, error)
+	// DropForeignTableGroup records the intent to drop a foreign tablegroup, as
+	// DropTableGroup does for a managed one, with the same lifecycle and
+	// refusals. Each refuses a tablegroup of the other kind with
+	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
+	DropForeignTableGroup(context.Context, *multipoolermanagerdata.DropForeignTableGroupRequest) (*multipoolermanagerdata.DropForeignTableGroupResponse, error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -722,17 +831,26 @@ func (UnimplementedMultipoolerManagerServer) UnfenceScopes(context.Context, *mul
 func (UnimplementedMultipoolerManagerServer) RefreshFences(context.Context, *multipoolermanagerdata.RefreshFencesRequest) (*multipoolermanagerdata.RefreshFencesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RefreshFences not implemented")
 }
+func (UnimplementedMultipoolerManagerServer) AckFences(context.Context, *multipoolermanagerdata.AckFencesRequest) (*multipoolermanagerdata.AckFencesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AckFences not implemented")
+}
 func (UnimplementedMultipoolerManagerServer) ReloadConfig(context.Context, *multipoolermanagerdata.ReloadConfigRequest) (*multipoolermanagerdata.ReloadConfigResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ReloadConfig not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) CreateTableGroup(context.Context, *multipoolermanagerdata.CreateTableGroupRequest) (*multipoolermanagerdata.CreateTableGroupResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CreateTableGroup not implemented")
 }
+func (UnimplementedMultipoolerManagerServer) CreateForeignTableGroup(context.Context, *multipoolermanagerdata.CreateForeignTableGroupRequest) (*multipoolermanagerdata.CreateForeignTableGroupResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CreateForeignTableGroup not implemented")
+}
 func (UnimplementedMultipoolerManagerServer) GetOperation(context.Context, *multipoolermanagerdata.GetOperationRequest) (*multipoolermanagerdata.GetOperationResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetOperation not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) DropTableGroup(context.Context, *multipoolermanagerdata.DropTableGroupRequest) (*multipoolermanagerdata.DropTableGroupResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DropTableGroup not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) DropForeignTableGroup(context.Context, *multipoolermanagerdata.DropForeignTableGroupRequest) (*multipoolermanagerdata.DropForeignTableGroupResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DropForeignTableGroup not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) ListTableGroups(context.Context, *multipoolermanagerdata.ListTableGroupsRequest) (*multipoolermanagerdata.ListTableGroupsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListTableGroups not implemented")
@@ -1070,6 +1188,24 @@ func _MultipoolerManager_RefreshFences_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerManager_AckFences_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.AckFencesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).AckFences(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_AckFences_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).AckFences(ctx, req.(*multipoolermanagerdata.AckFencesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerManager_ReloadConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(multipoolermanagerdata.ReloadConfigRequest)
 	if err := dec(in); err != nil {
@@ -1106,6 +1242,24 @@ func _MultipoolerManager_CreateTableGroup_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerManager_CreateForeignTableGroup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.CreateForeignTableGroupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).CreateForeignTableGroup(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_CreateForeignTableGroup_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).CreateForeignTableGroup(ctx, req.(*multipoolermanagerdata.CreateForeignTableGroupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerManager_GetOperation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(multipoolermanagerdata.GetOperationRequest)
 	if err := dec(in); err != nil {
@@ -1138,6 +1292,24 @@ func _MultipoolerManager_DropTableGroup_Handler(srv interface{}, ctx context.Con
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MultipoolerManagerServer).DropTableGroup(ctx, req.(*multipoolermanagerdata.DropTableGroupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MultipoolerManager_DropForeignTableGroup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.DropForeignTableGroupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).DropForeignTableGroup(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_DropForeignTableGroup_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).DropForeignTableGroup(ctx, req.(*multipoolermanagerdata.DropForeignTableGroupRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1261,6 +1433,10 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MultipoolerManager_RefreshFences_Handler,
 		},
 		{
+			MethodName: "AckFences",
+			Handler:    _MultipoolerManager_AckFences_Handler,
+		},
+		{
 			MethodName: "ReloadConfig",
 			Handler:    _MultipoolerManager_ReloadConfig_Handler,
 		},
@@ -1269,12 +1445,20 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MultipoolerManager_CreateTableGroup_Handler,
 		},
 		{
+			MethodName: "CreateForeignTableGroup",
+			Handler:    _MultipoolerManager_CreateForeignTableGroup_Handler,
+		},
+		{
 			MethodName: "GetOperation",
 			Handler:    _MultipoolerManager_GetOperation_Handler,
 		},
 		{
 			MethodName: "DropTableGroup",
 			Handler:    _MultipoolerManager_DropTableGroup_Handler,
+		},
+		{
+			MethodName: "DropForeignTableGroup",
+			Handler:    _MultipoolerManager_DropForeignTableGroup_Handler,
 		},
 		{
 			MethodName: "ListTableGroups",

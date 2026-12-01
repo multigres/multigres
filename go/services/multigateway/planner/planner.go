@@ -416,8 +416,11 @@ func (p *Planner) Plan(
 	case ast.T_CreateTableGroupStmt:
 		return p.planCreateTableGroup(sql, stmt.(*ast.CreateTableGroupStmt))
 
+	case ast.T_CreateForeignTableGroupStmt:
+		return p.planCreateForeignTableGroup(sql, stmt.(*ast.CreateForeignTableGroupStmt))
+
 	case ast.T_DropStmt:
-		if ds := stmt.(*ast.DropStmt); ds.RemoveType == ast.OBJECT_TABLEGROUP {
+		if ds := stmt.(*ast.DropStmt); ds.RemoveType == ast.OBJECT_TABLEGROUP || ds.RemoveType == ast.OBJECT_FOREIGN_TABLEGROUP {
 			return p.planDropTableGroup(sql, ds)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)

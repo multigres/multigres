@@ -61,25 +61,34 @@ session that wants the statement to wait out provisioning sets
 
 **Catalog primary pooler.** The multipooler that is primary for the catalog
 shard is the only writer of the catalog tables, through its admin connection.
-It serves four RPCs on the pooler manager service:
+It serves six RPCs on the pooler manager service:
 
 - `CreateTableGroup(name, shards, if_not_exists)` records the intent in one
   transaction: a `multigres.tablegroup` row in state `creating`, one
   `multigres.shard` row per shard in state `preparing`, and a
   `multigres.operation` row of kind `create_tablegroup` in state `creating`.
   It returns the operation id and the tablegroup's catalog id.
+- `CreateForeignTableGroup(name, connection, if_not_exists, caller_role)`
+  records the same rows for a [foreign tablegroup](#foreign-tablegroups), with
+  one shard, `0-inf`, and a `multigres.foreign_tablegroup` row naming the
+  connection.
 - `DropTableGroup(name, if_exists)` moves an active tablegroup to `dropping`
   and records a `drop_tablegroup` operation in state `dropping`, in one
   transaction. For a tablegroup still `creating` it sets `cancel_requested`
-  on the creation instead and returns that operation.
+  on the creation instead and returns that operation. For a tablegroup
+  already `dropping` it returns the drop operation, recording one first if
+  the tablegroup has none, which is the case after a failed creation.
+- `DropForeignTableGroup(name, if_exists)` does the same for a foreign
+  tablegroup.
 - `GetOperation(id)` returns the operation's state. Progress is read from
   topology at call time: `shards_serving` for a creation,
   `poolers_registered` for a drop.
 - `ListTableGroups()` returns every non-default tablegroup, in any state, with
-  its shard layout and catalog id: `creating` and `active` ones for the
-  provisioner to provision, `dropping` ones for it to remove.
+  its shard layout, catalog id and, for a foreign tablegroup, its
+  `connection`: `creating` and `active`
+  ones for the provisioner to provision, `dropping` ones for it to remove.
 
-All four need the elected primary of the catalog shard: postgres out of
+All six need the elected primary of the catalog shard: postgres out of
 recovery and the pooler the active consensus leader, which is its routing
 role `PRIMARY`. Out of recovery is not enough on its own: a standby promoted
 before its rule is committed and a former primary not yet demoted are both out
@@ -109,9 +118,8 @@ provisions by the id, so acting on one incarnation of a name never touches
 another.
 
 For a `dropping` tablegroup it removes what it provisioned, deletes those
-poolers' records from topology and each shard's initialization claim, so a
-later tablegroup of the same name bootstraps afresh, and **last** releases its
-claim (`ReleaseTableGroupProvisioning`). The claim is the provisioner's word
+poolers' records from topology, and **last** releases its claim
+(`ReleaseTableGroupProvisioning`). The claim is the provisioner's word
 that it still holds something for the id, and the catalog does not delete the
 tablegroup while it stands (below).
 
@@ -120,6 +128,9 @@ neither is a failed read, which is never an empty list. A list from a node
 whose catalog lags can therefore delay a change, but never removes what should
 exist. The rule is that the one that owns the processes writes the record
 first and deletes it last.
+
+A tablegroup that lists a `connection` is a foreign tablegroup,
+served by an external PostgreSQL (see [Foreign tablegroups](#foreign-tablegroups)).
 
 **Poolers and multiorch** are unchanged. A new pooler registers in topology
 with its database, tablegroup, shard, and tablegroup id. Multiorch bootstraps
@@ -148,6 +159,29 @@ serve when a later start, with a different `--table-group`, `--tablegroup-id`
 or `--shard`, would use another. Removing that file accepts the new
 repository.
 
+## Following operations from SQL
+
+Two catalog objects let a superuser follow and steer operations with plain
+SQL on the catalog shard; the gateway's `CREATE TABLEGROUP` and
+`DROP TABLEGROUP` notices name them.
+
+- `multigres.operations` is a view over `multigres.operation` with the
+  request unpacked: `operation_id`, `kind`, `state`, `tablegroup_id`,
+  `tablegroup_name`, `shards`, `cancel_requested`, `last_error`,
+  `created_at`, `updated_at`. An operation stays readable after its
+  tablegroup's rows are gone.
+- `multigres.cancel_operation(uuid)` sets `cancel_requested` on a creation
+  still in flight and returns whether this call set it: `false` for an
+  operation that is not a pending creation or was already cancelled. The
+  completion loop then fails the creation, exactly as `DROP TABLEGROUP` on a
+  creating tablegroup does.
+
+The view has no grant and the function's default `EXECUTE` for `PUBLIC` is
+revoked, so only superusers can use them, like the statements. Like every
+catalog write, `cancel_operation` takes the `catalog_state` row lock first and
+holds it until its transaction ends: call it on its own, not inside a
+transaction left open, or every catalog write waits on it.
+
 ## Validation
 
 `CreateTableGroup` validates before touching the catalog:
@@ -160,21 +194,85 @@ repository.
   duplicates (`keyrange.ValidateShardLayout`). It may be given in any order;
   the catalog stores it in canonical order. An empty list means one `0-inf`
   shard.
+- `CreateForeignTableGroup` has no shard list. An empty connection name, or
+  the default tablegroup's name, is `INVALID_ARGUMENT`. With `caller_role`
+  set, the connection must be one that role may use: its `owner_role`, or a
+  role it has `USAGE` of through membership, as the migrator checks
+  connections; one it may not use is `NOT_FOUND`, like one that does not
+  exist, so its name cannot be probed. The connection must then be one the
+  pooler would accept (one server with host, port, database and user, and only
+  the parameters a backing connection carries) and serve the cluster's
+  database (`FAILED_PRECONDITION`). The foreign tablegroup's pooler would
+  refuse to start on any of these, so the creation refuses first. A
+  connection that already serves another foreign tablegroup, in any state, is
+  also `FAILED_PRECONDITION` (see [Foreign tablegroups](#foreign-tablegroups)).
 
 Idempotency on the name:
 
-| Existing row | `CreateTableGroup`                                                                               | `DropTableGroup`                             |
-| ------------ | ------------------------------------------------------------------------------------------------ | -------------------------------------------- |
-| none         | new tablegroup, shards, and operation                                                            | `NOT_FOUND`, or `not_found` with `if_exists` |
-| `creating`   | the existing operation if the layout matches or with `if_not_exists`, else `FAILED_PRECONDITION` | cancels the creation and returns it          |
-| `active`     | `ALREADY_EXISTS`, or `already_exists` with `if_not_exists`                                       | new drop operation                           |
-| `dropping`   | `FAILED_PRECONDITION`                                                                            | the existing drop operation                  |
+| Existing row | `CreateTableGroup` or `CreateForeignTableGroup`                                                                                                  | `DropTableGroup` or `DropForeignTableGroup`  |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| none         | new tablegroup, shards, and operation                                                                                                            | `NOT_FOUND`, or `not_found` with `if_exists` |
+| `creating`   | the existing operation if the layout matches or with `if_not_exists` (the kind and connection must match either way), else `FAILED_PRECONDITION` | cancels the creation and returns it          |
+| `active`     | `ALREADY_EXISTS`, or `already_exists` with `if_not_exists` (the kind and connection must match either way, else `FAILED_PRECONDITION`)           | new drop operation                           |
+| `dropping`   | `FAILED_PRECONDITION`                                                                                                                            | the existing drop operation                  |
 
-`DropTableGroup` also refuses the default tablegroup, and any tablegroup that
-contains tables, with `FAILED_PRECONDITION`.
+`if_not_exists` ignores a different shard layout, as `IF NOT EXISTS` does in
+PostgreSQL, but not a different kind: creating a managed tablegroup whose name
+is taken by a foreign one, a foreign tablegroup whose name is taken by a
+managed one, or a foreign tablegroup on another connection than the one it
+has, in the `creating` or the `active` state, is `FAILED_PRECONDITION` with
+or without it.
+
+`DropTableGroup` refuses a foreign tablegroup, and `DropForeignTableGroup` a
+managed one, as PostgreSQL's `DROP TABLE` refuses a foreign table: `INVALID_ARGUMENT`, with a `wrong_object_type` (`42809`) diagnostic
+that names the statement to use, which the gateway returns as it is.
+
+Both also refuse the default tablegroup, any tablegroup that
+contains tables, and any tablegroup a routing rule names as its source or
+target, with `FAILED_PRECONDITION`. A rule means an operation still sends
+traffic from or to the tablegroup, and its foreign keys would keep the rows
+from being deleted; the rule's owner removes it first (`DeleteRoutingRules`).
+Rule writes take the same `catalog_state` lock and refuse a dropping
+tablegroup, so no rule can appear after the drop is recorded.
 
 The default tablegroup is seeded `active` at catalog creation, so creating it
 is `ALREADY_EXISTS` like any other active tablegroup.
+
+## Foreign tablegroups
+
+A foreign tablegroup is served by an external PostgreSQL that multigres does
+not manage: a database being migrated into the cluster, or one that stays
+where it is. It is created by `CreateForeignTableGroup` and has one shard,
+`0-inf`. Its `multigres.tablegroup` and `multigres.shard` rows are like any
+other tablegroup's; what only a foreign tablegroup has is a row in
+`multigres.foreign_tablegroup`, keyed by the tablegroup's id, whose
+`connection_id` is a foreign key to the named connection in
+`multigres.connections`, as `pg_foreign_table` holds what only a foreign table
+has. A tablegroup without that row is managed. The row is written in the
+creation's transaction and never changed.
+
+A connection serves at most one foreign tablegroup (`connection_id` is
+unique), so one external database has one pooler in front of it. Two would
+each size their pools to the database's whole `max_connections`, and a fence on
+one tablegroup would leave writes through the other open. A tablegroup being
+dropped keeps its connection until the drop completes. The check is by
+connection: two connections that name the same database are not detected, and
+whoever creates the connections must not do that.
+
+The creation reads the connection `FOR KEY SHARE`, so a concurrent delete of
+the connection waits for the creation and then fails instead of the creation
+failing on the foreign key. A connection cannot be deleted while a foreign
+tablegroup uses it: the migrator's `DropConnection` refuses it as in use
+(`FAILED_PRECONDITION`). The row is deleted with the tablegroup, which releases
+the connection: when the drop completes, or when a cancelled creation that no
+provisioner claimed is deleted.
+
+A tablegroup is either foreign or managed, and `CreateTableGroup` never creates
+a foreign one. The default tablegroup is never foreign. A foreign tablegroup's shard
+cannot be split: no operation changes a tablegroup's shards after creation yet
+(the gateway refuses `ALTER TABLEGROUP`), and the one that does must refuse a
+foreign tablegroup, whose connection names a single external database for the
+whole key range.
 
 ## Completion
 
@@ -219,7 +317,18 @@ advances `catalog_state.routing_version`, commits, and publishes the new
 version on the primary's health stream so gateways refetch their cached
 snapshot at once. A creation flips the operation to `done` and the shards and
 tablegroup to `active`. A drop deletes the shard and tablegroup rows and flips
-the drop operation, if there is one, to `done`. The first statement is a
+the drop operation, if there is one, to `done`. In the same write, before it
+commits, it deletes each shard's initialization claim from topology, which is
+keyed by name and would otherwise stop the next tablegroup of that name from
+bootstrapping. A claim that cannot be deleted rolls the write back, so the next
+pass retries it; until the commit the `dropping` row keeps the name from being
+reused, so no newer tablegroup's claim can be deleted. Topology is not part of
+the transaction, so a write that fails after deleting claims leaves the
+tablegroup `dropping` with claims missing. That is safe to stay in and to retry
+from, on this primary or the next: `dropping` never goes back to `active`,
+nothing is left to bootstrap under the name once no pooler carries the id and
+the provision claim is released, and deleting a claim that is already gone is
+not an error. The first statement is a
 compare-and-set on the operation's or tablegroup's state, so a repeated or
 concurrent completion finds nothing to do and advances nothing. Recording or
 clearing a transient `last_error` goes through the same path and, touching
@@ -252,15 +361,15 @@ has no drop operation to record on, and is covered by the log alone.
 
 What this looks like from each side:
 
-| Scenario                                                     | Behavior                                                                                                                                                                                         |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Caller disconnects while waiting                             | The operation continues; `GetOperation` shows it                                                                                                                                                 |
-| `DropTableGroup` while the tablegroup is still being created | The creation is cancelled and fails on the next pass; a cancel that lands before the completing transaction commits wins. If it completed first, a repeated drop drops the now-active tablegroup |
-| Catalog primary fails over                                   | The new primary's first pass resumes every pending operation                                                                                                                                     |
-| Provisioner restarts                                         | It reconciles from the list; nothing in Multigres changes                                                                                                                                        |
-| Multiadmin or the catalog unreachable from the provisioner   | The provisioner must add nothing and remove nothing until a read succeeds                                                                                                                        |
-| Teardown never deletes the pooler records                    | The drop stays `dropping`, with `poolers_registered` showing what is left                                                                                                                        |
-| The provisioner never releases its claim                     | The drop stays `dropping` until the claim is released or an operator removes it, like a leaked Kubernetes finalizer                                                                              |
-| The list comes from a former primary that lags               | A change is delayed; nothing is removed, since absence is not a signal                                                                                                                           |
-| Duplicate `CreateTableGroup` or `DropTableGroup`             | The second caller gets the same operation                                                                                                                                                        |
-| Drop then recreate with the same name                        | The new id excludes the old poolers                                                                                                                                                              |
+| Scenario                                                     | Behavior                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Caller disconnects while waiting                             | The operation continues; `GetOperation` shows it                                                                                                                                                                                                                                                                                          |
+| `DropTableGroup` while the tablegroup is still being created | The creation is cancelled and fails on the next pass, leaving the tablegroup `dropping`. The gateway then drops again and waits for the rows to go, so `DROP TABLEGROUP` succeeds only once the name is free. A cancel that lands before the completing write commits wins; one that lands after finds the tablegroup active and drops it |
+| Catalog primary fails over                                   | The new primary's first pass resumes every pending operation                                                                                                                                                                                                                                                                              |
+| Provisioner restarts                                         | It reconciles from the list; nothing in Multigres changes                                                                                                                                                                                                                                                                                 |
+| Multiadmin or the catalog unreachable from the provisioner   | The provisioner must add nothing and remove nothing until a read succeeds                                                                                                                                                                                                                                                                 |
+| Teardown never deletes the pooler records                    | The drop stays `dropping`, with `poolers_registered` showing what is left                                                                                                                                                                                                                                                                 |
+| The provisioner never releases its claim                     | The drop stays `dropping` until the claim is released or an operator removes it, like a leaked Kubernetes finalizer                                                                                                                                                                                                                       |
+| The list comes from a former primary that lags               | A change is delayed; nothing is removed, since absence is not a signal                                                                                                                                                                                                                                                                    |
+| Duplicate `CreateTableGroup` or `DropTableGroup`             | The second caller gets the same operation                                                                                                                                                                                                                                                                                                 |
+| Drop then recreate with the same name                        | The new id excludes the old poolers                                                                                                                                                                                                                                                                                                       |

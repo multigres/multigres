@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/servenv/toporeg"
@@ -115,6 +116,18 @@ type poolerRecord struct {
 	// publish without accumulating multiple pending signals.
 	wakeup chan struct{}
 
+	// writeMu serializes the writes of the record to the topology: the initial registration,
+	// the publisher and the final write of Unregister. Each reads the desired state and the
+	// record it updates, and writes it back at the version it read, so two of them at once
+	// conflict, and the one that wins may carry an older state than the one that lost. Each
+	// takes the desired state it writes only once it holds the lock.
+	//
+	// It is a weight-1 semaphore rather than a sync.Mutex so that a waiter can give up when its
+	// context ends: a registration attempt runs on a short budget and must not wait out a slow
+	// publish, then write with an expired context. A caller whose Acquire returns an error must
+	// not Release.
+	writeSem *semaphore.Weighted
+
 	publisherMu     sync.Mutex
 	publisherCancel context.CancelFunc
 	publisherWG     sync.WaitGroup
@@ -148,6 +161,7 @@ func newPoolerRecord(logger *slog.Logger, topoClient poolerTopoStore, initial *c
 		topoClient: topoClient,
 		wakeup:     make(chan struct{}, 1),
 		registered: make(chan struct{}),
+		writeSem:   semaphore.NewWeighted(1),
 	}
 	r.desired.Store(proto.Clone(initial).(*clustermetadatapb.Multipooler))
 	return r, nil
@@ -344,9 +358,17 @@ func (r *poolerRecord) Register(parent context.Context, alarm func(string)) {
 		// (via Mutate + final publish) so toporeg only needs to manage the
 		// retry goroutine's lifetime.
 		registerFunc := func(ctx context.Context) error {
-			if err := r.topoClient.RegisterMultipooler(ctx, routingStateForPublish(r.Snapshot()), true /* allowUpdate */); err != nil {
+			// Waiting for the lock counts against this attempt's budget; if it runs out,
+			// toporeg retries rather than writing with an expired ctx.
+			if err := r.writeSem.Acquire(ctx, 1); err != nil {
 				return err
 			}
+			defer r.writeSem.Release(1)
+			pub := routingStateForPublish(r.Snapshot())
+			if err := r.topoClient.RegisterMultipooler(ctx, pub, true /* allowUpdate */); err != nil {
+				return err
+			}
+			r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
 			r.registeredOnce.Do(func() { close(r.registered) })
 			return nil
 		}
@@ -398,22 +420,37 @@ func (r *poolerRecord) Unregister(ctx context.Context, finalize func(*MutablePoo
 		r.applyMutation(finalize)
 	}
 
-	desired := r.desired.Load()
-	if desired != nil {
-		pub := routingStateForPublish(desired)
-		if !proto.Equal(pub, r.lastPublished.Load()) {
-			if err := r.topoClient.RegisterMultipooler(ctx, pub, true); err != nil {
-				r.logger.WarnContext(ctx, "final publish during Unregister failed; topology may be stale",
-					"error", err,
-					"routing_role", pub.GetRoutingState().GetRole().String(),
-					"serving_status", pub.ServingStatus.String())
-			} else {
-				r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
-			}
-		}
-	}
+	r.publishFinal(ctx)
 
 	r.tr.Unregister()
+}
+
+// publishFinal writes the desired state once more if it differs from the last published one.
+// It does not hold the write lock past the write: Unregister next waits for the registration's retry
+// goroutine, which takes it.
+func (r *poolerRecord) publishFinal(ctx context.Context) {
+	if err := r.writeSem.Acquire(ctx, 1); err != nil {
+		r.logger.WarnContext(ctx, "final publish during Unregister skipped; topology may be stale",
+			"error", err)
+		return
+	}
+	defer r.writeSem.Release(1)
+	desired := r.desired.Load()
+	if desired == nil {
+		return
+	}
+	pub := routingStateForPublish(desired)
+	if proto.Equal(pub, r.lastPublished.Load()) {
+		return
+	}
+	if err := r.topoClient.RegisterMultipooler(ctx, pub, true); err != nil {
+		r.logger.WarnContext(ctx, "final publish during Unregister failed; topology may be stale",
+			"error", err,
+			"routing_role", pub.GetRoutingState().GetRole().String(),
+			"serving_status", pub.ServingStatus.String())
+		return
+	}
+	r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
 }
 
 // runPublisher is the background loop. It exits when ctx is cancelled.
@@ -441,6 +478,10 @@ func (r *poolerRecord) publisherLoop(ctx context.Context, tickC <-chan time.Time
 // publishIfNeeded writes the desired state to etcd if it differs from the
 // last successfully published state. A no-op when state is already current.
 func (r *poolerRecord) publishIfNeeded(ctx context.Context) {
+	if err := r.writeSem.Acquire(ctx, 1); err != nil {
+		return // ctx ended (shutdown); nothing to publish
+	}
+	defer r.writeSem.Release(1)
 	desired := r.desired.Load()
 	if desired == nil {
 		return

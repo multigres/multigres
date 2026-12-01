@@ -791,6 +791,42 @@ message CreateTableGroupResponse {
   bool already_exists = 3;
 }
 
+// CreateForeignTableGroupRequest records the intent to create a foreign
+// tablegroup: one served by an external PostgreSQL rather than by postgres
+// instances of its own. It has one shard, 0-inf, served by the connection.
+message CreateForeignTableGroupRequest {
+  // name is the tablegroup name as written in SQL.
+  string name = 1;
+  // connection names the connection (in the catalog's connections table) of
+  // the external PostgreSQL that serves the tablegroup. Fixed at creation.
+  string connection = 2;
+  // if_not_exists makes an already-active foreign tablegroup of this name and
+  // connection a no-op (already_exists is set on the response) instead of an
+  // error, and joins its creation if it is in flight. A tablegroup of the name
+  // that is managed, or foreign on another connection, is an error either way.
+  bool if_not_exists = 3;
+  // caller_role is the PostgreSQL role the gateway's SQL client is connected
+  // as. When set, the connection must be one the role may use (its owner_role,
+  // or a role it is a member of), the same check the migrator applies to
+  // CreateMigrationRequest.caller_role; a connection it may not use is
+  // reported as not existing. Empty on a path with no SQL identity, which
+  // skips the check.
+  string caller_role = 4;
+}
+
+// CreateForeignTableGroupResponse identifies the operation that creates the
+// foreign tablegroup.
+message CreateForeignTableGroupResponse {
+  // operation_id is the operation to poll with GetOperation. Empty when
+  // already_exists is set.
+  string operation_id = 1;
+  // tablegroup_id is the catalog identity of the tablegroup.
+  int64 tablegroup_id = 2;
+  // already_exists is set when the foreign tablegroup was already active and
+  // if_not_exists was requested; nothing was changed.
+  bool already_exists = 3;
+}
+
 // GetOperationRequest looks up one catalog operation.
 message GetOperationRequest {
   // operation_id is the operation's UUID, as returned by CreateTableGroup or
@@ -858,6 +894,11 @@ message Operation {
   // provisioner has released its claim (TableGroupProvisionClaim). Zero for a
   // creation.
   int32 poolers_registered = 12;
+  // claim_held is, for a drop that is not done, whether a provisioner still
+  // holds its claim on the tablegroup (TableGroupProvisionClaim), read at call
+  // time. A drop with no pooler records and the claim held is waiting for the
+  // provisioner to finish removing what it provisioned. False for a creation.
+  bool claim_held = 13;
 }
 
 // DropTableGroupRequest records the intent to drop a tablegroup.
@@ -867,6 +908,12 @@ message DropTableGroupRequest {
   // if_exists makes a missing tablegroup a no-op (not_found is set on the
   // response) instead of an error.
   bool if_exists = 2;
+  // tablegroup_id, when set, pins the drop to that incarnation of the name:
+  // a tablegroup of the name with another id is treated as missing. A caller
+  // repeating a drop (the gateway after cancelling a creation) sets it from
+  // the first response, so it never acts on a tablegroup another session
+  // created under the same name in between.
+  int64 tablegroup_id = 3;
 }
 
 // DropTableGroupResponse identifies the operation to wait on.
@@ -885,6 +932,28 @@ message DropTableGroupResponse {
   bool not_found = 3;
   // cancelled_creation is set when the tablegroup was still being created and
   // the drop requested cancellation of that creation instead.
+  bool cancelled_creation = 4;
+}
+
+// DropForeignTableGroupRequest records the intent to drop a foreign
+// tablegroup. Its fields are those of DropTableGroupRequest.
+message DropForeignTableGroupRequest {
+  // name is the tablegroup name as written in SQL.
+  string name = 1;
+  // if_exists makes a missing tablegroup a no-op (not_found is set on the
+  // response) instead of an error.
+  bool if_exists = 2;
+  // tablegroup_id, when set, pins the drop to that incarnation of the name
+  // (see DropTableGroupRequest.tablegroup_id).
+  int64 tablegroup_id = 3;
+}
+
+// DropForeignTableGroupResponse identifies the operation to wait on, as
+// DropTableGroupResponse does.
+message DropForeignTableGroupResponse {
+  string operation_id = 1;
+  int64 tablegroup_id = 2;
+  bool not_found = 3;
   bool cancelled_creation = 4;
 }
 
@@ -916,6 +985,10 @@ message TableGroup {
   shardingcatalog.TableGroupState state = 3;
   // shards is the shard layout in canonical order.
   repeated string shards = 4;
+  // connection is the name of the connection that serves a foreign
+  // tablegroup (its one shard, from the external PostgreSQL the connection
+  // names); empty for a managed tablegroup.
+  string connection = 5;
 }
 
 // GetRoutingSnapshotRequest asks the catalog primary for the sharding catalog.
@@ -1087,4 +1160,31 @@ message RefreshFencesResponse {
   int64 routing_version = 1;
   // fenced reports whether the snapshot fences the pooler's scope.
   bool fenced = 2;
+}
+
+// FenceAck records that one shard's primary was drained for one admission
+// fence.
+message FenceAck {
+  // fence_id is the catalog id of the fence (Fence.fence_id).
+  int64 fence_id = 1;
+  // shard_id is the catalog id of the drained shard: the fence's own shard,
+  // or, for a fence on a whole tablegroup, a shard of that tablegroup.
+  int64 shard_id = 2;
+  // pooler_id is the sender's component id, for observability only.
+  string pooler_id = 3;
+  // consensus_rule is the routing rule the sender was primary under; unset
+  // for an unmanaged pooler, which has none. An ack never replaces one
+  // recorded under a newer rule.
+  clustermetadata.RuleNumber consensus_rule = 4;
+}
+
+// AckFencesRequest records that the sender's shard is drained for each fence.
+message AckFencesRequest {
+  // acks are the fences to acknowledge: at least one.
+  repeated FenceAck acks = 1;
+}
+
+// AckFencesResponse is empty: success means every ack of a fence that still
+// exists is recorded.
+message AckFencesResponse {
 }

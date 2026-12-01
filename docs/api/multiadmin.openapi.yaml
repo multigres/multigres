@@ -4742,6 +4742,13 @@ components:
       additionalProperties: false
       description: TableGroup is a tablegroup as recorded in the catalog.
       properties:
+        connection:
+          description: |-
+            connection is the name of the connection that serves a foreign
+             tablegroup (its one shard, from the external PostgreSQL the connection
+             names); empty for a managed tablegroup.
+          title: connection
+          type: string
         name:
           title: name
           type: string

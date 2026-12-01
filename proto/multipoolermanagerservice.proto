@@ -176,8 +176,12 @@ service MultipoolerManager {
   // first the open transactions finish while single queries continue, then
   // single queries stop too and the in-flight ones finish. Each stage also
   // waits for requests admitted before it that hold no connection yet. The
-  // call returns once the drain completes; at drain_timeout the remaining
-  // reserved connections are force-closed and their transactions get 40001.
+  // call returns once the drain completes. At drain_timeout the pooler ends
+  // the work left: it stops lending connections, terminates the backends
+  // still lent (their transactions get 40001) and confirms each exited, then
+  // waits until nothing admitted is left; an unmanaged pooler only waits. If
+  // it cannot, the call fails with UNAVAILABLE and the pooler stays closed to
+  // new work; a later call drains again. So success means drained.
   // A call that finds a drain already running waits for that drain instead,
   // bounded by its own deadline. A read that finds no fence on the scope
   // reopens the gate, cancelling a running drain. A refresh that changes
@@ -190,8 +194,30 @@ service MultipoolerManager {
   // snapshot below min_routing_version returns FAILED_PRECONDITION. A drain
   // that is cancelled by a concurrent unfence or a change of the pooler's
   // role is followed by a new read, whose result is returned.
+  //
+  // A primary pooler whose gate the call closed, or found closed, records
+  // that it is drained for each fence on its scope (AckFences) before it
+  // returns. If the catalog primary cannot be reached, the call fails with
+  // UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+  // FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+  // ack.
   rpc RefreshFences(multipoolermanagerdata.RefreshFencesRequest)
       returns (multipoolermanagerdata.RefreshFencesResponse);
+
+  // AckFences records that the sender's shard is drained for each fence: the
+  // sender is a routing-primary pooler whose fence gate closed after a drain,
+  // in the gate epoch in which it read the fences (see RefreshFences).
+  // Served only by the catalog primary; a pooler of the catalog shard that is
+  // not its elected primary answers UNAVAILABLE, for the sender to find the
+  // primary and ask again, and a pooler off the catalog shard answers
+  // FAILED_PRECONDITION.
+  //
+  // An ack replaces the one recorded for the same fence and shard, unless that
+  // one was sent under a newer consensus rule. An ack of a fence that no
+  // longer exists is skipped. An ack whose shard is not in the
+  // fence's scope fails the call with FAILED_PRECONDITION.
+  rpc AckFences(multipoolermanagerdata.AckFencesRequest)
+      returns (multipoolermanagerdata.AckFencesResponse);
 
   //
   // PostgreSQL Configuration Reload
@@ -223,6 +249,16 @@ service MultipoolerManager {
   rpc CreateTableGroup(multipoolermanagerdata.CreateTableGroupRequest)
       returns (multipoolermanagerdata.CreateTableGroupResponse);
 
+  // CreateForeignTableGroup records the intent to create a foreign
+  // tablegroup, served by the external PostgreSQL a connection names: the
+  // same rows CreateTableGroup writes for one 0-inf shard, and a
+  // multigres.foreign_tablegroup row naming the connection. The provisioner
+  // starts a pooler for that shard in front of the external database, and
+  // the completion loop finishes the operation as for any tablegroup.
+  // Idempotent on the name and connection.
+  rpc CreateForeignTableGroup(multipoolermanagerdata.CreateForeignTableGroupRequest)
+      returns (multipoolermanagerdata.CreateForeignTableGroupResponse);
+
   // GetOperation returns the current state of a catalog operation, with
   // progress derived from topology for an in-flight tablegroup creation.
   rpc GetOperation(multipoolermanagerdata.GetOperationRequest)
@@ -234,11 +270,19 @@ service MultipoolerManager {
   // provisioner tears it down and releases its provision claim, and the
   // completion loop deletes the catalog rows once no pooler record carrying
   // its id and no claim for it remain in topology. A tablegroup still
-  // being created has that creation cancelled instead. The default tablegroup
-  // and tablegroups that contain tables cannot be dropped. Idempotent: a
-  // repeat while dropping returns the existing operation.
+  // being created has that creation cancelled instead. The default
+  // tablegroup, tablegroups that contain tables, and tablegroups a routing
+  // rule names as source or target cannot be dropped. Idempotent: a repeat
+  // while dropping returns the existing operation.
   rpc DropTableGroup(multipoolermanagerdata.DropTableGroupRequest)
       returns (multipoolermanagerdata.DropTableGroupResponse);
+
+  // DropForeignTableGroup records the intent to drop a foreign tablegroup, as
+  // DropTableGroup does for a managed one, with the same lifecycle and
+  // refusals. Each refuses a tablegroup of the other kind with
+  // wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
+  rpc DropForeignTableGroup(multipoolermanagerdata.DropForeignTableGroupRequest)
+      returns (multipoolermanagerdata.DropForeignTableGroupResponse);
 
   // ListTableGroups returns every non-default tablegroup with its shard
   // layout: creating and active ones for the provisioner to provision,

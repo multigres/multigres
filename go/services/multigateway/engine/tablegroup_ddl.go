@@ -29,13 +29,15 @@ import (
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/preparedstatement"
 	"github.com/multigres/multigres/go/common/sqltypes"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
 )
 
-// CREATE TABLEGROUP and DROP TABLEGROUP run in the gateway, not in postgres:
-// the catalog primary records the intent (the pooler manager's
-// CreateTableGroup and DropTableGroup RPCs), a provisioner acts on it, and the
+// CREATE [FOREIGN] TABLEGROUP and DROP [FOREIGN] TABLEGROUP run in the
+// gateway, not in postgres: the catalog primary records the intent (the pooler
+// manager's CreateTableGroup, CreateForeignTableGroup, DropTableGroup and
+// DropForeignTableGroup RPCs), a provisioner acts on it, and the
 // catalog primary's completion loop finishes the operation once topology
 // reflects it. See docs/sharding/tablegroup-operations.md.
 //
@@ -49,7 +51,9 @@ import (
 // primary serves the call. Errors are gRPC status errors from the pooler.
 type TableGroupAdmin interface {
 	CreateTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.CreateTableGroupRequest) (*multipoolermanagerdatapb.CreateTableGroupResponse, error)
+	CreateForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error)
 	DropTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error)
+	DropForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error)
 	GetOperation(ctx context.Context, database, operationID string) (*multipoolermanagerdatapb.Operation, error)
 }
 
@@ -75,7 +79,8 @@ const tableGroupPollInterval = time.Second
 const tableGroupPrivilegeSQL = "SELECT pg_catalog.current_setting('transaction_read_only'), " +
 	"COALESCE((SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user), false)"
 
-// TableGroupDDL executes CREATE TABLEGROUP or DROP TABLEGROUP. Everything it
+// TableGroupDDL executes CREATE or DROP of a tablegroup or a foreign
+// tablegroup. Everything it
 // runs goes to the catalog shard (constants.IsCatalogShard), never to the
 // tablegroup it names.
 type TableGroupDDL struct {
@@ -84,8 +89,10 @@ type TableGroupDDL struct {
 	pollInterval time.Duration
 
 	drop        bool
+	foreign     bool // a foreign tablegroup, served by an external database
 	name        string
-	shards      []string // CREATE only; empty means one 0-inf shard
+	shards      []string // CREATE TABLEGROUP only; empty means one 0-inf shard
+	connection  string   // CREATE FOREIGN TABLEGROUP only
 	ifNotExists bool     // CREATE only
 	ifExists    bool     // DROP only
 }
@@ -98,19 +105,43 @@ func NewCreateTableGroup(admin TableGroupAdmin, sql, name string, shards []strin
 	}
 }
 
-// NewDropTableGroup returns the primitive for DROP TABLEGROUP.
-func NewDropTableGroup(admin TableGroupAdmin, sql, name string, ifExists bool) *TableGroupDDL {
+// NewCreateForeignTableGroup returns the primitive for CREATE FOREIGN
+// TABLEGROUP: a tablegroup served by the external database connection names.
+func NewCreateForeignTableGroup(admin TableGroupAdmin, sql, name, connection string, ifNotExists bool) *TableGroupDDL {
 	return &TableGroupDDL{
 		admin: admin, sql: sql, pollInterval: tableGroupPollInterval,
-		drop: true, name: name, ifExists: ifExists,
+		foreign: true, name: name, connection: connection, ifNotExists: ifNotExists,
+	}
+}
+
+// NewDropTableGroup returns the primitive for DROP TABLEGROUP, or for DROP
+// FOREIGN TABLEGROUP when foreign is set. Each refuses a tablegroup of the
+// other kind.
+func NewDropTableGroup(admin TableGroupAdmin, sql, name string, foreign, ifExists bool) *TableGroupDDL {
+	return &TableGroupDDL{
+		admin: admin, sql: sql, pollInterval: tableGroupPollInterval,
+		drop: true, foreign: foreign, name: name, ifExists: ifExists,
 	}
 }
 
 func (t *TableGroupDDL) statementName() string {
+	verb := "CREATE "
 	if t.drop {
-		return "DROP TABLEGROUP"
+		verb = "DROP "
 	}
-	return "CREATE TABLEGROUP"
+	if t.foreign {
+		return verb + "FOREIGN TABLEGROUP"
+	}
+	return verb + "TABLEGROUP"
+}
+
+// objectName is the kind of tablegroup the statement acts on, as messages
+// name it.
+func (t *TableGroupDDL) objectName() string {
+	if t.foreign {
+		return "foreign tablegroup"
+	}
+	return "tablegroup"
 }
 
 func (t *TableGroupDDL) StreamExecute(
@@ -125,14 +156,14 @@ func (t *TableGroupDDL) StreamExecute(
 	if err := t.checkSession(ctx, exec, conn, state); err != nil {
 		return err
 	}
-	var database string
+	var database, user string
 	if conn != nil {
-		database = conn.Database()
+		database, user = conn.Database(), conn.User()
 	}
 	if t.drop {
 		return t.runDrop(ctx, database, callback)
 	}
-	return t.runCreate(ctx, database, callback)
+	return t.runCreate(ctx, database, user, callback)
 }
 
 // PortalStreamExecute delegates: the statement takes no parameters.
@@ -185,15 +216,15 @@ func (t *TableGroupDDL) checkSession(ctx context.Context, exec IExecute, conn *s
 		if t.drop {
 			verb = "drop"
 		}
-		return insufficientPrivilegeError(verb)
+		return insufficientPrivilegeError(verb, t.objectName())
 	}
 	return nil
 }
 
-func (t *TableGroupDDL) runCreate(ctx context.Context, database string, callback func(context.Context, *sqltypes.Result) error) error {
-	resp, err := t.admin.CreateTableGroup(ctx, database, &multipoolermanagerdatapb.CreateTableGroupRequest{
-		Name: t.name, Shards: t.shards, IfNotExists: t.ifNotExists,
-	})
+// runCreate creates the tablegroup. user is the caller's role, which a
+// foreign tablegroup's connection must be usable by.
+func (t *TableGroupDDL) runCreate(ctx context.Context, database, user string, callback func(context.Context, *sqltypes.Result) error) error {
+	resp, err := t.create(ctx, database, user)
 	if err != nil {
 		return t.recordError(ctx, err, callback)
 	}
@@ -217,43 +248,116 @@ func (t *TableGroupDDL) runCreate(ctx context.Context, database string, callback
 	return callback(ctx, &sqltypes.Result{CommandTag: t.statementName()})
 }
 
+// create calls the RPC for the statement's kind of tablegroup. The two
+// responses carry the same fields.
+func (t *TableGroupDDL) create(ctx context.Context, database, user string) (*multipoolermanagerdatapb.CreateTableGroupResponse, error) {
+	if !t.foreign {
+		return t.admin.CreateTableGroup(ctx, database, &multipoolermanagerdatapb.CreateTableGroupRequest{
+			Name: t.name, Shards: t.shards, IfNotExists: t.ifNotExists,
+		})
+	}
+	resp, err := t.admin.CreateForeignTableGroup(ctx, database, &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+		Name: t.name, Connection: t.connection, IfNotExists: t.ifNotExists, CallerRole: user,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &multipoolermanagerdatapb.CreateTableGroupResponse{
+		OperationId: resp.GetOperationId(), TablegroupId: resp.GetTablegroupId(), AlreadyExists: resp.GetAlreadyExists(),
+	}, nil
+}
+
 func (t *TableGroupDDL) runDrop(ctx context.Context, database string, callback func(context.Context, *sqltypes.Result) error) error {
-	// A drop issued while the tablegroup is still being created cancels the
-	// creation. If the creation completes before the cancel takes effect, the
-	// tablegroup is now active and the drop is issued again; that can happen
-	// at most once, since an active tablegroup is never creating again.
-	for range 2 {
-		resp, err := t.admin.DropTableGroup(ctx, database, &multipoolermanagerdatapb.DropTableGroupRequest{Name: t.name, IfExists: t.ifExists})
+	resp, err := t.callDrop(ctx, database, &multipoolermanagerdatapb.DropTableGroupRequest{Name: t.name, IfExists: t.ifExists})
+	if err != nil {
+		return t.recordError(ctx, err, callback)
+	}
+	if resp.GetNotFound() {
+		return callback(ctx, &sqltypes.Result{
+			Notices:    []*mterrors.PgDiagnostic{doesNotExistNotice(t.name)},
+			CommandTag: t.statementName(),
+		})
+	}
+	if err := callback(ctx, &sqltypes.Result{Notices: []*mterrors.PgDiagnostic{droppingNotice(t.name, resp.GetOperationId(), resp.GetCancelledCreation())}}); err != nil {
+		return err
+	}
+	op, err := t.wait(ctx, database, resp.GetOperationId())
+	if err != nil {
+		return err
+	}
+	if resp.GetCancelledCreation() {
+		// The drop cancelled a creation still in flight; the second drop is
+		// what makes success mean the name is free. It is pinned to the
+		// incarnation the first one acted on, so a tablegroup another session
+		// created under the name in between reads as not found rather than
+		// being dropped. A cancelled creation can only end failed: the
+		// completing write checks cancel_requested, and a creation that
+		// completed before the cancel leaves an active tablegroup, which the
+		// first drop would have dropped rather than cancelled. Failed leaves
+		// the tablegroup dropping, or already gone, and a drop of that cannot
+		// be refused, so a transient error there is retried: the first drop
+		// already took effect.
+		if op.GetState() != multipoolermanagerdatapb.OperationState_OPERATION_STATE_FAILED {
+			return changedStateError(t.name)
+		}
+		// The rows may already be gone; that is the drop having happened.
+		resp, err = t.dropAgain(ctx, database, &multipoolermanagerdatapb.DropTableGroupRequest{
+			Name: t.name, TablegroupId: resp.GetTablegroupId(), IfExists: true,
+		})
 		if err != nil {
 			return t.recordError(ctx, err, callback)
 		}
 		if resp.GetNotFound() {
-			return callback(ctx, &sqltypes.Result{
-				Notices:    []*mterrors.PgDiagnostic{doesNotExistNotice(t.name)},
-				CommandTag: t.statementName(),
-			})
+			return callback(ctx, &sqltypes.Result{CommandTag: t.statementName()})
 		}
-		opID := resp.GetOperationId()
-		if err := callback(ctx, &sqltypes.Result{Notices: []*mterrors.PgDiagnostic{droppingNotice(t.name, opID, resp.GetCancelledCreation())}}); err != nil {
+		if resp.GetCancelledCreation() {
+			return changedStateError(t.name)
+		}
+		if err := callback(ctx, &sqltypes.Result{Notices: []*mterrors.PgDiagnostic{droppingNotice(t.name, resp.GetOperationId(), false)}}); err != nil {
 			return err
 		}
-		op, err := t.wait(ctx, database, opID)
-		if err != nil {
+		if op, err = t.wait(ctx, database, resp.GetOperationId()); err != nil {
 			return err
 		}
-		// A cancelled creation ends failed, which is the drop succeeding. One
-		// that ended done finished first; drop the now-active tablegroup.
-		if resp.GetCancelledCreation() && op.GetState() == multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE {
-			continue
-		}
-		// A drop never fails, but a failed one must not report success: its
-		// shards and their data would still be there.
-		if !resp.GetCancelledCreation() && op.GetState() == multipoolermanagerdatapb.OperationState_OPERATION_STATE_FAILED {
-			return operationFailedError(fmt.Sprintf("tablegroup %q was not dropped", t.name), op)
-		}
-		return callback(ctx, &sqltypes.Result{CommandTag: t.statementName()})
 	}
-	return changedStateError(t.name)
+	// A drop never fails, but a failed one must not report success: its
+	// shards and their data would still be there.
+	if op.GetState() == multipoolermanagerdatapb.OperationState_OPERATION_STATE_FAILED {
+		return operationFailedError(fmt.Sprintf("tablegroup %q was not dropped", t.name), op)
+	}
+	return callback(ctx, &sqltypes.Result{CommandTag: t.statementName()})
+}
+
+// dropAgain drops a tablegroup whose creation this statement cancelled,
+// retrying transient errors as wait does. See runDrop for why that is safe
+// here and not for a drop in general. The error is the admin's own, for
+// recordError.
+func (t *TableGroupDDL) dropAgain(ctx context.Context, database string, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
+	var resp *multipoolermanagerdatapb.DropTableGroupResponse
+	err := t.pollUntil(ctx, func() (bool, error) {
+		var err error
+		resp, err = t.callDrop(ctx, database, req)
+		return err == nil, err
+	})
+	return resp, err
+}
+
+// callDrop calls the RPC for the statement's kind of tablegroup, DropTableGroup
+// or DropForeignTableGroup. The two take and answer the same fields.
+func (t *TableGroupDDL) callDrop(ctx context.Context, database string, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
+	if !t.foreign {
+		return t.admin.DropTableGroup(ctx, database, req)
+	}
+	resp, err := t.admin.DropForeignTableGroup(ctx, database, &multipoolermanagerdatapb.DropForeignTableGroupRequest{
+		Name: req.GetName(), IfExists: req.GetIfExists(), TablegroupId: req.GetTablegroupId(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &multipoolermanagerdatapb.DropTableGroupResponse{
+		OperationId: resp.GetOperationId(), TablegroupId: resp.GetTablegroupId(),
+		NotFound: resp.GetNotFound(), CancelledCreation: resp.GetCancelledCreation(),
+	}, nil
 }
 
 // wait polls the operation until it is done or failed. Transient errors
@@ -261,26 +365,44 @@ func (t *TableGroupDDL) runDrop(ctx context.Context, database string, callback f
 // ctx ends; ctx ending returns its error, which the server reports as a
 // cancel or a statement timeout. Either way the operation itself continues.
 func (t *TableGroupDDL) wait(ctx context.Context, database, opID string) (*multipoolermanagerdatapb.Operation, error) {
+	var op *multipoolermanagerdatapb.Operation
+	err := t.pollUntil(ctx, func() (bool, error) {
+		var err error
+		if op, err = t.admin.GetOperation(ctx, database, opID); err != nil {
+			return false, err
+		}
+		if op == nil {
+			return false, missingOperationStateError(opID)
+		}
+		s := op.GetState()
+		return s == multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE || s == multipoolermanagerdatapb.OperationState_OPERATION_STATE_FAILED, nil
+	})
+	if err != nil {
+		return nil, tableGroupAdminError(err)
+	}
+	return op, nil
+}
+
+// pollUntil calls fn every pollInterval until it reports done, ctx ends, or
+// it returns an error that is not transient (isTransientAdminError). The
+// error is fn's own, or ctx's when ctx ended.
+func (t *TableGroupDDL) pollUntil(ctx context.Context, fn func() (done bool, err error)) error {
 	ticker := time.NewTicker(t.pollInterval)
 	defer ticker.Stop()
 	for {
-		op, err := t.admin.GetOperation(ctx, database, opID)
+		done, err := fn()
 		switch {
+		case err == nil && done:
+			return nil
 		case err == nil:
-			if op == nil {
-				return nil, missingOperationStateError(opID)
-			}
-			if s := op.GetState(); s == multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE || s == multipoolermanagerdatapb.OperationState_OPERATION_STATE_FAILED {
-				return op, nil
-			}
 		case ctx.Err() != nil:
-			return nil, ctx.Err()
+			return ctx.Err()
 		case !isTransientAdminError(err):
-			return nil, tableGroupAdminError(err)
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-ticker.C:
 		}
 	}
@@ -302,10 +424,11 @@ func unansweredPrivilegeCheckError(statement string) *mterrors.PgDiagnostic {
 }
 
 // insufficientPrivilegeError rejects a caller that is not a superuser, worded
-// as PostgreSQL rejects CREATE EVENT TRIGGER. verb is "create" or "drop".
-func insufficientPrivilegeError(verb string) *mterrors.PgDiagnostic {
-	d := mterrors.NewPgError("ERROR", mterrors.PgSSInsufficientPrivilege, "permission denied to "+verb+" tablegroup", "")
-	d.Hint = "Must be superuser to " + verb + " a tablegroup."
+// as PostgreSQL rejects CREATE EVENT TRIGGER. verb is "create" or "drop";
+// object is "tablegroup" or "foreign tablegroup".
+func insufficientPrivilegeError(verb, object string) *mterrors.PgDiagnostic {
+	d := mterrors.NewPgError("ERROR", mterrors.PgSSInsufficientPrivilege, "permission denied to "+verb+" "+object, "")
+	d.Hint = "Must be superuser to " + verb + " a " + object + "."
 	return d
 }
 
@@ -337,8 +460,11 @@ func droppingNotice(name, opID string, cancelledCreation bool) *mterrors.PgDiagn
 	return operationNotice(msg, opID, false)
 }
 
-// changedStateError reports a drop whose both attempts cancelled a creation
-// that completed before the cancel took effect.
+// changedStateError reports a drop that cancelled a creation and cannot finish
+// the job because the pooler broke its contract: the cancelled creation ended
+// done, or the second drop answered with a cancelled creation. A cancelled
+// creation always ends failed, leaving the tablegroup dropping or gone, and
+// never creating again.
 func changedStateError(name string) *mterrors.PgDiagnostic {
 	return mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
 		fmt.Sprintf("tablegroup %q changed state while being dropped", name), "")
@@ -434,6 +560,8 @@ func outcomeUnknown(err error) bool {
 
 // tableGroupAdminError maps a pooler error to the PostgreSQL error a client
 // expects, keeping the pooler's message, which already names the tablegroup.
+// A diagnostic the pooler attached to the error, such as a drop of the wrong
+// kind of tablegroup, is returned as it is.
 func tableGroupAdminError(err error) error {
 	var d *mterrors.PgDiagnostic
 	if errors.As(err, &d) {
@@ -442,6 +570,11 @@ func tableGroupAdminError(err error) error {
 	st, ok := status.FromError(err)
 	if !ok {
 		return err
+	}
+	for _, detail := range st.Details() {
+		if rpcErr, ok := detail.(*mtrpcpb.RPCError); ok && rpcErr.GetPgDiagnostic() != nil {
+			return mterrors.PgDiagnosticFromProto(rpcErr.GetPgDiagnostic())
+		}
 	}
 	code := mterrors.PgSSInternalError
 	switch st.Code() {
@@ -472,6 +605,9 @@ func (t *TableGroupDDL) GetQuery() string { return t.sql }
 func (t *TableGroupDDL) String() string {
 	if t.drop {
 		return fmt.Sprintf("TableGroupDDL(%s %s if_exists=%t)", t.statementName(), t.name, t.ifExists)
+	}
+	if t.foreign {
+		return fmt.Sprintf("TableGroupDDL(%s %s connection=%s if_not_exists=%t)", t.statementName(), t.name, t.connection, t.ifNotExists)
 	}
 	return fmt.Sprintf("TableGroupDDL(%s %s shards=%v if_not_exists=%t)", t.statementName(), t.name, t.shards, t.ifNotExists)
 }

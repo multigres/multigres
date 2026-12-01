@@ -265,22 +265,27 @@ func isBasic(t types.Type) bool {
 // unwrapping pointers and slices to reach the underlying named type. It returns
 // "" for types with no owning package (basic types, or slices/pointers of them).
 func typePackagePath(t types.Type) string {
+	if pkg := typePackage(t); pkg != nil {
+		return pkg.Path()
+	}
+	return ""
+}
+
+// typePackage returns the package that defines t, unwrapping pointers and
+// slices to reach the underlying named type, or nil if t has no owning package.
+func typePackage(t types.Type) *types.Package {
 	switch u := t.(type) {
 	case *types.Pointer:
-		return typePackagePath(u.Elem())
+		return typePackage(u.Elem())
 	case *types.Slice:
-		return typePackagePath(u.Elem())
+		return typePackage(u.Elem())
 	case *types.Named:
-		if pkg := u.Obj().Pkg(); pkg != nil {
-			return pkg.Path()
-		}
+		return u.Obj().Pkg()
 	case *types.Alias:
 		// An alias belongs to the package that declares it, not the package
 		// of its target: "type Oid = pgoid.Oid" in the AST package is a local
 		// type, so fields using it keep being deep-cloned.
-		if pkg := u.Obj().Pkg(); pkg != nil {
-			return pkg.Path()
-		}
+		return u.Obj().Pkg()
 	}
-	return ""
+	return nil
 }

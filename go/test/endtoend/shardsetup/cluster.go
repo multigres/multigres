@@ -113,6 +113,18 @@ type ShardSetup struct {
 	// - Primary: synchronous_standby_names, synchronous_commit
 	// - Replicas: primary_conninfo
 	BaselineGucs map[string]map[string]string
+
+	// TableGroups holds the tablegroups provisioned by WithTableGroup,
+	// AddTableGroup or ProvisionTableGroup, by name. Their shards' processes
+	// are kept here and never in Multipoolers or MultiorchInstances, so
+	// every field above keeps meaning the catalog shard (default/0-inf).
+	TableGroups map[string]*ProvisionedTableGroup
+
+	// database is the database the setup created in topology.
+	database string
+	// provisionConfig is the part of the setup's configuration the
+	// provisioner applies to the poolers and multiorchs it starts.
+	provisionConfig provisionConfig
 }
 
 // Context returns the running context for this setup, which is cancelled when Cleanup() is called.
@@ -259,6 +271,16 @@ func (s *ShardSetup) CreateMultipoolerInstance(t *testing.T, name string, grpcPo
 	if s.Multipoolers == nil {
 		s.Multipoolers = make(map[string]*MultipoolerInstance)
 	}
+	inst := s.newMultipoolerInstance(t, name, grpcPort, pgPort, multipoolerPort)
+	s.Multipoolers[name] = inst
+	return inst
+}
+
+// newMultipoolerInstance creates a multipooler instance (pgctld + multipooler
+// pair) without adding it to any shard's bookkeeping. CreateMultipoolerInstance
+// adds it to the catalog shard; the provisioner adds it to a provisioned shard.
+func (s *ShardSetup) newMultipoolerInstance(t *testing.T, name string, grpcPort, pgPort, multipoolerPort int) *MultipoolerInstance {
+	t.Helper()
 
 	// Generate pgBackRest certificates once for the entire setup (shared across all multipoolers)
 	if s.PgBackRestCertPaths == nil {
@@ -284,14 +306,11 @@ func (s *ShardSetup) CreateMultipoolerInstance(t *testing.T, name string, grpcPo
 		"localhost:"+strconv.Itoa(grpcPort), pgctld.PoolerDir, pgPort, s.EtcdClientAddr, s.CellName,
 		s.PgBackRestCertPaths, pgbackrestPort)
 
-	inst := &MultipoolerInstance{
+	return &MultipoolerInstance{
 		Name:        name,
 		Pgctld:      pgctld,
 		Multipooler: multipooler,
 	}
-
-	s.Multipoolers[name] = inst
-	return inst
 }
 
 // CreateMultipoolerProcessInstance creates a new multipooler process instance configuration.
@@ -339,6 +358,16 @@ func (s *ShardSetup) CreateMultiorchInstance(t *testing.T, name string, watchTar
 	if s.MultiorchInstances == nil {
 		s.MultiorchInstances = make(map[string]*ProcessInstance)
 	}
+	instance := s.newMultiorchInstance(t, name, watchTargets, config)
+	s.MultiorchInstances[name] = instance
+	return instance, instance.CleanupFunc(t.Logf)
+}
+
+// newMultiorchInstance creates a multiorch instance without adding it to any
+// shard's bookkeeping. CreateMultiorchInstance adds it to the catalog shard;
+// the provisioner gives it to a provisioned shard.
+func (s *ShardSetup) newMultiorchInstance(t *testing.T, name string, watchTargets []string, config *SetupConfig) *ProcessInstance {
+	t.Helper()
 
 	orchDataDir := filepath.Join(s.TempDir, name)
 	logFile := filepath.Join(orchDataDir, "multiorch.log")
@@ -366,11 +395,7 @@ func (s *ShardSetup) CreateMultiorchInstance(t *testing.T, name string, watchTar
 		LogLevel:                 config.LogLevel,
 	}
 
-	// Apply defaults if not specified (0s for fast tests)
-
-	s.MultiorchInstances[name] = instance
-
-	return instance, instance.CleanupFunc(t.Logf)
+	return instance
 }
 
 // CreateMultigatewayInstance creates a multigateway process instance.
@@ -466,16 +491,16 @@ func (s *ShardSetup) Cleanup(testsFailed bool) {
 	// For pgctld this issues pg_ctl stop via gRPC, which releases System V
 	// shared memory segments. The gRPC call must happen while the context
 	// is still active so it can reach the running pgctld.
-	for _, inst := range s.Multipoolers {
-		if inst.Multipooler != nil {
-			inst.Multipooler.TerminateGracefully(logf, 5*time.Second)
+	//
+	// Provisioned shards go first, each multiorch before its poolers so it
+	// doesn't react to them stopping.
+	for _, sh := range s.provisionedShards() {
+		if sh.Multiorch != nil {
+			sh.Multiorch.TerminateGracefully(logf, 5*time.Second)
 		}
-		if inst.Pgctld != nil {
-			// pgctld needs longer: stopPostgreSQL issues pg_ctl stop
-			// via gRPC (10s timeout) before SIGTERM is sent.
-			inst.Pgctld.TerminateGracefully(logf, 15*time.Second)
-		}
+		terminateMultipoolers(logf, sh.Multipoolers)
 	}
+	terminateMultipoolers(logf, s.Multipoolers)
 	if s.Multigateway != nil {
 		s.Multigateway.TerminateGracefully(logf, 5*time.Second)
 	}
@@ -511,7 +536,22 @@ func (s *ShardSetup) Cleanup(testsFailed bool) {
 	}
 }
 
+// terminateMultipoolers gracefully stops every pooler's multipooler and pgctld.
+func terminateMultipoolers(logf func(string, ...any), poolers map[string]*MultipoolerInstance) {
+	for _, inst := range poolers {
+		if inst.Multipooler != nil {
+			inst.Multipooler.TerminateGracefully(logf, 5*time.Second)
+		}
+		if inst.Pgctld != nil {
+			// pgctld needs longer: stopPostgreSQL issues pg_ctl stop
+			// via gRPC (10s timeout) before SIGTERM is sent.
+			inst.Pgctld.TerminateGracefully(logf, 15*time.Second)
+		}
+	}
+}
+
 // DumpServiceLogs prints the location of service log files to help debug test failures.
+// Every process's log, provisioned shards' included, is under TempDir.
 // Call this before cleanup so logs are available.
 // Always prints the temp directory location. If TEST_PRINT_LOGS env var is set, also prints log contents.
 // Follows the pattern from multipooler/setup_test.go:dumpServiceLogs.
@@ -558,6 +598,22 @@ func (s *ShardSetup) CheckSharedProcesses(t *testing.T) {
 
 	// TODO (@rafa): We can check multiorch processes once
 	// we are able to disable them on a shard basis.
+
+	// Provisioned shards' multiorchs run for the life of the setup, so they
+	// are checked too.
+	for _, sh := range s.provisionedShards() {
+		for name, inst := range sh.Multipoolers {
+			if inst.Pgctld != nil && !inst.Pgctld.IsRunningOrZombie() {
+				dead = append(dead, name+"-pgctld")
+			}
+			if inst.Multipooler != nil && !inst.Multipooler.IsRunningOrZombie() {
+				dead = append(dead, name+"-multipooler")
+			}
+		}
+		if sh.Multiorch != nil && !sh.Multiorch.IsRunningOrZombie() {
+			dead = append(dead, sh.Multiorch.Name)
+		}
+	}
 
 	if len(dead) > 0 {
 		t.Fatalf("Shared test process(es) died: %v. A previous test likely crashed them. Check service logs above.", dead)

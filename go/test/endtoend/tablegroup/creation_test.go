@@ -15,6 +15,7 @@
 package tablegroup
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,15 +24,19 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	validator "github.com/pb33f/libopenapi-validator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/multigres/multigres/go/common/constants"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	multipoolermanagerpb "github.com/multigres/multigres/go/pb/multipoolermanager"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
@@ -166,14 +171,129 @@ func TestTableGroupCreation(t *testing.T) {
 		requireCode(t, err, codes.FailedPrecondition)
 	})
 
+	// The cluster is isolated to this test, so nothing here is cleaned up.
+	t.Run("a tablegroup served by an external postgres", func(t *testing.T) {
+		// The fixture goes around the pooler, to the primary postgres.
+		admin, err := pgx.Connect(t.Context(), fmt.Sprintf("host=127.0.0.1 port=%d user=postgres password=%s dbname=postgres sslmode=disable",
+			setup.PrimaryPgctld(t).PgPort, shardsetup.TestPostgresPassword))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = admin.Close(context.Background()) })
+		_, err = admin.Exec(t.Context(), `INSERT INTO multigres.connections (name, dsn, conninfo) VALUES
+			('ext-src', 'not read', '{"host":["db.example.com"],"port":[5432],"dbname":"postgres","user":"app","password":"secret","sslmode":"require"}')`)
+		require.NoError(t, err)
+
+		foreign := func(connection string, ifNotExists bool) *multipoolermanagerdatapb.CreateForeignTableGroupRequest {
+			return &multipoolermanagerdatapb.CreateForeignTableGroupRequest{Name: "external", Connection: connection, IfNotExists: ifNotExists}
+		}
+		// The other refusals are unit tests of the catalog write; this is the real lookup.
+		_, err = manager.CreateForeignTableGroup(t.Context(), foreign("nope", false))
+		requireCode(t, err, codes.NotFound)
+		assert.Nil(t, prov.find(t, "external"), "a rejected request leaves the catalog unchanged")
+
+		// A caller whose role may not use the connection is told it does not exist, by the
+		// server's own pg_has_role.
+		_, err = admin.Exec(t.Context(), `CREATE ROLE ext_owner; CREATE ROLE ext_stranger;
+			INSERT INTO multigres.connections (name, dsn, conninfo, owner_role)
+			SELECT 'ext-owned', dsn, conninfo, 'ext_owner' FROM multigres.connections WHERE name = 'ext-src'`)
+		require.NoError(t, err)
+		_, err = manager.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+			Name: "external", Connection: "ext-owned", CallerRole: "ext_stranger",
+		})
+		requireCode(t, err, codes.NotFound)
+		assert.Nil(t, prov.find(t, "external"), "a rejected request leaves the catalog unchanged")
+
+		resp, err := manager.CreateForeignTableGroup(t.Context(), foreign("ext-src", false))
+		require.NoError(t, err)
+		assert.Positive(t, resp.GetTablegroupId())
+
+		// The tablegroup has one 0-inf shard, and its foreign_tablegroup row names the connection.
+		var shards []string
+		rows, err := admin.Query(t.Context(), `SELECT shard_name FROM multigres.shard WHERE tablegroup_id = $1`, resp.GetTablegroupId())
+		require.NoError(t, err)
+		shards, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		require.NoError(t, err)
+		assert.Equal(t, []string{constants.DefaultShard}, shards)
+		var servedBy string
+		require.NoError(t, admin.QueryRow(t.Context(), `SELECT c.name FROM multigres.foreign_tablegroup f
+			JOIN multigres.connections c ON c.connection_id = f.connection_id
+			WHERE f.tablegroup_id = $1`, resp.GetTablegroupId()).Scan(&servedBy))
+		assert.Equal(t, "ext-src", servedBy)
+
+		// The provisioner learns the connection from the desired list, and the list is valid
+		// against the published OpenAPI contract.
+		listed := prov.find(t, "external")
+		require.NotNil(t, listed)
+		assert.Equal(t, "ext-src", listed.GetConnection())
+		assert.Equal(t, []string{"0-inf"}, listed.GetShards())
+		assert.Empty(t, prov.find(t, "analytics").GetConnection(), "a managed tablegroup has none")
+
+		// A repeat has to be of the same kind and connection, with or without IF NOT EXISTS,
+		// which ignores the definition otherwise.
+		again, err := manager.CreateForeignTableGroup(t.Context(), foreign("ext-src", false))
+		require.NoError(t, err)
+		assert.Equal(t, resp.GetOperationId(), again.GetOperationId())
+		_, err = manager.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "external"})
+		requireCode(t, err, codes.FailedPrecondition)
+		_, err = manager.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "external", IfNotExists: true})
+		requireCode(t, err, codes.FailedPrecondition)
+		again, err = manager.CreateForeignTableGroup(t.Context(), foreign("ext-src", true))
+		require.NoError(t, err)
+		assert.Equal(t, resp.GetOperationId(), again.GetOperationId())
+
+		// The connection serves this tablegroup only: another name on it is refused, and the
+		// catalog's unique connection_id refuses a second row written around the manager.
+		_, err = manager.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+			Name: "external-two", Connection: "ext-src", IfNotExists: true,
+		})
+		requireCode(t, err, codes.FailedPrecondition)
+		assert.Contains(t, err.Error(), `connection "ext-src" already serves foreign tablegroup "external"`)
+		assert.Nil(t, prov.find(t, "external-two"), "a rejected request leaves the catalog unchanged")
+		_, err = admin.Exec(t.Context(), `INSERT INTO multigres.foreign_tablegroup (tablegroup_id, connection_id)
+			SELECT t.tablegroup_id, f.connection_id FROM multigres.tablegroup t, multigres.foreign_tablegroup f
+			WHERE t.name = 'analytics' AND f.tablegroup_id = $1`, resp.GetTablegroupId())
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		assert.Equal(t, "23505", pgErr.Code, "unique_violation")
+
+		// DROP TABLEGROUP does not drop a foreign tablegroup, and says what does.
+		_, err = manager.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "external"})
+		requireCode(t, err, codes.InvalidArgument)
+		assert.Contains(t, err.Error(), `tablegroup "external" is a foreign tablegroup`)
+		assert.NotNil(t, prov.find(t, "external"), "a refused drop leaves the tablegroup")
+
+		// A connection a foreign tablegroup uses cannot be dropped from under it: the migrator reports
+		// the foreign key as the connection being in use.
+		conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", setup.GetMultipoolerInstance(setup.PrimaryName).Multipooler.GrpcPort),
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		migrator := migratorpb.NewMigratorClient(conn)
+		dropConnection := func() error {
+			_, err := migrator.DropConnection(t.Context(), &migratorpb.DropConnectionRequest{
+				Ref: &migratorpb.ConnectionRef{Ref: &migratorpb.ConnectionRef_Name{Name: "ext-src"}},
+			})
+			return err
+		}
+		err = dropConnection()
+		requireCode(t, err, codes.FailedPrecondition)
+		assert.Contains(t, err.Error(), "connection is referenced by a migration or a foreign tablegroup")
+
+		// DROP FOREIGN TABLEGROUP cancels the creation; no provisioner claimed it, so the
+		// tablegroup, its shard and its foreign_tablegroup row are deleted, which releases the
+		// connection.
+		_, err = manager.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "external"})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return prov.find(t, "external") == nil },
+			provisionTimeout, time.Second, "the cancelled creation was never deleted")
+		require.NoError(t, dropConnection(), "the dropped tablegroup no longer holds the connection")
+	})
+
 	t.Run("provisioned shards complete the creation", func(t *testing.T) {
-		// The poolers and multiorchs provisioned here are stopped when this
-		// subtest ends, so everything that needs them serving is asserted here.
 		require.NotNil(t, tg)
-		prov.provision(t, tg)
+		setup.ProvisionTableGroup(t, tg, shardsetup.DefaultPoolersPerShard)
 		claim, err := setup.TopoServer.GetTableGroupProvisionClaim(t.Context(), "postgres", tg.GetTablegroupId())
 		require.NoError(t, err, "the provisioner claims the id before it provisions")
-		assert.Equal(t, "e2e-provisioner", claim.GetProvisioner())
+		assert.Equal(t, shardsetup.ProvisionerName, claim.GetProvisioner())
 		require.Eventually(t, func() bool {
 			return getOperation(t, manager, op).GetShardsServing() == 2
 		}, provisionTimeout, time.Second, "the provisioned shards never served")
@@ -237,9 +357,10 @@ func replicaName(t *testing.T, setup *shardsetup.ShardSetup) string {
 	return ""
 }
 
-// provisioner stands in for the Kubernetes operator: it reads desired
-// tablegroups from multiadmin's REST API and starts two poolers and a
-// multiorch per shard.
+// provisioner stands in for the Kubernetes operator's view of the catalog: it
+// reads desired tablegroups from multiadmin's REST API. Provisioning and
+// teardown are shardsetup's (ShardSetup.ProvisionTableGroup and
+// RemoveTableGroup).
 type provisioner struct {
 	setup    *shardsetup.ShardSetup
 	contract validator.Validator
@@ -277,32 +398,4 @@ func (p *provisioner) find(t *testing.T, name string) *multipoolermanagerdatapb.
 		}
 	}
 	return nil
-}
-
-// provision claims the tablegroup's id in topology, as the operator must before
-// it provisions anything, then starts each shard's poolers with the catalog id
-// and a multiorch to bootstrap the shard.
-func (p *provisioner) provision(t *testing.T, tg *multipoolermanagerdatapb.TableGroup) {
-	t.Helper()
-	require.NoError(t, p.setup.TopoServer.ClaimTableGroupProvisioning(t.Context(), "postgres", &clustermetadatapb.TableGroupProvisionClaim{
-		Provisioner: "e2e-provisioner", TablegroupId: tg.GetTablegroupId(), TablegroupName: tg.GetName(),
-	}))
-	for _, shard := range tg.GetShards() {
-		for i := range 2 {
-			name := fmt.Sprintf("%s-%d-%s-%d", tg.GetName(), tg.GetTablegroupId(), shard, i)
-			inst := p.setup.CreateMultipoolerInstance(t, name, utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t))
-			inst.Multipooler.ExtraArgs = append(inst.Multipooler.ExtraArgs,
-				"--table-group", tg.GetName(),
-				"--shard", shard,
-				"--tablegroup-id", strconv.FormatInt(tg.GetTablegroupId(), 10),
-			)
-			require.NoError(t, inst.Pgctld.Start(t.Context(), t), "start pgctld %s", name)
-			require.NoError(t, inst.Multipooler.Start(t.Context(), t), "start multipooler %s", name)
-			shardsetup.WaitForManagerReady(t, inst.Multipooler)
-		}
-		orch, _ := p.setup.CreateMultiorchInstance(t, fmt.Sprintf("orch-%s-%d-%s", tg.GetName(), tg.GetTablegroupId(), shard),
-			[]string{fmt.Sprintf("postgres/%s/%s", tg.GetName(), shard)},
-			&shardsetup.SetupConfig{CellName: p.setup.CellName})
-		require.NoError(t, orch.Start(t.Context(), t), "start multiorch for %s/%s", tg.GetName(), shard)
-	}
 }
