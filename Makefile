@@ -32,7 +32,7 @@ PGPROTO_VER = 4.6.6
 export PGPROTO_VER
 
 # List of all commands to build
-CMDS = multigateway multipooler pgctld multiorch multigres multiadmin portpoolserver minigres
+CMDS = multigateway multipooler pgctld multiorch multigres multiadmin portpoolserver minigres pgbackrestd
 CMD_PACKAGES := $(addprefix ./go/cmd/,$(CMDS))
 BIN_DIR = bin
 
@@ -43,7 +43,7 @@ RELEASE_LDFLAGS = -w -s \
 	-X $(SERVENV_PACKAGE).gitCommit=$(GIT_COMMIT) \
 	-X $(SERVENV_PACKAGE).commitDate=$(COMMIT_DATE)
 
-.PHONY: all build build-all clean images install test test-coverage pgregress pgregress-update-patches pgregress-update-patches-docker pgexternal pgexternal-update-patches pgproto pgproto-update-patches proto proto-ts tools parser metrics pgcatalog generate help
+.PHONY: all build build-all clean images image-multigres image-pgctld image-binaries-lint test-pgbackrestd-image install test test-coverage pgregress pgregress-update-patches pgregress-update-patches-docker pgexternal pgexternal-update-patches pgproto pgproto-update-patches proto proto-ts tools parser metrics pgcatalog generate help
 
 ##@ General
 
@@ -184,10 +184,16 @@ build-all: proto parser metrics pgcatalog build ## Build everything (proto + par
 # TODO(sougou): images is a temporary convenience target for a demo.
 # To run it, you need to have Docker installed.
 # There is a kind cluster demo under the demo/k8s/ directory that uses these image tags.
-images:
-	docker build -t multigres/multigres:latest .
-	docker build -f Dockerfile.pgctld -t multigres/pgctld-postgres:latest .
+PGBACKREST_VERSION ?= $(shell cat pgbackrest.version)
+
+images: image-multigres image-pgctld
 	docker build -t multigres/multiadmin-web:latest web/multiadmin
+
+image-multigres:
+	docker build --build-arg PGBACKREST_VERSION=$(PGBACKREST_VERSION) -t multigres/multigres:latest .
+
+image-pgctld:
+	docker build --build-arg PGBACKREST_VERSION=$(PGBACKREST_VERSION) -f Dockerfile.pgctld -t multigres/pgctld-postgres:latest .
 
 # Install binaries to GOPATH/bin
 install: ## Install binaries to GOPATH/bin.
@@ -202,7 +208,14 @@ endif
 naming-lint: ## Enforce single-word names (Multigres/Multipooler/Multiorch/Multigateway/Multiadmin).
 	./tools/naming_linter.sh
 
+image-binaries-lint: ## Check that the Dockerfile copies every binary the multigres image ships.
+	./tools/check_image_binaries.sh
+
 ##@ Testing
+
+test-pgbackrestd-image: image-multigres image-pgctld ## Check the built images' binaries and run pgbackrestd's real pgBackRest tests as PID 1 (Docker).
+	./tools/check_image_binaries.sh --image multigres/multigres:latest
+	./go/cmd/pgbackrestd/testdata/check_pid1.sh multigres/multigres:latest multigres/pgctld-postgres:latest
 
 # Run tests
 test: pb build ## Run all tests.
