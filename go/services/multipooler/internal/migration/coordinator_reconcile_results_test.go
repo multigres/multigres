@@ -71,3 +71,14 @@ func TestReconcile_DoesNotLog(t *testing.T) {
 	require.Error(t, results[testMigID].Err)
 	require.Empty(t, buf.String(), "the caller decides what to report")
 }
+
+func TestReconcile_LeavesOutPhasesWithoutReconcileWork(t *testing.T) {
+	tc := newTestCoord(t)
+	failed := tc.seed(&Migration{ID: 1, Phase: PhaseFailed})
+	copying := tc.seed(&Migration{ID: 2, Phase: PhaseCopying})
+
+	results, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
+	require.NotContains(t, results, failed.ID, "no reconcile work is not a successful retry")
+	require.Contains(t, results, copying.ID)
+}

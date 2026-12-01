@@ -56,18 +56,18 @@ func TestMigrationReconcileLog_PassErrors(t *testing.T) {
 	const failed, recovered = "migration reconcile pass failed", "migration reconcile pass succeeded again"
 
 	for range 4 {
-		l.report(ctx, logger, nil, errors.New("boom"))
+		l.report(ctx, logger, l.current(), nil, errors.New("boom"))
 	}
 	assert.Equal(t, 1, countLogLines(logs, failed, "level=WARN", "error=boom"), "a repeated failure logs once")
 
-	l.report(ctx, logger, nil, errors.New("different"))
+	l.report(ctx, logger, l.current(), nil, errors.New("different"))
 	assert.Equal(t, 2, countLogLines(logs, failed), "changed error text logs again")
 
-	l.report(ctx, logger, nil, nil)
-	l.report(ctx, logger, nil, nil)
+	l.report(ctx, logger, l.current(), nil, nil)
+	l.report(ctx, logger, l.current(), nil, nil)
 	assert.Equal(t, 1, countLogLines(logs, recovered, "level=INFO"), "recovery logs once")
 
-	l.report(ctx, logger, nil, errors.New("different"))
+	l.report(ctx, logger, l.current(), nil, errors.New("different"))
 	assert.Equal(t, 3, countLogLines(logs, failed), "a failure after recovery logs again")
 }
 
@@ -81,46 +81,46 @@ func TestMigrationReconcileLog_PerMigrationResults(t *testing.T) {
 	ok := migration.ReconcileResult{Phase: migration.PhaseCopying}
 
 	for range 4 {
-		l.report(ctx, logger, map[int64]migration.ReconcileResult{1: fail(migration.PhaseCopying, "stuck"), 2: ok}, nil)
+		l.report(ctx, logger, l.current(), map[int64]migration.ReconcileResult{1: fail(migration.PhaseCopying, "stuck"), 2: ok}, nil)
 	}
 	assert.Equal(t, 1, countLogLines(logs, failed), "a repeated failure logs once, and a healthy migration logs nothing")
 	assert.Equal(t, 1, countLogLines(logs, failed, "migration=1", "phase=COPYING", "error=stuck", "level=WARN"))
 
 	// The same error text in another phase is a new failure.
-	l.report(ctx, logger, map[int64]migration.ReconcileResult{1: fail(migration.PhaseExporting, "stuck"), 2: ok}, nil)
+	l.report(ctx, logger, l.current(), map[int64]migration.ReconcileResult{1: fail(migration.PhaseExporting, "stuck"), 2: ok}, nil)
 	assert.Equal(t, 2, countLogLines(logs, failed))
 	assert.Equal(t, 1, countLogLines(logs, failed, "phase=EXPORTING"))
 
 	// Changed error text is a new failure, and a second migration is tracked on its own.
-	l.report(ctx, logger, map[int64]migration.ReconcileResult{
+	l.report(ctx, logger, l.current(), map[int64]migration.ReconcileResult{
 		1: fail(migration.PhaseExporting, "still stuck"),
 		2: fail(migration.PhaseCopying, "stuck"),
 	}, nil)
 	assert.Equal(t, 4, countLogLines(logs, failed))
 
 	// A failed listing keeps the history.
-	l.report(ctx, logger, nil, errors.New("list unavailable"))
-	l.report(ctx, logger, map[int64]migration.ReconcileResult{
+	l.report(ctx, logger, l.current(), nil, errors.New("list unavailable"))
+	l.report(ctx, logger, l.current(), map[int64]migration.ReconcileResult{
 		1: fail(migration.PhaseExporting, "still stuck"),
 		2: fail(migration.PhaseCopying, "stuck"),
 	}, nil)
 	assert.Equal(t, 4, countLogLines(logs, failed))
 
 	// Recovery logs once, a migration that disappears logs nothing, and a later failure logs again.
-	l.report(ctx, logger, map[int64]migration.ReconcileResult{1: {Phase: migration.PhaseImporting}}, nil)
+	l.report(ctx, logger, l.current(), map[int64]migration.ReconcileResult{1: {Phase: migration.PhaseImporting}}, nil)
 	assert.Equal(t, 1, countLogLines(logs, recovered, "migration=1", "level=INFO"))
 	assert.Zero(t, countLogLines(logs, recovered, "migration=2"), "disappearing is not recovering")
-	l.report(ctx, logger, map[int64]migration.ReconcileResult{2: fail(migration.PhaseCopying, "stuck")}, nil)
+	l.report(ctx, logger, l.current(), map[int64]migration.ReconcileResult{2: fail(migration.PhaseCopying, "stuck")}, nil)
 	assert.Equal(t, 5, countLogLines(logs, failed), "a reappearing migration logs afresh")
 }
 
 func TestMigrationReconcileLog_SkippedTickKeepsHistory(t *testing.T) {
 	ctx := context.Background()
 	l, logger, logs := newReconcileLogger()
-	l.report(ctx, logger, nil, errors.New("boom"))
+	l.report(ctx, logger, l.current(), nil, errors.New("boom"))
 
-	l.report(ctx, logger, nil, errMigrationCoordinatorNotReady)
-	l.report(ctx, logger, nil, errors.New("boom"))
+	l.report(ctx, logger, l.current(), nil, errMigrationCoordinatorNotReady)
+	l.report(ctx, logger, l.current(), nil, errors.New("boom"))
 	assert.Equal(t, 1, countLogLines(logs, "migration reconcile pass failed"))
 	assert.Zero(t, countLogLines(logs, "succeeded again"))
 }
@@ -130,15 +130,15 @@ func TestMigrationReconcileLog_ResetStartsAfresh(t *testing.T) {
 	fail := map[int64]migration.ReconcileResult{1: {Phase: migration.PhaseCopying, Err: errors.New("stuck")}}
 	for name, reset := range map[string]func(l *migrationReconcileLog, logger *slog.Logger){
 		"role mismatch": func(l *migrationReconcileLog, logger *slog.Logger) {
-			l.report(ctx, logger, nil, &roleMismatchError{message: "standby"})
+			l.report(ctx, logger, l.current(), nil, &roleMismatchError{message: "standby"})
 		},
 		"promotion": func(l *migrationReconcileLog, _ *slog.Logger) { l.reset() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			l, logger, logs := newReconcileLogger()
-			l.report(ctx, logger, fail, errors.New("boom"))
+			l.report(ctx, logger, l.current(), fail, errors.New("boom"))
 			reset(l, logger)
-			l.report(ctx, logger, fail, errors.New("boom"))
+			l.report(ctx, logger, l.current(), fail, errors.New("boom"))
 			assert.Equal(t, 2, countLogLines(logs, "migration reconcile pass failed"))
 			assert.Equal(t, 2, countLogLines(logs, "reconcile migration failed"))
 			assert.Zero(t, countLogLines(logs, "succeeded again"), "a reset is not a recovery")
@@ -152,9 +152,9 @@ func TestForgetMigrationState_ResetsReconcileLog(t *testing.T) {
 	var logs syncBuffer
 	pm.logger = slog.New(slog.NewTextHandler(&logs, nil))
 
-	pm.migrationReconcileLog.report(ctx, pm.logger, nil, errors.New("boom"))
+	pm.migrationReconcileLog.report(ctx, pm.logger, pm.migrationReconcileLog.current(), nil, errors.New("boom"))
 	pm.forgetMigrationState()
-	pm.migrationReconcileLog.report(ctx, pm.logger, nil, errors.New("boom"))
+	pm.migrationReconcileLog.report(ctx, pm.logger, pm.migrationReconcileLog.current(), nil, errors.New("boom"))
 	assert.Equal(t, 2, countLogLines(&logs, "migration reconcile pass failed"))
 }
 
@@ -200,4 +200,17 @@ func TestRunMigrationReconcile_RepeatedFailureLogsOnce(t *testing.T) {
 
 		assert.Equal(t, 1, countLogLines(&logs, "migration reconcile pass failed"), "five failing ticks log once")
 	})
+}
+
+func TestMigrationReconcileLog_DropsReportFromEarlierGeneration(t *testing.T) {
+	ctx := context.Background()
+	l, logger, logs := newReconcileLogger()
+
+	generation := l.current()
+	l.reset()
+	l.report(ctx, logger, generation, nil, errors.New("stale"))
+	assert.Zero(t, countLogLines(logs, "migration reconcile pass failed"), "a tick from the old tenure is ignored")
+
+	l.report(ctx, logger, l.current(), nil, errors.New("stale"))
+	assert.Equal(t, 1, countLogLines(logs, "migration reconcile pass failed"), "the new tenure's first failure still logs")
 }

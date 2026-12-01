@@ -2166,9 +2166,10 @@ type ReconcileResult struct {
 // Reconcile refreshes every in-flight migration: it advances COPYING to
 // STREAMING once the initial copy is caught up. It is the body run on the
 // become-primary trigger and the periodic timer. It returns the outcome of
-// each migration's attempt, successful ones included, and a separate error
-// when the migrations could not be listed. It does not log: the caller decides
-// what to report.
+// each migration it attempted, successful ones included, and a separate error
+// when the migrations could not be listed. A migration whose phase has no
+// reconcile work, such as FAILED, is left out. It does not log: the caller
+// decides what to report.
 func (c *Coordinator) Reconcile(ctx context.Context) (map[int64]ReconcileResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2180,7 +2181,9 @@ func (c *Coordinator) Reconcile(ctx context.Context) (map[int64]ReconcileResult,
 	results := make(map[int64]ReconcileResult, len(ms))
 	for _, m := range ms {
 		phase := m.Phase
-		results[m.ID] = ReconcileResult{Phase: phase, Err: c.reconcileLocked(ctx, m)}
+		if attempted, err := c.reconcileStep(ctx, m); attempted {
+			results[m.ID] = ReconcileResult{Phase: phase, Err: err}
+		}
 	}
 	return results, nil
 }
@@ -2191,28 +2194,35 @@ func (c *Coordinator) Reconcile(ctx context.Context) (map[int64]ReconcileResult,
 // directional SWITCHING_TO_* phase is the recorded intent (see the design doc's
 // crash-safe-switch section).
 func (c *Coordinator) reconcileLocked(ctx context.Context, m *Migration) error {
+	_, err := c.reconcileStep(ctx, m)
+	return err
+}
+
+// reconcileStep is reconcileLocked that also reports whether the phase has
+// reconcile work, so a phase with none is not mistaken for a successful retry.
+func (c *Coordinator) reconcileStep(ctx context.Context, m *Migration) (bool, error) {
 	switch m.Phase {
 	case PhaseCopying:
 		status, err := c.target.SubscriptionStatus(ctx, m.SubscriptionName())
 		if err != nil {
-			return err
+			return true, err
 		}
 		if status.CaughtUp {
 			now := c.now()
 			m.Phase = PhaseImporting
 			m.StreamingSince = &now
 			if err := c.store.Update(ctx, m); err != nil {
-				return err
+				return true, err
 			}
 			c.journal(ctx, m, JournalEventPhase, string(PhaseCopying)+"->"+string(PhaseImporting))
-			return nil
 		}
+		return true, nil
 	case PhaseSwitchingToExport:
 		_, err := c.applySwitch(ctx, m, DirectionExport)
-		return err
+		return true, err
 	case PhaseSwitchingToImport:
 		_, err := c.applySwitch(ctx, m, DirectionImport)
-		return err
+		return true, err
 	case PhaseExporting:
 		// Crash recovery: a migration committed to EXPORTING before its reverse
 		// subscription was established (applySwitch commits EXPORTING, then creates
@@ -2221,7 +2231,7 @@ func (c *Coordinator) reconcileLocked(ctx context.Context, m *Migration) error {
 		// repaired: ensureReverseExportLink records it and returns an error, which
 		// Reconcile reports and moves on from — the actual repair is
 		// Coordinator.ReseedReverseLink, an explicit operator action.
-		return c.ensureReverseExportLink(ctx, m)
+		return true, c.ensureReverseExportLink(ctx, m)
 	case PhaseCompleting:
 		// Crash recovery: a drop committed COMPLETING but did not finish (the
 		// primary restarted mid-teardown, or a drain failed after the phase was
@@ -2231,9 +2241,9 @@ func (c *Coordinator) reconcileLocked(ctx context.Context, m *Migration) error {
 		// non-serving forever — is released.
 		c.teardown(ctx, m, m.effectiveDirection())
 		c.journal(ctx, m, JournalEventDrop, "")
-		return c.store.Delete(ctx, m.ID)
+		return true, c.store.Delete(ctx, m.ID)
 	}
-	return nil
+	return false, nil
 }
 
 // liveStatus reads subscription status for phases where it is meaningful.

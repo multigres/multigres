@@ -464,7 +464,10 @@ func (pm *MultipoolerManager) runMigrationReconcileOnce(ctx context.Context) (ma
 // changes, and once at info when it clears. It is reset on promotion so a
 // failure that outlives a primary tenure logs afresh in the next one.
 type migrationReconcileLog struct {
-	mu          sync.Mutex
+	mu sync.Mutex
+	// generation counts resets, so a tick that started before one cannot report
+	// into the next tenure.
+	generation  uint64
 	lastErr     string
 	lastResults map[int64]migration.ReconcileResult
 }
@@ -472,22 +475,38 @@ type migrationReconcileLog struct {
 func (l *migrationReconcileLog) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.resetLocked()
+}
+
+func (l *migrationReconcileLog) resetLocked() {
+	l.generation++
 	l.lastErr, l.lastResults = "", nil
 }
 
-// report logs the outcome of one tick. A tick that was skipped because the
-// coordinator is not ready leaves the history alone, and a role mismatch ends
-// the tenure, so it resets it.
-func (l *migrationReconcileLog) report(ctx context.Context, logger *slog.Logger, results map[int64]migration.ReconcileResult, err error) {
+// current returns the generation a tick must capture before it starts.
+func (l *migrationReconcileLog) current() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.generation
+}
+
+// report logs the outcome of one tick that started in the given generation. A
+// tick from an earlier generation is dropped, a tick that was skipped because
+// the coordinator is not ready leaves the history alone, and a role mismatch
+// ends the tenure, so it resets it.
+func (l *migrationReconcileLog) report(ctx context.Context, logger *slog.Logger, generation uint64, results map[int64]migration.ReconcileResult, err error) {
 	if errors.Is(err, errMigrationCoordinatorNotReady) {
-		return
-	}
-	if isRoleMismatch(err) {
-		l.reset()
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if generation != l.generation {
+		return
+	}
+	if isRoleMismatch(err) {
+		l.resetLocked()
+		return
+	}
 
 	msg := errString(err)
 	switch {
@@ -528,7 +547,8 @@ func (pm *MultipoolerManager) runMigrationReconcile(ctx context.Context, interva
 			return
 		case <-ticker.C:
 		}
+		generation := pm.migrationReconcileLog.current()
 		results, err := pm.runMigrationReconcileOnce(ctx)
-		pm.migrationReconcileLog.report(ctx, pm.logger, results, err)
+		pm.migrationReconcileLog.report(ctx, pm.logger, generation, results, err)
 	}
 }
