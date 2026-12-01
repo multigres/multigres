@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/multigres/multigres/go/common/backup/s3endpoint"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/safepath"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -215,6 +216,17 @@ func (c *Config) GetS3Config() *clustermetadatapb.S3Backup {
 		return s3.S3
 	}
 	return nil
+}
+
+// CustomS3EndpointHost returns the custom pgBackRest S3 authority, or an empty
+// string if there is no custom endpoint. PgBackRestConfig passes the configured
+// endpoint through verbatim for callers that do not need a bare authority.
+func (c *Config) CustomS3EndpointHost() (string, error) {
+	endpoint := c.GetS3Config().GetEndpoint()
+	if endpoint == "" {
+		return "", nil
+	}
+	return s3endpoint.Host(endpoint)
 }
 
 // PgBackRestConfig returns the storage configuration for one repository,

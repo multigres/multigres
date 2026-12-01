@@ -128,8 +128,11 @@ func TestConfig_PgBackRestConfig_S3_WithEndpoint(t *testing.T) {
 	pgbrCfg, err := cfg.PgBackRestConfig(1, 1, "multigres")
 	require.NoError(t, err)
 
-	// Custom endpoint should be used as-is
+	// The legacy renderer passes the endpoint through; the sidecar uses the authority.
 	assert.Equal(t, "https://s3.example.com", pgbrCfg["repo1-s3-endpoint"])
+	host, err := cfg.CustomS3EndpointHost()
+	require.NoError(t, err)
+	assert.Equal(t, "s3.example.com", host)
 	// Custom endpoints should use path-style URIs
 	assert.Equal(t, "path", pgbrCfg["repo1-s3-uri-style"])
 	// Custom endpoints should skip TLS verification
