@@ -235,8 +235,9 @@ func (pm *MultipoolerManager) scopeFences(snap *shardingcatalog.Snapshot) fenceR
 
 // ackFences acknowledges, on the catalog primary, every fence of read that
 // this pooler has not acknowledged in epoch yet (see the file comment), and
-// remembers them once recorded. It fails with UNAVAILABLE when the catalog
-// primary cannot record them.
+// remembers them once recorded. An ack the catalog primary refuses fails with
+// its INVALID_ARGUMENT or FAILED_PRECONDITION; any other failure is
+// UNAVAILABLE.
 func (pm *MultipoolerManager) ackFences(ctx context.Context, epoch uint64, read fenceRead) error {
 	fences := pm.fenceAcks.unacked(epoch, read.fences)
 	if len(fences) == 0 {
@@ -259,7 +260,14 @@ func (pm *MultipoolerManager) ackFences(ctx context.Context, epoch uint64, read 
 	ctx, cancel := context.WithTimeout(ctx, fenceReadTimeout)
 	defer cancel()
 	if err := pm.sendFenceAcks(ctx, req); err != nil {
-		return mterrors.WithCode(mterrors.Wrap(err, "failed to record the fence acks on the catalog primary"), mtrpcpb.Code_UNAVAILABLE)
+		err = mterrors.Wrap(err, "failed to record the fence acks on the catalog primary")
+		// A refused ack is the sender's mistake, and retrying it changes
+		// nothing; report it as such. Anything else is transient.
+		switch mterrors.Code(err) {
+		case mtrpcpb.Code_INVALID_ARGUMENT, mtrpcpb.Code_FAILED_PRECONDITION:
+			return err
+		}
+		return mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
 	}
 	pm.fenceAcks.record(epoch, fences)
 	pm.logger.InfoContext(ctx, "acknowledged admission fences", "shard_id", read.shardID, "fences", len(fences))

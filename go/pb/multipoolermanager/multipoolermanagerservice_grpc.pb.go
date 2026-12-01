@@ -187,9 +187,10 @@ type MultipoolerManagerClient interface {
 	//
 	// A primary pooler whose gate the call closed, or found closed, records
 	// that it is drained for each fence on its scope (AckFences) before it
-	// returns; if the catalog primary cannot record it, the call fails with
-	// UNAVAILABLE and the gate stays closed, for the caller to retry. Replicas
-	// record no ack.
+	// returns. If the catalog primary cannot be reached, the call fails with
+	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+	// ack.
 	RefreshFences(ctx context.Context, in *multipoolermanagerdata.RefreshFencesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.RefreshFencesResponse, error)
 	// AckFences records that the sender's shard is drained for each fence: the
 	// sender is a routing-primary pooler whose fence gate closed after a drain,
@@ -647,9 +648,10 @@ type MultipoolerManagerServer interface {
 	//
 	// A primary pooler whose gate the call closed, or found closed, records
 	// that it is drained for each fence on its scope (AckFences) before it
-	// returns; if the catalog primary cannot record it, the call fails with
-	// UNAVAILABLE and the gate stays closed, for the caller to retry. Replicas
-	// record no ack.
+	// returns. If the catalog primary cannot be reached, the call fails with
+	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+	// ack.
 	RefreshFences(context.Context, *multipoolermanagerdata.RefreshFencesRequest) (*multipoolermanagerdata.RefreshFencesResponse, error)
 	// AckFences records that the sender's shard is drained for each fence: the
 	// sender is a routing-primary pooler whose fence gate closed after a drain,

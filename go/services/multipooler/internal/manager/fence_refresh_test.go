@@ -642,11 +642,20 @@ func TestRefreshFences_AFailedAckFailsTheRefresh(t *testing.T) {
 	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
 	env.requireFenced(t)
 
+	// An ack the catalog primary refuses keeps its code: retrying it changes
+	// nothing.
+	for _, code := range []codes.Code{codes.FailedPrecondition, codes.InvalidArgument} {
+		env.client.SetAckFencesError(status.Error(code, "refused"))
+		_, err = env.refresh(t, 4)
+		assert.Equal(t, mtrpcpb.Code(code), mterrors.Code(err), "%v", err)
+		env.requireFenced(t)
+	}
+
 	env.client.SetAckFencesError(nil)
 	resp, err := env.refresh(t, 4)
 	require.NoError(t, err)
 	assert.True(t, resp.GetFenced())
-	assert.Len(t, env.acks(), 2, "the failed ack is sent again")
+	assert.Len(t, env.acks(), 4, "the failed ack is sent again")
 }
 
 // The background reader retries a failed ack, and once it is recorded does
