@@ -136,12 +136,12 @@ type ProvisionedShard struct {
 	Multipoolers map[string]*MultipoolerInstance
 	// Multiorch watches only this shard and runs for the life of the setup.
 	Multiorch *ProcessInstance
-	// PrimaryName is the primary last observed. Primary and Replicas read it
-	// without an RPC, which lets them run in t.Cleanup functions, after
-	// t.Context is cancelled. It is updated at the start of every test
+	// PrimaryName is the primary last observed; Primary and Replicas read it
+	// without an RPC. It is updated at the start of every test
 	// (validateCleanState) and by TryFindPrimary, RefreshPrimary,
 	// WaitForNewPrimary and WaitForServing. After a failover the test does
-	// not wait for, call RefreshPrimary.
+	// not wait for, call RefreshPrimary. Cleanups do not rely on it: they find
+	// the primary with findPrimaryPostgres.
 	PrimaryName string
 }
 
@@ -500,6 +500,58 @@ func openPostgres(ctx context.Context, inst *MultipoolerInstance) (*sql.DB, erro
 		return nil, mterrors.Wrapf(err, "connect to postgres of %s", inst.Name)
 	}
 	return db, nil
+}
+
+// findPrimaryPostgres returns a superuser connection to the postgres of the
+// shard's primary, and the primary's name. It asks each pooler's postgres
+// whether it is in recovery instead of asking the poolers, so it works in a
+// t.Cleanup function, after t.Context is cancelled, and does not trust
+// PrimaryName. It polls until exactly one postgres is out of recovery or ctx
+// ends. The caller closes the connection.
+func (sh *ProvisionedShard) findPrimaryPostgres(ctx context.Context) (*sql.DB, string, error) {
+	for {
+		var primaries []string
+		var primaryDB *sql.DB
+		for _, inst := range sh.poolerList() {
+			db, ok := openIfPrimary(ctx, inst)
+			if !ok {
+				continue
+			}
+			primaries = append(primaries, inst.Name)
+			if primaryDB != nil {
+				_ = primaryDB.Close()
+			}
+			primaryDB = db
+		}
+		if len(primaries) == 1 {
+			return primaryDB, primaries[0], nil
+		}
+		if primaryDB != nil {
+			_ = primaryDB.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", mterrors.Wrapf(ctx.Err(), "shard %s has %d postgres instances out of recovery %v, want 1", sh, len(primaries), primaries)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// openIfPrimary returns a connection to inst's postgres when it answers and is
+// out of recovery. A postgres that is down or restarting is not the primary.
+func openIfPrimary(ctx context.Context, inst *MultipoolerInstance) (*sql.DB, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	db, err := openPostgres(probeCtx, inst)
+	if err != nil {
+		return nil, false
+	}
+	var inRecovery bool
+	if err := db.QueryRowContext(probeCtx, "SELECT pg_is_in_recovery()").Scan(&inRecovery); err != nil || inRecovery {
+		_ = db.Close()
+		return nil, false
+	}
+	return db, true
 }
 
 // KillPostgres sends SIGKILL to the named pooler's postgres, as

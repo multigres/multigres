@@ -84,6 +84,9 @@ func TestProvisionedTableGroupsAreActive(t *testing.T) {
 		}
 	}
 
+	// A previous test's cleanup may have just advanced routing_version, which
+	// the gateway installs within the catalog primary's 5s reread.
+	setup.WaitForGatewayRoutingVersion(t, snap.RoutingVersion())
 	gw, ok := setup.ReadGatewayCatalog(t, setup.Multigateway)
 	require.True(t, ok, "the gateway has no catalog installed")
 	assert.Equal(t, snap.RoutingVersion(), gw.RoutingVersion)

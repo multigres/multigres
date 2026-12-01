@@ -130,4 +130,15 @@
 //     ProvisionTableGroup go, AddTableGroups waits on that provisioner, and
 //     tablegroup/creation_test.go asserts its name instead of
 //     ProvisionerName.
+//
+// One known difference from the product: writeCatalog validates the routing
+// snapshot inside its transaction and refuses a write that would leave it
+// invalid, but RegisterShardedTable's direct write commits first and validates
+// after. A registration that breaks a catalog rule therefore commits an invalid
+// snapshot. The registering test fails, and the snapshot stays until its
+// cleanup unregisters the table. Until then the catalog primary serves it,
+// every gateway rejects it and keeps its cached snapshot (so
+// WaitForGatewayRoutingVersion times out), and every product catalog write that
+// validates, such as CreateTableGroup or DropTableGroup, fails, including those
+// of other tests sharing the setup.
 package shardsetup

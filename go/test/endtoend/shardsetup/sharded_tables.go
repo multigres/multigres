@@ -34,6 +34,7 @@ import (
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
+	"github.com/multigres/multigres/go/test/utils"
 )
 
 // ShardedTable is a table RegisterShardedTable placed in a provisioned
@@ -77,12 +78,14 @@ func (s *ShardSetup) RegisterShardedTable(t *testing.T, tableGroup, schema, tabl
 	require.NotEmpty(t, keyColumns, "a primary shard key needs at least one column")
 
 	tbl := &ShardedTable{TableGroup: tableGroup, Schema: schema, Name: table, KeyColumns: keyColumns, IndexName: indexName}
+	// Registered before any CREATE, so a CREATE that fails on a later shard
+	// still drops the table on the shards before it, and before the catalog
+	// cleanup, so it runs after the catalog rows are removed.
+	t.Cleanup(func() { s.dropShardedTable(t, g, tbl) })
 	for _, sh := range g.Shards {
 		_, err := sh.PrimaryDB(t).ExecContext(t.Context(), ddl)
 		require.NoError(t, err, "create %s on the primary of %s", tbl.QualifiedName(), sh)
 	}
-	// Registered first, so it runs after the catalog rows are removed.
-	t.Cleanup(func() { s.dropShardedTable(t, g, tbl) })
 	for _, sh := range g.Shards {
 		sh.WaitForReplicasCaughtUp(t)
 	}
@@ -118,8 +121,9 @@ func (s *ShardSetup) RegisterShardedTable(t *testing.T, tableGroup, schema, tabl
 // over a superuser connection to the catalog primary's postgres, following the
 // rules writeCatalog enforces: lock the catalog_state row first, write the
 // rows, advance routing_version and plan_epoch once, all in one transaction;
-// then check the served snapshot, since nothing validates it before commit.
-// Replace it with the DDL once that exists (see "Stand-ins to remove" in the
+// then check the served snapshot. Unlike writeCatalog, it validates only after
+// committing (see "Stand-ins to remove" in the package doc for what that
+// means for a shared setup). Replace it with the DDL once that exists (see "Stand-ins to remove" in the
 // package doc).
 //
 // The catalog primary publishes its own writes on its health stream at once.
@@ -256,18 +260,22 @@ func (s *ShardSetup) unregisterShardedTable(t *testing.T, tbl *ShardedTable, cre
 
 // End of the direct catalog writes.
 
-// dropShardedTable drops tbl on every shard's primary. It runs from test
+// dropShardedTable drops tbl on every shard's primary, found by asking
+// postgres (findPrimaryPostgres) rather than trusting PrimaryName, which is
+// stale after a failover the test did not wait for. It runs from test
 // cleanup.
 func (s *ShardSetup) dropShardedTable(t *testing.T, g *ProvisionedTableGroup, tbl *ShardedTable) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	for _, sh := range g.Shards {
-		db, err := openPostgres(ctx, sh.Primary(t))
-		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "DROP TABLE IF EXISTS "+tbl.QualifiedName())
-		_ = db.Close()
-		require.NoError(t, err, "drop %s on %s", tbl.QualifiedName(), sh)
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), utils.ScaleTimeout(60*time.Second))
+			defer cancel()
+			db, primary, err := sh.findPrimaryPostgres(ctx)
+			require.NoError(t, err, "find the primary of %s to drop %s", sh, tbl.QualifiedName())
+			defer db.Close()
+			_, err = db.ExecContext(ctx, "DROP TABLE IF EXISTS "+tbl.QualifiedName())
+			require.NoError(t, err, "drop %s on %s primary %s", tbl.QualifiedName(), sh, primary)
+		}()
 	}
 }
 
