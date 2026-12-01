@@ -19,6 +19,7 @@ run:
   concurrency: 1
   build-tags:
     - ruleguard
+    - faultinject
 linters:
   default: none
   enable:
