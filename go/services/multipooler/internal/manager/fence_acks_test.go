@@ -24,6 +24,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
@@ -35,7 +36,7 @@ var (
 )
 
 func testAck(fenceID, shardID int64) *multipoolermanagerdatapb.FenceAck {
-	return &multipoolermanagerdatapb.FenceAck{FenceId: fenceID, ShardId: shardID, PoolerId: "multipooler-cell1-p1", ConsensusRule: "1.0"}
+	return &multipoolermanagerdatapb.FenceAck{FenceId: fenceID, ShardId: shardID, PoolerId: "multipooler-cell1-p1", ConsensusRule: &clustermetadatapb.RuleNumber{CoordinatorTerm: 1}}
 }
 
 // expectAckedFence answers the next fence lock of an ack: rows nil means the
@@ -64,9 +65,11 @@ func TestAckFences_RecordsAcks(t *testing.T) {
 	assert.Empty(t, env.queriesMatching("catalog_state"), "an ack takes no catalog_state lock and advances no version")
 	require.NoError(t, env.qs.ExpectationsWereMet())
 
-	// The upsert replaces a recorded ack, and the lock keeps a concurrent
-	// unfence from deleting the fence under it.
+	// The upsert replaces a recorded ack unless it was sent under a newer
+	// rule, and the lock keeps a concurrent unfence from deleting the fence
+	// under it.
 	assert.Contains(t, upsertFenceAckSQL, "ON CONFLICT (fence_id, shard_id) DO UPDATE")
+	assert.Contains(t, upsertFenceAckSQL, "(EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (a.coordinator_term, a.leader_subterm)")
 	assert.Contains(t, lockAckedFenceSQL, "FOR KEY SHARE OF f")
 }
 
@@ -122,12 +125,12 @@ func TestAckFences_RejectsInvalidInput(t *testing.T) {
 		})
 	}
 
-	t.Run("an empty consensus_rule is valid: an unmanaged pooler has none", func(t *testing.T) {
+	t.Run("no consensus_rule is valid: an unmanaged pooler has none", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.expectPrimary()
 		env.expect(upsertFenceAckPattern, nil, nil)
 		env.expectAckedFence([][]any{{true}})
-		require.NoError(t, env.ackFences(t, ack(func(a *multipoolermanagerdatapb.FenceAck) { a.ConsensusRule = "" })))
+		require.NoError(t, env.ackFences(t, ack(func(a *multipoolermanagerdatapb.FenceAck) { a.ConsensusRule = nil })))
 	})
 }
 

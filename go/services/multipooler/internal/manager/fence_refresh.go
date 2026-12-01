@@ -245,11 +245,9 @@ func (pm *MultipoolerManager) ackFences(ctx context.Context, epoch uint64, read 
 	}
 	poolerID := string(topoclient.ComponentIDString(pm.serviceID))
 	// An unmanaged pooler routes under no consensus rule, and sends none.
-	var rule string
+	var rule *clustermetadatapb.RuleNumber
 	if pm.stateManager != nil {
-		if r := pm.stateManager.RoutingState().GetRule(); r != nil {
-			rule = commonconsensus.FormatRuleNumber(r)
-		}
+		rule = pm.stateManager.RoutingState().GetRule()
 	}
 	req := &multipoolermanagerdatapb.AckFencesRequest{}
 	for _, f := range fences {

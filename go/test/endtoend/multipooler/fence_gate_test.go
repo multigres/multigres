@@ -29,7 +29,9 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mdpb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -151,7 +153,7 @@ func TestFenceGate(t *testing.T) {
 		require.Len(t, acks, 1)
 		assert.Equal(t, defaultShardID(t, direct), acks[0].shardID)
 		assert.NotEmpty(t, acks[0].poolerID)
-		assert.NotEmpty(t, acks[0].rule, "a managed primary records its consensus rule")
+		assert.NotNil(t, acks[0].rule(), "a managed primary records its consensus rule")
 
 		start := time.Now()
 		err := write(ctx)
@@ -174,22 +176,32 @@ func TestFenceGate(t *testing.T) {
 			}}})
 			return err
 		}
-		// A new ack replaces the recorded one: the row names the latest sender.
+		// An ack under an older consensus rule than the recorded one (a late
+		// ack from a deposed primary) changes nothing.
+		_, err := pc.manager.AckFences(ctx, &mdpb.AckFencesRequest{Acks: []*mdpb.FenceAck{{
+			FenceId: acks[0].fenceID, ShardId: acks[0].shardID, PoolerId: "test-older",
+			ConsensusRule: &clustermetadatapb.RuleNumber{},
+		}}})
+		require.NoError(t, err)
+		assert.Equal(t, acks, fenceAcksOf(t, direct, fenceGateOp))
+
+		// An ack with no rule (an unmanaged pooler's) replaces the recorded
+		// one: the row names the latest sender.
 		require.NoError(t, ack(acks[0].shardID, "test-replace"))
 		got := fenceAcksOf(t, direct, fenceGateOp)
 		require.Len(t, got, 1)
 		assert.Equal(t, "test-replace", got[0].poolerID)
-		assert.Empty(t, got[0].rule)
+		assert.Nil(t, got[0].rule())
 
 		// A shard outside the fence's scope is refused.
-		err := ack(acks[0].shardID+1000, "test-out-of-scope")
+		err = ack(acks[0].shardID+1000, "test-out-of-scope")
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 
 		// A fence that does not exist is skipped, the other acks of the call
 		// recorded.
 		_, err = pc.manager.AckFences(ctx, &mdpb.AckFencesRequest{Acks: []*mdpb.FenceAck{
 			{FenceId: acks[0].fenceID + 1000, ShardId: acks[0].shardID, PoolerId: "test-lifted"},
-			{FenceId: acks[0].fenceID, ShardId: acks[0].shardID, PoolerId: acks[0].poolerID, ConsensusRule: acks[0].rule},
+			{FenceId: acks[0].fenceID, ShardId: acks[0].shardID, PoolerId: acks[0].poolerID, ConsensusRule: acks[0].rule()},
 		}})
 		require.NoError(t, err)
 		assert.Equal(t, acks, fenceAcksOf(t, direct, fenceGateOp))
@@ -396,7 +408,7 @@ func TestFenceGate(t *testing.T) {
 		acks := fenceAcksOf(t, db, fenceGateOp)
 		assert.Equal(t, acked[0].fenceID, acks[0].fenceID)
 		assert.Equal(t, acked[0].shardID, acks[0].shardID)
-		assert.NotEqual(t, acked[0].rule, acks[0].rule, "a failover is under a newer consensus rule")
+		assert.Positive(t, commonconsensus.CompareRuleNumbers(acks[0].rule(), acked[0].rule()), "a failover is under a newer consensus rule")
 	})
 
 	t.Run("unfencing and refreshing restores traffic", func(t *testing.T) {
@@ -448,13 +460,22 @@ func (c routingClients) hasFenceOf(t *testing.T, op string) bool {
 // fenceAck is a multigres.admission_fence_ack row.
 type fenceAck struct {
 	fenceID, shardID int64
-	poolerID, rule   string
+	poolerID         string
+	term, subterm    sql.NullInt64
+}
+
+// rule is the consensus rule the ack was sent under, nil when it has none.
+func (a fenceAck) rule() *clustermetadatapb.RuleNumber {
+	if !a.term.Valid {
+		return nil
+	}
+	return &clustermetadatapb.RuleNumber{CoordinatorTerm: a.term.Int64, LeaderSubterm: a.subterm.Int64}
 }
 
 // fenceAcksOf returns the acks of op's fences, by fence and shard.
 func fenceAcksOf(t *testing.T, db *sql.DB, op string) []fenceAck {
 	t.Helper()
-	rows, err := db.QueryContext(t.Context(), `SELECT a.fence_id, a.shard_id, a.pooler_id, a.consensus_rule
+	rows, err := db.QueryContext(t.Context(), `SELECT a.fence_id, a.shard_id, a.pooler_id, a.coordinator_term, a.leader_subterm
 FROM multigres.admission_fence_ack a JOIN multigres.admission_fence f USING (fence_id)
 WHERE f.operation_id = $1::uuid ORDER BY a.fence_id, a.shard_id`, op)
 	require.NoError(t, err)
@@ -462,7 +483,7 @@ WHERE f.operation_id = $1::uuid ORDER BY a.fence_id, a.shard_id`, op)
 	var out []fenceAck
 	for rows.Next() {
 		var a fenceAck
-		require.NoError(t, rows.Scan(&a.fenceID, &a.shardID, &a.poolerID, &a.rule))
+		require.NoError(t, rows.Scan(&a.fenceID, &a.shardID, &a.poolerID, &a.term, &a.subterm))
 		out = append(out, a)
 	}
 	require.NoError(t, rows.Err())

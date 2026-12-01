@@ -4240,13 +4240,13 @@ export class FenceAck extends Message<FenceAck> {
   poolerId = "";
 
   /**
-   * consensus_rule is the routing rule the sender was primary under, as
-   * "coordinator_term.leader_subterm"; empty for an unmanaged pooler, which
-   * has none. For observability only.
+   * consensus_rule is the routing rule the sender was primary under; unset
+   * for an unmanaged pooler, which has none. An ack never replaces one
+   * recorded under a newer rule.
    *
-   * @generated from field: string consensus_rule = 4;
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 4;
    */
-  consensusRule = "";
+  consensusRule?: RuleNumber;
 
   constructor(data?: PartialMessage<FenceAck>) {
     super();
@@ -4259,7 +4259,7 @@ export class FenceAck extends Message<FenceAck> {
     { no: 1, name: "fence_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 2, name: "shard_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 3, name: "pooler_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
-    { no: 4, name: "consensus_rule", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "consensus_rule", kind: "message", T: RuleNumber },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): FenceAck {

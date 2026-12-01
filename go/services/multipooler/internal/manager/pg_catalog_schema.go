@@ -385,12 +385,15 @@ var catalogTables = []string{
 	// An admission fence ack records that a shard's primary was drained for
 	// a fence: one row per fence and shard, so a tablegroup fence gets one
 	// per shard (fence_acks.go). Deleting a fence deletes its acks.
+	// coordinator_term and leader_subterm are the consensus rule the sender
+	// was primary under, NULL for an unmanaged pooler.
 	`CREATE TABLE IF NOT EXISTS multigres.admission_fence_ack (
-	fence_id       bigint NOT NULL REFERENCES multigres.admission_fence (fence_id) ON DELETE CASCADE,
-	shard_id       bigint NOT NULL REFERENCES multigres.shard (shard_id),
-	pooler_id      text   NOT NULL,
-	consensus_rule text   NOT NULL,
-	acked_at       timestamptz NOT NULL DEFAULT now(),
+	fence_id         bigint NOT NULL REFERENCES multigres.admission_fence (fence_id) ON DELETE CASCADE,
+	shard_id         bigint NOT NULL REFERENCES multigres.shard (shard_id),
+	pooler_id        text   NOT NULL,
+	coordinator_term bigint,
+	leader_subterm   bigint,
+	acked_at         timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (fence_id, shard_id)
 )`,
 }

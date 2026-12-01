@@ -4907,10 +4907,10 @@ type FenceAck struct {
 	ShardId int64 `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	// pooler_id is the sender's component id, for observability only.
 	PoolerId string `protobuf:"bytes,3,opt,name=pooler_id,json=poolerId,proto3" json:"pooler_id,omitempty"`
-	// consensus_rule is the routing rule the sender was primary under, as
-	// "coordinator_term.leader_subterm"; empty for an unmanaged pooler, which
-	// has none. For observability only.
-	ConsensusRule string `protobuf:"bytes,4,opt,name=consensus_rule,json=consensusRule,proto3" json:"consensus_rule,omitempty"`
+	// consensus_rule is the routing rule the sender was primary under; unset
+	// for an unmanaged pooler, which has none. An ack never replaces one
+	// recorded under a newer rule.
+	ConsensusRule *clustermetadata.RuleNumber `protobuf:"bytes,4,opt,name=consensus_rule,json=consensusRule,proto3" json:"consensus_rule,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4966,11 +4966,11 @@ func (x *FenceAck) GetPoolerId() string {
 	return ""
 }
 
-func (x *FenceAck) GetConsensusRule() string {
+func (x *FenceAck) GetConsensusRule() *clustermetadata.RuleNumber {
 	if x != nil {
 		return x.ConsensusRule
 	}
-	return ""
+	return nil
 }
 
 // AckFencesRequest records that the sender's shard is drained for each fence.
@@ -5343,12 +5343,12 @@ const file_multipoolermanagerdata_proto_rawDesc = "" +
 	"\rdrain_timeout\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\fdrainTimeout\"X\n" +
 	"\x15RefreshFencesResponse\x12'\n" +
 	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\x12\x16\n" +
-	"\x06fenced\x18\x02 \x01(\bR\x06fenced\"\x84\x01\n" +
+	"\x06fenced\x18\x02 \x01(\bR\x06fenced\"\xa1\x01\n" +
 	"\bFenceAck\x12\x19\n" +
 	"\bfence_id\x18\x01 \x01(\x03R\afenceId\x12\x19\n" +
 	"\bshard_id\x18\x02 \x01(\x03R\ashardId\x12\x1b\n" +
-	"\tpooler_id\x18\x03 \x01(\tR\bpoolerId\x12%\n" +
-	"\x0econsensus_rule\x18\x04 \x01(\tR\rconsensusRule\"H\n" +
+	"\tpooler_id\x18\x03 \x01(\tR\bpoolerId\x12B\n" +
+	"\x0econsensus_rule\x18\x04 \x01(\v2\x1b.clustermetadata.RuleNumberR\rconsensusRule\"H\n" +
 	"\x10AckFencesRequest\x124\n" +
 	"\x04acks\x18\x01 \x03(\v2 .multipoolermanagerdata.FenceAckR\x04acks\"\x13\n" +
 	"\x11AckFencesResponse*\xa4\x01\n" +
@@ -5577,12 +5577,13 @@ var file_multipoolermanagerdata_proto_depIdxs = []int32{
 	68, // 66: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
 	68, // 67: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
 	81, // 68: multipoolermanagerdata.RefreshFencesRequest.drain_timeout:type_name -> google.protobuf.Duration
-	75, // 69: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
-	70, // [70:70] is the sub-list for method output_type
-	70, // [70:70] is the sub-list for method input_type
-	70, // [70:70] is the sub-list for extension type_name
-	70, // [70:70] is the sub-list for extension extendee
-	0,  // [0:70] is the sub-list for field type_name
+	87, // 69: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
+	75, // 70: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
+	71, // [71:71] is the sub-list for method output_type
+	71, // [71:71] is the sub-list for method input_type
+	71, // [71:71] is the sub-list for extension type_name
+	71, // [71:71] is the sub-list for extension extendee
+	0,  // [0:71] is the sub-list for field type_name
 }
 
 func init() { file_multipoolermanagerdata_proto_init() }

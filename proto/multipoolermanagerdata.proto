@@ -1110,10 +1110,10 @@ message FenceAck {
   int64 shard_id = 2;
   // pooler_id is the sender's component id, for observability only.
   string pooler_id = 3;
-  // consensus_rule is the routing rule the sender was primary under, as
-  // "coordinator_term.leader_subterm"; empty for an unmanaged pooler, which
-  // has none. For observability only.
-  string consensus_rule = 4;
+  // consensus_rule is the routing rule the sender was primary under; unset
+  // for an unmanaged pooler, which has none. An ack never replaces one
+  // recorded under a newer rule.
+  clustermetadata.RuleNumber consensus_rule = 4;
 }
 
 // AckFencesRequest records that the sender's shard is drained for each fence.

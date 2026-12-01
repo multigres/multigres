@@ -480,7 +480,7 @@ func (env *fenceTestEnv) acks() [][]*multipoolermanagerdatapb.FenceAck {
 func (env *fenceTestEnv) ackOf(fenceID int64) *multipoolermanagerdatapb.FenceAck {
 	return &multipoolermanagerdatapb.FenceAck{
 		FenceId: fenceID, ShardId: fenceTestShard0080,
-		PoolerId: string(topoclient.ComponentIDString(testPoolerID)), ConsensusRule: "1.0",
+		PoolerId: string(topoclient.ComponentIDString(testPoolerID)), ConsensusRule: testLeaderRule,
 	}
 }
 
@@ -584,7 +584,7 @@ func TestRefreshFences_AcksOnlyWhenDrainedAsPrimary(t *testing.T) {
 		_, err := env.refresh(t, 0)
 		require.NoError(t, err)
 		ack := env.ackOf(9)
-		ack.ConsensusRule = ""
+		ack.ConsensusRule = nil
 		requireAcks(t, [][]*multipoolermanagerdatapb.FenceAck{{ack}}, env.acks())
 	})
 }

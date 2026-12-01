@@ -260,8 +260,9 @@ type MultipoolerManagerClient interface {
 	// primary and ask again, and a pooler off the catalog shard answers
 	// FAILED_PRECONDITION.
 	//
-	// An ack replaces the one recorded for the same fence and shard. An ack of a
-	// fence that no longer exists is skipped. An ack whose shard is not in the
+	// An ack replaces the one recorded for the same fence and shard, unless that
+	// one was sent under a newer consensus rule. An ack of a fence that no
+	// longer exists is skipped. An ack whose shard is not in the
 	// fence's scope fails the call with FAILED_PRECONDITION.
 	AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
@@ -776,8 +777,9 @@ type MultipoolerManagerHandler interface {
 	// primary and ask again, and a pooler off the catalog shard answers
 	// FAILED_PRECONDITION.
 	//
-	// An ack replaces the one recorded for the same fence and shard. An ack of a
-	// fence that no longer exists is skipped. An ack whose shard is not in the
+	// An ack replaces the one recorded for the same fence and shard, unless that
+	// one was sent under a newer consensus rule. An ack of a fence that no
+	// longer exists is skipped. An ack whose shard is not in the
 	// fence's scope fails the call with FAILED_PRECONDITION.
 	AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)

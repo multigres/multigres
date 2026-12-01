@@ -212,8 +212,9 @@ service MultipoolerManager {
   // primary and ask again, and a pooler off the catalog shard answers
   // FAILED_PRECONDITION.
   //
-  // An ack replaces the one recorded for the same fence and shard. An ack of a
-  // fence that no longer exists is skipped. An ack whose shard is not in the
+  // An ack replaces the one recorded for the same fence and shard, unless that
+  // one was sent under a newer consensus rule. An ack of a fence that no
+  // longer exists is skipped. An ack whose shard is not in the
   // fence's scope fails the call with FAILED_PRECONDITION.
   rpc AckFences(multipoolermanagerdata.AckFencesRequest)
       returns (multipoolermanagerdata.AckFencesResponse);

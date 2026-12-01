@@ -52,12 +52,18 @@ LEFT JOIN multigres.shard s ON s.shard_id = $2
 WHERE f.fence_id = $1
 FOR KEY SHARE OF f`
 
-	// upsertFenceAckSQL records an ack, replacing an existing one, so the row
-	// names the latest primary to ack (after a failover, the new one).
-	upsertFenceAckSQL = `INSERT INTO multigres.admission_fence_ack (fence_id, shard_id, pooler_id, consensus_rule)
-VALUES ($1, $2, $3, $4)
+	// upsertFenceAckSQL records an ack. It replaces an existing one unless
+	// that one was sent under a newer consensus rule, so the row names the
+	// latest primary to ack (after a failover, the new one) even when an ack
+	// from the old primary arrives late. An unmanaged pooler sends no rule
+	// (NULL), and its ack always replaces.
+	upsertFenceAckSQL = `INSERT INTO multigres.admission_fence_ack AS a (fence_id, shard_id, pooler_id, coordinator_term, leader_subterm)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (fence_id, shard_id) DO UPDATE
-	SET pooler_id = EXCLUDED.pooler_id, consensus_rule = EXCLUDED.consensus_rule, acked_at = now()`
+	SET pooler_id = EXCLUDED.pooler_id, coordinator_term = EXCLUDED.coordinator_term,
+		leader_subterm = EXCLUDED.leader_subterm, acked_at = now()
+	WHERE a.coordinator_term IS NULL OR EXCLUDED.coordinator_term IS NULL
+		OR (EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (a.coordinator_term, a.leader_subterm)`
 )
 
 // AckFences records that the sender's shard is drained for each fence. See
@@ -148,8 +154,12 @@ func (pm *MultipoolerManager) recordFenceAck(ctx context.Context, tx executor.In
 		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 			"shard %d is not in the scope of admission fence %d", a.GetShardId(), a.GetFenceId())
 	}
+	var term, subterm *int64
+	if r := a.GetConsensusRule(); r != nil {
+		term, subterm = new(r.GetCoordinatorTerm()), new(r.GetLeaderSubterm())
+	}
 	if _, err := tx.QueryArgs(ctx, upsertFenceAckSQL, a.GetFenceId(), a.GetShardId(),
-		a.GetPoolerId(), a.GetConsensusRule()); err != nil {
+		a.GetPoolerId(), term, subterm); err != nil {
 		return mterrors.Wrapf(err, "failed to record the ack of admission fence %d", a.GetFenceId())
 	}
 	return nil
