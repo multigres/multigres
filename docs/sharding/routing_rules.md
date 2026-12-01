@@ -282,11 +282,15 @@ fence gets one per shard.
 A pooler acks every fence covering its shard once its gate is closed after a
 drain, as routing primary, with no promotion since the fence read. Replicas
 and failed drains write none. The acks go to the catalog primary
-(`AckFences`), and `RefreshFences` succeeds only once they are recorded:
-otherwise it fails with `UNAVAILABLE`, the gate stays closed, and the caller
-(or the pooler's own 30-second recheck) retries. A pooler sends each ack once
-per gate epoch; after a restart or promotion it acks again, replacing the row,
-so after a failover the row names the new primary.
+(`AckFences`), and `RefreshFences` succeeds only once they are recorded.
+Otherwise the gate stays closed and the call fails: with `UNAVAILABLE` when
+the catalog primary can't be reached, which the caller (or the pooler's own
+30-second recheck) retries, and with the catalog primary's
+`FAILED_PRECONDITION` or `INVALID_ARGUMENT` when it refuses an ack. A pooler
+sends each ack once per gate epoch; after a restart or promotion it acks
+again, replacing the row. An ack never replaces one sent under a newer
+consensus rule (`coordinator_term`, `leader_subterm`), so after a failover the
+row names the new primary even if the old one's ack arrives late.
 
 One ack per shard is enough: every later primary starts with its gate unread
 and refuses work until it reads the fence. Deleting a fence deletes its acks,
