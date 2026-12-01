@@ -322,20 +322,22 @@ type MultiadminServiceClient interface {
 	// unsafe certificate or assume an old certificate is still valid solely from the error code.
 	ApplyCertifiedRuleChange(context.Context, *connect.Request[multiadmin.ApplyCertifiedRuleChangeRequest]) (*connect.Response[multiadmin.ApplyCertifiedRuleChangeResponse], error)
 	// SwitchPrimary performs a graceful switchover for a shard. It quiesces
-	// writes on the current leader, restarts it as a standby, and publishes
-	// REQUESTING_DEMOTION so multiorch's LeaderResignedAnalyzer elects a new
-	// leader through the normal consensus flow. The RPC returns as soon as the
-	// old primary has been quiesced — it does not wait for the new leader to
-	// appear.
+	// writes on the current leader, restarts it as a standby that prefers not to
+	// lead, and publishes REQUESTING_DEMOTION; multiorch elects a new leader
+	// through the normal consensus flow. The RPC waits until a decided rule at a
+	// higher coordinator term names a leader, and returns it.
 	//
 	// Errors and recovery:
 	// FailedPrecondition (9), mapped to HTTP 400, means no standby was found for promotion. NotFound (5)
-	// means discovery found no primary; cell lookup failures can also hide a primary. Every
-	// ResignLeadership error becomes Internal (13), including timeouts and rejected preconditions.
-	// Demotion may already have occurred when an error or lost response is observed. Before retrying, use
-	// GetPoolers and GetPoolerStatus to inspect the old leader and candidates and allow an in-progress
-	// election to settle. A successful response confirms the old primary was quiesced; it does not confirm
-	// that a replacement primary is serving. Blind retry can demote the replacement primary.
+	// means discovery found no primary; cell lookup failures can also hide a primary. Unavailable (14)
+	// means the leader's status couldn't be read, so nothing was resigned. Every ResignLeadership error
+	// becomes Internal (13), including timeouts and rejected preconditions. Aborted (10) means the old
+	// leader resigned but no other leader was decided within the wait, or it was elected again.
+	// Demotion may already have occurred after Internal, Aborted or a lost response. Retry with
+	// avoid_leader_id set to the old leader: if another pooler already leads, or the switchover is
+	// still in progress, SwitchPrimary returns or waits for the new leader without resigning anyone.
+	// A retry without avoid_leader_id resigns whichever pooler leads at that time, which can demote
+	// the replacement.
 	SwitchPrimary(context.Context, *connect.Request[multiadmin.SwitchPrimaryRequest]) (*connect.Response[multiadmin.SwitchPrimaryResponse], error)
 	// CreateMigration records a migration's configuration (no database changes).
 	CreateMigration(context.Context, *connect.Request[migrator.CreateMigrationRequest]) (*connect.Response[migrator.CreateMigrationResponse], error)
@@ -985,20 +987,22 @@ type MultiadminServiceHandler interface {
 	// unsafe certificate or assume an old certificate is still valid solely from the error code.
 	ApplyCertifiedRuleChange(context.Context, *connect.Request[multiadmin.ApplyCertifiedRuleChangeRequest]) (*connect.Response[multiadmin.ApplyCertifiedRuleChangeResponse], error)
 	// SwitchPrimary performs a graceful switchover for a shard. It quiesces
-	// writes on the current leader, restarts it as a standby, and publishes
-	// REQUESTING_DEMOTION so multiorch's LeaderResignedAnalyzer elects a new
-	// leader through the normal consensus flow. The RPC returns as soon as the
-	// old primary has been quiesced — it does not wait for the new leader to
-	// appear.
+	// writes on the current leader, restarts it as a standby that prefers not to
+	// lead, and publishes REQUESTING_DEMOTION; multiorch elects a new leader
+	// through the normal consensus flow. The RPC waits until a decided rule at a
+	// higher coordinator term names a leader, and returns it.
 	//
 	// Errors and recovery:
 	// FailedPrecondition (9), mapped to HTTP 400, means no standby was found for promotion. NotFound (5)
-	// means discovery found no primary; cell lookup failures can also hide a primary. Every
-	// ResignLeadership error becomes Internal (13), including timeouts and rejected preconditions.
-	// Demotion may already have occurred when an error or lost response is observed. Before retrying, use
-	// GetPoolers and GetPoolerStatus to inspect the old leader and candidates and allow an in-progress
-	// election to settle. A successful response confirms the old primary was quiesced; it does not confirm
-	// that a replacement primary is serving. Blind retry can demote the replacement primary.
+	// means discovery found no primary; cell lookup failures can also hide a primary. Unavailable (14)
+	// means the leader's status couldn't be read, so nothing was resigned. Every ResignLeadership error
+	// becomes Internal (13), including timeouts and rejected preconditions. Aborted (10) means the old
+	// leader resigned but no other leader was decided within the wait, or it was elected again.
+	// Demotion may already have occurred after Internal, Aborted or a lost response. Retry with
+	// avoid_leader_id set to the old leader: if another pooler already leads, or the switchover is
+	// still in progress, SwitchPrimary returns or waits for the new leader without resigning anyone.
+	// A retry without avoid_leader_id resigns whichever pooler leads at that time, which can demote
+	// the replacement.
 	SwitchPrimary(context.Context, *connect.Request[multiadmin.SwitchPrimaryRequest]) (*connect.Response[multiadmin.SwitchPrimaryResponse], error)
 	// CreateMigration records a migration's configuration (no database changes).
 	CreateMigration(context.Context, *connect.Request[migrator.CreateMigrationRequest]) (*connect.Response[migrator.CreateMigrationResponse], error)

@@ -1812,12 +1812,15 @@ paths:
       description: |-
         Errors and recovery:
          FailedPrecondition (9), mapped to HTTP 400, means no standby was found for promotion. NotFound (5)
-         means discovery found no primary; cell lookup failures can also hide a primary. Every
-         ResignLeadership error becomes Internal (13), including timeouts and rejected preconditions.
-         Demotion may already have occurred when an error or lost response is observed. Before retrying, use
-         GetPoolers and GetPoolerStatus to inspect the old leader and candidates and allow an in-progress
-         election to settle. A successful response confirms the old primary was quiesced; it does not confirm
-         that a replacement primary is serving. Blind retry can demote the replacement primary.
+         means discovery found no primary; cell lookup failures can also hide a primary. Unavailable (14)
+         means the leader's status couldn't be read, so nothing was resigned. Every ResignLeadership error
+         becomes Internal (13), including timeouts and rejected preconditions. Aborted (10) means the old
+         leader resigned but no other leader was decided within the wait, or it was elected again.
+         Demotion may already have occurred after Internal, Aborted or a lost response. Retry with
+         avoid_leader_id set to the old leader: if another pooler already leads, or the switchover is
+         still in progress, SwitchPrimary returns or waits for the new leader without resigning anyone.
+         A retry without avoid_leader_id resigns whichever pooler leads at that time, which can demote
+         the replacement.
       operationId: multiadmin.MultiadminService.SwitchPrimary
       parameters:
         - description: Database name.
@@ -1848,6 +1851,14 @@ paths:
               additionalProperties: false
               description: SwitchPrimaryRequest identifies the shard and the audit reason for a graceful switchover.
               properties:
+                avoidLeaderId:
+                  $ref: '#/components/schemas/clustermetadata.ID'
+                  description: |-
+                    The leader to move off of, like Vitess's avoid_primary. If another pooler
+                     already leads, the switchover has happened (for example, on a retry) and
+                     SwitchPrimary returns it without resigning anyone. Unset resigns whichever
+                     pooler leads now, so a retry after a timeout would move leadership again.
+                  title: avoid_leader_id
                 reason:
                   description: Free-text reason recorded in rule_history for audit.
                   title: reason
@@ -4088,8 +4099,12 @@ components:
       type: object
     multiadmin.SwitchPrimaryResponse:
       additionalProperties: false
-      description: SwitchPrimaryResponse identifies the demoted pooler; election of its replacement is asynchronous.
+      description: SwitchPrimaryResponse identifies the demoted pooler and its replacement.
       properties:
+        newLeaderId:
+          $ref: '#/components/schemas/clustermetadata.ID'
+          description: The pooler named leader by the first decided rule after the switchover.
+          title: new_leader_id
         oldLeaderId:
           $ref: '#/components/schemas/clustermetadata.ID'
           description: The pooler that was demoted.
