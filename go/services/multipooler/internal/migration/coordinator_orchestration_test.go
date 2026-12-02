@@ -1469,6 +1469,27 @@ func TestEnsureReverseExportLink_DetectsDegradedOnlyOnce(t *testing.T) {
 	require.Equal(t, 1, count, "the detection must be journaled once, not on every re-check")
 }
 
+// An interrupted reseed leaves a fresh slot that can be briefly unusable.
+// Recording a degradation reason over the marker would lose the fact that the
+// slot owes a full copy, and the tick that finds it ready again would resume
+// without one, clearing the marker while the source is still stale.
+func TestEnsureReverseExportLink_DegradationPreservesReseedMarker(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: reverseLinkReseedMarker})
+	tc.src.subExists = false
+	tc.tgt.slotReady = false
+
+	require.Error(t, tc.c.ensureReverseExportLink(context.Background(), m))
+	require.Equal(t, reverseLinkReseedMarker, tc.store.migs[m.ID].ReverseLinkError,
+		"a degradation must not clobber the reseed intent")
+	require.NotContains(t, tc.store.journalEvents(m.ID), JournalEventReverseLinkDegraded,
+		"the reseed already marked the link, so there is no new transition to journal")
+
+	tc.tgt.slotReady = true
+	require.NoError(t, tc.c.ensureReverseExportLink(context.Background(), m))
+	require.True(t, tc.src.createSubCopyData, "the fresh slot position still owes a full copy")
+}
+
 // TestEnsureReverseExportLink_UnquiescesBeforeAttaching covers the data-loss
 // race this function closes: the source must stay cluster-wide read-only
 // until the instant the reverse subscription actually attaches, and any
@@ -1498,11 +1519,15 @@ func TestEnsureReverseExportLink_UnquiescesBeforeAttaching(t *testing.T) {
 // stale subscription must be dropped, the slot recreated fresh, and the
 // subscription resubscribed with a full copy (copy_data=true), since there is
 // no safe way to resume into a slot that lost its position in the failover.
+//
+// It also covers the premature-clear bug: the marker must outlive CREATE
+// SUBSCRIPTION, since the copy it starts runs asynchronously.
 func TestReseedReverseLink_RepairsDegradedLink(t *testing.T) {
 	tc := newTestCoord(t)
 	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "reverse export subscription exists but its slot is missing or unusable"})
 	tc.src.subExists = true
 	tc.tgt.slotReady = false
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 0} // copy still running
 
 	_, err := tc.c.ReseedReverseLink(context.Background(), Ref{ID: m.ID})
 	require.NoError(t, err)
@@ -1512,9 +1537,58 @@ func TestReseedReverseLink_RepairsDegradedLink(t *testing.T) {
 	require.Contains(t, tc.log, "target.CreateLogicalSlot", "the slot must be recreated fresh")
 	require.Contains(t, tc.log, "source.CreateSubscription", "the subscription must be recreated")
 
-	require.Empty(t, tc.store.migs[m.ID].ReverseLinkError, "a successful reseed must clear the degraded marker")
+	require.NotEmpty(t, tc.store.migs[m.ID].ReverseLinkError,
+		"the marker must stay set until a tick confirms the copy actually finished")
 	events := tc.store.journalEvents(m.ID)
 	require.Contains(t, events, JournalEventReseed, "the repair must be recorded for audit visibility")
+
+	// A later reconcile tick finds the slot now ready (the reseed just
+	// recreated it) and the source reporting the copy caught up.
+	tc.tgt.slotReady = true
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
+	require.NoError(t, tc.c.ensureReverseExportLink(context.Background(), m))
+	require.Empty(t, tc.store.migs[m.ID].ReverseLinkError, "the tick must clear the marker once the copy is confirmed caught up")
+}
+
+// A repair can race ahead of the tick that would have recorded the link
+// degraded. The marker is what makes a later tick re-verify the copy, so the
+// reseed has to set one itself when it finds none.
+func TestReseedReverseLink_SetsPendingMarkerWhenEmpty(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting})
+	tc.src.subExists = false
+	tc.tgt.slotReady = false
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 0} // copy still running
+
+	_, err := tc.c.ReseedReverseLink(context.Background(), Ref{ID: m.ID})
+	require.NoError(t, err)
+
+	require.NotEmpty(t, tc.store.migs[m.ID].ReverseLinkError,
+		"a pending marker must be set so a later tick keeps re-checking the fresh copy")
+
+	// A later reconcile tick finds the subscription attached, the slot ready
+	// (the reseed just recreated it), and the source reporting caught up.
+	tc.src.subExists = true
+	tc.tgt.slotReady = true
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
+	require.NoError(t, tc.c.ensureReverseExportLink(context.Background(), m))
+	require.Empty(t, tc.store.migs[m.ID].ReverseLinkError, "the tick must clear the marker once the copy is confirmed caught up")
+}
+
+// The marker has to be durable before the destructive sequence runs, so this
+// failure aborts while retrying is still safe.
+func TestReseedReverseLink_PendingMarkerPersistErrorFailsRPC(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting})
+	tc.src.subExists = false
+	tc.tgt.slotReady = false
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 0} // copy still running
+	tc.store.updateErr = errors.New("store unavailable")
+
+	_, err := tc.c.ReseedReverseLink(context.Background(), Ref{ID: m.ID})
+	require.ErrorContains(t, err, "store unavailable")
+
+	require.NotContains(t, tc.log, "source.CreateSubscription", "the repair must not run until the marker has durably persisted")
 }
 
 // TestReseedReverseLink_RecreatesWhenNothingExists covers the case where no
@@ -1553,6 +1627,156 @@ func TestReseedReverseLink_AlreadyHealthyIsNoOp(t *testing.T) {
 	require.NotContains(t, tc.log, "target.CreateLogicalSlot")
 	require.NotContains(t, tc.log, "source.CreateSubscription")
 	require.Empty(t, tc.store.migs[m.ID].ReverseLinkError, "a stale marker must still be cleared")
+}
+
+// On the no-op path nothing has committed, so a failed status read surfaces
+// rather than being swallowed.
+func TestReseedReverseLink_AlreadyHealthy_StatusCheckError(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "stale"})
+	tc.src.subExists = true
+	tc.tgt.slotReady = true
+	tc.src.statusErr = errors.New("connection reset")
+
+	_, err := tc.c.ReseedReverseLink(context.Background(), Ref{ID: m.ID})
+	require.ErrorContains(t, err, "connection reset")
+}
+
+// The repair has already committed and been journaled by this point, so a
+// failure in the trailing check is logged for a later tick instead of failing
+// the RPC.
+func TestReseedReverseLink_RepairSucceeds_StatusCheckErrorAfter(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "stale"})
+	tc.src.subExists = false
+	tc.tgt.slotReady = false
+	tc.src.statusErr = errors.New("connection reset")
+
+	_, err := tc.c.ReseedReverseLink(context.Background(), Ref{ID: m.ID})
+	require.NoError(t, err, "a trailing status-check failure must not mask the repair's success")
+
+	require.Contains(t, tc.log, "target.CreateLogicalSlot", "the repair itself must still run")
+	require.Contains(t, tc.log, "source.CreateSubscription", "the repair itself must still run")
+}
+
+// A copy-status read failure propagates once both subscription and slot are
+// attached and a marker is set.
+func TestEnsureReverseExportLink_CopyStatusError(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "stale"})
+	tc.src.subExists = true
+	tc.tgt.slotReady = true
+	tc.src.statusErr = errors.New("connection reset")
+
+	err := tc.c.ensureReverseExportLink(context.Background(), m)
+	require.ErrorContains(t, err, "connection reset")
+}
+
+// A confirmed copy is not enough if clearing the marker cannot be recorded
+// durably, so the error surfaces instead of the caller believing it cleared.
+func TestRefreshReverseLinkMarker_PersistError(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "stale"})
+	tc.src.subExists = true
+	tc.tgt.slotReady = true
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
+	tc.store.updateErr = errors.New("store unavailable")
+
+	err := tc.c.ensureReverseExportLink(context.Background(), m)
+	require.ErrorContains(t, err, "store unavailable")
+}
+
+// Crash recovery mid-reseed: the slot is already fresh but the subscription
+// was never created, so a later tick must honor the marker and copy rather
+// than mistake it for the barrier's alignment and resume.
+func TestEnsureReverseExportLink_ResumeHonorsReseedIntent(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "reseed in progress"})
+	tc.src.subExists = false
+	tc.tgt.slotReady = true
+
+	require.NoError(t, tc.c.ensureReverseExportLink(context.Background(), m))
+
+	require.Contains(t, tc.log, "source.CreateSubscription")
+	require.True(t, tc.src.createSubCopyData, "a slot readied by an in-progress reseed needs a fresh full copy, not a resume")
+}
+
+// The ordinary path the reseed check must not false-positive on: after a
+// fresh switch the barrier has aligned both sides, so attaching resumes
+// instead of paying for a full copy.
+func TestEnsureReverseExportLink_FreshSwitchUsesResume(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting})
+	tc.src.subExists = false
+	tc.tgt.slotReady = true
+
+	require.NoError(t, tc.c.ensureReverseExportLink(context.Background(), m))
+
+	require.Contains(t, tc.log, "source.CreateSubscription")
+	require.False(t, tc.src.createSubCopyData, "a fresh switch's barrier already aligned both sides, so no copy is needed")
+}
+
+// A degraded slot that recovers on its own never moved, so resubscribing
+// resumes; forcing a copy would duplicate-key against data the source still
+// has.
+func TestEnsureReverseExportLink_DegradedMarkerDoesNotForceCopy(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: reverseLinkSlotUnusableReason})
+	tc.src.subExists = false
+	tc.tgt.slotReady = true
+
+	require.NoError(t, tc.c.ensureReverseExportLink(context.Background(), m))
+
+	require.Contains(t, tc.log, "source.CreateSubscription")
+	require.False(t, tc.src.createSubCopyData, "a plain degradation marker never moved the slot, so no copy is needed")
+}
+
+// The defensive guard: this reason implies the subscription existed, so
+// finding none means a teardown recorded no intent and copy_data cannot be
+// derived either way.
+func TestEnsureReverseExportLink_VanishedSubscriptionRefusesToResubscribe(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: reverseLinkSubWithBadSlotReason})
+	tc.src.subExists = false
+	tc.tgt.slotReady = true
+
+	err := tc.c.ensureReverseExportLink(context.Background(), m)
+
+	require.ErrorContains(t, err, "no reseed recorded")
+	require.NotContains(t, tc.log, "source.CreateSubscription", "nothing may resubscribe on an underivable copy_data")
+	require.NotContains(t, tc.log, "source.TerminateClientBackends", "the guard must fail before the barrier is lifted")
+}
+
+// TestReseedReverseLink_OverwritesStaleDegradedMarker covers a reseed that
+// A reseed starting on an already-degraded link must still leave the reseed
+// marker specifically, not just a non-empty field: the slot was recreated, and
+// the old reason would make a later tick skip the copy that requires.
+func TestReseedReverseLink_OverwritesStaleDegradedMarker(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting, ReverseLinkError: "reverse export slot is missing or unusable"})
+	tc.src.subExists = false
+	tc.tgt.slotReady = false
+	tc.src.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 0} // copy still running
+
+	_, err := tc.c.ReseedReverseLink(context.Background(), Ref{ID: m.ID})
+	require.NoError(t, err)
+
+	require.Equal(t, reverseLinkReseedMarker, tc.store.migs[m.ID].ReverseLinkError,
+		"a stale degradation reason must be overwritten with the reseed marker, not left in place")
+}
+
+// The gap drainCurrent's barrier leaves: a slot confirmed past a captured LSN
+// says nothing about the per-relation tablesync workers, so the switch must
+// check copy readiness itself before persisting.
+func TestSetMigrationDirection_DeactivateBlocksOnIncompleteReverseCopy(t *testing.T) {
+	tc := newTestCoord(t)
+	m := tc.seed(&Migration{Phase: PhaseExporting})
+	tc.src.status = &SubscriptionStatus{TotalRelations: 2, ReadyRelations: 1} // one table still copying
+
+	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})
+	require.ErrorIs(t, err, ErrNotReady)
+
+	require.Equal(t, PhaseExporting, tc.store.migs[m.ID].Phase, "the switch intent must not be persisted while the copy is incomplete")
 }
 
 // TestReseedReverseLink_RejectsNonExportingPhase covers the guard: this is a
