@@ -20,6 +20,47 @@
     "query": "CREATE TABLEGROUP IF NOT EXISTS commerce SHARDS ('0-80', '80-inf')"
   },
   {
+    "comment": "CREATE FOREIGN TABLEGROUP",
+    "query": "CREATE FOREIGN TABLEGROUP srctg CONNECTION ext"
+  },
+  {
+    "comment": "CREATE FOREIGN TABLEGROUP IF NOT EXISTS",
+    "query": "CREATE FOREIGN TABLEGROUP IF NOT EXISTS srctg CONNECTION ext"
+  },
+  {
+    "comment": "CREATE FOREIGN TABLEGROUP with a quoted connection name",
+    "query": "CREATE FOREIGN TABLEGROUP srctg CONNECTION \"Source DB\""
+  },
+  {
+    "comment": "CONNECTION is an unreserved keyword and still names a tablegroup",
+    "query": "CREATE FOREIGN TABLEGROUP connection CONNECTION connection"
+  },
+  {
+    "comment": "a foreign tablegroup has no SHARDS clause",
+    "query": "CREATE FOREIGN TABLEGROUP srctg CONNECTION ext SHARDS ('0-inf')",
+    "error": "syntax error at or near \"SHARDS\""
+  },
+  {
+    "comment": "a foreign tablegroup has no SHARDS clause, before CONNECTION either",
+    "query": "CREATE FOREIGN TABLEGROUP srctg SHARDS ('0-inf') CONNECTION ext",
+    "error": "syntax error at or near \"SHARDS\""
+  },
+  {
+    "comment": "a foreign tablegroup needs a connection",
+    "query": "CREATE FOREIGN TABLEGROUP srctg",
+    "error": "syntax error"
+  },
+  {
+    "comment": "CONNECTION needs a name",
+    "query": "CREATE FOREIGN TABLEGROUP srctg CONNECTION",
+    "error": "syntax error"
+  },
+  {
+    "comment": "CREATE TABLEGROUP takes no connection",
+    "query": "CREATE TABLEGROUP srctg CONNECTION ext",
+    "error": "syntax error at or near \"CONNECTION\""
+  },
+  {
     "comment": "ALTER TABLEGROUP RENAME",
     "query": "ALTER TABLEGROUP commerce RENAME TO shop"
   },
@@ -51,6 +92,19 @@
     "comment": "DROP TABLEGROUP RESTRICT is the default and is not echoed",
     "query": "DROP TABLEGROUP commerce RESTRICT",
     "expected": "DROP TABLEGROUP commerce"
+  },
+  {
+    "comment": "DROP FOREIGN TABLEGROUP",
+    "query": "DROP FOREIGN TABLEGROUP srctg"
+  },
+  {
+    "comment": "DROP FOREIGN TABLEGROUP IF EXISTS",
+    "query": "DROP FOREIGN TABLEGROUP IF EXISTS srctg"
+  },
+  {
+    "comment": "DROP FOREIGN TABLEGROUP RESTRICT is the default and is not echoed",
+    "query": "DROP FOREIGN TABLEGROUP srctg RESTRICT",
+    "expected": "DROP FOREIGN TABLEGROUP srctg"
   },
   {
     "comment": "the default tablegroup must be quoted: DEFAULT is a reserved word. Parses; the implementation rejects renaming it",

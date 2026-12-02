@@ -727,3 +727,49 @@ func TestDropLogicalSlot(t *testing.T) {
 		require.GreaterOrEqual(t, dropCallCount(qs), 1)
 	})
 }
+
+func TestApplyProgress(t *testing.T) {
+	row := func(vals ...string) *sqltypes.Result {
+		r := &sqltypes.Row{}
+		for _, v := range vals {
+			r.Values = append(r.Values, sqltypes.Value(v))
+		}
+		return &sqltypes.Result{Rows: []*sqltypes.Row{r}}
+	}
+
+	t.Run("reads the origin and apply worker positions", func(t *testing.T) {
+		qs := &fakeQS{scriptedResults: map[string]*sqltypes.Result{
+			applyProgressSQL: row("0/1100", "0/2000", "0/1200", "0/1300"),
+		}}
+
+		p, err := newTarget(qs).ApplyProgress(context.Background(), "mt_sub_7")
+
+		require.NoError(t, err)
+		require.Equal(t, &ApplyProgress{OriginRemoteLSN: "0/1100", OriginLocalLSN: "0/2000", ReceivedLSN: "0/1200", LatestEndLSN: "0/1300"}, p)
+		require.Equal(t, []qsArgCall{{sql: applyProgressSQL, args: []any{"mt_sub_7"}}}, qs.adminArgs)
+	})
+
+	t.Run("an absent subscription yields the zero value", func(t *testing.T) {
+		p, err := newTarget(&fakeQS{}).ApplyProgress(context.Background(), "mt_sub_7")
+
+		require.NoError(t, err)
+		require.Equal(t, &ApplyProgress{}, p)
+	})
+
+	t.Run("a query error is returned", func(t *testing.T) {
+		qs := &fakeQS{scriptedErrs: map[string]error{applyProgressSQL: errors.New("boom")}}
+
+		_, err := newTarget(qs).ApplyProgress(context.Background(), "mt_sub_7")
+
+		require.ErrorContains(t, err, "read subscription apply progress")
+		require.ErrorContains(t, err, "boom")
+	})
+
+	t.Run("a malformed row is a scan error", func(t *testing.T) {
+		qs := &fakeQS{scriptedResults: map[string]*sqltypes.Result{applyProgressSQL: row("0/1100")}}
+
+		_, err := newTarget(qs).ApplyProgress(context.Background(), "mt_sub_7")
+
+		require.ErrorContains(t, err, "scan subscription apply progress")
+	})
+}

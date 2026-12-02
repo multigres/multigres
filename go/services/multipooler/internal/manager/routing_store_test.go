@@ -327,8 +327,9 @@ func (env *tableGroupTestEnv) expectCatalogWrite(results map[string]*sqltypes.Re
 	env.expect("FROM multigres.catalog_state FOR UPDATE", []string{"routing_version", "plan_epoch"},
 		[][]any{{testRoutingCurrent.routingVersion, testRoutingCurrent.planEpoch}})
 	for sql, res := range results {
-		env.qs.AddQueryPatternWithCallback("^"+regexp.QuoteMeta(sql)+"$", res, func(q string) {
+		env.qs.AddQueryPatternWithArgsCallback("^"+regexp.QuoteMeta(sql)+"$", res, func(q string, args []any) {
 			env.queries = append(env.queries, q)
+			env.args = append(env.args, args)
 		})
 	}
 	env.expect("^"+regexp.QuoteMeta(selectOtherOperationsSQL)+"$", []string{"operation_id", "tablegroup_id"}, nil)

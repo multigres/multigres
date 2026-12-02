@@ -70,6 +70,7 @@ type migrationTarget interface {
 	DropLogicalSlot(ctx context.Context, name string) error
 	WaitSlotConfirmed(ctx context.Context, slot, targetLSN string) error
 	SlotReady(ctx context.Context, name string) (bool, error)
+	ApplyProgress(ctx context.Context, subscription string) (*ApplyProgress, error)
 	ReplicationLag(ctx context.Context, slot string) (lagBytes uint64, lagSeconds float64, present bool, err error)
 	AdvanceSequences(ctx context.Context, tables []string, margin int64) error
 }
@@ -96,6 +97,9 @@ type migrationSource interface {
 	RoleConnLimits(roles []string) (map[string]int32, error)
 	checkQuiesceRoles(roles []string) error
 	CurrentLSN() (string, error)
+	BarrierLSN() (string, error)
+	WALPositions() (*WALPositions, error)
+	SlotProgress(slot string) (*SlotProgress, error)
 	ReplicationLag(slot string) (lagBytes uint64, lagSeconds float64, present bool, err error)
 	SubscriptionExists(name string) (bool, error)
 	PublicationExists(name string) (bool, error)

@@ -276,6 +276,16 @@ service MultipoolerManager {
   rpc CreateTableGroup(multipoolermanagerdata.CreateTableGroupRequest)
       returns (multipoolermanagerdata.CreateTableGroupResponse);
 
+  // CreateForeignTableGroup records the intent to create a foreign
+  // tablegroup, served by the external PostgreSQL a connection names: the
+  // same rows CreateTableGroup writes for one 0-inf shard, and a
+  // multigres.foreign_tablegroup row naming the connection. The provisioner
+  // starts a pooler for that shard in front of the external database, and
+  // the completion loop finishes the operation as for any tablegroup.
+  // Idempotent on the name and connection.
+  rpc CreateForeignTableGroup(multipoolermanagerdata.CreateForeignTableGroupRequest)
+      returns (multipoolermanagerdata.CreateForeignTableGroupResponse);
+
   // GetOperation returns the current state of a catalog operation, with
   // progress derived from topology for an in-flight tablegroup creation.
   rpc GetOperation(multipoolermanagerdata.GetOperationRequest)
@@ -293,6 +303,13 @@ service MultipoolerManager {
   // while dropping returns the existing operation.
   rpc DropTableGroup(multipoolermanagerdata.DropTableGroupRequest)
       returns (multipoolermanagerdata.DropTableGroupResponse);
+
+  // DropForeignTableGroup records the intent to drop a foreign tablegroup, as
+  // DropTableGroup does for a managed one, with the same lifecycle and
+  // refusals. Each refuses a tablegroup of the other kind with
+  // wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
+  rpc DropForeignTableGroup(multipoolermanagerdata.DropForeignTableGroupRequest)
+      returns (multipoolermanagerdata.DropForeignTableGroupResponse);
 
   // ListTableGroups returns every non-default tablegroup with its shard
   // layout: creating and active ones for the provisioner to provision,

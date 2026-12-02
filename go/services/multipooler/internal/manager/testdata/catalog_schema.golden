@@ -164,6 +164,11 @@ CREATE TABLE IF NOT EXISTS multigres.admission_fence_ack (
 	acked_at         timestamptz NOT NULL DEFAULT now(),
 	PRIMARY KEY (fence_id, shard_id)
 )
+== table
+CREATE TABLE IF NOT EXISTS multigres.foreign_tablegroup (
+	tablegroup_id bigint PRIMARY KEY REFERENCES multigres.tablegroup (tablegroup_id),
+	connection_id bigint NOT NULL UNIQUE REFERENCES multigres.connections (connection_id)
+)
 == seed
 INSERT INTO multigres.catalog_state (format_version) VALUES (0) ON CONFLICT (singleton) DO NOTHING
 == seed

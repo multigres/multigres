@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -183,11 +184,42 @@ func requireSynchronousSubscription(t *testing.T, ctx context.Context, conn *cli
 func startStandaloneSource(t *testing.T) int {
 	t.Helper()
 	server, err := pgbuilder.StartInstalledStandalone(t, t.Context(), sourcePassword, pgbuilder.StandaloneOptions{
-		Settings: pgbuilder.LogicalReplicationSettings,
+		Settings: append(slices.Clone(pgbuilder.LogicalReplicationSettings),
+			"log_line_prefix=%m [%p] %a %u ",
+			"log_statement=mod",
+			"log_connections=on",
+			"log_disconnections=on",
+			"log_replication_commands=on",
+		),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = server.Stop() })
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		logSourceLogTail(t, server.LogPath, sourceLogTailLines)
+	})
 	return server.Port
+}
+
+// sourceLogTailLines bounds how much of the standalone source's Postgres log a
+// failing test prints; the log lives in t.TempDir and is gone afterwards.
+const sourceLogTailLines = 400
+
+// logSourceLogTail logs the last n lines of the source Postgres log.
+func logSourceLogTail(t *testing.T, path string, n int) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Logf("source postgres log unreadable: %v", err)
+		return
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	t.Logf("source postgres log (last %d lines):\n%s", len(lines), strings.Join(lines, "\n"))
 }
 
 // sourceDSN returns a libpq conninfo (scram) for the standalone source.

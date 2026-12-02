@@ -1040,6 +1040,101 @@ func (s *source) CurrentLSN() (string, error) {
 	return lsn, nil
 }
 
+// BarrierLSN returns an LSN at or beyond every commit already inserted into the
+// source's WAL. CurrentLSN is not enough for this: it is the WAL write position,
+// which trails the insert position for a transaction committed with
+// synchronous_commit=off (or a session that sets it), so a commit acknowledged to
+// a client just before the quiesce can sit past it and never be covered by a drain
+// that waits for the slot to confirm it. The barrier instead emits a
+// non-transactional logical message: it is inserted after every earlier record, so
+// its LSN covers them. The three-argument form is used because the flush argument
+// only exists from PostgreSQL 17 and the slot cannot confirm the barrier before the
+// walsender has the WAL flushed anyway. pgoutput ignores the message, and it is
+// allowed on a read-only session and for any role.
+func (s *source) BarrierLSN() (string, error) {
+	var lsn string
+	if err := s.conn.QueryRow(s.ctx, "SELECT pg_logical_emit_message(false, 'multigres.barrier', '')::text").Scan(&lsn); err != nil {
+		return "", fmt.Errorf("emit source barrier: %w", err)
+	}
+	return lsn, nil
+}
+
+// diagnosticTimeout caps how long one diagnostic query may run. It is enforced
+// by the server (statement_timeout inside a transaction), which leaves the
+// shared connection usable, unlike cancelling the client context, which closes it.
+const diagnosticTimeout = 2 * time.Second
+
+// diagnosticQueryRow runs a single-row diagnostic query under diagnosticTimeout
+// so a slow diagnostic cannot hold up the cutover on the shared connection.
+func (s *source) diagnosticQueryRow(sql string, args []any, dest ...any) error {
+	ctx, cancel := context.WithTimeout(s.ctx, 2*diagnosticTimeout)
+	defer cancel()
+	tx, err := s.conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d", diagnosticTimeout.Milliseconds())); err != nil {
+		return err
+	}
+	return tx.QueryRow(ctx, sql, args...).Scan(dest...)
+}
+
+// WALPositions is the source's WAL write, insert and flush positions. A commit
+// is only guaranteed to be at or below Write once it has been written, so an
+// Insert position above the Write position at the barrier means WAL that
+// exists but sits past the barrier LSN.
+type WALPositions struct {
+	Write  string
+	Insert string
+	Flush  string
+}
+
+// WALPositions reads the source's current WAL write, insert and flush LSNs in
+// one statement. Diagnostic only.
+func (s *source) WALPositions() (*WALPositions, error) {
+	var w WALPositions
+	err := s.diagnosticQueryRow(
+		"SELECT pg_current_wal_lsn()::text, pg_current_wal_insert_lsn()::text, pg_current_wal_flush_lsn()::text",
+		nil, &w.Write, &w.Insert, &w.Flush)
+	if err != nil {
+		return nil, fmt.Errorf("read source WAL positions: %w", err)
+	}
+	return &w, nil
+}
+
+// SlotProgress is how far a publisher slot and its walsender have advanced.
+type SlotProgress struct {
+	ConfirmedFlushLSN string
+	RestartLSN        string
+	WalsenderFlushLSN string
+	WalsenderReplay   string
+	Active            bool
+}
+
+// SlotProgress reads the named slot's confirmed_flush_lsn and restart_lsn and
+// its walsender's flush and replay positions. Diagnostic only; an absent slot
+// yields the zero value.
+func (s *source) SlotProgress(slot string) (*SlotProgress, error) {
+	const slotProgressSQL = `SELECT coalesce(sl.confirmed_flush_lsn::text, ''),
+		coalesce(sl.restart_lsn::text, ''),
+		coalesce(sr.flush_lsn::text, ''),
+		coalesce(sr.replay_lsn::text, ''),
+		sl.active
+	FROM pg_replication_slots sl
+	LEFT JOIN pg_stat_replication sr ON sr.pid = sl.active_pid
+	WHERE sl.slot_name = $1`
+	var p SlotProgress
+	err := s.diagnosticQueryRow(slotProgressSQL, []any{slot}, &p.ConfirmedFlushLSN, &p.RestartLSN, &p.WalsenderFlushLSN, &p.WalsenderReplay, &p.Active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return &SlotProgress{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read source slot progress for %q: %w", slot, err)
+	}
+	return &p, nil
+}
+
 // ReplicationLag returns the current replication lag for the named slot on
 // this publisher: byte lag = pg_wal_lsn_diff(pg_current_wal_lsn(),
 // confirmed_flush_lsn), and time lag = the walsender's replay_lag in seconds.

@@ -15,7 +15,11 @@
 package manager
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/topoclient"
@@ -33,6 +38,7 @@ import (
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 )
 
@@ -51,6 +57,7 @@ type tableGroupTestEnv struct {
 	ts      topoclient.Store
 	topo    *memorytopo.Factory // SetError makes every topology read fail
 	queries []string
+	args    [][]any // the arguments of each of queries, in order
 }
 
 // newTableGroupTestEnv builds a ready manager serving the given shard of the
@@ -88,16 +95,39 @@ func newCatalogTestEnv(t *testing.T) *tableGroupTestEnv {
 // are not consumed: a query is answered by the first registered pattern it
 // matches, for as long as the environment lives.
 func (env *tableGroupTestEnv) expect(pattern string, columns []string, rows [][]any) {
-	env.qs.AddQueryPatternWithCallback(pattern, mock.MakeQueryResult(columns, rows), func(q string) {
+	env.qs.AddQueryPatternWithArgsCallback(pattern, mock.MakeQueryResult(columns, rows), func(q string, args []any) {
 		env.queries = append(env.queries, q)
+		env.args = append(env.args, args)
 	})
+}
+
+// argsOf returns the arguments of each recorded query that contains substr.
+func (env *tableGroupTestEnv) argsOf(substr string) [][]any {
+	var out [][]any
+	for i, q := range env.queries {
+		if strings.Contains(q, substr) {
+			out = append(out, env.args[i])
+		}
+	}
+	return out
 }
 
 // nameTaken registers the claim of a name that already has a row: the insert
 // conflicts and returns nothing, and the lookup returns the existing row.
 func (env *tableGroupTestEnv) nameTaken(id int64, state string) {
+	env.nameTakenBy(id, state, "")
+}
+
+// nameTakenBy is nameTaken for a foreign tablegroup served by the named
+// connection; empty is a managed tablegroup.
+func (env *tableGroupTestEnv) nameTakenBy(id int64, state, connection string) {
 	env.expect("ON CONFLICT \\(name\\) DO NOTHING", []string{"tablegroup_id"}, nil)
 	env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR UPDATE", []string{"tablegroup_id", "state"}, [][]any{{id, state}})
+	var served [][]any
+	if connection != "" {
+		served = [][]any{{connection}}
+	}
+	env.expect(regexp.QuoteMeta(selectTableGroupConnectionSQL), []string{"name"}, served)
 }
 
 // expectLock registers what writeCatalog does before its writer runs: the
@@ -127,6 +157,47 @@ func (env *tableGroupTestEnv) queriesMatching(substr string) []string {
 	}
 	return out
 }
+
+// backingDSN is a usable dsn for the catalog database of these tests.
+const backingDSN = "host=db.example.com port=5432 dbname=" + testTableGroupDB + " user=app password=secret"
+
+// expectConnection registers the lookup of a connection by name: the connection a libpq string
+// names, completed, as CREATE CONNECTION stores it, with no owner.
+func (env *tableGroupTestEnv) expectConnection(id int64, dsn string) {
+	env.expectConnectionOwnedBy(id, "", dsn)
+}
+
+// expectConnectionOwnedBy is expectConnection for a connection that records its owner role.
+func (env *tableGroupTestEnv) expectConnectionOwnedBy(id int64, owner, dsn string) {
+	conn, err := backingconn.ParseDSN(dsn)
+	if err != nil {
+		panic(err)
+	}
+	conn.Complete()
+	data, err := json.Marshal(conn)
+	if err != nil {
+		panic(err)
+	}
+	env.expect(connectionLookupPattern, []string{"connection_id", "owner_role", "conninfo"}, [][]any{{id, owner, string(data)}})
+	env.expectConnectionServes("", "")
+}
+
+// expectConnectionServes registers the read of the other foreign tablegroup a
+// connection serves: the named one in state, or none when name is empty. The
+// first registration wins, so one made before expectConnection overrides it.
+func (env *tableGroupTestEnv) expectConnectionServes(name, state string) {
+	var rows [][]any
+	if name != "" {
+		rows = [][]any{{name, state}}
+	}
+	env.expect(connectionTableGroupPattern, []string{"name", "state"}, rows)
+}
+
+// connectionTableGroupPattern matches the read of the tablegroup a connection serves.
+var connectionTableGroupPattern = "^" + regexp.QuoteMeta(selectConnectionTableGroupSQL) + "$"
+
+// connectionLookupPattern matches the read of a connection by name.
+var connectionLookupPattern = "^" + regexp.QuoteMeta(selectBackingConnectionSQL) + "$"
 
 func (env *tableGroupTestEnv) expectPrimary() {
 	env.expect("SELECT pg_is_in_recovery", []string{"pg_is_in_recovery"}, [][]any{{"f"}})
@@ -261,8 +332,41 @@ func TestCreateTableGroup_ExistingActive(t *testing.T) {
 		assert.True(t, resp.AlreadyExists)
 		assert.Equal(t, testTableGroupID, resp.TablegroupId)
 		assert.Empty(t, resp.OperationId)
-		assert.Len(t, env.queries, 5, "nothing written after the claim conflicts")
+		assert.Len(t, env.queries, 6, "nothing written after the claim conflicts and the kind is read")
 		assert.Empty(t, env.queriesMatching("routing_version + 1"), "an unchanged catalog keeps its version")
+	})
+	t.Run("with IF NOT EXISTS and another kind or connection is an error", func(t *testing.T) {
+		for name, tc := range map[string]struct{ existing, requested, wantErr string }{
+			"foreign, asked on another connection": {"src", "other", `already exists as a foreign tablegroup on connection "src", not as a foreign tablegroup on connection "other"`},
+			"foreign, asked as managed":            {"src", "", `already exists as a foreign tablegroup on connection "src", not as a managed tablegroup`},
+			"managed, asked as foreign":            {"", "src", `already exists as a managed tablegroup, not as a foreign tablegroup on connection "src"`},
+		} {
+			t.Run(name, func(t *testing.T) {
+				env := newCatalogTestEnv(t)
+				env.expectPrimary()
+				env.expectLock()
+				if tc.requested != "" {
+					env.expectConnection(11, backingDSN)
+				}
+				env.nameTakenBy(testTableGroupID, tableGroupStateActive, tc.existing)
+
+				_, _, err := env.createAs(t, "external", tc.requested, true)
+				require.Error(t, err)
+				assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+	t.Run("with IF NOT EXISTS and the same connection is a no-op", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expectLock()
+		env.expectConnection(11, backingDSN)
+		env.nameTakenBy(testTableGroupID, tableGroupStateActive, "src")
+
+		_, alreadyExists, err := env.createAs(t, "external", "src", true)
+		require.NoError(t, err)
+		assert.True(t, alreadyExists)
 	})
 	t.Run("the default tablegroup is always active", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
@@ -431,6 +535,352 @@ func TestTableGroupOps_RequireTheElectedPrimary(t *testing.T) {
 	}
 }
 
+// createAs creates the tablegroup as a foreign tablegroup on connection, or as
+// a managed one when connection is empty, and returns the operation and
+// whether the tablegroup already existed.
+func (env *tableGroupTestEnv) createAs(t *testing.T, name, connection string, ifNotExists bool) (string, bool, error) {
+	t.Helper()
+	if connection == "" {
+		resp, err := env.pm.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: name, IfNotExists: ifNotExists})
+		return resp.GetOperationId(), resp.GetAlreadyExists(), err
+	}
+	resp, err := env.pm.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+		Name: name, Connection: connection, IfNotExists: ifNotExists,
+	})
+	return resp.GetOperationId(), resp.GetAlreadyExists(), err
+}
+
+func TestCreateForeignTableGroup(t *testing.T) {
+	foreign := func() *multipoolermanagerdatapb.CreateForeignTableGroupRequest {
+		return &multipoolermanagerdatapb.CreateForeignTableGroupRequest{Name: "external", Connection: "src"}
+	}
+
+	t.Run("records one 0-inf shard on the connection", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expectLock()
+		env.expectConnection(11, backingDSN)
+		env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
+		env.expect("INSERT INTO multigres.shard", nil, nil)
+		env.expect("INSERT INTO multigres.foreign_tablegroup", nil, nil)
+		env.expect("INSERT INTO multigres.operation", nil, nil)
+		env.expectCatalogRows()
+		env.expectAdvance(5)
+		env.expectCommit()
+
+		resp, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+		require.NoError(t, err)
+		assert.Equal(t, testTableGroupID, resp.TablegroupId)
+		assert.False(t, resp.AlreadyExists)
+		// The connection is read inside the catalog write, under the catalog_state lock, and
+		// locked against a concurrent delete until the foreign_tablegroup row that references
+		// it is written.
+		assert.Contains(t, env.queries[2], "FROM multigres.catalog_state FOR UPDATE")
+		assert.Equal(t, selectBackingConnectionSQL, env.queries[3])
+		assert.True(t, strings.HasSuffix(env.queries[3], "FOR KEY SHARE"))
+		assert.Equal(t, []any{"src"}, env.args[3])
+		// No other tablegroup is on the connection.
+		assert.Equal(t, selectConnectionTableGroupSQL, env.queries[4])
+		assert.Equal(t, []any{int64(11), "external"}, env.args[4])
+		assert.Contains(t, env.queries[5], "INSERT INTO multigres.tablegroup (name, state)")
+		assert.Contains(t, env.queries[6], "INSERT INTO multigres.shard (tablegroup_id, shard_name, range_start, range_end, state)")
+		assert.Len(t, env.queriesMatching("INSERT INTO multigres.shard"), 1, "one shard")
+		// The tablegroup is recorded as foreign, on the connection's id.
+		assert.Equal(t, insertForeignTableGroupSQL, env.queries[7])
+		assert.Equal(t, []any{testTableGroupID, int64(11)}, env.args[7])
+	})
+	// A connection serves one foreign tablegroup, so one database has one
+	// pooler in front of it.
+	t.Run("a connection that serves another tablegroup", func(t *testing.T) {
+		for state, msg := range map[string]string{
+			tableGroupStateActive:   `connection "src" already serves foreign tablegroup "other"`,
+			tableGroupStateCreating: `connection "src" already serves foreign tablegroup "other"`,
+			tableGroupStateDropping: `connection "src" still serves foreign tablegroup "other", which is being dropped`,
+		} {
+			t.Run(state, func(t *testing.T) {
+				env := newCatalogTestEnv(t)
+				env.expectPrimary()
+				env.expectLock()
+				env.expectConnectionServes("other", state)
+				env.expectConnection(11, backingDSN)
+				_, err := env.pm.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+					Name: "external", Connection: "src", IfNotExists: true,
+				})
+				require.Error(t, err)
+				assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+				assert.Contains(t, err.Error(), msg)
+				assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+			})
+		}
+		for name, register := range map[string]func(env *tableGroupTestEnv){
+			"the read fails": func(env *tableGroupTestEnv) {
+				env.qs.AddQueryPatternWithError(connectionTableGroupPattern, errors.New("read failed"))
+			},
+			"the row cannot be scanned": func(env *tableGroupTestEnv) {
+				env.expect(connectionTableGroupPattern, []string{}, [][]any{{}})
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				env := newCatalogTestEnv(t)
+				env.expectPrimary()
+				env.expectLock()
+				register(env)
+				env.expectConnection(11, backingDSN)
+				_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "the connection's tablegroup")
+				assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+			})
+		}
+	})
+	for name, tc := range map[string]struct {
+		req  *multipoolermanagerdatapb.CreateForeignTableGroupRequest
+		code mtrpcpb.Code
+		msg  string
+	}{
+		"the default tablegroup": {
+			&multipoolermanagerdatapb.CreateForeignTableGroupRequest{Name: constants.DefaultTableGroup, Connection: "src"},
+			mtrpcpb.Code_INVALID_ARGUMENT, "the default tablegroup cannot be a foreign tablegroup",
+		},
+		"no connection": {
+			&multipoolermanagerdatapb.CreateForeignTableGroupRequest{Name: "external"},
+			mtrpcpb.Code_INVALID_ARGUMENT, "a foreign tablegroup needs a connection",
+		},
+		"an invalid name": {
+			&multipoolermanagerdatapb.CreateForeignTableGroupRequest{Name: "Bad_Name", Connection: "src"},
+			mtrpcpb.Code_INVALID_ARGUMENT, "",
+		},
+	} {
+		t.Run(name+" is refused before any catalog access", func(t *testing.T) {
+			env := newCatalogTestEnv(t)
+			env.expectPrimary()
+			_, err := env.pm.CreateForeignTableGroup(t.Context(), tc.req)
+			require.Error(t, err)
+			assert.Equal(t, tc.code, mterrors.Code(err))
+			assert.Contains(t, err.Error(), tc.msg)
+			assert.Equal(t, []string{"SELECT pg_is_in_recovery()"}, env.queries)
+		})
+	}
+
+	t.Run("a connection that does not exist", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expectLock()
+		env.expect(connectionLookupPattern, []string{"connection_id", "owner_role", "conninfo"}, nil)
+		_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_NOT_FOUND, mterrors.Code(err))
+		assert.Contains(t, err.Error(), `connection "src" does not exist`)
+		assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+	})
+	// How a stored connection is decoded and refused is tested in connection_store_test.go; here
+	// only that a refusal reaches the caller and writes nothing.
+	t.Run("a connection the pooler would refuse", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expectLock()
+		env.expectConnection(11, "host=a.example.com,b.example.com port=5432 dbname="+testTableGroupDB+" user=app password=secret")
+		_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+		assert.Contains(t, err.Error(), "more than one server")
+		assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+	})
+	t.Run("a connection to another database than the cluster's", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expectLock()
+		env.expectConnection(11, "host=db.example.com port=5432 dbname=other user=app password=secret")
+		_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+		assert.Contains(t, err.Error(), `serves database "other", which does not match the cluster's database "`+testTableGroupDB+`"`)
+		assert.NotContains(t, err.Error(), "secret", "the dsn is never echoed")
+	})
+
+	t.Run("a connection whose conninfo cannot be read", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expectLock()
+		env.expect(connectionLookupPattern, []string{"connection_id", "owner_role", "conninfo"}, [][]any{{int64(11), "", ""}})
+		_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+		assert.Contains(t, err.Error(), "stored connection cannot be read")
+		assert.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "%v", err)
+		assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+	})
+	t.Run("a failed read of the connection writes nothing", func(t *testing.T) {
+		for name, register := range map[string]func(env *tableGroupTestEnv){
+			"the lookup fails": func(env *tableGroupTestEnv) {
+				env.qs.AddQueryPatternWithError(connectionLookupPattern, errors.New("lookup failed"))
+			},
+			"the row cannot be scanned": func(env *tableGroupTestEnv) {
+				env.expect(connectionLookupPattern, []string{"connection_id", "owner_role", "conninfo"}, [][]any{{"not a number", "", ""}})
+			},
+			"the ownership check fails": func(env *tableGroupTestEnv) {
+				env.expectConnectionOwnedBy(11, "owner", backingDSN)
+				env.qs.AddQueryPatternWithError(regexp.QuoteMeta(migration.ConnectionUseDeniedSQL), errors.New("pg_has_role failed"))
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				env := newCatalogTestEnv(t)
+				env.expectPrimary()
+				env.expectLock()
+				register(env)
+				req := foreign()
+				req.CallerRole = "mallory"
+				_, err := env.pm.CreateForeignTableGroup(t.Context(), req)
+				require.Error(t, err)
+				assert.NotEqual(t, mtrpcpb.Code_NOT_FOUND, mterrors.Code(err), "a failure is not reported as a missing connection")
+				assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+			})
+		}
+	})
+	// The kind of an existing tablegroup is read from its shards that are not
+	// retired; a failure of that read ends the creation without a write.
+	t.Run("an existing tablegroup's connection", func(t *testing.T) {
+		t.Run("is read from its foreign_tablegroup row", func(t *testing.T) {
+			env := newCatalogTestEnv(t)
+			env.expectPrimary()
+			env.expectLock()
+			env.expectConnection(11, backingDSN)
+			env.nameTakenBy(testTableGroupID, tableGroupStateActive, "src")
+			_, err := env.pm.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+				Name: "external", Connection: "src", IfNotExists: true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, [][]any{{testTableGroupID}}, env.argsOf("WHERE f.tablegroup_id = $1"))
+		})
+		for name, register := range map[string]func(env *tableGroupTestEnv){
+			"the read fails": func(env *tableGroupTestEnv) {
+				env.qs.AddQueryPatternWithError(regexp.QuoteMeta(selectTableGroupConnectionSQL), errors.New("read failed"))
+			},
+			"the row cannot be scanned": func(env *tableGroupTestEnv) {
+				env.expect(regexp.QuoteMeta(selectTableGroupConnectionSQL), []string{}, [][]any{{}})
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				env := newCatalogTestEnv(t)
+				env.expectPrimary()
+				env.expectLock()
+				env.expectConnection(11, backingDSN)
+				register(env)
+				env.nameTakenBy(testTableGroupID, tableGroupStateCreating, "src")
+				_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "failed to read the tablegroup's connection")
+				assert.Empty(t, env.queriesMatching("INSERT INTO multigres.shard"), "nothing is written")
+				assert.Empty(t, env.queriesMatching("INSERT INTO multigres.foreign_tablegroup"))
+			})
+		}
+	})
+
+	// The caller's role must be able to use the connection, as for the
+	// migrator's connection operations; a connection it may not use reads as
+	// missing, and is refused before anything about it is checked.
+	t.Run("the caller's role", func(t *testing.T) {
+		owned := func(callerRole string) *multipoolermanagerdatapb.CreateForeignTableGroupRequest {
+			req := foreign()
+			req.CallerRole = callerRole
+			return req
+		}
+		t.Run("a connection the caller may not use reads as missing", func(t *testing.T) {
+			env := newCatalogTestEnv(t)
+			env.expectPrimary()
+			env.expectLock()
+			// Another database's connection, which would otherwise be refused for that.
+			env.expectConnectionOwnedBy(11, "owner", "host=db.example.com port=5432 dbname=other user=app password=secret")
+			env.expect(regexp.QuoteMeta(migration.ConnectionUseDeniedSQL), []string{"?column?"}, [][]any{{int64(1)}})
+			_, err := env.pm.CreateForeignTableGroup(t.Context(), owned("mallory"))
+			require.Error(t, err)
+			assert.Equal(t, mtrpcpb.Code_NOT_FOUND, mterrors.Code(err))
+			assert.Contains(t, err.Error(), `connection "src" does not exist`)
+			assert.NotContains(t, err.Error(), "other", "nothing about the connection is revealed")
+			assert.Len(t, env.queriesMatching("pg_has_role"), 1, "the ownership is checked")
+			assert.Empty(t, env.queriesMatching("INSERT"), "nothing is written")
+		})
+		t.Run("a connection the caller may use serves the tablegroup", func(t *testing.T) {
+			env := newCatalogTestEnv(t)
+			env.expectPrimary()
+			env.expectLock()
+			env.expectConnectionOwnedBy(11, "owner", backingDSN)
+			env.expect(regexp.QuoteMeta(migration.ConnectionUseDeniedSQL), []string{"?column?"}, nil)
+			env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
+			env.expect("INSERT INTO multigres.shard", nil, nil)
+			env.expect("INSERT INTO multigres.foreign_tablegroup", nil, nil)
+			env.expect("INSERT INTO multigres.operation", nil, nil)
+			env.expectCatalogRows()
+			env.expectAdvance(5)
+			env.expectCommit()
+			_, err := env.pm.CreateForeignTableGroup(t.Context(), owned("owner"))
+			require.NoError(t, err)
+			assert.Len(t, env.queriesMatching("pg_has_role"), 1)
+		})
+		for name, tc := range map[string]struct{ caller, owner string }{
+			"no caller role (not the SQL path)":  {"", "owner"},
+			"a connection that records no owner": {"mallory", ""},
+		} {
+			t.Run(name+" skips the check", func(t *testing.T) {
+				env := newCatalogTestEnv(t)
+				env.expectPrimary()
+				env.expectLock()
+				env.expectConnectionOwnedBy(11, tc.owner, backingDSN)
+				env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
+				env.expect("INSERT INTO multigres.shard", nil, nil)
+				env.expect("INSERT INTO multigres.foreign_tablegroup", nil, nil)
+				env.expect("INSERT INTO multigres.operation", nil, nil)
+				env.expectCatalogRows()
+				env.expectAdvance(5)
+				env.expectCommit()
+				_, err := env.pm.CreateForeignTableGroup(t.Context(), owned(tc.caller))
+				require.NoError(t, err)
+				assert.Empty(t, env.queriesMatching("pg_has_role"))
+			})
+		}
+	})
+
+	// A retry must ask for the kind and connection the tablegroup has, with or
+	// without IF NOT EXISTS, which ignores a different shard layout but not a
+	// different kind or connection.
+	t.Run("the kind and connection are part of what a retry must match", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			existing, requested string
+			wantErr             string
+		}{
+			"same connection joins":        {"src", "src", ""},
+			"managed row, managed request": {"", "", ""},
+			"another connection conflicts": {"src", "other", `as a foreign tablegroup on connection "src", not as a foreign tablegroup on connection "other"`},
+			"managed row, foreign request": {"", "src", `as a managed tablegroup, not as a foreign tablegroup on connection "src"`},
+			"foreign row, managed request": {"src", "", `as a foreign tablegroup on connection "src", not as a managed tablegroup`},
+		} {
+			for _, ifNotExists := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, IfNotExists=%v", name, ifNotExists), func(t *testing.T) {
+					env := newCatalogTestEnv(t)
+					env.expectPrimary()
+					env.expectLock()
+					if tc.requested != "" {
+						env.expectConnection(11, backingDSN)
+					}
+					env.nameTakenBy(testTableGroupID, tableGroupStateCreating, tc.existing)
+					env.expect("SELECT shard_name FROM multigres.shard", []string{"shard_name"}, [][]any{{"0-inf"}})
+					env.expect("SELECT operation_id FROM multigres.operation", []string{"operation_id"}, [][]any{{testOpID}})
+
+					opID, _, err := env.createAs(t, "external", tc.requested, ifNotExists)
+					if tc.wantErr != "" {
+						require.Error(t, err)
+						assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+						assert.Contains(t, err.Error(), "is already being created "+tc.wantErr)
+						return
+					}
+					require.NoError(t, err)
+					assert.Equal(t, testOpID, opID)
+				})
+			}
+		}
+	})
+}
+
 func TestGetOperation(t *testing.T) {
 	t.Run("creating reports progress from topology", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
@@ -508,12 +958,12 @@ func TestListTableGroups(t *testing.T) {
 	t.Run("groups shards under their tablegroup, dropping ones included", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.expectPrimary()
-		env.expect("FROM multigres.tablegroup t JOIN multigres.shard s", []string{"tablegroup_id", "name", "state", "shard_name"},
+		env.expect("FROM multigres.tablegroup t JOIN multigres.shard s", []string{"tablegroup_id", "name", "state", "shard_name", "name"},
 			[][]any{
-				{int64(7), "commerce", tableGroupStateActive, "0-80"},
-				{int64(7), "commerce", tableGroupStateActive, "80-inf"},
-				{int64(9), "analytics", tableGroupStateCreating, "0-inf"},
-				{int64(10), "old", tableGroupStateDropping, "0-inf"},
+				{int64(7), "commerce", tableGroupStateActive, "0-80", ""},
+				{int64(7), "commerce", tableGroupStateActive, "80-inf", ""},
+				{int64(9), "analytics", tableGroupStateCreating, "0-inf", "src"},
+				{int64(10), "old", tableGroupStateDropping, "0-inf", ""},
 			})
 
 		groups, err := env.pm.ListTableGroups(t.Context())
@@ -530,8 +980,15 @@ func TestListTableGroups(t *testing.T) {
 		assert.Equal(t, "analytics", groups[1].Name)
 		assert.Equal(t, shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_CREATING, groups[1].State)
 		assert.Equal(t, []string{"0-inf"}, groups[1].Shards)
+		assert.Empty(t, groups[0].Connection, "a managed tablegroup has no connection")
+		assert.Equal(t, "src", groups[1].Connection)
 		require.Len(t, env.queries, 2)
 		assert.Contains(t, env.queries[1], "WHERE t.name <> $1 ORDER BY", "every state is listed")
+		// A retired shard is not listed; a foreign tablegroup's connection comes from its
+		// foreign_tablegroup row.
+		assert.Contains(t, env.queries[1], "JOIN multigres.shard s ON s.tablegroup_id = t.tablegroup_id AND s.state <> $2")
+		assert.Contains(t, env.queries[1], "LEFT JOIN multigres.foreign_tablegroup f ON f.tablegroup_id = t.tablegroup_id")
+		assert.Equal(t, []any{constants.DefaultTableGroup, shardStateRetired}, env.args[1])
 		for _, state := range []string{tableGroupStateCreating, tableGroupStateActive, tableGroupStateDropping} {
 			assert.NotEqual(t, shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_UNSPECIFIED, tableGroupStates[state], state)
 		}
@@ -539,7 +996,7 @@ func TestListTableGroups(t *testing.T) {
 	t.Run("empty catalog is an empty list, not nil", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.expectPrimary()
-		env.expect("FROM multigres.tablegroup t JOIN multigres.shard s", []string{"tablegroup_id", "name", "state", "shard_name"}, nil)
+		env.expect("FROM multigres.tablegroup t JOIN multigres.shard s", []string{"tablegroup_id", "name", "state", "shard_name", "name"}, nil)
 		groups, err := env.pm.ListTableGroups(t.Context())
 		require.NoError(t, err)
 		assert.NotNil(t, groups)

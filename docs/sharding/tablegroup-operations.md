@@ -61,27 +61,34 @@ session that wants the statement to wait out provisioning sets
 
 **Catalog primary pooler.** The multipooler that is primary for the catalog
 shard is the only writer of the catalog tables, through its admin connection.
-It serves four RPCs on the pooler manager service:
+It serves six RPCs on the pooler manager service:
 
 - `CreateTableGroup(name, shards, if_not_exists)` records the intent in one
   transaction: a `multigres.tablegroup` row in state `creating`, one
   `multigres.shard` row per shard in state `preparing`, and a
   `multigres.operation` row of kind `create_tablegroup` in state `creating`.
   It returns the operation id and the tablegroup's catalog id.
+- `CreateForeignTableGroup(name, connection, if_not_exists, caller_role)`
+  records the same rows for a [foreign tablegroup](#foreign-tablegroups), with
+  one shard, `0-inf`, and a `multigres.foreign_tablegroup` row naming the
+  connection.
 - `DropTableGroup(name, if_exists)` moves an active tablegroup to `dropping`
   and records a `drop_tablegroup` operation in state `dropping`, in one
   transaction. For a tablegroup still `creating` it sets `cancel_requested`
   on the creation instead and returns that operation. For a tablegroup
   already `dropping` it returns the drop operation, recording one first if
   the tablegroup has none, which is the case after a failed creation.
+- `DropForeignTableGroup(name, if_exists)` does the same for a foreign
+  tablegroup.
 - `GetOperation(id)` returns the operation's state. Progress is read from
   topology at call time: `shards_serving` for a creation,
   `poolers_registered` for a drop.
 - `ListTableGroups()` returns every non-default tablegroup, in any state, with
-  its shard layout and catalog id: `creating` and `active` ones for the
-  provisioner to provision, `dropping` ones for it to remove.
+  its shard layout, catalog id and, for a foreign tablegroup, its
+  `connection`: `creating` and `active`
+  ones for the provisioner to provision, `dropping` ones for it to remove.
 
-All four need the elected primary of the catalog shard: postgres out of
+All six need the elected primary of the catalog shard: postgres out of
 recovery and the pooler the active consensus leader, which is its routing
 role `PRIMARY`. Out of recovery is not enough on its own: a standby promoted
 before its rule is committed and a former primary not yet demoted are both out
@@ -121,6 +128,9 @@ neither is a failed read, which is never an empty list. A list from a node
 whose catalog lags can therefore delay a change, but never removes what should
 exist. The rule is that the one that owns the processes writes the record
 first and deletes it last.
+
+A tablegroup that lists a `connection` is a foreign tablegroup,
+served by an external PostgreSQL (see [Foreign tablegroups](#foreign-tablegroups)).
 
 **Poolers and multiorch** are unchanged. A new pooler registers in topology
 with its database, tablegroup, shard, and tablegroup id. Multiorch bootstraps
@@ -184,17 +194,40 @@ transaction left open, or every catalog write waits on it.
   duplicates (`keyrange.ValidateShardLayout`). It may be given in any order;
   the catalog stores it in canonical order. An empty list means one `0-inf`
   shard.
+- `CreateForeignTableGroup` has no shard list. An empty connection name, or
+  the default tablegroup's name, is `INVALID_ARGUMENT`. With `caller_role`
+  set, the connection must be one that role may use: its `owner_role`, or a
+  role it has `USAGE` of through membership, as the migrator checks
+  connections; one it may not use is `NOT_FOUND`, like one that does not
+  exist, so its name cannot be probed. The connection must then be one the
+  pooler would accept (one server with host, port, database and user, and only
+  the parameters a backing connection carries) and serve the cluster's
+  database (`FAILED_PRECONDITION`). The foreign tablegroup's pooler would
+  refuse to start on any of these, so the creation refuses first. A
+  connection that already serves another foreign tablegroup, in any state, is
+  also `FAILED_PRECONDITION` (see [Foreign tablegroups](#foreign-tablegroups)).
 
 Idempotency on the name:
 
-| Existing row | `CreateTableGroup`                                                                               | `DropTableGroup`                             |
-| ------------ | ------------------------------------------------------------------------------------------------ | -------------------------------------------- |
-| none         | new tablegroup, shards, and operation                                                            | `NOT_FOUND`, or `not_found` with `if_exists` |
-| `creating`   | the existing operation if the layout matches or with `if_not_exists`, else `FAILED_PRECONDITION` | cancels the creation and returns it          |
-| `active`     | `ALREADY_EXISTS`, or `already_exists` with `if_not_exists`                                       | new drop operation                           |
-| `dropping`   | `FAILED_PRECONDITION`                                                                            | the existing drop operation                  |
+| Existing row | `CreateTableGroup` or `CreateForeignTableGroup`                                                                                                  | `DropTableGroup` or `DropForeignTableGroup`  |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| none         | new tablegroup, shards, and operation                                                                                                            | `NOT_FOUND`, or `not_found` with `if_exists` |
+| `creating`   | the existing operation if the layout matches or with `if_not_exists` (the kind and connection must match either way), else `FAILED_PRECONDITION` | cancels the creation and returns it          |
+| `active`     | `ALREADY_EXISTS`, or `already_exists` with `if_not_exists` (the kind and connection must match either way, else `FAILED_PRECONDITION`)           | new drop operation                           |
+| `dropping`   | `FAILED_PRECONDITION`                                                                                                                            | the existing drop operation                  |
 
-`DropTableGroup` also refuses the default tablegroup, any tablegroup that
+`if_not_exists` ignores a different shard layout, as `IF NOT EXISTS` does in
+PostgreSQL, but not a different kind: creating a managed tablegroup whose name
+is taken by a foreign one, a foreign tablegroup whose name is taken by a
+managed one, or a foreign tablegroup on another connection than the one it
+has, in the `creating` or the `active` state, is `FAILED_PRECONDITION` with
+or without it.
+
+`DropTableGroup` refuses a foreign tablegroup, and `DropForeignTableGroup` a
+managed one, as PostgreSQL's `DROP TABLE` refuses a foreign table: `INVALID_ARGUMENT`, with a `wrong_object_type` (`42809`) diagnostic
+that names the statement to use, which the gateway returns as it is.
+
+Both also refuse the default tablegroup, any tablegroup that
 contains tables, and any tablegroup a routing rule names as its source or
 target, with `FAILED_PRECONDITION`. A rule means an operation still sends
 traffic from or to the tablegroup, and its foreign keys would keep the rows
@@ -204,6 +237,42 @@ tablegroup, so no rule can appear after the drop is recorded.
 
 The default tablegroup is seeded `active` at catalog creation, so creating it
 is `ALREADY_EXISTS` like any other active tablegroup.
+
+## Foreign tablegroups
+
+A foreign tablegroup is served by an external PostgreSQL that multigres does
+not manage: a database being migrated into the cluster, or one that stays
+where it is. It is created by `CreateForeignTableGroup` and has one shard,
+`0-inf`. Its `multigres.tablegroup` and `multigres.shard` rows are like any
+other tablegroup's; what only a foreign tablegroup has is a row in
+`multigres.foreign_tablegroup`, keyed by the tablegroup's id, whose
+`connection_id` is a foreign key to the named connection in
+`multigres.connections`, as `pg_foreign_table` holds what only a foreign table
+has. A tablegroup without that row is managed. The row is written in the
+creation's transaction and never changed.
+
+A connection serves at most one foreign tablegroup (`connection_id` is
+unique), so one external database has one pooler in front of it. Two would
+each size their pools to the database's whole `max_connections`, and a fence on
+one tablegroup would leave writes through the other open. A tablegroup being
+dropped keeps its connection until the drop completes. The check is by
+connection: two connections that name the same database are not detected, and
+whoever creates the connections must not do that.
+
+The creation reads the connection `FOR KEY SHARE`, so a concurrent delete of
+the connection waits for the creation and then fails instead of the creation
+failing on the foreign key. A connection cannot be deleted while a foreign
+tablegroup uses it: the migrator's `DropConnection` refuses it as in use
+(`FAILED_PRECONDITION`). The row is deleted with the tablegroup, which releases
+the connection: when the drop completes, or when a cancelled creation that no
+provisioner claimed is deleted.
+
+A tablegroup is either foreign or managed, and `CreateTableGroup` never creates
+a foreign one. The default tablegroup is never foreign. A foreign tablegroup's shard
+cannot be split: no operation changes a tablegroup's shards after creation yet
+(the gateway refuses `ALTER TABLEGROUP`), and the one that does must refuse a
+foreign tablegroup, whose connection names a single external database for the
+whole key range.
 
 ## Completion
 
