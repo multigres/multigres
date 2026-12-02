@@ -27,6 +27,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"github.com/multigres/multigres/go/common/topoclient"
 	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 	rpc "github.com/multigres/multigres/go/pb/pgbackrestdservice/pgbackrestdserviceconnect"
 )
@@ -91,10 +92,11 @@ func (c *sidecarClient) abortRestore(ctx context.Context, id string) error {
 func (c *sidecarClient) run(ctx context.Context, req *pb.RunRequest) (stdout, stderr []byte, exitCode int32, err error) {
 	var seen bool
 	code, out, diagnostic, err := c.receiveRun(ctx, req, &seen)
-	if err != nil && ctx.Err() != nil && takesBackupLock(req.GetCommand()) {
-		if !c.waitForRunSettlement(ctx, req.GetCommand(), seen) {
-			return nil, nil, -1, fmt.Errorf("pgbackrestd %s settlement unconfirmed: %w", req.GetCommand(), err)
-		}
+	// A broken stream does not mean the sidecar stopped writing. Keep the
+	// caller's backup lease while checking, or leave it to expire if unsure.
+	if err != nil && takesBackupLock(req.GetCommand()) && !c.waitForRunSettlement(ctx, req.GetCommand(), seen) {
+		topoclient.LetLeaseExpire(ctx)
+		return nil, nil, -1, fmt.Errorf("pgbackrestd %s settlement unconfirmed: %w", req.GetCommand(), err)
 	}
 	return out, diagnostic, code, err
 }

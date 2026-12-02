@@ -103,3 +103,22 @@ func TestWithLeaseSteal(t *testing.T) {
 	err = <-done
 	assert.ErrorIs(t, err, topoclient.ErrLeaseLost)
 }
+
+func TestWithLease_StopsRenewingWithoutUnlockOnExpiryRequest(t *testing.T) {
+	ctx := t.Context()
+	var acquireCtx context.Context
+	unlocked := false
+	acquire := func(ctx context.Context, _ string) (context.Context, func(*error), error) {
+		acquireCtx = ctx
+		return ctx, func(*error) { unlocked = true }, nil
+	}
+	operationErr := assert.AnError
+	err := topoclient.WithLease(ctx, "backup", acquire, nil, func(context.Context) error { return nil }, func(ctx context.Context) error {
+		topoclient.LetLeaseExpire(ctx)
+		assert.NoError(t, acquireCtx.Err(), "keepalive continues until the callback exits")
+		return operationErr
+	})
+	require.ErrorIs(t, err, operationErr)
+	assert.ErrorIs(t, acquireCtx.Err(), context.Canceled, "keepalive must stop after the callback exits")
+	assert.False(t, unlocked, "the lease must be left to time out, not revoked")
+}

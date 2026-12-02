@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,9 +61,21 @@ func WithLeaseCheckInterval(d time.Duration) LeaseOption {
 	return func(o *leaseOptions) { o.checkInterval = d }
 }
 
-// WithLease acquires a lease, runs fn, and releases the lease when fn returns —
-// even on panic. The context passed to fn is cancelled (with ErrLeaseLost as
-// cause) if the lease is lost.
+type leaseExpiryKey struct{}
+
+// LetLeaseExpire stops automatic release of the lease associated with ctx.
+// Use it when an operation may still be active after the lease callback returns.
+// Keepalive stops on callback exit so the lock is left to its existing TTL.
+// It is a no-op outside a lease callback.
+func LetLeaseExpire(ctx context.Context) {
+	if expire, ok := ctx.Value(leaseExpiryKey{}).(*atomic.Bool); ok {
+		expire.Store(true)
+	}
+}
+
+// WithLease acquires a lease, runs fn, and releases the lease when fn returns
+// unless fn requests expiry instead. The context passed to fn is cancelled
+// (with ErrLeaseLost as cause) if the lease is lost.
 //
 // If WithStealGracePeriod is set and the lease is already held, it revokes the
 // existing lease, waits the grace period, then acquires a new one.
@@ -81,8 +94,11 @@ func WithLease(
 		opt(&options)
 	}
 
-	// Try to acquire
-	lockCtx, unlock, err := acquire(ctx, action)
+	// Keepalive is tied to the acquisition context. Stop it even when no
+	// unlock is sent, so an unconfirmed operation does not pin the lease forever.
+	leaseCtx, stopKeepAlive := context.WithCancel(ctx)
+	defer stopKeepAlive()
+	lockCtx, unlock, err := acquire(leaseCtx, action)
 	if err != nil {
 		if options.stealGracePeriod <= 0 {
 			return err
@@ -96,16 +112,18 @@ func WithLease(
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		lockCtx, unlock, err = acquire(ctx, action)
+		lockCtx, unlock, err = acquire(leaseCtx, action)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Guaranteed release
+	var expire atomic.Bool
 	defer func() {
-		var unlockErr error
-		unlock(&unlockErr)
+		if !expire.Load() {
+			var unlockErr error
+			unlock(&unlockErr)
+		}
 	}()
 
 	// Monitor lease health and cancel context on loss
@@ -142,5 +160,5 @@ func WithLease(
 		}
 	}()
 
-	return fn(fnCtx)
+	return fn(context.WithValue(fnCtx, leaseExpiryKey{}, &expire))
 }
