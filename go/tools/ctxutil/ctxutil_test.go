@@ -15,7 +15,10 @@
 package ctxutil
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -25,6 +28,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
 func TestDetach_NotCancelledWhenParentCancelled(t *testing.T) {
@@ -89,6 +94,23 @@ func TestDetach_WorksWithNoBaggage(t *testing.T) {
 	// Baggage should be empty
 	bag := baggage.FromContext(detached)
 	assert.Equal(t, 0, bag.Len())
+}
+
+// TestDetach_PreservesLogAttrs checks that a detached context's logs still
+// name the work it continues.
+func TestDetach_PreservesLogAttrs(t *testing.T) {
+	parent, cancel := context.WithCancel(telemetry.WithStep(telemetry.WithTask(t.Context(), "MultiPoolerManager/SetPrimary"), "rewind-to-leader"))
+	cancel()
+
+	detached := Detach(parent)
+	require.NoError(t, detached.Err())
+
+	var buf bytes.Buffer
+	slog.New(telemetry.NewTelemetry().WrapSlogHandler(slog.NewJSONHandler(&buf, nil))).InfoContext(detached, "msg")
+	var rec map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &rec))
+	assert.Equal(t, "MultiPoolerManager/SetPrimary", rec[telemetry.LogKeyTask])
+	assert.Equal(t, "rewind-to-leader", rec[telemetry.LogKeyStep])
 }
 
 func TestDetach_StoresParentSpanContext(t *testing.T) {

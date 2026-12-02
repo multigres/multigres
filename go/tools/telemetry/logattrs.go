@@ -64,6 +64,18 @@ func withLogAttr(ctx context.Context, attr slog.Attr, clear ...string) context.C
 	return context.WithValue(ctx, logAttrsKey{}, attrs)
 }
 
+// CopyLogAttrs returns dst carrying src's log attrs (task, step and client
+// address), for a context that starts from a fresh root but continues src's
+// work, such as a detached one.
+func CopyLogAttrs(dst, src context.Context) context.Context {
+	attrs := logAttrsFromContext(src)
+	if len(attrs) == 0 {
+		return dst
+	}
+	// withLogAttr never modifies a slice in place, so sharing it is safe.
+	return context.WithValue(dst, logAttrsKey{}, attrs)
+}
+
 func logAttrsFromContext(ctx context.Context) []slog.Attr {
 	attrs, _ := ctx.Value(logAttrsKey{}).([]slog.Attr)
 	return attrs

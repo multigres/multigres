@@ -78,3 +78,18 @@ func TestLogAttrs_AbsentWithoutTagging(t *testing.T) {
 	assert.NotContains(t, rec, LogKeyStep)
 	assert.NotContains(t, rec, LogKeyClientAddress)
 }
+
+func TestCopyLogAttrs(t *testing.T) {
+	src := WithStep(WithTask(t.Context(), "postgres-monitor"), "rewind-to-leader")
+	src = WithClientAddress(src, &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 54321})
+
+	rec := logOnce(t, CopyLogAttrs(context.Background(), src))
+	assert.Equal(t, "postgres-monitor", rec[LogKeyTask])
+	assert.Equal(t, "rewind-to-leader", rec[LogKeyStep])
+	assert.Equal(t, "10.1.2.3", rec[LogKeyClientAddress])
+}
+
+func TestCopyLogAttrs_NoneToCopy(t *testing.T) {
+	dst := WithTask(t.Context(), "kept")
+	assert.Equal(t, "kept", logOnce(t, CopyLogAttrs(dst, context.Background()))[LogKeyTask])
+}
