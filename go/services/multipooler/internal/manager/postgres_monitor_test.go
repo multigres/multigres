@@ -2644,3 +2644,45 @@ func TestRemedialActionString_AllNamed(t *testing.T) {
 	}
 	assert.Equal(t, "unknown-999", remedialAction(999).String())
 }
+
+func TestMonitorPostgres_QuarantinesTaintedRewindWithoutSidecar(t *testing.T) {
+	t.Setenv("PGDATA", t.TempDir())
+	pm := newSentinelTestManager(t)
+	pm.readyChan = make(chan struct{})
+	close(pm.readyChan)
+	pm.state = ManagerStateReady
+	pm.sidecar = &sidecarClient{} // No shard fingerprint, so ensureSidecar cannot configure it.
+	require.NoError(t, pm.rewindTainted().write())
+
+	_, err := pm.monitorPostgresIteration(t.Context())
+	assert.NoError(t, err)
+	quarantined, reason, _ := quarantineState(pm)
+	assert.True(t, quarantined)
+	assert.Equal(t, rewindTaintedReason, reason)
+}
+
+func TestMonitorPostgres_SidecarFailureBlocksStartWithoutCountingRecoveryFailure(t *testing.T) {
+	t.Setenv("PGDATA", t.TempDir())
+	pm := NewTestMultipoolerManager(t)
+	pm.readyChan = make(chan struct{})
+	close(pm.readyChan)
+	pm.state = ManagerStateReady
+	pm.unrecoverableTimeout = time.Minute
+	pgctld := &mockPgctldClient{statusResponse: &pgctldpb.StatusResponse{Status: pgctldpb.ServerStatus_STOPPED}}
+	pm.pgctldClient = pgctld
+	pm.sidecar = &sidecarClient{}
+	_, sidecarErr := pm.ensureSidecar(t.Context())
+	require.Error(t, sidecarErr)
+
+	state, err := pm.monitorPostgresIteration(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, remedialActionStartPostgres, pm.determineRemedialAction(t.Context(), state))
+	assert.Zero(t, pm.unrecoverableFailedAttempts)
+	assert.Empty(t, pm.pgMonitorLastLoggedReason, "start must be blocked before it is announced")
+
+	withLock(t, pm, func(ctx context.Context) {
+		err := pm.takeRemedialAction(ctx, remedialActionStartPostgres, state)
+		require.EqualError(t, err, sidecarErr.Error())
+	})
+	assert.False(t, pgctld.startCalled)
+}

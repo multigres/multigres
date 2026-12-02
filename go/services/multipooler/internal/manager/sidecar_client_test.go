@@ -17,20 +17,27 @@ package manager
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/topoclient"
+	"github.com/multigres/multigres/go/common/topoclient/memorytopo"
+	metadata "github.com/multigres/multigres/go/pb/clustermetadata"
 	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 	brconnect "github.com/multigres/multigres/go/pb/pgbackrestdservice/pgbackrestdserviceconnect"
 	"github.com/multigres/multigres/go/services/pgbackrestd"
@@ -188,4 +195,66 @@ func (r *cancelAfterFrameBody) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	r.frame = append(r.frame, p[:n]...)
 	return n, err
+}
+
+func TestSidecarRunFailureWithLiveContext(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		staysActive bool
+	}{
+		{name: "waits for settlement"},
+		{name: "unconfirmed settlement leaves lease held", staysActive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			handler := &failedSidecarRun{staysActive: tc.staysActive}
+			_, h := brconnect.NewPgBackRestdHandler(handler)
+			server := httptest.NewServer(h)
+			defer server.Close()
+			client := &sidecarClient{PgBackRestdClient: brconnect.NewPgBackRestdClient(server.Client(), server.URL)}
+			ts, _ := memorytopo.NewServerAndFactory(ctx, "zone1")
+			defer ts.Close()
+			shard := &metadata.ShardRef{Database: "db", TableGroup: "app", Shard: "0"}
+			err := ts.WithBackupLease(ctx, shard, "test-pooler", "backup", slog.Default(), func(ctx context.Context) error {
+				_, _, _, err := client.run(ctx, &pb.RunRequest{Command: pb.Command_COMMAND_BACKUP})
+				require.NoError(t, ctx.Err(), "stream failure must leave the caller context live")
+				return err
+			})
+			require.ErrorContains(t, err, "stream failed")
+			_, unlock, acquireErr := ts.TryLockBackup(ctx, shard, "another pooler")
+			if unlock != nil {
+				var unlockErr error
+				defer unlock(&unlockErr)
+			}
+			if tc.staysActive {
+				require.ErrorContains(t, err, "settlement unconfirmed")
+				require.ErrorIs(t, acquireErr, &topoclient.TopoError{Code: topoclient.NodeExists})
+				return
+			}
+			require.NotContains(t, err.Error(), "settlement unconfirmed")
+			require.GreaterOrEqual(t, handler.polls.Load(), int32(2), "must observe active then idle")
+			require.NoError(t, acquireErr)
+		})
+	}
+}
+
+type failedSidecarRun struct {
+	brconnect.UnimplementedPgBackRestdHandler
+	polls       atomic.Int32
+	staysActive bool
+}
+
+func (f *failedSidecarRun) Run(_ context.Context, _ *connect.Request[pb.RunRequest], stream *connect.ServerStream[pb.RunOutput]) error {
+	if err := stream.Send(&pb.RunOutput{Chunk: &pb.RunOutput_Stdout{Stdout: []byte("admitted")}}); err != nil {
+		return err
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("stream failed"))
+}
+
+func (f *failedSidecarRun) Status(_ context.Context, _ *connect.Request[pb.StatusRequest]) (*connect.Response[pb.StatusResponse], error) {
+	res := &pb.StatusResponse{}
+	if f.polls.Add(1) == 1 || f.staysActive {
+		res.ActiveCommands = []pb.Command{pb.Command_COMMAND_BACKUP}
+	}
+	return connect.NewResponse(res), nil
 }

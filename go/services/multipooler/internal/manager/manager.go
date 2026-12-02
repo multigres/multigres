@@ -199,7 +199,8 @@ type MultipoolerManager struct {
 	leaderReachableFn func(host string, port int32) bool
 
 	// pgMonitorLastLoggedReason tracks the last logged reason in the monitor to avoid duplicate logs.
-	pgMonitorLastLoggedReason string
+	pgMonitorLastLoggedReason   string
+	pgMonitorSidecarUnavailable atomic.Bool
 
 	// Unrecoverable-postgres (FATAL-loop) classifier state. All fields are touched
 	// only from the single-goroutine monitor iteration (monitorPostgresIteration

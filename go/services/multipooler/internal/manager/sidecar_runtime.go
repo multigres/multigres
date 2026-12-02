@@ -33,7 +33,21 @@ import (
 
 var errWALSegmentSizeUnreadable = errors.New("could not read WAL segment size from pg_control")
 
+// sidecarUnavailableError distinguishes a failed readiness gate from failed PostgreSQL recovery.
+type sidecarUnavailableError struct{ cause error }
+
+func (e *sidecarUnavailableError) Error() string { return e.cause.Error() }
+func (e *sidecarUnavailableError) Unwrap() error { return e.cause }
+
 func (pm *MultipoolerManager) ensureSidecar(ctx context.Context) (*pb.StatusResponse, error) {
+	status, err := pm.configureSidecar(ctx)
+	if err != nil {
+		return nil, &sidecarUnavailableError{cause: err}
+	}
+	return status, nil
+}
+
+func (pm *MultipoolerManager) configureSidecar(ctx context.Context) (*pb.StatusResponse, error) {
 	if pm.sidecar == nil {
 		return nil, errors.New("pgbackrestd control client is not configured")
 	}
