@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -444,7 +445,7 @@ func TestRuleStorePG_ObservePosition_InitialPolicyCarriedThroughUpdate(t *testin
 // TestRuleStorePG_ObservePosition_SurfacesStuckProposal seeds a proposal
 // directly via raw SQL against current_rule, bypassing UpdateRule entirely —
 // UpdateRule's propose step can leave one behind (a crash or timeout before
-// the finalize step runs), but not deterministically on demand, which is why
+// the decide step runs), but not deterministically on demand, which is why
 // this test seeds one directly instead. This is the concrete verification
 // that the schema migration actually closes the observability gap: once a
 // proposal exists in the DB, however it got there, ObservePosition must
@@ -526,6 +527,12 @@ func TestRuleStorePG_ObservePosition_SurfacesStuckProposal(t *testing.T) {
 // two write phases (see rule_store.go). Returns the seeded rule number.
 func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, term int64, leaderID *clustermetadatapb.ID, cohort []*clustermetadatapb.ID, policy *clustermetadatapb.DurabilityPolicy) *clustermetadatapb.RuleNumber {
 	t.Helper()
+	return seedStuckProposalAt(ctx, t, conn, term, 0, leaderID, cohort, policy)
+}
+
+// seedStuckProposalAt is seedStuckProposal at the given leader subterm.
+func seedStuckProposalAt(ctx context.Context, t *testing.T, conn *client.Conn, term, subterm int64, leaderID *clustermetadatapb.ID, cohort []*clustermetadatapb.ID, policy *clustermetadatapb.DurabilityPolicy) *clustermetadatapb.RuleNumber {
+	t.Helper()
 	cohortNames := make([]string, len(cohort))
 	for i, id := range cohort {
 		cohortNames[i] = id.GetCell() + "_" + id.GetName()
@@ -534,7 +541,7 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 	_, err := conn.Query(ctx, fmt.Sprintf(`
 		UPDATE multigres.current_rule
 		SET proposal_coordinator_term = %d,
-		    proposal_leader_subterm = 0,
+		    proposal_leader_subterm = %d,
 		    proposal_leader_id = '%s',
 		    proposal_cohort_members = '{%s}',
 		    proposal_durability_policy_name = '%s',
@@ -543,6 +550,7 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 		    proposal_created_at = now()
 		WHERE shard_id = '0'::bytea`,
 		term,
+		subterm,
 		leaderIDStr,
 		strings.Join(cohortNames, ","),
 		policy.GetPolicyName(),
@@ -552,7 +560,7 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 
 	// markProposalAsDecision's CAS cross-joins with a matching rule_history row
 	// (decided=false), mirroring what the propose step of an ordinary write inserts. A
-	// real stuck proposal always has this row; seed it here too so the finalize
+	// real stuck proposal always has this row; seed it here too so the decide
 	// step in propagation can find it.
 	_, err = conn.Query(ctx, fmt.Sprintf(`
 		INSERT INTO multigres.rule_history
@@ -560,9 +568,10 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 		   wal_position, operation, reason, cohort_members, accepted_members,
 		   durability_policy_name, durability_quorum_type, durability_required_count,
 		   decided, created_at)
-		VALUES (%d, 0, 'promotion', '%s', 'zone1_coordinator-1', '0/0', 'promotion', 'seeded stuck proposal',
+		VALUES (%d, %d, 'promotion', '%s', 'zone1_coordinator-1', '0/0', 'promotion', 'seeded stuck proposal',
 		        '{%s}', '{%s}', '%s', '%s', %d, false, now())`,
 		term,
+		subterm,
 		leaderIDStr,
 		strings.Join(cohortNames, ","),
 		strings.Join(cohortNames, ","),
@@ -571,7 +580,7 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 		policy.GetRequiredCount()))
 	require.NoError(t, err)
 
-	return &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: 0}
+	return &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: subterm}
 }
 
 // TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck verifies that an
@@ -659,7 +668,107 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 	assert.Nil(t, pos.GetPosition().GetProposal(), "the fresh write is fully decided, not stuck")
 }
 
-// TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote verifies the
+// TestRuleStorePG_DecideStuckProposal_DecidesAsProposed covers a leader's own
+// cohort change left undecided: it is decided as proposed, under the GUC the
+// interrupted write used, and the proposal's own policy is applied after.
+func TestRuleStorePG_DecideStuckProposal_DecidesAsProposed(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	rs, ssm := newTestRuleStoreWithFailingSSM(t, nil)
+	conn, err := pgTestFixture.newClientConn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
+	leaderID := testPoolerID(t, "zone1", "leader-1")
+	cohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "member-1"), testPoolerID(t, "zone1", "member-2")}
+	_, err = rs.UpdateRule(ctx, NewRuleUpdate(3, coordinatorID, "promotion", "bootstrap", time.Now()).
+		WithLeader(leaderID).WithCohort(cohort))
+	require.NoError(t, err)
+
+	grown := append(slices.Clone(cohort), testPoolerID(t, "zone1", "member-3"))
+	stuck := seedStuckProposalAt(ctx, t, conn, 3, 1, leaderID, grown, testBootstrapPolicy())
+	before, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	wantBoth, err := expectedSyncStandbyPolicy(before.GetPosition())
+	require.NoError(t, err)
+	ssm.policies = nil
+
+	pos, err := rs.DecideStuckProposal(ctx)
+	require.NoError(t, err)
+	decision := pos.GetPosition().GetDecision()
+	assert.Nil(t, pos.GetPosition().GetProposal())
+	assert.Equal(t, commonconsensus.FormatRuleNumber(stuck), commonconsensus.FormatRuleNumber(decision.GetRuleNumber()))
+	assert.Equal(t, "leader-1", decision.GetLeaderId().GetName())
+	assert.Equal(t, []string{"member-1", "member-2", "member-3"}, idNames(decision.GetCohortMembers()))
+
+	observed, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, observed.GetPosition().GetProposal(), "the decision is written, not just returned")
+
+	require.Len(t, ssm.policies, 2, "the transition GUC, then the proposal's own")
+	assert.Equal(t, idNames(wantBoth.Cohort), idNames(ssm.policies[0].Cohort))
+	assert.Equal(t, []string{"member-1", "member-2", "member-3"}, idNames(ssm.policies[1].Cohort))
+}
+
+// TestRuleStorePG_DecideStuckProposal_NewLeader checks that a stuck proposal
+// naming a new leader at a new term is decided as proposed too: the rule store
+// decides whatever is stuck once its quorum is confirmed.
+func TestRuleStorePG_DecideStuckProposal_NewLeader(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	rs, _ := newTestRuleStoreWithFailingSSM(t, nil)
+	conn, err := pgTestFixture.newClientConn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	cohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "member-1"), testPoolerID(t, "zone1", "member-2")}
+	_, err = rs.UpdateRule(ctx, NewRuleUpdate(3, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "bootstrap", time.Now()).
+		WithLeader(testPoolerID(t, "zone1", "leader-1")).WithCohort(cohort))
+	require.NoError(t, err)
+	stuck := seedStuckProposal(ctx, t, conn, 4, testPoolerID(t, "zone1", "leader-2"), cohort, testBootstrapPolicy())
+
+	pos, err := rs.DecideStuckProposal(ctx)
+	require.NoError(t, err)
+	assert.Nil(t, pos.GetPosition().GetProposal())
+	assert.Equal(t, commonconsensus.FormatRuleNumber(stuck), commonconsensus.FormatRuleNumber(pos.GetPosition().GetDecision().GetRuleNumber()))
+	assert.Equal(t, "leader-2", pos.GetPosition().GetDecision().GetLeaderId().GetName())
+}
+
+// TestRuleStorePG_DecideStuckProposal_DecidedIsUnchanged checks that a decided
+// position is returned as is, with no GUC change.
+func TestRuleStorePG_DecideStuckProposal_DecidedIsUnchanged(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	rs, ssm := newTestRuleStoreWithFailingSSM(t, nil)
+	leaderID := testPoolerID(t, "zone1", "leader-1")
+	written, err := rs.UpdateRule(ctx, NewRuleUpdate(3, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "bootstrap", time.Now()).
+		WithLeader(leaderID).WithCohort([]*clustermetadatapb.ID{testPoolerID(t, "zone1", "member-1"), testPoolerID(t, "zone1", "member-2")}))
+	require.NoError(t, err)
+	ssm.policies = nil
+
+	pos, err := rs.DecideStuckProposal(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, commonconsensus.FormatRuleNumber(written.GetPosition().GetDecision().GetRuleNumber()),
+		commonconsensus.FormatRuleNumber(pos.GetPosition().GetDecision().GetRuleNumber()))
+	assert.Empty(t, ssm.policies)
+}
+
+func idNames(ids []*clustermetadatapb.ID) []string {
+	names := make([]string, len(ids))
+	for i, id := range ids {
+		names[i] = id.GetName()
+	}
+	return names
+}
+
+// TestRuleStorePG_UpdateRule_PropagatesViaDecideThenPromote verifies the
 // two-phase propagation design: an ordinary (non-certified) promotion that
 // finds an undecided proposal first finishes deciding it exactly as it
 // already stands — same leader, cohort, policy — before doing an entirely
@@ -667,7 +776,7 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 // both decided rows to confirm the stuck proposal's own leader identity
 // (leader-1) is preserved honestly, rather than being overwritten with the
 // new leader's identity (leader-3) — the exact bug this design avoids.
-func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
+func TestRuleStorePG_UpdateRule_PropagatesViaDecideThenPromote(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -716,10 +825,10 @@ func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
 
 	stuckRec, ok := byTerm[stuckRuleNumber.CoordinatorTerm]
 	require.True(t, ok, "the stuck proposal's own term must have a rule_history row")
-	assert.True(t, stuckRec.Decided, "the stuck proposal must be finalized as decided")
+	assert.True(t, stuckRec.Decided, "the stuck proposal must be decided")
 	require.NotNil(t, stuckRec.LeaderID)
 	assert.Equal(t, "leader-1", stuckRec.LeaderID.appName[len("zone1_"):],
-		"the finalized stuck rule must keep its own original leader identity, not the new leader's")
+		"the decided stuck rule must keep its own original leader identity, not the new leader's")
 
 	newRec, ok := byTerm[5]
 	require.True(t, ok, "the new leader's promotion must have its own rule_history row")
@@ -1588,13 +1697,13 @@ func TestRuleStorePG_UpdateRule_PostWriteGUCFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "post-write GUC")
 	assert.Contains(t, err.Error(), "post-write alter failed")
 
-	// Both writes (the propose step's proposal, the finalize step's decision) already committed to
+	// Both writes (the propose step's proposal, the decide step's decision) already committed to
 	// postgres before the post-write GUC apply ran — the cache must reflect that
 	// even though UpdateRule itself returns an error.
 	cached := rs.CachedPosition()
 	require.NotNil(t, cached, "the decided write must be cached despite the later GUC failure")
 	assert.Equal(t, int64(1), cached.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
-	assert.Nil(t, cached.GetPosition().GetProposal(), "the finalize step clears the proposal it decided")
+	assert.Nil(t, cached.GetPosition().GetProposal(), "the decide step clears the proposal it decided")
 }
 
 // TestRuleStorePG_UpdateRule_RejectsLeaderChangeOutsidePromotion verifies

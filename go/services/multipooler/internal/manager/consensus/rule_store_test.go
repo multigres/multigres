@@ -482,7 +482,7 @@ func mockDecidedReadResult() *sqltypes.Result {
 }
 
 // readPattern matches readCurrentRule's SELECT; proposeWritePattern and
-// expectedTermPattern match the propose and finalize queries respectively —
+// expectedTermPattern match the propose and decide queries respectively —
 // each names a params column unique to that query, so tests can target one
 // write phase without accidentally matching another.
 const (
@@ -556,7 +556,7 @@ func TestUpdateRule_ProposeParseErrorPropagated(t *testing.T) {
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
 }
 
-func TestUpdateRule_FinalizeErrorPropagated(t *testing.T) {
+func TestUpdateRule_DecideErrorPropagated(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	rs := newMockRuleStore(mockQueryService)
 
@@ -611,11 +611,11 @@ func mockProposeWriteResult(currentLSN string) *sqltypes.Result {
 	)
 }
 
-// TestUpdateRule_ProposalAckedHookRunsBeforeFinalizeWithTheProposalLSN: once the
+// TestUpdateRule_ProposalAckedHookRunsBeforeDecideWithTheProposalLSN: once the
 // proposal write has returned (a sync standby acked it), and before the decision is
 // written, the hook receives that write's LSN and the time the write started. A failure
 // to decide must not undo it.
-func TestUpdateRule_ProposalAckedHookRunsBeforeFinalizeWithTheProposalLSN(t *testing.T) {
+func TestUpdateRule_ProposalAckedHookRunsBeforeDecideWithTheProposalLSN(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	rs := newMockRuleStore(mockQueryService)
 
@@ -637,8 +637,8 @@ func TestUpdateRule_ProposalAckedHookRunsBeforeFinalizeWithTheProposalLSN(t *tes
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 
-	require.Error(t, err, "the finalize failed")
-	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the finalize, even though the finalize failed")
+	require.Error(t, err, "the decide step failed")
+	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the decide step, even though it failed")
 	assert.Equal(t, "0/100", gotLSN.String(), "it receives the proposal write's LSN")
 	assert.False(t, gotStartedAt.Before(before), "the start time is from this update")
 	assert.False(t, gotStartedAt.After(writeServedAt), "the start time is taken before the proposal write, not after it was acked")

@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/multigres/multigres/go/cmd/pgctld/testutil"
 	commonbackup "github.com/multigres/multigres/go/common/backup"
@@ -640,6 +641,114 @@ func TestDetermineRemedialAction(t *testing.T) {
 			require.Equal(t, tt.expectedAction, got)
 		})
 	}
+}
+
+// TestDetermineRemedialAction_DecideOwnProposal covers when a primary decides
+// its own stuck rule change: only when a heartbeat that started after the
+// proposal was created has been quorum-acked recently.
+func TestDetermineRemedialAction_DecideOwnProposal(t *testing.T) {
+	selfID := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "test-cell", Name: "self"}
+	runningPrimary := postgresState{pgctldAvailable: true, postgresRunning: true, pgMode: pgmode.Primary}
+	now := time.Now()
+	stuck := func(proposalTerm int64, proposedAt time.Time) *clustermetadatapb.PoolerPosition {
+		return &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+			Decision: &clustermetadatapb.ShardRule{RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5}, LeaderId: selfID},
+			Proposal: &clustermetadatapb.ShardRule{
+				RuleNumber:   &clustermetadatapb.RuleNumber{CoordinatorTerm: proposalTerm, LeaderSubterm: 1},
+				LeaderId:     selfID,
+				CreationTime: timestamppb.New(proposedAt),
+			},
+		}}
+	}
+	minuteAgo := now.Add(-time.Minute)
+
+	tests := []struct {
+		name            string
+		state           postgresState
+		pos             *clustermetadatapb.PoolerPosition
+		provenAt        time.Time // zero: no proven heartbeat yet
+		inconsistentGUC bool
+		want            remedialAction
+	}{
+		{name: "quorum-acked heartbeat since the proposal", state: runningPrimary, pos: stuck(5, minuteAgo), provenAt: now, want: remedialActionDecideOwnProposal},
+		// A recent heartbeat, but it started before the proposal was created.
+		{name: "no heartbeat acked since the proposal", state: runningPrimary, pos: stuck(5, now.Add(-time.Second)), provenAt: now.Add(-2 * time.Second), want: remedialActionNone},
+		// A heartbeat acked since the proposal, but none for longer than the freshness window.
+		{name: "heartbeats stalled since", state: runningPrimary, pos: stuck(5, minuteAgo), provenAt: now.Add(-ownProposalProofFreshness - time.Second), want: remedialActionNone},
+		{name: "no heartbeat proven yet", state: runningPrimary, pos: stuck(5, minuteAgo), want: remedialActionNone},
+		{name: "proposal at a new term is a promotion's", state: runningPrimary, pos: stuck(6, minuteAgo), provenAt: now, want: remedialActionNone},
+		{name: "a stale GUC is reconciled first", state: runningPrimary, pos: stuck(5, minuteAgo), provenAt: now, inconsistentGUC: true, want: remedialActionReconcileGUC},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pm := newTestManager(t,
+				withServiceID(selfID),
+				withRecord(newRecordFromProto(&clustermetadatapb.Multipooler{
+					Id:           selfID,
+					Type:         clustermetadatapb.PoolerType_PRIMARY,
+					RoutingState: &clustermetadatapb.RoutingState{Role: clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY},
+				})),
+				withRuleStore(&fakeRuleStore{pos: tt.pos, inconsistentGUC: tt.inconsistentGUC}),
+			)
+			pm.lastProvenHeartbeatFn = func() (time.Time, bool) { return tt.provenAt, !tt.provenAt.IsZero() }
+			assert.Equal(t, tt.want, pm.determineRemedialAction(t.Context(), tt.state))
+		})
+	}
+}
+
+func TestIsLeaderOwnProposal(t *testing.T) {
+	self := &clustermetadatapb.ID{Cell: "zone1", Name: "pooler-1"}
+	other := &clustermetadatapb.ID{Cell: "zone1", Name: "pooler-2"}
+	rule := func(term, subterm int64, leader *clustermetadatapb.ID) *clustermetadatapb.ShardRule {
+		return &clustermetadatapb.ShardRule{
+			RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: subterm},
+			LeaderId:   leader,
+		}
+	}
+	position := func(decision, proposal *clustermetadatapb.ShardRule) *clustermetadatapb.RulePosition {
+		return &clustermetadatapb.RulePosition{Decision: decision, Proposal: proposal}
+	}
+
+	tests := []struct {
+		name string
+		pos  *clustermetadatapb.RulePosition
+		want bool
+	}{
+		{name: "own change at the same term", pos: position(rule(3, 0, self), rule(3, 1, self)), want: true},
+		{name: "decided", pos: position(rule(3, 1, self), nil), want: false},
+		{name: "proposal names another leader", pos: position(rule(3, 0, self), rule(3, 1, other)), want: false},
+		{name: "proposal at a new term", pos: position(rule(3, 0, self), rule(4, 0, self)), want: false},
+		{name: "decision names another leader", pos: position(rule(3, 0, other), rule(3, 1, self)), want: false},
+		{name: "nil position", pos: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isLeaderOwnProposal(tt.pos, self))
+		})
+	}
+}
+
+// TestTakeRemedialAction_DecideOwnProposal checks that the action decides the
+// stuck proposal.
+func TestTakeRemedialAction_DecideOwnProposal(t *testing.T) {
+	selfID := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
+	frs := &fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+		Decision: &clustermetadatapb.ShardRule{RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5}, LeaderId: selfID},
+		Proposal: &clustermetadatapb.ShardRule{RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5, LeaderSubterm: 1}, LeaderId: selfID},
+	}}}
+	pm := newRemedialActionTestManager(t, &clustermetadatapb.Multipooler{
+		Id:           selfID,
+		Type:         clustermetadatapb.PoolerType_PRIMARY,
+		RoutingState: &clustermetadatapb.RoutingState{Role: clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY},
+	}, withRuleStore(frs))
+
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+
+	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideOwnProposal, postgresState{pgMode: pgmode.Primary}))
+	assert.Equal(t, 1, frs.decideStuckCalls)
+	assert.Nil(t, frs.CachedPosition().GetPosition().GetProposal(), "the proposal is now the decision")
 }
 
 // TestDetermineRemedialAction_StalePrimaryDemote covers the consensus-authoritative
