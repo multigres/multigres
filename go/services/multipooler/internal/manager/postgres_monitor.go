@@ -116,6 +116,8 @@ func (pm *MultipoolerManager) staleStandbyDemoteTarget() *clustermetadatapb.Pool
 // i.e. it is accepting connections. A node whose postgres is not ready has
 // no replication running and cannot participate in write quorum.
 type postgresState struct {
+	// A sidecar failure blocks backup-dependent actions, not PostgreSQL observation.
+	sidecarErr       error
 	pgctldAvailable  bool
 	dirInitialized   bool
 	postgresRunning  bool
@@ -438,6 +440,8 @@ func (pm *MultipoolerManager) monitorPostgresIteration(noTimeoutCtx context.Cont
 		return postgresState{}, err
 	}
 
+	pm.logMonitorSidecarStatus(discoverCtx, currentState.sidecarErr)
+
 	// Refresh the migration serving gate from the replicated multigres.migration
 	// table before the drift check reads it, so a shard still importing does not
 	// serve. Runs on primary and standbys; outside any lock. Uses the bounded
@@ -493,6 +497,7 @@ func (pm *MultipoolerManager) monitorPostgresIteration(noTimeoutCtx context.Cont
 		}
 		return postgresState{}, err
 	}
+	pm.logMonitorSidecarStatus(discoverCtx, currentState.sidecarErr)
 	action = pm.determineRemedialAction(discoverCtx, currentState)
 
 	// Take remedial action with lock held. lockCtx itself has no deadline, so
@@ -533,11 +538,7 @@ func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgr
 			state.pgctldAvailable = pm.pgctldClient != nil
 			return state, nil //nolint:nilerr // Unreadable markers must enter fenced recovery and quarantine.
 		}
-		// Lifecycle discovery must continue on a failed size observation.
-		// Start and restore still reject it at their own sidecar gate.
-		if _, err := pm.ensureSidecar(ctx); err != nil && !errors.Is(err, errWALSegmentSizeUnreadable) {
-			return state, err
-		}
+		_, state.sidecarErr = pm.ensureSidecar(ctx)
 	}
 
 	// After sidecar discovery, check the durable rewind-taint marker before
@@ -668,8 +669,9 @@ func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgr
 	// state, not "no backups" — surface it so the monitor skips this tick
 	// instead of bootstrapping a fresh stanza over a repository it cannot read
 	// (e.g. a cipher-key mismatch), or counting a restore that cannot reach the
-	// repository as a failed recovery attempt.
-	if !state.dirInitialized || (state.restoreSentinelPresent && !state.postgresRunning) {
+	// repository as a failed recovery attempt. Skip this probe if the sidecar
+	// gate failed and leave repository state unknown.
+	if state.sidecarErr == nil && (!state.dirInitialized || (state.restoreSentinelPresent && !state.postgresRunning)) {
 		repoState, err := pm.repositoryBackupState(ctx)
 		if err != nil {
 			return state, fmt.Errorf("check for complete backups: %w", err)
@@ -712,6 +714,13 @@ func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgr
 
 // setMonitorReason sets the current monitor state reason and logs on state changes.
 // This avoids log spam during repeated monitor iterations with the same state.
+func (pm *MultipoolerManager) logMonitorSidecarStatus(ctx context.Context, err error) {
+	if wasUnavailable := pm.pgMonitorSidecarUnavailable.Swap(err != nil); err != nil && !wasUnavailable {
+		pm.logger.WarnContext(ctx, "backup sidecar unavailable; continuing postgres monitoring", "error", err)
+	}
+}
+
+// setMonitorReason sets the current monitor state reason and logs on state changes.
 func (pm *MultipoolerManager) setMonitorReason(ctx context.Context, reason, message string) {
 	if pm.pgMonitorLastLoggedReason != reason {
 		pm.logger.InfoContext(ctx, message)
@@ -926,6 +935,10 @@ func (pm *MultipoolerManager) trackRecoveryOutcome(ctx context.Context, action r
 	// skipped start, or a success that nonetheless left postgres reported down
 	// this tick) is not evidence the node can't recover.
 	if !isRecoveryAction(action) || actionErr == nil {
+		return
+	}
+
+	if _, sidecarUnavailable := errors.AsType[*sidecarUnavailableError](actionErr); sidecarUnavailable {
 		return
 	}
 
@@ -1419,6 +1432,10 @@ func (pm *MultipoolerManager) determinePostgresNotRunningAction(state postgresSt
 	if state.backupsAvailable {
 		return remedialActionRestoreFromBackup
 	}
+	// A failed sidecar probe leaves the repository unknown, not empty.
+	if state.sidecarErr != nil {
+		return remedialActionNone
+	}
 	// Bootstrapping would run initdb and start postgres only to refuse at the lease.
 	if state.backupsUnusable {
 		return remedialActionNone
@@ -1439,6 +1456,16 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		pm.logger.ErrorContext(ctx, "takeRemedialAction called without action lock", "error", err)
 		return nil
+	}
+
+	// Block before setting actions or changing serving state. The operation-level
+	// checks still apply because the sidecar may become unavailable after discovery.
+	switch action {
+	case remedialActionStartPostgres, remedialActionDemoteStalePrimary, remedialActionRewindToLeader,
+		remedialActionRestoreFromBackup, remedialActionCreateFirstBackup:
+		if state.sidecarErr != nil {
+			return state.sidecarErr
+		}
 	}
 
 	const (

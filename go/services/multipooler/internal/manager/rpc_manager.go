@@ -978,6 +978,11 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 			"data directory was modified by a pg_rewind that did not complete; the node must be replaced")
 	}
 
+	// Do not stop or rewind a database we cannot start again through the WAL sidecar.
+	if err := pm.prepareSidecarStart(ctx); err != nil {
+		return false, err
+	}
+
 	// Callers must only reach here once the source (the new leader) is
 	// rewind-ready — it has checkpointed onto its current timeline. See the
 	// rewind_ready gates in setPrimaryLocked, the monitor's demote-stale-primary
