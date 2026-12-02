@@ -444,7 +444,7 @@ func TestRuleStorePG_ObservePosition_InitialPolicyCarriedThroughUpdate(t *testin
 // TestRuleStorePG_ObservePosition_SurfacesStuckProposal seeds a proposal
 // directly via raw SQL against current_rule, bypassing UpdateRule entirely —
 // UpdateRule's propose step can leave one behind (a crash or timeout before
-// the finalize step runs), but not deterministically on demand, which is why
+// the decide step runs), but not deterministically on demand, which is why
 // this test seeds one directly instead. This is the concrete verification
 // that the schema migration actually closes the observability gap: once a
 // proposal exists in the DB, however it got there, ObservePosition must
@@ -552,7 +552,7 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 
 	// markProposalAsDecision's CAS cross-joins with a matching rule_history row
 	// (decided=false), mirroring what the propose step of an ordinary write inserts. A
-	// real stuck proposal always has this row; seed it here too so the finalize
+	// real stuck proposal always has this row; seed it here too so the decide
 	// step in propagation can find it.
 	_, err = conn.Query(ctx, fmt.Sprintf(`
 		INSERT INTO multigres.rule_history
@@ -659,7 +659,7 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 	assert.Nil(t, pos.GetPosition().GetProposal(), "the fresh write is fully decided, not stuck")
 }
 
-// TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote verifies the
+// TestRuleStorePG_UpdateRule_PropagatesViaDecideThenPromote verifies the
 // two-phase propagation design: an ordinary (non-certified) promotion that
 // finds an undecided proposal first finishes deciding it exactly as it
 // already stands — same leader, cohort, policy — before doing an entirely
@@ -667,7 +667,7 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 // both decided rows to confirm the stuck proposal's own leader identity
 // (leader-1) is preserved honestly, rather than being overwritten with the
 // new leader's identity (leader-3) — the exact bug this design avoids.
-func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
+func TestRuleStorePG_UpdateRule_PropagatesViaDecideThenPromote(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -716,10 +716,10 @@ func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
 
 	stuckRec, ok := byTerm[stuckRuleNumber.CoordinatorTerm]
 	require.True(t, ok, "the stuck proposal's own term must have a rule_history row")
-	assert.True(t, stuckRec.Decided, "the stuck proposal must be finalized as decided")
+	assert.True(t, stuckRec.Decided, "the stuck proposal must be decided")
 	require.NotNil(t, stuckRec.LeaderID)
 	assert.Equal(t, "leader-1", stuckRec.LeaderID.appName[len("zone1_"):],
-		"the finalized stuck rule must keep its own original leader identity, not the new leader's")
+		"the decided stuck rule must keep its own original leader identity, not the new leader's")
 
 	newRec, ok := byTerm[5]
 	require.True(t, ok, "the new leader's promotion must have its own rule_history row")
@@ -1588,13 +1588,13 @@ func TestRuleStorePG_UpdateRule_PostWriteGUCFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "post-write GUC")
 	assert.Contains(t, err.Error(), "post-write alter failed")
 
-	// Both writes (the propose step's proposal, the finalize step's decision) already committed to
+	// Both writes (the propose step's proposal, the decide step's decision) already committed to
 	// postgres before the post-write GUC apply ran — the cache must reflect that
 	// even though UpdateRule itself returns an error.
 	cached := rs.CachedPosition()
 	require.NotNil(t, cached, "the decided write must be cached despite the later GUC failure")
 	assert.Equal(t, int64(1), cached.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
-	assert.Nil(t, cached.GetPosition().GetProposal(), "the finalize step clears the proposal it decided")
+	assert.Nil(t, cached.GetPosition().GetProposal(), "the decide step clears the proposal it decided")
 }
 
 // TestRuleStorePG_UpdateRule_RejectsLeaderChangeOutsidePromotion verifies
