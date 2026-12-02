@@ -20,10 +20,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -41,6 +41,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdata "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 )
 
 // createTestManager creates a minimal MultipoolerManager for testing
@@ -130,7 +131,7 @@ func createTestManagerWithBackupLocation(t *testing.T, poolerDir, tableGroup, sh
 
 	// Build the backup engine the way the production constructor does, feeding
 	// it the resolved repo config when one was supplied.
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{PgDataDir: poolerDir})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{PgDataDir: poolerDir})
 	if backupConfig != nil {
 		pm.backup.SetBackupConfig(backupConfig)
 	}
@@ -174,6 +175,9 @@ func setBackupPrimary(t *testing.T, pm *MultipoolerManager, primaryName, host st
 		Cell:      "zone1",
 		Name:      primaryName,
 	}
+	require.NoError(t, pm.topoClient.CreateMultipooler(t.Context(), &clustermetadatapb.Multipooler{
+		Id: id, Hostname: host, ShardRef: pm.shardRef(), PortMap: map[string]int32{"postgres": port, "pgbackrest": 8432},
+	}))
 	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test-seed")
 	require.NoError(t, err)
 	defer pm.actionLock.Release(lockCtx)
@@ -186,32 +190,48 @@ func setBackupPrimary(t *testing.T, pm *MultipoolerManager, primaryName, host st
 	}))
 }
 
-// setupMockPgBackRestConfig creates a mock pgbackrest.conf file and returns its path.
-// Callers must feed the returned path to pm.backup.SetConfigPath after creating the manager.
-func setupMockPgBackRestConfig(t *testing.T, poolerDir string) string {
+const testRestoreTicket = "0123456789abcdef0123456789abcdef"
+
+func testInfoRun(data string) backupengine.SidecarRunFunc {
+	return func(_ context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		if req.GetCommand() == pb.Command_COMMAND_INFO {
+			return []byte(data), nil, 0, nil
+		}
+		return nil, nil, 0, nil
+	}
+}
+
+func testFailedRun(context.Context, *pb.RunRequest) ([]byte, []byte, int32, error) {
+	return nil, nil, 1, nil
+}
+
+func attachTestSidecar(t *testing.T, pm *MultipoolerManager, pgdata string, run backupengine.SidecarRunFunc) *backupConfigSidecar {
 	t.Helper()
+	cfg, err := backup.NewConfig(utils.FilesystemBackupLocation(t.TempDir()))
+	require.NoError(t, err)
+	pm.backupFingerprint = cfg.LocationFingerprint().Hash()
+	s := &backupConfigSidecar{status: &pb.StatusResponse{
+		LocationFingerprint: pm.backupFingerprint, WalSegmentSizeBytes: 16 << 20, NextRestoreId: testRestoreTicket,
+	}}
+	pm.sidecar = &sidecarClient{PgBackRestdClient: s}
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{
+		PgDataDir: pgdata, NoBackupLease: pm.staticLeader(), Sidecar: func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+			out, diag, code, err := run(ctx, req)
+			if req.GetCommand() == pb.Command_COMMAND_RESTORE {
+				s.status.LastSettledRestoreId = req.GetRestoreId()
+				if err == nil && code == 0 {
+					s.status.LastRestoreOutcome = pb.RestoreOutcome_RESTORE_OUTCOME_SUCCEEDED
+				}
+			}
+			return out, diag, code, err
+		},
+	})
+	pm.backup.SetBackupConfig(cfg)
+	return s
+}
 
-	// Create pgbackrest directory
-	pgbackrestDir := filepath.Join(poolerDir, "pgbackrest")
-	err := os.MkdirAll(pgbackrestDir, 0o755)
-	require.NoError(t, err, "failed to create pgbackrest directory")
-
-	// Create minimal pgbackrest.conf
-	configPath := filepath.Join(pgbackrestDir, "pgbackrest.conf")
-	configContent := `[global]
-log-path=` + filepath.Join(pgbackrestDir, "logs") + `
-spool-path=` + filepath.Join(pgbackrestDir, "spool") + `
-lock-path=` + filepath.Join(pgbackrestDir, "lock") + `
-
-[multigres]
-repo1-path=/tmp/backups
-pg1-path=` + filepath.Join(poolerDir, "pg_data") + `
-pg1-socket-path=` + filepath.Join(poolerDir, "pg_sockets") + `
-pg1-port=5432
-`
-	err = os.WriteFile(configPath, []byte(configContent), 0o600)
-	require.NoError(t, err, "failed to create pgbackrest.conf")
-	return configPath
+func (c *backupConfigSidecar) Abort(context.Context, *connect.Request[pb.AbortRequest]) (*connect.Response[pb.AbortResponse], error) {
+	return connect.NewResponse(&pb.AbortResponse{}), nil
 }
 
 func TestBackup_Validation(t *testing.T) {
@@ -276,8 +296,8 @@ func TestBackup_Validation(t *testing.T) {
 			backupType:   "full",
 			poolerType:   clustermetadatapb.PoolerType_REPLICA,
 			forcePrimary: false,
-			expectError:  true, // Will fail - no pg2_path override in local mode
-			errorMsg:     "local mode backup requires pg2_path override",
+			expectError:  true, // The typed request reaches pgBackRest.
+			errorMsg:     "pgbackrest backup failed",
 		},
 	}
 
@@ -285,17 +305,17 @@ func TestBackup_Validation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Provide backup location for tests that need to reach pgbackrest execution or validation
 			backupLocation := "/tmp/test-backups"
-			configPath := setupMockPgBackRestConfig(t, tt.poolerDir)
+
 			pm := createTestManagerWithBackupLocation(t, tt.poolerDir, "", "", tt.poolerType, backupLocation)
 			if tt.staticLeader {
 				// A static leader's engine runs backups without the etcd lease.
 				pm.config.StaticLeader = true
 				backupConfig, err := backup.NewConfig(utils.FilesystemBackupLocation(backupLocation))
 				require.NoError(t, err)
-				pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{PgDataDir: tt.poolerDir, NoBackupLease: true})
+				pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{PgDataDir: tt.poolerDir, NoBackupLease: true})
 				pm.backup.SetBackupConfig(backupConfig)
 			}
-			pm.backup.SetConfigPath(configPath)
+			attachTestSidecar(t, pm, tt.poolerDir, testFailedRun)
 
 			// Setup primary info for replica poolers (required for backup)
 			if tt.poolerType == clustermetadatapb.PoolerType_REPLICA {
@@ -346,9 +366,8 @@ func TestGetBackups_Validation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			configPath := setupMockPgBackRestConfig(t, tt.poolerDir)
 			pm := createTestManager(t, tt.poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA)
-			pm.backup.SetConfigPath(configPath)
+			attachTestSidecar(t, pm, tt.poolerDir, testInfoRun(`[]`))
 
 			result, err := pm.GetBackups(ctx, tt.limit)
 
@@ -520,101 +539,22 @@ func TestGetBackupByJobId_Found(t *testing.T) {
 	assert.Equal(t, "20251203-143045.123456_mp-cell-1", resp.Backup.JobId)
 }
 
-func TestBackup_UsesCLIArgs(t *testing.T) {
-	// Test that Backup() uses CLI args with pgctld-generated config instead of creating temp config
-	ctx := context.Background()
-	tmpDir := t.TempDir()
-
-	// Create mock pgbackrest binary that captures command-line arguments
-	binDir := filepath.Join(tmpDir, "bin")
-	err := os.MkdirAll(binDir, 0o755)
-	require.NoError(t, err)
-
-	argsFile := filepath.Join(tmpDir, "captured_args.txt")
-	mockScript := `#!/bin/bash
-# Capture all arguments to a file for backup command
-if [[ "$*" == *"backup"* && "$*" != *"info"* ]]; then
-    echo "$@" > ` + argsFile + `
-fi
-# Handle info command to return mock backup info
-if [[ "$*" == *"info"* ]]; then
-    cat << 'JSONEOF'
-[{
-    "backup": [{
-        "label": "20250104-100000F",
-        "annotation": {
-            "multipooler_id": "test-multipooler",
-            "job_id": "test-job-id"
-        }
-    }]
-}]
-JSONEOF
-fi
-exit 0
-`
-	pgbackrestPath := filepath.Join(binDir, "pgbackrest")
-	err = os.WriteFile(pgbackrestPath, []byte(mockScript), 0o755)
-	require.NoError(t, err)
-
-	// Prepend binDir to PATH so our mock pgbackrest is found first
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
-	// Create pooler directory structure
-	poolerDir := filepath.Join(tmpDir, "pooler")
-	err = os.MkdirAll(poolerDir, 0o755)
-	require.NoError(t, err)
-
-	// Create a pgbackrest.conf that pgctld would have generated
-	pgbackrestDir := filepath.Join(poolerDir, "pgbackrest")
-	err = os.MkdirAll(pgbackrestDir, 0o755)
-	require.NoError(t, err)
-
-	pgctldConfigPath := filepath.Join(pgbackrestDir, "pgbackrest.conf")
-	pgctldConfig := `[global]
-log-path=/tmp/pgbackrest/logs
-[multigres]
-repo1-path=/tmp/backups
-pg1-path=/tmp/pg_data
-`
-	err = os.WriteFile(pgctldConfigPath, []byte(pgctldConfig), 0o600)
-	require.NoError(t, err)
-
-	// Create test manager with the pooler directory
-	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
-	pm.backup.SetConfigPath(pgctldConfigPath)
-
-	// Setup primary info (required for replica backups)
-	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
-
-	// Call Backup with pg2_path override for local mode
-	primaryDataPath := filepath.Join(poolerDir, "pg_data")
-	_, err = pm.Backup(ctx, false, "full", "test-job-id", map[string]string{
-		"pg2_path": primaryDataPath,
+func TestBackup_UsesSidecarRequest(t *testing.T) {
+	poolerDir := t.TempDir()
+	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, t.TempDir())
+	var captured *pb.RunRequest
+	attachTestSidecar(t, pm, poolerDir, func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		if req.GetCommand() == pb.Command_COMMAND_BACKUP {
+			captured = req
+		}
+		return testInfoRun(completeBackupInfo)(ctx, req)
 	})
+	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
+	_, err := pm.Backup(t.Context(), false, "full", "test-job-id", nil)
 	require.NoError(t, err)
-
-	// Read captured arguments
-	capturedArgs, err := os.ReadFile(argsFile)
-	require.NoError(t, err)
-	args := string(capturedArgs)
-
-	// Verify --config points to the multipooler-generated config (not a temp file)
-	assert.Contains(t, args, "--config", "command should include --config flag")
-	assert.Contains(t, args, "pgbackrest.conf", "config should be pgbackrest.conf")
-	assert.NotContains(t, args, "pgbackrest-backup.conf", "should NOT use temp backup config file")
-
-	// Verify backup command structure
-	assert.Contains(t, args, "--stanza=multigres", "command should include stanza")
-	assert.Contains(t, args, "--type=full", "command should include backup type")
-	assert.Contains(t, args, "backup", "command should be backup")
-
-	// Verify NO temp config files were created
-	files, err := os.ReadDir(pgbackrestDir)
-	require.NoError(t, err)
-	for _, file := range files {
-		assert.NotContains(t, file.Name(), "pgbackrest-backup.conf", "temp backup config should not be created")
-		assert.NotContains(t, file.Name(), "tmp", "no temp files should be created")
-	}
+	require.NotNil(t, captured)
+	require.Subset(t, captured.GetArgs(), []string{"--type=full", "--pg2-host=primary.local", "--pg2-host-port=8432", "--annotation=job_id=test-job-id"})
+	require.NoDirExists(t, filepath.Join(poolerDir, "pgbackrest"))
 }
 
 func TestRecordLeaseLossIfApplicable(t *testing.T) {
@@ -642,38 +582,22 @@ func TestBackup_TracksFailuresAndInProgress(t *testing.T) {
 	// failure streak and in-progress timer are maintained inline.
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-
-	marker := filepath.Join(tmpDir, "backup_attempted_marker")
-	mockScript := `#!/bin/bash
-if [[ "$*" == *"info"* ]]; then
-cat << 'JSONEOF'
-[{"backup":[{"label":"20250104-100000F","annotation":{"multipooler_id":"test-multipooler","job_id":"test-job-id"}}]}]
-JSONEOF
-exit 0
-fi
-if [[ "$*" == *"backup"* ]]; then
-  if [[ -f ` + marker + ` ]]; then exit 0; fi
-  touch ` + marker + `
-  echo "ERROR: simulated backup failure" >&2
-  exit 1
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(mockScript), 0o755))
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
 	poolerDir := filepath.Join(tmpDir, "pooler")
 	require.NoError(t, os.MkdirAll(poolerDir, 0o755))
-	configPath := setupMockPgBackRestConfig(t, poolerDir)
+
 	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
-	pm.backup.SetConfigPath(configPath)
+	attempts := 0
+	attachTestSidecar(t, pm, poolerDir, func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		if req.GetCommand() == pb.Command_COMMAND_BACKUP && attempts == 0 {
+			attempts++
+			return testFailedRun(ctx, req)
+		}
+		return testInfoRun(completeBackupInfo)(ctx, req)
+	})
 	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
-	overrides := map[string]string{"pg2_path": filepath.Join(poolerDir, "pg_data")}
 
 	// First backup fails → streak 1, in-progress cleared.
-	_, err := pm.Backup(ctx, false, "full", "test-job-id", overrides)
+	_, err := pm.Backup(ctx, false, "full", "test-job-id", nil)
 	require.Error(t, err)
 	snap := pm.backup.Health().Snapshot()
 	assert.Equal(t, int64(1), snap.FailuresSinceSuccess)
@@ -681,7 +605,7 @@ exit 0
 	assert.NotEmpty(t, snap.LastFailErr)
 
 	// Second backup succeeds → streak resets, in-progress cleared.
-	_, err = pm.Backup(ctx, false, "full", "test-job-id", overrides)
+	_, err = pm.Backup(ctx, false, "full", "test-job-id", nil)
 	require.NoError(t, err)
 	snap = pm.backup.Health().Snapshot()
 	assert.Zero(t, snap.FailuresSinceSuccess, "streak resets after a successful backup")
@@ -693,34 +617,17 @@ func TestBackup_RefreshesRepoGaugesOnSuccess(t *testing.T) {
 	// age/count gauges immediately (RefreshRepoNow), not wait for the next poll.
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-
-	// info returns one COMPLETE backup whose annotations match this pooler's
-	// shard (default / 0-inf) so parseBackups includes it; backup/verify exit 0.
-	mockScript := `#!/bin/bash
-if [[ "$*" == *"info"* ]]; then
-cat << 'JSONEOF'
-[{"backup":[{"label":"20260101-000000F","error":false,"timestamp":{"start":1735689600,"stop":1735689660},"annotation":{"job_id":"test-job-id","multipooler_id":"test-multipooler","pooler_type":"REPLICA","table_group":"default","shard":"0-inf"}}]}]
-JSONEOF
-exit 0
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(mockScript), 0o755))
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
 	poolerDir := filepath.Join(tmpDir, "pooler")
 	require.NoError(t, os.MkdirAll(poolerDir, 0o755))
-	configPath := setupMockPgBackRestConfig(t, poolerDir)
+
 	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
-	pm.backup.SetConfigPath(configPath)
+	attachTestSidecar(t, pm, poolerDir, testInfoRun(completeBackupInfo))
 	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
 
 	// Gauges start empty before any backup.
 	require.Zero(t, pm.backup.Health().Snapshot().CompleteCount)
 
-	_, err := pm.Backup(ctx, false, "full", "test-job-id", map[string]string{"pg2_path": filepath.Join(poolerDir, "pg_data")})
+	_, err := pm.Backup(ctx, false, "full", "test-job-id", nil)
 	require.NoError(t, err)
 
 	snap := pm.backup.Health().Snapshot()
@@ -736,38 +643,8 @@ func TestBackup_RejectsEmptyTableGroup(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 
-	// Create mock pgbackrest binary that succeeds for both backup and info.
-	// After the fix, pgbackrest should never be reached because the backup
-	// is rejected early due to empty table_group/shard.
-	binDir := filepath.Join(tmpDir, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-
-	mockScript := `#!/bin/bash
-if [[ "$*" == *"info"* ]]; then
-    cat << 'JSONEOF'
-[{
-    "backup": [{
-        "label": "20250104-100000F",
-        "type": "full",
-        "error": false,
-        "timestamp": {"start": 1735970400, "stop": 1735970500},
-        "annotation": {
-            "multipooler_id": "test-multipooler",
-            "job_id": "test-job-id"
-        }
-    }]
-}]
-JSONEOF
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(mockScript), 0o755))
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
 	poolerDir := filepath.Join(tmpDir, "pooler")
 	require.NoError(t, os.MkdirAll(poolerDir, 0o755))
-
-	configPath := setupMockPgBackRestConfig(t, poolerDir)
 
 	tests := []struct {
 		name       string
@@ -829,9 +706,8 @@ exit 0
 				pgMonitor:  timer.NewPeriodicRunner(context.TODO(), 10*time.Second),
 			}
 			pm.stateManager = newTestStateManagerForPoolerType(pm, multipoolerID, clustermetadatapb.PoolerType_PRIMARY)
-			pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{PgDataDir: poolerDir})
+			pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{PgDataDir: poolerDir})
 			pm.backup.SetBackupConfig(backupConfig)
-			pm.backup.SetConfigPath(configPath)
 
 			_, err := pm.Backup(ctx, true, "full", "test-job-id", nil)
 			require.Error(t, err, "backup with empty %s should be rejected", tt.name)
@@ -841,303 +717,25 @@ exit 0
 }
 
 func TestGetPrimaryAsPg2Args(t *testing.T) {
-	tests := []struct {
-		name                    string
-		poolerType              clustermetadatapb.PoolerType
-		primaryHost             string
-		primaryPort             int32
-		setupTLSCerts           bool // Whether to create TLS cert files
-		pgBackRestTLSPort       int  // Port for pgBackRest TLS server
-		expectError             bool
-		expectedArgsContains    []string // Args we expect to find
-		expectedArgsNotContains []string // Args we expect NOT to find
-	}{
-		{
-			name:                    "primary_pooler_returns_empty",
-			poolerType:              clustermetadatapb.PoolerType_PRIMARY,
-			primaryHost:             "primary.example.com",
-			primaryPort:             5432,
-			setupTLSCerts:           true,
-			pgBackRestTLSPort:       8443,
-			expectError:             false,
-			expectedArgsContains:    []string{},
-			expectedArgsNotContains: []string{"--pg2-host", "--pg2-port"},
-		},
-		{
-			name:              "replica_with_tls_certs",
-			poolerType:        clustermetadatapb.PoolerType_REPLICA,
-			primaryHost:       "primary.example.com",
-			primaryPort:       5432,
-			setupTLSCerts:     true,
-			pgBackRestTLSPort: 8443, // Will be fetched from topology, not passed as param
-			expectError:       false,
-			expectedArgsContains: []string{
-				"--pg2-host=primary.example.com",
-				"--pg2-path=/data/pg_data",
-				"--pg2-host-type=tls",
-				"--pg2-host-port=8443",
-				"--pg2-host-ca-file=",
-				"--pg2-host-cert-file=",
-				"--pg2-host-key-file=",
-			},
-			expectedArgsNotContains: []string{"--pg2-port=5432"},
-		},
-		{
-			name:                 "replica_without_tls_local_mode_requires_override",
-			poolerType:           clustermetadatapb.PoolerType_REPLICA,
-			primaryHost:          "localhost",
-			primaryPort:          5432,
-			setupTLSCerts:        false,
-			pgBackRestTLSPort:    0,
-			expectError:          true, // Now expects error when pg2_path override is missing
-			expectedArgsContains: nil,
-		},
-		{
-			name:                 "replica_without_primary_info_errors",
-			poolerType:           clustermetadatapb.PoolerType_REPLICA,
-			primaryHost:          "",
-			primaryPort:          0,
-			setupTLSCerts:        false,
-			pgBackRestTLSPort:    0,
-			expectError:          true,
-			expectedArgsContains: nil,
-		},
+	ctx := t.Context()
+	pm := createTestManagerWithBackupLocation(t, t.TempDir(), "", "", clustermetadatapb.PoolerType_REPLICA, t.TempDir())
+	args, err := pm.GetPrimaryAsPg2Args(ctx, nil, true)
+	require.NoError(t, err)
+	require.Empty(t, args)
+	_, err = pm.GetPrimaryAsPg2Args(ctx, nil, false)
+	requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, "primary pooler ID not configured")
+
+	setBackupPrimary(t, pm, "test-primary", "primary.example.com", 5432)
+	args, err = pm.GetPrimaryAsPg2Args(ctx, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"--pg2-host=primary.example.com", "--pg2-host-port=8432"}, args,
+		"the manager never supplies PGDATA or TLS files")
+	for _, flag := range []string{"pg2_path", "pg2-host-port", "pg2_host_cert_file"} {
+		_, err = pm.GetPrimaryAsPg2Args(ctx, map[string]string{flag: "override"}, false)
+		requireRoutingCode(t, err, mtrpcpb.Code_INVALID_ARGUMENT, "not supported by pgbackrestd")
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create test manager
-			poolerDir := t.TempDir()
-			pm := createTestManager(t, poolerDir, "", "", tt.poolerType)
-			// Only seed a recorded primary when the test case supplies one;
-			// the "no primary info" case leaves ReplicationPrimary empty so
-			// GetPrimaryAsPg2Args returns FAILED_PRECONDITION.
-			if tt.primaryHost != "" && tt.primaryPort != 0 {
-				setBackupPrimary(t, pm, "test-primary", tt.primaryHost, tt.primaryPort)
-			}
-
-			// Setup TLS certs if needed and create primary pooler in topology
-			if tt.setupTLSCerts {
-				certDir := filepath.Join(poolerDir, "pgbackrest", "certs")
-				require.NoError(t, os.MkdirAll(certDir, 0o755))
-				caFile := filepath.Join(certDir, "ca.crt")
-				certFile := filepath.Join(certDir, "client.crt")
-				keyFile := filepath.Join(certDir, "client.key")
-				require.NoError(t, os.WriteFile(caFile, []byte("test ca"), 0o644))
-				require.NoError(t, os.WriteFile(certFile, []byte("test cert"), 0o644))
-				require.NoError(t, os.WriteFile(keyFile, []byte("test key"), 0o600))
-				// Set cert paths in config so GetPrimaryAsPg2Args can use them
-				pm.config.PgBackRestCAFile = caFile
-				pm.config.PgBackRestCertFile = certFile
-				pm.config.PgBackRestKeyFile = keyFile
-
-				// Primary id matches what setBackupPrimary recorded above so
-				// the topology lookup finds the right pooler.
-				primaryID := &clustermetadatapb.ID{
-					Component: clustermetadatapb.ID_MULTIPOOLER,
-					Cell:      "zone1",
-					Name:      "test-primary",
-				}
-
-				// Add primary to topology with pgbackrest port and data dir
-				if pm.topoClient != nil {
-					primaryPooler := &clustermetadatapb.Multipooler{
-						Id:       primaryID,
-						Type:     clustermetadatapb.PoolerType_PRIMARY,
-						Hostname: tt.primaryHost,
-						PortMap: map[string]int32{
-							"postgres":   tt.primaryPort,
-							"pgbackrest": int32(tt.pgBackRestTLSPort),
-						},
-						PgDataDir: "/data/pg_data",
-					}
-					err := pm.topoClient.CreateMultipooler(context.Background(), primaryPooler)
-					require.NoError(t, err, "failed to create primary pooler in topology")
-				}
-			}
-
-			// Call GetPrimaryAsPg2Args
-			got, err := pm.GetPrimaryAsPg2Args(context.Background(), nil, false)
-
-			// Check error expectation
-			if tt.expectError {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-
-			// Check expected args are present
-			for _, expected := range tt.expectedArgsContains {
-				found := false
-				for _, arg := range got {
-					if strings.Contains(arg, strings.Split(expected, "=")[0]) {
-						if expected == "" || strings.HasPrefix(arg, expected) || arg == expected {
-							found = true
-							break
-						}
-					}
-				}
-				assert.True(t, found, "expected arg %q not found in %v", expected, got)
-			}
-
-			// Check unexpected args are NOT present
-			for _, notExpected := range tt.expectedArgsNotContains {
-				for _, arg := range got {
-					assert.NotContains(t, arg, strings.Split(notExpected, "=")[0],
-						"unexpected arg prefix %q found in %v", notExpected, got)
-				}
-			}
-		})
-	}
-}
-
-func TestGetPrimaryAsPg2Args_WithOverrides(t *testing.T) {
-	ctx := context.Background()
-	poolerDir := t.TempDir()
-
-	t.Run("TLS mode pg2_path override replaces topology value", func(t *testing.T) {
-		// Create manager with TLS certs
-		pm := createTestManager(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA)
-		pm.config.PgBackRestCAFile = "/path/to/ca.crt"
-		pm.config.PgBackRestCertFile = "/path/to/client.crt"
-		pm.config.PgBackRestKeyFile = "/path/to/client.key"
-		setBackupPrimary(t, pm, "test-primary-override", "primary.example.com", 5432)
-
-		// Matching primary id for the topology entry below.
-		primaryID := &clustermetadatapb.ID{
-			Component: clustermetadatapb.ID_MULTIPOOLER,
-			Cell:      "zone1",
-			Name:      "test-primary-override",
-		}
-
-		if pm.topoClient != nil {
-			primaryPooler := &clustermetadatapb.Multipooler{
-				Id:       primaryID,
-				Type:     clustermetadatapb.PoolerType_PRIMARY,
-				Hostname: "primary.example.com",
-				PortMap: map[string]int32{
-					"postgres":   5432,
-					"pgbackrest": 8432,
-				},
-				PgDataDir: "/data/pg_data",
-			}
-			err := pm.topoClient.CreateMultipooler(ctx, primaryPooler)
-			require.NoError(t, err, "failed to create primary pooler in topology")
-		}
-
-		args, err := pm.GetPrimaryAsPg2Args(ctx, map[string]string{
-			"pg2_path": "/custom/path",
-		}, false)
-
-		require.NoError(t, err)
-		assert.Contains(t, args, "--pg2-host=primary.example.com")
-		assert.Contains(t, args, "--pg2-host-type=tls")
-		assert.Contains(t, args, "--pg2-host-port=8432")
-		assert.Contains(t, args, "--pg2-path=/custom/path") // Override wins over topology
-		assert.NotContains(t, args, "--pg2-path=/data/pg_data")
-	})
-
-	t.Run("TLS mode errors when pg_data_dir missing from topology", func(t *testing.T) {
-		pm := createTestManager(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA)
-		pm.config.PgBackRestCAFile = "/path/to/ca.crt"
-		pm.config.PgBackRestCertFile = "/path/to/client.crt"
-		pm.config.PgBackRestKeyFile = "/path/to/client.key"
-		setBackupPrimary(t, pm, "test-primary-no-datadir", "primary.example.com", 5432)
-
-		primaryID := &clustermetadatapb.ID{
-			Component: clustermetadatapb.ID_MULTIPOOLER,
-			Cell:      "zone1",
-			Name:      "test-primary-no-datadir",
-		}
-
-		if pm.topoClient != nil {
-			primaryPooler := &clustermetadatapb.Multipooler{
-				Id:       primaryID,
-				Type:     clustermetadatapb.PoolerType_PRIMARY,
-				Hostname: "primary.example.com",
-				PortMap: map[string]int32{
-					"postgres":   5432,
-					"pgbackrest": 8432,
-				},
-				// PgDataDir intentionally omitted
-			}
-			err := pm.topoClient.CreateMultipooler(ctx, primaryPooler)
-			require.NoError(t, err, "failed to create primary pooler in topology")
-		}
-
-		_, err := pm.GetPrimaryAsPg2Args(ctx, nil, false)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "pg_data_dir")
-	})
-
-	t.Run("local mode requires pg2_path override", func(t *testing.T) {
-		// Create manager without TLS certs (local mode)
-		pm := createTestManager(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA)
-		setBackupPrimary(t, pm, "test-primary-local", "localhost", 5432)
-
-		// Without override - should error
-		_, err := pm.GetPrimaryAsPg2Args(ctx, nil, false)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "local mode backup requires pg2_path override")
-
-		// With override - should work
-		args, err := pm.GetPrimaryAsPg2Args(ctx, map[string]string{
-			"pg2_path": "/primary/data",
-		}, false)
-		require.NoError(t, err)
-		assert.Contains(t, args, "--pg2-host=localhost")
-		assert.Contains(t, args, "--pg2-port=5432")
-		assert.Contains(t, args, "--pg2-path=/primary/data")
-	})
-
-	t.Run("overrides naming the same flag are rejected", func(t *testing.T) {
-		pm := createTestManager(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA)
-		setBackupPrimary(t, pm, "test-primary-collision", "localhost", 5432)
-
-		_, err := pm.GetPrimaryAsPg2Args(ctx, map[string]string{
-			"pg2_path": "/primary/data",
-			"pg2_host": "a",
-			"pg2-host": "b",
-		}, false)
-		requireRoutingCode(t, err, mtrpcpb.Code_INVALID_ARGUMENT, "both set --pg2-host")
-	})
-
-	t.Run("override replaces existing arg", func(t *testing.T) {
-		pm := createTestManager(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA)
-		pm.config.PgBackRestCAFile = "/path/to/ca.crt"
-		pm.config.PgBackRestCertFile = "/path/to/client.crt"
-		pm.config.PgBackRestKeyFile = "/path/to/client.key"
-		setBackupPrimary(t, pm, "test-primary-override2", "primary.example.com", 5432)
-
-		primaryID := &clustermetadatapb.ID{
-			Component: clustermetadatapb.ID_MULTIPOOLER,
-			Cell:      "zone1",
-			Name:      "test-primary-override2",
-		}
-
-		if pm.topoClient != nil {
-			primaryPooler := &clustermetadatapb.Multipooler{
-				Id:       primaryID,
-				Type:     clustermetadatapb.PoolerType_PRIMARY,
-				Hostname: "primary.example.com",
-				PortMap: map[string]int32{
-					"postgres":   5432,
-					"pgbackrest": 8432,
-				},
-				PgDataDir: "/data/pg_data",
-			}
-			err := pm.topoClient.CreateMultipooler(ctx, primaryPooler)
-			require.NoError(t, err, "failed to create primary pooler in topology")
-		}
-
-		args, err := pm.GetPrimaryAsPg2Args(ctx, map[string]string{
-			"pg2_host_port": "9999",
-		}, false)
-
-		require.NoError(t, err)
-		assert.Contains(t, args, "--pg2-host-port=9999")
-		assert.NotContains(t, args, "--pg2-host-port=8432")
-	})
+	_, err = pm.GetPrimaryAsPg2Args(ctx, map[string]string{"pg2_host": "one", "pg2-host": "two"}, false)
+	requireRoutingCode(t, err, mtrpcpb.Code_INVALID_ARGUMENT, "both set --pg2-host")
 }
 
 func TestExpireBackups(t *testing.T) {
@@ -1171,7 +769,7 @@ func TestVerifyBackups(t *testing.T) {
 		pm := createTestManager(t, t.TempDir(), "", "", clustermetadatapb.PoolerType_REPLICA)
 		_, err := pm.VerifyBackups(context.Background())
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "pgbackrest config not found")
+		require.Contains(t, err.Error(), "pgbackrestd control client is not configured")
 	})
 }
 
@@ -1182,25 +780,14 @@ func TestVerifyBackups(t *testing.T) {
 func TestBackup_CallbackFailure_ErrorNotAttributedToLeaseAcquisition(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-
-	mockScript := `#!/bin/bash
-echo "ERROR: simulated backup failure" >&2
-exit 1
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(mockScript), 0o755))
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
 	poolerDir := filepath.Join(tmpDir, "pooler")
 	require.NoError(t, os.MkdirAll(poolerDir, 0o755))
-	configPath := setupMockPgBackRestConfig(t, poolerDir)
-	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
-	pm.backup.SetConfigPath(configPath)
-	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
-	overrides := map[string]string{"pg2_path": filepath.Join(poolerDir, "pg_data")}
 
-	_, err := pm.Backup(ctx, false, "full", "test-job-id", overrides)
+	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
+	attachTestSidecar(t, pm, poolerDir, testFailedRun)
+	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
+
+	_, err := pm.Backup(ctx, false, "full", "test-job-id", nil)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "failed to acquire backup lease",
 		"a pgbackrest failure during the backup must not be mislabeled as a lease-acquisition failure")
@@ -1246,7 +833,7 @@ func TestBackup_LeaseAcquisitionFailure_DoesNotInvokeCallback(t *testing.T) {
 			ShardRef:  shardRef,
 		}),
 	}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
@@ -1285,7 +872,7 @@ func TestBackup_StaticLeaderTakesNoLease(t *testing.T) {
 		record:     newRecordFromProto(&clustermetadatapb.Multipooler{Id: id, PoolerDir: poolerDir, ShardRef: shardRef}),
 	}
 	pm.stateManager = newTestStateManagerForPoolerType(pm, id, clustermetadatapb.PoolerType_PRIMARY)
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{NoBackupLease: true})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{NoBackupLease: true})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -1294,14 +881,7 @@ func TestBackup_StaticLeaderTakesNoLease(t *testing.T) {
 	assert.NotContains(t, err.Error(), "lease")
 }
 
-// TestRestoreFromBackupLocked_FailedRestoreRemovesPartialDataDir is a
-// regression test: a restore that fails partway can still have written
-// PG_VERSION - hasDataDirectory() only checks for that file's presence, so a
-// partial restore would otherwise be misread by the next monitor tick as
-// "already initialized" and try to start postgres on unverified data instead
-// of retrying. restoreFromBackupLocked must remove whatever Restore() left
-// behind when it fails.
-func TestRestoreFromBackupLocked_FailedRestoreRemovesPartialDataDir(t *testing.T) {
+func TestRestoreFromBackupLocked_RefusesNonemptyUnmarkedTarget(t *testing.T) {
 	poolerDir := t.TempDir()
 	dataDir := filepath.Join(poolerDir, "pg_data")
 	t.Setenv(constants.PgDataDirEnvVar, dataDir)
@@ -1321,8 +901,8 @@ func TestRestoreFromBackupLocked_FailedRestoreRemovesPartialDataDir(t *testing.T
 		}),
 	}
 	// No config path set on the backup engine, so Restore() fails immediately
-	// ("pgbackrest config not found") without needing a real pgbackrest binary.
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	// ("pgbackrestd control client is not configured") without needing a real pgbackrest binary.
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 	pm.stateManager = NewStateManager(pm.logger, pm.record, func() *clustermetadatapb.ConsensusStatus { return nil })
 
 	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
@@ -1332,7 +912,7 @@ func TestRestoreFromBackupLocked_FailedRestoreRemovesPartialDataDir(t *testing.T
 	err = pm.restoreFromBackupLocked(lockCtx, "some-backup-id")
 	require.Error(t, err)
 
-	assert.NoDirExists(t, dataDir, "a failed restore must remove whatever partial data it left behind")
+	assert.FileExists(t, filepath.Join(dataDir, "partial_marker"), "do not discard data without a settled restore ticket")
 	assert.NoFileExists(t, filepath.Join(poolerDir, constants.RestoreSentinelFile),
 		"once the partial data is gone, the restore sentinel must be cleared too")
 }

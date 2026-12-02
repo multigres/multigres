@@ -236,6 +236,10 @@ message StatusResponse {
   // A transient probe failure is not a negative capability observation.
   // Keep the last known version when this is true.
   bool wal_wrapper_probe_unknown = 18;
+
+  // Observed in pg_control. Absent when the control file does not exist.
+  // Present zero means the observation failed; it is not a valid WAL size.
+  optional uint64 observed_wal_segment_size_bytes = 19;
 }
 
 // pgBackRest TLS server status

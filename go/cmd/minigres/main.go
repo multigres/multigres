@@ -30,6 +30,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/removedflags"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -169,6 +170,9 @@ func setDefaultIfUnset(fs *pflag.FlagSet, name, value string) error {
 }
 
 func (m *minigres) preRun(cmd *cobra.Command) error {
+	if err := removedflags.Check(cmd.Flags(), removedflags.Multipooler); err != nil {
+		return err
+	}
 	fs := cmd.Flags()
 	if err := setDefaultIfUnset(fs, "table-group", constants.DefaultTableGroup); err != nil {
 		return err

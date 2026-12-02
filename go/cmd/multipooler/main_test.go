@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/removedflags"
 )
 
 // TestDatabaseEnvVar verifies that the --database flag reads from POSTGRES_DB
@@ -100,4 +101,14 @@ func TestConfigFileReachesMultipoolerSettings(t *testing.T) {
 	assert.Equal(t, "db-from-file", id.Database)
 	assert.Equal(t, "cell-from-file", id.Cell)
 	assert.Equal(t, "tg-from-flag", id.TableGroup)
+}
+
+func TestRetiredPgBackRestFlagsFailBeforeStartup(t *testing.T) {
+	for _, flag := range removedflags.Multipooler {
+		t.Run(flag, func(t *testing.T) {
+			cmd, _ := CreateMultipoolerCommand()
+			cmd.SetArgs([]string{"--" + flag + "=unused"})
+			require.ErrorContains(t, cmd.Execute(), "removed: pgBackRest runs in the pgbackrestd sidecar")
+		})
+	}
 }

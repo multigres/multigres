@@ -93,6 +93,8 @@ func (s *ShardSetup) useBaselinePods(t *testing.T) {
 	for _, inst := range s.Multipoolers {
 		setBaseline(inst.Pgctld, pgctldBin)
 		setBaseline(inst.Multipooler, multipoolerBin)
+		inst.Multipooler.PgBackRestCertPaths = s.PgBackRestCertPaths
+		inst.Multipooler.PgBackRestPort = inst.Pgctld.PgBackRestPort
 	}
 	t.Logf("upgrade mode: bootstrapping with baseline pgctld %s and multipooler %s", pgctldBin, multipoolerBin)
 }

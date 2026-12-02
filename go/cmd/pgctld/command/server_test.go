@@ -127,6 +127,7 @@ func TestPgCtldServiceStart(t *testing.T) {
 			setupDataDir: func(baseDir string) string {
 				dataDir := testutil.CreateDataDir(t, baseDir, true)
 				testutil.CreatePIDFile(t, dataDir, 12345)
+				require.NoError(t, os.WriteFile(filepath.Join(dataDir, "postmaster.opts"), []byte(`postgres "-c" "multigres.wal_backend=sidecar-v2"`), 0o600))
 				return dataDir
 			},
 			setupBinaries: true,
@@ -169,7 +170,7 @@ func TestPgCtldServiceStart(t *testing.T) {
 				t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 			}
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 			require.NoError(t, err)
 
 			if tt.name == "start passes WAL environment to postmaster" {
@@ -258,6 +259,9 @@ func TestPgCtldServiceStart_AsPrimaryCrashRecoveryMatrix(t *testing.T) {
 			if tc.singleUserRecoveryFails {
 				testutil.MockBinary(t, binDir, "postgres",
 					`if [[ "$*" == *"--single"* ]]; then echo "mock single-user recovery failure" >&2; exit 1; fi; exit 0`)
+			} else {
+				// A successful single-user exit leaves no running postmaster or PID file.
+				testutil.MockBinary(t, binDir, "postgres", `exit 0`)
 			}
 			t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
@@ -267,9 +271,8 @@ func TestPgCtldServiceStart_AsPrimaryCrashRecoveryMatrix(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dataDir, "PG_VERSION"), []byte("16\n"), 0o644))
 			require.NoError(t, os.WriteFile(filepath.Join(dataDir, constants.StandbySignalFile), []byte(""), 0o644))
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 			require.NoError(t, err)
-			defer service.Close()
 
 			ctx := context.Background()
 			resp, err := service.Start(ctx, &pb.StartRequest{
@@ -331,9 +334,8 @@ func TestPgCtldServiceStart_RestoreSentinelLeavesDataDirUntouched(t *testing.T) 
 				require.NoError(t, os.WriteFile(signalPath, nil, 0o644))
 			}
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 			require.NoError(t, err)
-			defer service.Close()
 
 			resp, err := service.Start(context.Background(), &pb.StartRequest{
 				AsPrimary:           tc.asPrimary,
@@ -376,9 +378,8 @@ func TestPgCtldServiceStart_StandbySignalError(t *testing.T) {
 			require.NoError(t, os.MkdirAll(signalDir, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(signalDir, "child"), []byte(""), 0o644))
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 			require.NoError(t, err)
-			defer service.Close()
 
 			resp, err := service.Start(context.Background(), &pb.StartRequest{AsPrimary: tc.asPrimary})
 			require.Error(t, err, "Start must fail when the standby.signal operation fails")
@@ -390,7 +391,7 @@ func TestPgCtldServiceStart_StandbySignalError(t *testing.T) {
 
 func TestPgCtldServiceStart_MissingPoolerDir(t *testing.T) {
 	t.Run("missing pooler-dir", func(t *testing.T) {
-		_, err := NewPgCtldService(testLogger(), PgCtldServiceConfig{}, 0, "", "", 0, "")
+		_, err := NewPgCtldService(testLogger(), PgCtldServiceConfig{}, 0, "", "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "pooler-dir needs to be set")
 	})
@@ -455,7 +456,7 @@ func TestPgCtldServiceStop(t *testing.T) {
 				t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 			}
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 			require.NoError(t, err)
 
 			resp, err := service.Stop(context.Background(), tt.request)
@@ -547,7 +548,7 @@ func TestPgCtldServiceStatus(t *testing.T) {
 
 			_ = tt.setupDataDir(baseDir)
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 			require.NoError(t, err)
 
 			resp, err := service.Status(context.Background(), tt.request)
@@ -559,6 +560,27 @@ func TestPgCtldServiceStatus(t *testing.T) {
 			assert.Equal(t, int32(5432), resp.Port)
 		})
 	}
+}
+
+func TestPgCtldServiceStatusReportsWALObservationFailure(t *testing.T) {
+	baseDir, cleanup := testutil.TempDir(t, "pgctld_status_observation_failure")
+	defer cleanup()
+	dataDir := testutil.CreateDataDir(t, baseDir, true)
+	global := filepath.Join(dataDir, "global")
+	require.NoError(t, os.MkdirAll(global, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(global, "pg_control"), nil, 0o600))
+	binDir := filepath.Join(baseDir, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	testutil.MockBinary(t, binDir, "pg_controldata", "exit 1")
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
+	require.NoError(t, err)
+
+	resp, err := service.Status(t.Context(), &pb.StatusRequest{})
+	require.NoError(t, err)
+	require.Equal(t, pb.ServerStatus_STOPPED, resp.GetStatus())
+	require.NotNil(t, resp.ObservedWalSegmentSizeBytes, "failed observation must differ from a missing pg_control")
+	require.Zero(t, resp.GetObservedWalSegmentSizeBytes())
 }
 
 func TestPgCtldServiceRestart(t *testing.T) {
@@ -576,7 +598,7 @@ func TestPgCtldServiceRestart(t *testing.T) {
 
 		poolerDir := baseDir
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 		require.NoError(t, err)
 
 		request := &pb.RestartRequest{
@@ -605,7 +627,7 @@ func TestPgCtldServiceRestart(t *testing.T) {
 		testutil.CreateMockPostgreSQLBinaries(t, binDir)
 		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		// AsStandby is how the demote and rewind paths restart, and the variant
@@ -642,7 +664,7 @@ func TestPgCtldServiceReloadConfig(t *testing.T) {
 		dataDir := testutil.CreateDataDir(t, baseDir, true)
 		testutil.CreatePIDFile(t, dataDir, 12345)
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 		require.NoError(t, err)
 
 		request := &pb.ReloadConfigRequest{}
@@ -663,7 +685,7 @@ func TestPgCtldServiceReloadConfig(t *testing.T) {
 		testutil.CreateDataDir(t, baseDir, true)
 		// No PID file = not running
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 		require.NoError(t, err)
 
 		request := &pb.ReloadConfigRequest{}
@@ -687,7 +709,7 @@ func TestPgCtldServiceVersion(t *testing.T) {
 
 		poolerDir := baseDir
 		t.Setenv(constants.PgDataDirEnvVar, filepath.Join(poolerDir, "pg_data"))
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 		require.NoError(t, err)
 
 		request := &pb.VersionRequest{
@@ -716,7 +738,7 @@ func TestPgCtldServiceInitDataDir(t *testing.T) {
 
 		poolerDir := baseDir
 		t.Setenv(constants.PgDataDirEnvVar, filepath.Join(poolerDir, "pg_data"))
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 		require.NoError(t, err)
 
 		request := &pb.InitDataDirRequest{
@@ -738,7 +760,7 @@ func TestPgCtldServiceInitDataDir(t *testing.T) {
 		_ = testutil.CreateDataDir(t, baseDir, true)
 
 		poolerDir := baseDir
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, poolerDir, "localhost")
 		require.NoError(t, err)
 
 		request := &pb.InitDataDirRequest{}
@@ -782,119 +804,6 @@ func TestGetPoolerDir(t *testing.T) {
 	assert.Equal(t, "", result, "GetPoolerDir should return empty string when not configured")
 }
 
-func TestPgCtldService_PgBackRestFields(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	tmpDir := t.TempDir()
-	t.Setenv(constants.PgDataDirEnvVar, tmpDir+"/pg_data")
-
-	service, err := NewPgCtldService(logger, testServiceConfig, 60, tmpDir, "localhost", 0, "")
-	require.NoError(t, err)
-
-	// Verify service has pgBackRest management fields
-	assert.NotNil(t, service.ctx, "service should have context")
-	assert.NotNil(t, service.cancel, "service should have cancel func")
-}
-
-func TestPgCtldService_StatusMethods(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	tmpDir := t.TempDir()
-	t.Setenv(constants.PgDataDirEnvVar, tmpDir+"/pg_data")
-	service, err := NewPgCtldService(logger, testServiceConfig, 60, tmpDir, "localhost", 0, "")
-	require.NoError(t, err)
-	defer service.Close()
-
-	// Test initial status
-	status := service.getPgBackRestStatus()
-	assert.False(t, status.Running)
-	assert.Empty(t, status.ErrorMessage)
-
-	// Test setting status
-	service.setPgBackRestStatus(true, "", false)
-	status = service.getPgBackRestStatus()
-	assert.True(t, status.Running)
-
-	// Test with error and increment restart count to 3
-	service.setPgBackRestStatus(false, "", true)           // 1
-	service.setPgBackRestStatus(false, "", true)           // 2
-	service.setPgBackRestStatus(false, "test error", true) // 3
-	status = service.getPgBackRestStatus()
-	assert.False(t, status.Running)
-	assert.Equal(t, "test error", status.ErrorMessage)
-	assert.Equal(t, int32(3), status.RestartCount)
-}
-
-func TestPgCtldService_StartPgBackRest_ValidationErrors(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	tmpDir := t.TempDir()
-	t.Setenv(constants.PgDataDirEnvVar, tmpDir+"/pg_data")
-
-	service, err := NewPgCtldService(logger, testServiceConfig, 60, tmpDir, "localhost", 0, "")
-	require.NoError(t, err)
-	defer service.Close()
-
-	// Should fail when config doesn't exist
-	_, err = service.startPgBackRest(context.Background())
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "pgbackrest-server.conf not found")
-}
-
-func TestPgCtldService_ManagePgBackRest_Lifecycle(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	tmpDir := t.TempDir()
-	t.Setenv(constants.PgDataDirEnvVar, tmpDir+"/pg_data")
-
-	service, err := NewPgCtldService(logger, testServiceConfig, 60, tmpDir, "localhost", 0, "")
-	require.NoError(t, err)
-
-	// Create minimal config to prevent immediate failure
-	pgbackrestDir := filepath.Join(tmpDir, "pgbackrest")
-	require.NoError(t, os.MkdirAll(pgbackrestDir, 0o755))
-	configPath := filepath.Join(pgbackrestDir, "pgbackrest-server.conf")
-	require.NoError(t, os.WriteFile(configPath, []byte("[global]\n"), 0o644))
-
-	// Start management goroutine
-	service.StartPgBackRestManagement()
-
-	// Give it time to attempt startup
-	time.Sleep(100 * time.Millisecond)
-
-	// Verify status is updated
-	status := service.getPgBackRestStatus()
-	assert.NotNil(t, status)
-	// It will fail to start (invalid config), but should have tried
-
-	// Close and verify cleanup
-	service.Close()
-
-	// Verify goroutine exited
-	assert.True(t, true, "should complete without hanging")
-}
-
-func TestPgCtldService_Status_IncludesPgBackRest(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	tmpDir := t.TempDir()
-	t.Setenv(constants.PgDataDirEnvVar, tmpDir+"/pg_data")
-
-	service, err := NewPgCtldService(logger, testServiceConfig, 60, tmpDir, "localhost", 0, "")
-	require.NoError(t, err)
-	defer service.Close()
-
-	// Set a known status with restart count of 5
-	for range 5 {
-		service.setPgBackRestStatus(false, "", true)
-	}
-	service.setPgBackRestStatus(true, "", false)
-
-	// Call Status RPC
-	resp, err := service.Status(context.Background(), &pb.StatusRequest{})
-	require.NoError(t, err)
-
-	// Verify pgBackRest status is included
-	require.NotNil(t, resp.PgbackrestStatus)
-	assert.True(t, resp.PgbackrestStatus.Running)
-	assert.Equal(t, int32(5), resp.PgbackrestStatus.RestartCount)
-}
-
 // TestPgCtldService_StopRewindStart verifies the stop→pg_rewind→start lifecycle.
 // This is a regression test for a bug where the pgctld service would fail to start
 // postgres after a stop+pg_rewind sequence. The fix ensures that the pgctld RPC
@@ -920,9 +829,8 @@ func TestPgCtldService_StopRewindStart(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "PG_VERSION"), []byte("16\n"), 0o644))
 
-	service, err := NewPgCtldService(logger, testServiceConfig, 30, poolerDir, "localhost", 0, "")
+	service, err := NewPgCtldService(logger, testServiceConfig, 30, poolerDir, "localhost")
 	require.NoError(t, err)
-	defer service.Close()
 
 	ctx := context.Background()
 
@@ -972,7 +880,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		defer cleanup()
 		t.Setenv(constants.PgDataDirEnvVar, filepath.Join(baseDir, "pg_data"))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		resp, err := service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -994,7 +902,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 
 		require.NoError(t, os.WriteFile(pgctld.RestoreCommandPIDFile(baseDir), []byte(strconv.Itoa(stalePID)), 0o644))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		resp, err := service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1010,7 +918,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 			t.Setenv(constants.PgDataDirEnvVar, filepath.Join(baseDir, "pg_data"))
 			require.NoError(t, os.WriteFile(pgctld.RestoreCommandPIDFile(baseDir), []byte(content), 0o644))
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 			require.NoError(t, err)
 
 			resp, err := service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1034,7 +942,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		t.Cleanup(func() { _ = holder.Close() })
 		require.NoError(t, syscall.Flock(int(holder.Fd()), syscall.LOCK_EX))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		_, err = service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1048,7 +956,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		// A directory opens but cannot be read.
 		require.NoError(t, os.Mkdir(pgctld.RestoreCommandPIDFile(baseDir), 0o755))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		_, err = service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1064,7 +972,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		poolerFile := filepath.Join(baseDir, "not-a-dir")
 		require.NoError(t, os.WriteFile(poolerFile, nil, 0o644))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 		service.pgConfig.PoolerDir = poolerFile
 
@@ -1083,7 +991,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = lock.Close() })
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		resp, err := service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1106,7 +1014,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		go func() { _ = cmd.Wait() }()
 		require.NoError(t, os.WriteFile(pgctld.RestoreCommandPIDFile(baseDir), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		resp, err := service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1137,7 +1045,7 @@ func TestPgCtldServiceStopRestoreCommand(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = lock.Close() })
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
 
 		resp, err := service.StopRestoreCommand(context.Background(), &pb.StopRestoreCommandRequest{})
@@ -1185,9 +1093,8 @@ exit %d
 			require.NoError(t, os.MkdirAll(dataDir, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(dataDir, "PG_VERSION"), []byte("16\n"), 0o644))
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 			require.NoError(t, err)
-			defer service.Close()
 
 			_, err = service.PgRewind(context.Background(), &pb.PgRewindRequest{
 				SourceHost: "127.0.0.1", SourcePort: 5433, DryRun: false,
@@ -1237,9 +1144,8 @@ echo "Database cluster state:               shut down"
 			require.NoError(t, os.MkdirAll(dataDir, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(dataDir, "PG_VERSION"), []byte("16\n"), 0o644))
 
-			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+			service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 			require.NoError(t, err)
-			defer service.Close()
 
 			_, err = service.PgRewind(context.Background(), &pb.PgRewindRequest{
 				SourceHost: "127.0.0.1", SourcePort: 5433, DryRun: tc.dryRun,
@@ -1275,9 +1181,8 @@ func TestPgCtldService_PgRewindRunningMarkerErrors(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dataDir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "PG_VERSION"), []byte("16\n"), 0o644))
 
-		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost", 0, "")
+		service, err := NewPgCtldService(testLogger(), testServiceConfig, 30, baseDir, "localhost")
 		require.NoError(t, err)
-		t.Cleanup(func() { service.Close() })
 		return service, baseDir, ran
 	}
 	mutating := &pb.PgRewindRequest{SourceHost: "127.0.0.1", SourcePort: 5433, DryRun: false}
@@ -1321,4 +1226,14 @@ mkdir -p %q
 		require.NoError(t, err)
 		assert.FileExists(t, ran)
 	})
+}
+
+func TestPgctldServerRejectsRemovedBackupFlags(t *testing.T) {
+	for _, flag := range []string{"pgbackrest-port", "pgbackrest-cert-dir"} {
+		t.Run(flag, func(t *testing.T) {
+			cmd, _ := GetRootCommand()
+			cmd.SetArgs([]string{"server", "--" + flag + "=retired"})
+			require.ErrorContains(t, cmd.Execute(), "--"+flag+" removed: pgBackRest runs in the pgbackrestd sidecar")
+		})
+	}
 }

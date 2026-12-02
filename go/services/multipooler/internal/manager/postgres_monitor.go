@@ -19,8 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
 	"time"
 
@@ -528,10 +526,23 @@ func (pm *MultipoolerManager) monitorPostgresIteration(noTimeoutCtx context.Cont
 func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgresState, error) {
 	state := postgresState{}
 
-	// A tainted data directory is unusable and the verdict is durable, so it needs
-	// no pgctld to act on: check it first, and let it decide even when pgctld is
-	// down. Without the verdict we cannot tell whether the directory may be started
-	// or rewound, so an unreadable marker skips the tick.
+	if pm.sidecar != nil {
+		present, err := pm.restoreMarkerPresent()
+		if present || err != nil {
+			state.restoreSentinelPresent = true
+			state.pgctldAvailable = pm.pgctldClient != nil
+			return state, nil //nolint:nilerr // Unreadable markers must enter fenced recovery and quarantine.
+		}
+		// Lifecycle discovery must continue on a failed size observation.
+		// Start and restore still reject it at their own sidecar gate.
+		if _, err := pm.ensureSidecar(ctx); err != nil && !errors.Is(err, errWALSegmentSizeUnreadable) {
+			return state, err
+		}
+	}
+
+	// After sidecar discovery, check the durable rewind-taint marker before
+	// using pgctld status to decide whether to start or rewind the directory.
+	// An unreadable marker skips the tick.
 	rewindTaintedPresent, err := pm.rewindTainted().present()
 	if err != nil {
 		return state, fmt.Errorf("check rewind taint marker: %w", err)
@@ -1159,6 +1170,10 @@ func (pm *MultipoolerManager) determineRemedialAction(ctx context.Context, curre
 		return remedialActionQuarantineTaintedRewind
 	}
 
+	if pm.sidecar != nil && currentState.restoreSentinelPresent {
+		return remedialActionRestoreFromBackup
+	}
+
 	// Pgctld unavailable: No action possible
 	if !currentState.pgctldAvailable {
 		return remedialActionNone
@@ -1763,6 +1778,14 @@ func (pm *MultipoolerManager) repositoryBackupState(ctx context.Context) (backup
 //     suspectedDivergence up front, increasing the odds of fast convergence once
 //     a new leader is announced.
 func (pm *MultipoolerManager) startPostgres(ctx context.Context) error {
+	if err := pm.prepareSidecarStart(ctx); err != nil {
+		return err
+	}
+	if pm.sidecar != nil {
+		if err := pm.rewriteReplicationPassfile(); err != nil {
+			return err
+		}
+	}
 	pm.logger.InfoContext(ctx, "MonitorPostgres: Attempting to restart Postgres") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 	if pm.pgctldClient == nil {
 		return errors.New("pgctld client not available")
@@ -1893,93 +1916,48 @@ func latestCompleteBackup(backups []*multipoolermanagerdatapb.BackupMetadata) *m
 // This is used by MonitorPostgres for auto-restore functionality.
 // Caller must hold the action lock.
 func (pm *MultipoolerManager) restoreAndStartPostgres(ctx context.Context) error {
-	// A restore sentinel means a prior restore was interrupted (e.g. the process
-	// was killed mid-restore), so any PGDATA is a partial restore that is removed
-	// below before restoring again. The sentinel itself stays until
-	// restoreFromBackupLocked completes a restore.
-	sentinelPresent, err := pm.restoreSentinel().present()
+	marked, err := pm.restoreMarkerPresent()
 	if err != nil {
 		return fmt.Errorf("failed to check restore sentinel: %w", err)
 	}
-
-	// Re-check status to ensure conditions haven't changed
-	// (e.g., another process may have initialized or started postgres while we waited for lock)
-	if pm.pgctldClient != nil {
-		statusResp, err := pm.pgctldClient.Status(ctx, &pgctldpb.StatusRequest{})
-		switch {
-		case sentinelPresent:
-			// Like hasDataDirectory(), pgctld treats PG_VERSION as "initialized",
-			// and a partial restore can already contain it, so here "initialized"
-			// is no reason to skip the restore. Refuse when pgctld reports postgres
-			// running or its status can't be read, so the data directory is not
-			// removed under a postgres that something outside pgctld started
-			// (pgctld itself refuses to while the sentinel is present). The
-			// postmaster.pid check below covers one that is still starting up.
-			if err != nil {
-				return fmt.Errorf("failed to check postgres status before removing partial data directory: %w", err)
-			}
-			if statusResp.Status == pgctldpb.ServerStatus_RUNNING {
-				return errors.New("postgres is running on the data directory of an interrupted restore; refusing to remove it")
-			}
-		case err == nil && statusResp.Status != pgctldpb.ServerStatus_NOT_INITIALIZED:
-			// If directory is now initialized, skip restore
-			pm.logger.InfoContext(ctx, "MonitorPostgres: directory became initialized after acquiring lock, skipping restore") //nolint:sloglint // message intentionally starts with an operation name or proper noun
-			return nil
+	if marked {
+		success, err := pm.restoreSettled(ctx)
+		if err != nil {
+			return err
 		}
-		// Without a sentinel, if status check fails, continue with restore attempt
-	}
-
-	// pgctld also reports STOPPED for a postmaster that is still starting up, so
-	// the check above can't rule one out. pgBackRest never restores
-	// postmaster.pid, so finding it in the data directory of an interrupted
-	// restore means postgres was started on it.
-	if sentinelPresent {
-		pidFile := filepath.Join(postgresDataDir(), constants.PostmasterPIDFile)
-		_, statErr := os.Stat(pidFile)
-		switch {
-		case statErr == nil:
-			return fmt.Errorf("%s exists in the data directory of an interrupted restore; refusing to remove it", pidFile)
-		case !os.IsNotExist(statErr):
-			return fmt.Errorf("failed to check for %s: %w", pidFile, statErr)
+		if success {
+			if err := pm.prepareRestore(ctx, true); err != nil {
+				return err
+			}
+			return pm.completeRestore(ctx, "")
 		}
 	}
-
-	// Get the latest complete backup. ListBackups returns backups
-	// newest-first.
-	backups, err := pm.backup.ListBackups(ctx)
+	if !marked && pm.hasDataDirectory() {
+		return nil
+	}
+	if err := pm.assertRestoreTarget(ctx, marked); err != nil {
+		return err
+	}
+	if marked && pm.stateManager.RoutingRole() == clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY {
+		return errors.New("cannot discard a restore target on a primary pooler")
+	}
+	if _, err := pm.ensureSidecar(ctx); err != nil {
+		return err
+	}
+	info, err := pm.backup.RepositoryInfo(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to list backups: %w", err)
+		return err
 	}
-
-	latestBackup := latestCompleteBackup(backups)
-	if latestBackup == nil {
+	latest := latestCompleteBackup(info.Backups)
+	if latest == nil {
 		return errors.New("no complete backups available")
 	}
-
-	// Remove the partial data directory only now that there is a backup to
-	// restore from. If the backup repository is unreachable, the node keeps both
-	// its data directory and the sentinel, and the next attempt tries again.
-	if sentinelPresent {
-		pm.logger.WarnContext(ctx, "MonitorPostgres: restore sentinel from an interrupted restore detected; removing partial data directory before retry") //nolint:sloglint // message intentionally starts with an operation name or proper noun
-		if err := pm.removeDataDirectory(); err != nil {
-			return fmt.Errorf("failed to remove partial data directory from interrupted restore: %w", err)
+	if marked {
+		if err := pm.prepareRestore(ctx, false); err != nil {
+			return err
 		}
 	}
-
-	pm.logger.InfoContext(ctx, "MonitorPostgres: restoring from backup", //nolint:sloglint // message intentionally starts with an operation name or proper noun
-		"backup_id", latestBackup.BackupId)
-
-	// Perform the restore
-	if err := telemetry.WithSpan(ctx, "monitor-postgres-restore", func(ctx context.Context) error {
-		return pm.restoreFromBackupLocked(ctx, latestBackup.BackupId)
-	}); err != nil {
-		return fmt.Errorf("failed to restore from backup: %w", err)
-	}
-
-	pm.logger.InfoContext(ctx, "MonitorPostgres: successfully restored from backup", //nolint:sloglint // message intentionally starts with an operation name or proper noun
-		"backup_id", latestBackup.BackupId,
-		"shard", pm.getShardID(),
-		"position", commonconsensus.FormatRulePosition(pm.consensusMgr.Rules().CachedPosition().GetPosition()))
-
-	return nil
+	return telemetry.WithSpan(ctx, "monitor-postgres-restore", func(ctx context.Context) error {
+		return pm.restoreFromBackupLocked(ctx, latest.GetBackupId())
+	})
 }

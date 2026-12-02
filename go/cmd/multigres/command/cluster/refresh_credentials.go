@@ -19,13 +19,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/multigres/multigres/go/common/backup"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
-	"github.com/multigres/multigres/go/tools/fileutil"
+	"github.com/multigres/multigres/go/provisioner/local"
 	s3tools "github.com/multigres/multigres/go/tools/s3"
 )
 
@@ -42,14 +39,14 @@ func AddRefreshCredentialsCommand(clusterCmd *cobra.Command) {
 		Long: `Refreshes AWS credentials for S3 backups after obtaining new temporary credentials.
 
 This command reads fresh credentials from environment variables (AWS_ACCESS_KEY_ID,
-AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN) and updates the credentials in each pooler's
-pgbackrest.conf file.
+AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN) and writes them to each pooler's sidecar credential
+directory. New pgBackRest commands read the files without a restart.
 
 Run this command after refreshing your AWS credentials (e.g., via 'aws sso login') to
 ensure backup operations continue to work with the new credentials.
 
 Requirements:
-  - Must be run from the cluster directory (where multigres.yaml exists)
+  - Select the cluster directory containing multigres.yaml with --config-path (use . from that directory)
   - Cluster must be configured for S3 backups with UseEnvCredentials=true
   - Required environment variables must be set:
     - AWS_ACCESS_KEY_ID
@@ -61,7 +58,7 @@ Example:
   export AWS_ACCESS_KEY_ID=<new-key>
   export AWS_SECRET_ACCESS_KEY=<new-secret>
   export AWS_SESSION_TOKEN=<new-token>
-  multigres cluster refresh-credentials`,
+  multigres cluster refresh-credentials --config-path .`,
 		RunE: rcmd.runRefreshCredentials,
 	}
 
@@ -116,109 +113,62 @@ func (rcmd *refreshCredentialsCmd) runRefreshCredentials(cmd *cobra.Command, arg
 		return errors.New("cluster is not configured to use environment credentials (s3-use-env-credentials: false)")
 	}
 
-	// Read AWS credentials from environment
+	if err := writeSidecarCredentials(config.ProvisionerConfig, configFile); err != nil {
+		return err
+	}
+	fmt.Println("Credentials refreshed successfully. New pgBackRest commands use the updated files.")
+	return nil
+}
+
+// Init seeds credentials in the layout it just generated. Refresh passes the
+// selected YAML so it can resolve and check existing targets before writing.
+func writeSidecarCredentials(config map[string]any, configFile string) error {
 	creds, err := s3tools.ReadCredentialsFromEnv()
 	if err != nil {
 		return err
 	}
-
-	fmt.Println("Found credentials in environment:")
-	fmt.Printf("  AWS_ACCESS_KEY_ID: %s\n", maskCredential(creds.AccessKey))
-	fmt.Printf("  AWS_SECRET_ACCESS_KEY: %s\n", maskCredential(creds.SecretKey))
-	if creds.SessionToken != "" {
-		fmt.Printf("  AWS_SESSION_TOKEN: %s\n", maskCredential(creds.SessionToken))
+	cells, _ := config["cells"].(map[string]any)
+	if len(cells) == 0 {
+		return errors.New("no configured poolers for sidecar credentials")
 	}
-	fmt.Println()
-
-	// Create backup config to get credentials
-	bucket, _ := s3Config["bucket"].(string)
-	region, _ := s3Config["region"].(string)
-	endpoint, _ := s3Config["endpoint"].(string)
-	keyPrefix, _ := s3Config["key-prefix"].(string)
-
-	backupConfig, err := backup.NewConfig(&clustermetadatapb.BackupLocation{
-		Location: &clustermetadatapb.BackupLocation_S3{
-			S3: &clustermetadatapb.S3Backup{
-				Bucket:            bucket,
-				Region:            region,
-				Endpoint:          endpoint,
-				KeyPrefix:         keyPrefix,
-				UseEnvCredentials: true,
-			},
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create backup config: %w", err)
-	}
-
-	// Get new credentials
-	// repo1-only: this CLI predates repo generations; it becomes repoN-aware
-	// with the repo-rotation flow.
-	newCreds, err := backupConfig.PgBackRestCredentials(1)
-	if err != nil {
-		return fmt.Errorf("failed to get credentials: %w", err)
-	}
-
-	// Find all pooler directories
-	clusterDir := filepath.Dir(configFile)
-	dataDir := filepath.Join(clusterDir, "data")
-	poolerDirs, err := filepath.Glob(filepath.Join(dataDir, "pooler_*"))
-	if err != nil {
-		return fmt.Errorf("failed to find pooler directories: %w", err)
-	}
-
-	if len(poolerDirs) == 0 {
-		return fmt.Errorf("no pooler directories found in %s", dataDir)
-	}
-
-	// Update pgbackrest.conf in each pooler directory
-	updatedFiles := []string{}
-	for _, poolerDir := range poolerDirs {
-		pgbackrestConf := filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf")
-
-		// Read current config
-		currentContent, err := os.ReadFile(pgbackrestConf)
-		if err != nil {
-			if os.IsNotExist(err) {
-				fmt.Printf("⚠ Skipping %s (does not exist)\n", pgbackrestConf)
-				continue
+	targets := make(map[string]local.PgBackRestdPaths, len(cells))
+	for name, cell := range cells {
+		services, _ := cell.(map[string]any)
+		pgctld, _ := services["pgctld"].(map[string]any)
+		dir, _ := pgctld["pooler-dir"].(string)
+		if configFile != "" && dir != "" && !filepath.IsAbs(dir) {
+			// Generated pooler paths already include the configured root prefix.
+			// Keep the path relative to that root, not to the refresh cwd.
+			root, _ := config["root-working-dir"].(string)
+			rel, err := filepath.Rel(root, dir)
+			if err != nil || root == "" {
+				return fmt.Errorf("cell %s: cannot anchor relative pgctld pooler directory to multigres.yaml", name)
 			}
-			return fmt.Errorf("failed to read %s: %w", pgbackrestConf, err)
+			dir = filepath.Join(filepath.Dir(configFile), rel)
 		}
-
-		// Update credentials in config
-		updatedContent, err := backup.UpdateCredentialsInConfig(string(currentContent), newCreds)
+		if dir == "" {
+			return fmt.Errorf("cell %s pgctld pooler directory: pooler directory is empty", name)
+		}
+		dir, err := filepath.Abs(dir)
 		if err != nil {
-			return fmt.Errorf("failed to update credentials in %s: %w", pgbackrestConf, err)
+			return fmt.Errorf("cell %s pgctld pooler directory: %w", name, err)
 		}
-
-		// Write back atomically
-		if err := fileutil.AtomicWriteFile(pgbackrestConf, []byte(updatedContent), 0o600); err != nil {
-			return fmt.Errorf("failed to write %s: %w", pgbackrestConf, err)
+		paths := local.NewPgBackRestdPaths(dir)
+		if configFile != "" {
+			info, err := os.Stat(paths.S3KeyDir)
+			if err != nil {
+				return fmt.Errorf("cell %s sidecar credential directory: %w", name, err)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("cell %s sidecar credential path %q is not a directory", name, paths.S3KeyDir)
+			}
 		}
-
-		updatedFiles = append(updatedFiles, pgbackrestConf)
+		targets[name] = paths
 	}
-
-	fmt.Printf("✓ Credentials refreshed successfully\n")
-	for _, f := range updatedFiles {
-		fmt.Printf("  Updated: %s\n", f)
+	for name, paths := range targets {
+		if err := paths.WriteS3Keys(creds.AccessKey, creds.SecretKey, creds.SessionToken); err != nil {
+			return fmt.Errorf("write sidecar credentials for cell %s: %w", name, err)
+		}
 	}
-	fmt.Println()
-	fmt.Println("AWS credentials have been updated. Backup operations will use the new credentials.")
-
 	return nil
-}
-
-// maskCredential masks all but the first 4 and last 4 characters of a credential
-func maskCredential(cred string) string {
-	if len(cred) <= 8 {
-		return cred
-	}
-
-	first4 := cred[:4]
-	last4 := cred[len(cred)-4:]
-	middle := strings.Repeat("*", len(cred)-8)
-
-	return first4 + middle + last4
 }

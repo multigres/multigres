@@ -64,23 +64,18 @@ func fetchConnection(ctx context.Context, source connectionSource, tablegroupID 
 	return conn, false, nil
 }
 
-// The flags of a postgres managed through pgctld, all refused by an unmanaged pooler
-// (validateBackendFlags). A managed pooler adopts the first two groups from pgctld's Status
-// unless they are set (adoptPgctldValues).
+// The flags of a postgres managed through pgctld, all refused by an unmanaged pooler.
 var (
-	// pgctldRequiredFlags are the identity of the postgres pgctld runs: Init fails when pgctld
-	// is unreachable and these are not set.
+	// Init adopts these identity settings from pgctld when not set explicitly.
 	pgctldRequiredFlags = []string{"pg-port", "pooler-dir"}
-	// pgctldOptionalFlags have workable defaults: Init starts degraded when pgctld is
-	// unreachable and these are not set.
-	pgctldOptionalFlags = []string{"pgbackrest-port", "pgbackrest-cert-file", "pgbackrest-key-file", "pgbackrest-ca-file"}
-	// managedOnlyFlags are never adopted from pgctld and still mean nothing without it.
-	managedOnlyFlags = []string{"socket-file", "pgctld-addr", "pgbackrest-cipher-key-file"}
+	// Preserve unmanaged validation for retired backup settings, including in static config.
+	retiredBackupFlags = []string{"pgbackrest-port", "pgbackrest-cert-file", "pgbackrest-key-file", "pgbackrest-ca-file"}
+	managedOnlyFlags   = []string{"socket-file", "pgctld-addr", "pgbackrest-cipher-key-file"}
 )
 
 // managedPostgresFlags returns every flag that belongs to pgctld or to a postgres it manages.
 func managedPostgresFlags() []string {
-	return slices.Concat(pgctldRequiredFlags, pgctldOptionalFlags, managedOnlyFlags)
+	return slices.Concat(pgctldRequiredFlags, retiredBackupFlags, managedOnlyFlags)
 }
 
 // validateBackendFlags refuses the flags of a pgctld-managed postgres on an unmanaged pooler

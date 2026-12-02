@@ -16,9 +16,11 @@ package clustersetup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,6 +30,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/multigres/multigres/go/common/backup"
+	"github.com/multigres/multigres/go/common/constants"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/pgctldservice"
 	"github.com/multigres/multigres/go/provisioner/local"
@@ -81,10 +85,14 @@ type ProcessInstance struct {
 	// benchmarks set "warn" to remove logging from the hot path.
 	LogLevel string
 
-	// PgBackRest-specific fields (used by multipooler and pgctld)
-	PgBackRestCertPaths *local.PgBackRestCertPaths // pgBackRest TLS certificate paths (multipooler)
-	PgBackRestPort      int                        // pgBackRest server port (multipooler, pgctld)
-	PgBackRestCertDir   string                     // pgBackRest TLS certificate directory (pgctld)
+	// pgctld's test fixture owns a separate sidecar child when configured.
+	PgBackRestPort          int
+	PgBackRestCertDir       string
+	PgBackRestCertPaths     *local.PgBackRestCertPaths
+	PgBackRestCipherFile    string
+	PgBackRestPeers         map[int]string
+	ConfigureSidecarCommand func(*exec.Cmd) // Optional process attributes for isolated fixtures.
+	pgBackRestd             *executil.Cmd
 
 	// InitdbSQLFiles is a list of SQL files executed after initdb against the
 	// target database when InitDataDir runs on this pgctld instance.
@@ -198,15 +206,19 @@ func (p *ProcessInstance) multipoolerArgs() []string {
 	if p.PgClientSSLNegotiation != "" {
 		args = append(args, "--pg-client-sslnegotiation", p.PgClientSSLNegotiation)
 	}
-	if p.PgBackRestCertPaths != nil {
-		args = append(args,
-			"--pgbackrest-cert-file", p.PgBackRestCertPaths.ServerCertFile,
-			"--pgbackrest-key-file", p.PgBackRestCertPaths.ServerKeyFile,
-			"--pgbackrest-ca-file", p.PgBackRestCertPaths.CACertFile,
-		)
-	}
-	if p.PgBackRestPort > 0 {
-		args = append(args, "--pgbackrest-port", strconv.Itoa(p.PgBackRestPort))
+	if p.Baseline {
+		if p.PgBackRestCertPaths != nil {
+			args = append(args,
+				"--pgbackrest-cert-file", p.PgBackRestCertPaths.ServerCertFile,
+				"--pgbackrest-key-file", p.PgBackRestCertPaths.ServerKeyFile,
+				"--pgbackrest-ca-file", p.PgBackRestCertPaths.CACertFile,
+			)
+		}
+		if p.PgBackRestPort > 0 {
+			args = append(args, "--pgbackrest-port", strconv.Itoa(p.PgBackRestPort))
+		}
+	} else {
+		args = append(args, "--pgbackrest-control-socket", local.NewPgBackRestdPaths(p.PoolerDir).ControlSocket)
 	}
 	// EXPORT, the fail-back direction, builds the reverse-subscription conninfo
 	// from the advertised target address. Production advertises the gateway; these
@@ -252,6 +264,20 @@ func (p *ProcessInstance) minigresArgs() []string {
 			"--pg-tls-cert-file", p.TLSCertFile,
 			"--pg-tls-key-file", p.TLSKeyFile,
 		)
+	}
+	if p.Baseline {
+		if p.PgBackRestCertPaths != nil {
+			args = append(args,
+				"--pgbackrest-cert-file", p.PgBackRestCertPaths.ServerCertFile,
+				"--pgbackrest-key-file", p.PgBackRestCertPaths.ServerKeyFile,
+				"--pgbackrest-ca-file", p.PgBackRestCertPaths.CACertFile,
+			)
+		}
+		if p.PgBackRestPort > 0 {
+			args = append(args, "--pgbackrest-port", strconv.Itoa(p.PgBackRestPort))
+		}
+	} else {
+		args = append(args, "--pgbackrest-control-socket", local.NewPgBackRestdPaths(p.PoolerDir).ControlSocket)
 	}
 	// Placed last so they can override the defaults above.
 	args = append(args, p.ExtraArgs...)
@@ -314,11 +340,13 @@ func BuildPgctldServerArgs(p *ProcessInstance) []string {
 		"--log-output", p.LogFile,
 	}
 
-	if p.PgBackRestPort > 0 {
-		args = append(args, "--pgbackrest-port", strconv.Itoa(p.PgBackRestPort))
-	}
-	if p.PgBackRestCertDir != "" {
-		args = append(args, "--pgbackrest-cert-dir", p.PgBackRestCertDir)
+	if p.Baseline {
+		if p.PgBackRestPort > 0 {
+			args = append(args, "--pgbackrest-port", strconv.Itoa(p.PgBackRestPort))
+		}
+		if p.PgBackRestCertDir != "" {
+			args = append(args, "--pgbackrest-cert-dir", p.PgBackRestCertDir)
+		}
 	}
 
 	for _, file := range p.InitdbSQLFiles {
@@ -347,6 +375,11 @@ func (p *ProcessInstance) startPgctld(ctx context.Context, t *testing.T) error {
 	t.Logf("Starting %s with binary '%s'", p.Name, p.Binary)
 	t.Logf("Data dir: %s, gRPC port: %d, PG port: %d", p.PoolerDir, p.GrpcPort, p.PgPort)
 
+	if !p.Baseline && p.PgBackRestPort > 0 {
+		if err := p.startPgBackRestd(ctx); err != nil {
+			return err
+		}
+	}
 	args := BuildPgctldServerArgs(p)
 
 	p.Process = p.newCommand(ctx, t, args)
@@ -355,14 +388,116 @@ func (p *ProcessInstance) startPgctld(ctx context.Context, t *testing.T) error {
 	if len(p.Environment) > 0 {
 		p.Process.SetEnv(p.Environment)
 	}
+	if !p.Baseline && p.PgBackRestPort > 0 {
+		p.Process.AddEnv(backup.WALSocketEnv + "=" + local.NewPgBackRestdPaths(p.PoolerDir).WALSocket)
+	}
 	p.Process.AddEnv("MULTIGRES_TESTDATA_DIR=" + filepath.Dir(p.PoolerDir))
 
 	t.Logf("Running server command: %v", p.Process.Args)
 
 	if err := p.waitForStartup(ctx, t, 20*time.Second, 50); err != nil {
-		return err
+		return errors.Join(err, p.stopPgBackRestd())
 	}
 
+	return nil
+}
+
+func (p *ProcessInstance) startPgBackRestd(ctx context.Context) error {
+	paths := local.NewPgBackRestdPaths(p.PoolerDir)
+	if err := paths.Prepare(TestPostgresPassword); err != nil {
+		return err
+	}
+	if p.BackupLocation.GetS3() != nil {
+		if err := paths.WriteS3Keys(os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY"), os.Getenv("AWS_SESSION_TOKEN")); err != nil {
+			return err
+		}
+	}
+	initdbArgs := p.PgInitdbArgs
+	if initdbArgs == "" {
+		initdbArgs = os.Getenv(constants.PgInitdbArgsEnvVar)
+	}
+	size, err := local.InitdbWALSegmentBytes(initdbArgs)
+	if err != nil {
+		return err
+	}
+	cfg := local.PgBackRestdConfig{
+		PoolerDir: p.PoolerDir, PgUser: constants.DefaultPostgresUser, TableGroup: constants.DefaultTableGroup,
+		Shard: constants.DefaultShard, TLSCertDir: p.PgBackRestCertDir, CipherKeyFile: p.PgBackRestCipherFile,
+		PgPort: p.PgPort, ServerPort: p.PgBackRestPort, WALSegmentBytes: size, Location: p.BackupLocation,
+		PeerPGDataByPort: p.PgBackRestPeers,
+	}
+	args, err := cfg.BuildArgs()
+	if err != nil {
+		return err
+	}
+	cmd := executil.Command(context.WithoutCancel(ctx), "pgbackrestd", append(args, "--log-output", filepath.Join(filepath.Dir(p.LogFile), "pgbackrestd.log"))...)
+	var env []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN":
+		default:
+			env = append(env, entry)
+		}
+	}
+	cmd.SetEnv(env)
+	if p.ConfigureSidecarCommand != nil {
+		p.ConfigureSidecarCommand(cmd.Cmd)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	p.pgBackRestd = cmd
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	if err := local.WaitForPgBackRestd(ctx, paths.ControlSocket, exited); err != nil {
+		return errors.Join(err, p.stopPgBackRestd())
+	}
+	return nil
+}
+
+// PgBackRestdProcess returns the running test sidecar process, or nil.
+func (p *ProcessInstance) PgBackRestdProcess() *os.Process {
+	if p.pgBackRestd == nil {
+		return nil
+	}
+	return p.pgBackRestd.Process
+}
+
+// StartPgBackRestd starts a replacement sidecar without touching pgctld or PostgreSQL.
+func (p *ProcessInstance) StartPgBackRestd(ctx context.Context) error {
+	if p.pgBackRestd != nil {
+		return errors.New("pgbackrestd is already running")
+	}
+	return p.startPgBackRestd(ctx)
+}
+
+// StopPgBackRestd gracefully stops only the sidecar.
+func (p *ProcessInstance) StopPgBackRestd() error {
+	return p.stopPgBackRestd()
+}
+
+// RestartPgBackRestd gracefully replaces the sidecar without touching pgctld or PostgreSQL.
+func (p *ProcessInstance) RestartPgBackRestd(ctx context.Context) error {
+	if p.pgBackRestd == nil {
+		return errors.New("pgbackrestd is not running")
+	}
+	if err := p.StopPgBackRestd(); err != nil {
+		return err
+	}
+	return p.StartPgBackRestd(ctx)
+}
+
+func (p *ProcessInstance) stopPgBackRestd() error {
+	if p.pgBackRestd == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	if !executil.TerminatePID(ctx, p.pgBackRestd.Process.Pid) {
+		return fmt.Errorf("pgbackrestd %d did not exit after SIGTERM", p.pgBackRestd.Process.Pid)
+	}
+	p.pgBackRestd = nil
 	return nil
 }
 
@@ -714,6 +849,11 @@ func (p *ProcessInstance) stopPostgreSQL(mode string) {
 // a caller that depends on the shutdown hooks having run can fail on it. Callers
 // that only clean up may ignore the result.
 func (p *ProcessInstance) TerminateGracefully(logf func(string, ...any), timeout time.Duration) bool {
+	defer func() {
+		if err := p.stopPgBackRestd(); err != nil {
+			logf("WARNING: %v", err)
+		}
+	}()
 	if p.Process == nil || p.Process.Process == nil {
 		return true
 	}

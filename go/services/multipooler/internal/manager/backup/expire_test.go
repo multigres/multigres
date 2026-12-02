@@ -35,10 +35,9 @@ func TestExpire_RequiresActionLock(t *testing.T) {
 // unchanged across the run, so no IDs are reported as expired.
 func TestExpire_NoExpirations(t *testing.T) {
 	json := `[{"backup":[{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}}]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	lock := actionlock.NewActionLock()
 	ctx, err := lock.Acquire(context.Background(), "expire-test")
@@ -54,10 +53,9 @@ func TestExpire_NoExpirations(t *testing.T) {
 // Expire refuses to run rather than pick a value.
 func TestExpire_RejectsOverridesNamingTheSameFlag(t *testing.T) {
 	json := `[{"backup":[{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}}]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	lock := actionlock.NewActionLock()
 	ctx, err := lock.Acquire(context.Background(), "expire-test")

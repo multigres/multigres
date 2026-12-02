@@ -56,7 +56,8 @@ func TestRealCommandsAsPID1(t *testing.T) {
 	defer cancel()
 	const root = "/tmp/w2"
 	c := Config{
-		StateDir: root + "/state", ControlSocket: root + "/control/socket", WALSocket: root + "/wal/socket",
+		WALSegmentSizeBytes: 16 << 20,
+		StateDir:            root + "/state", ControlSocket: root + "/control/socket", WALSocket: root + "/wal/socket",
 		PGPasswordFile: root + "/password", PGData: root + "/pg", PGSocketDir: root, PGPort: 5432, PGUser: "postgres", TLSCertDir: root + "/cert", LocationType: LocationFilesystem,
 		FSRepoPath: root + "/repo", TableGroup: "app", TableGroupID: 99, Shard: "0-80",
 	}
@@ -379,7 +380,7 @@ func TestRealSidecarTelemetry(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), "/fixture/pgbackrestd", "serve", "--state-dir="+c.StateDir, "--wal-socket="+c.WALSocket,
 			"--control-socket="+c.ControlSocket, "--pgdata="+c.PGData, "--pg-socket-dir="+c.PGSocketDir, "--pg-user=postgres",
 			"--tls-cert-dir="+c.TLSCertDir, "--location-type=filesystem", "--fs-repo-path="+c.FSRepoPath,
-			"--table-group="+c.TableGroup, "--shard="+c.Shard, "--server-port="+strconv.Itoa(c.ServerPort))
+			"--wal-segment-size-bytes="+strconv.FormatUint(uint64(c.WALSegmentSizeBytes), 10), "--table-group="+c.TableGroup, "--shard="+c.Shard, "--server-port="+strconv.Itoa(c.ServerPort))
 		cmd.Env = append(os.Environ(), "OTEL_METRICS_EXPORTER="+exporter, "OTEL_TRACES_EXPORTER=none", "OTEL_EXPORTER_PROMETHEUS_PORT=9464")
 		cmd.Env = append(cmd.Env, env...)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

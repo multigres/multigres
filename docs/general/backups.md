@@ -4,49 +4,34 @@ This is how Multigres backs up and restores PostgreSQL via pgBackRest: who talks
 whom, what crosses the network, how it's authenticated and encrypted, and
 where the safety rails are.
 
-## Request path: multiadmin → multipooler → pgBackRest
+## Request path: multiadmin → multipooler → pgbackrestd
 
-`multiadmin` never touches pgBackRest itself; only multipooler (as a
-pgBackRest client) and pgctld (running `pgbackrest server`, see
-[TLS server setup](#tls-server-setup)) invoke the pgBackRest binary directly.
-`multiadmin` is a thin, stateless API gateway: it picks which pooler should
-run the backup, hands that pooler an RPC, and tracks the resulting job ID so
-it can be polled later (multiadmin keeps no durable state of its own, so a
-restart just means it re-asks the pooler for status by job ID).
-
-The interesting case is backing up a **replica**: pgBackRest still needs to
-talk to the shard's primary to reconcile WAL, so the replica's multipooler
-also opens a connection to the primary's own pgBackRest, over TLS rather than
-plain Postgres, as shown below.
+`multiadmin` selects a pooler and sends it a backup request. Clients poll
+multiadmin by job ID, and multiadmin asks the pooler for status. The pooler
+coordinates the job and calls its local `pgbackrestd` sidecar over the Unix
+control socket. The sidecar runs the pgBackRest commands; `pgctld` manages
+Postgres, not pgBackRest.
 
 ```mermaid
 sequenceDiagram
     actor Operator as Operator / CLI
     participant MA as multiadmin
-    participant MPr as multipooler (replica)
-    participant PBr as pgBackRest client (replica)
-    participant PBp as pgBackRest TLS server (primary)
+    participant MP as multipooler (replica)
+    participant BR as pgbackrestd (replica)
     participant PG as Postgres (replica)
+    participant TLS as pgBackRest TLS server (primary)
+    participant Repo as Backup repository
 
     Operator->>MA: Backup(database, shard)
-    MA->>MA: pick target pooler (defaults to a replica)
-    MA->>MPr: Backup RPC (job_id)
-    MPr->>MPr: acquire distributed backup lease
-    MPr->>PBr: run `pgbackrest backup` (+ --pg2-* flags)
-    PBr->>PG: read local data (pg1)
-    PBr->>PBp: mTLS connection (pg2: reconcile with primary)
-    PBp-->>PBr: WAL/segment info
-    PBr->>PBr: write backup to repo (S3 or filesystem)
-    MPr-->>MA: backup_id
-    MA-->>Operator: job status (pollable by job_id)
+    MA->>MP: Backup RPC (job_id)
+    MP->>MP: acquire distributed backup lease
+    MP->>BR: Run backup (Unix control socket)
+    BR->>PG: read local data (pg1)
+    BR->>TLS: reconcile with the primary (pg2, mutual TLS)
+    BR->>Repo: write backup (S3 or filesystem)
+    Operator->>MA: poll status (job_id)
+    MA->>MP: get job status
 ```
-
-The replica-to-primary hop is the only backup-time network path that crosses
-pooler boundaries, and it's mutually authenticated TLS (see
-[TLS server setup](#tls-server-setup)), not a bare Postgres replication
-connection. Everything else (multiadmin to pooler, pooler to pgBackRest,
-pgBackRest to repo) is either local IPC/CLI invocation or your configured
-object-storage (e.g. S3) credentials.
 
 ## Backup and restore in cluster bootstrap
 
@@ -68,152 +53,45 @@ completed backup exists, the loop restores from the latest backup and starts
 Postgres as a standby. If there's no data directory _and_ no backup yet, it
 falls into the bootstrap race described above.
 
-## Configuration: two config files, and why `pg2` isn't in either
+## Sidecar configuration and peer TLS
 
-Multigres generates pgBackRest's config from templates rather than letting
-an operator hand-write it, and splits it into two files with different
-owners and different trust levels:
+`pgbackrestd` owns the generated client and server configuration under its
+state directory (`conf/pgbackrest.conf` and `conf/pgbackrest-server.conf`).
+The launcher supplies the repository location and TLS material. Before managed
+Postgres starts, multipooler checks that the sidecar reports the same shard
+repository fingerprint as topology and configures it if needed. This startup
+check uses the control socket; it does not probe S3, the stanza or the TLS listener.
 
-| Config                     | Owner       | Purpose                                      | Contains secrets?                                             |
-| -------------------------- | ----------- | -------------------------------------------- | ------------------------------------------------------------- |
-| `pgbackrest.conf` (client) | multipooler | runs `backup` / `restore` / `info`           | yes: repo credentials, cipher passphrases (mode `0600`)       |
-| `pgbackrest-server.conf`   | pgctld      | runs the TLS server other poolers connect to | no: only the paths of the TLS cert/key/CA files (mode `0644`) |
-
-Both live in `<pooler-dir>/pgbackrest/` and are rendered from the templates in
-`config/pgbackrest/` by `go/common/backup` (`WriteClientConfig`,
-`WriteServerConfig`).
-
-Both are static per-pooler except for one thing: **`pg2-*` is never written
-into a config file at all.** pgBackRest's `pg2` settings point at a second
-Postgres instance, used when backing up a replica, since pgBackRest needs
-to reconcile against the primary. Which host counts as "pg2" is different
-for every single backup invocation (it's always "whichever pooler is
-currently primary," and that changes across failovers), so baking it into a
-static file would go stale. Instead, the multipooler resolves the current
-primary from topology at the moment a backup starts and passes it as
-`--pg2-*` **command-line flags** on that one `pgbackrest backup` invocation.
-
-### pg1 and pg2
-
-`pg1` and `pg2` have fixed, asymmetric meanings that are worth keeping
-straight:
-
-#### pg1 = "me" or "self"
-
-`pg1-*` (the settings that _are_ in `pgbackrest.conf`) always means "this
-pooler's own local Postgres": self-referential, whether that pooler happens
-to be the primary or a replica.
-
-#### pg2 = the primary
-
-`pg2`, whenever it's present, always and only means the shard's current
-primary, never "some other replica," and never anything resolved relative
-to who's asking. So on a replica, pg1 is "me/self" and pg2 is "the primary
-I need to reconcile against." On the primary, there is no pg2 at all,
-because pg1 already is the primary.
-
-#### Primary vs. replica backups
-
-Concretely:
-
-- Backing up the **primary**: no `pg2` flags at all, since it's a local
-  backup. This is the exception rather than the default (see
-  [Ongoing backups](#ongoing-backups-default-to-replicas)
-  below); it's what happens during bootstrap and for any explicitly forced
-  primary-side backup.
-- Backing up a **replica** (the normal case): `--pg2-host-type=tls`, plus
-  host/port/path and cert/key/CA flags pointing at the primary's pgBackRest
-  TLS server (see below). Nothing touches Postgres's own replication port.
-  If the replica's multipooler has no pgBackRest TLS cert/key/CA configured,
-  it falls back to a non-TLS mode meant for tests: `--pg2-host`, `--pg2-port`
-  (the primary's Postgres port) and a `--pg2-path` that the caller must supply
-  as an override (`GetPrimaryAsPg2Args` in
-  `go/services/multipooler/internal/manager/rpc_backup.go`).
-
-### TLS server setup
-
-Every pooler also runs a `pgbackrest server` process (started and owned by
-**pgctld**, since pgctld already owns the Postgres process lifecycle) that
-listens for exactly this kind of cross-pooler request. It's configured for
-**mutual TLS**: the server presents a cert/key and validates the client's
-cert against a CA file, and the client (the requesting replica) does the
-same in reverse: both sides authenticate. Cert/key/CA material is expected
-to already be provisioned (e.g. mounted from a secret store); Multigres
-doesn't generate certificates itself.
-
-The server is opt-in: `pgctld server` writes `pgbackrest-server.conf` and
-starts `pgbackrest server` only when `--pgbackrest-port` and
-`--pgbackrest-cert-dir` are both set (setting only one logs a warning and
-leaves it disabled). The cert directory must contain `ca.crt`,
-`pgbackrest.crt` and `pgbackrest.key`. pgctld restarts the server if it exits
-and reports its health through the `pgbackrest.server.up`,
-`pgbackrest.server.restart_count` and `pgbackrest.server.uptime` metrics.
+The sidecar's only TCP listener serves pgBackRest peers (port 8432 in managed
+deployments). The sidecar manages `pgbackrest server` and uses provisioned
+cert/key/CA material for mutual TLS. For a replica backup, multipooler resolves the
+current primary from topology and passes its pgBackRest host and port.
+The sidecar supplies the peer data path and TLS options from its trusted
+configuration. `pg1` is always the local Postgres instance. `pg2` is the
+primary and is only used by a replica backup; a local primary backup has
+no peer. There is no plaintext peer fallback.
 
 ## WAL archiving
 
-The primary's `archive_command` is `pgbackrest archive-push`, rendered with
-`archive-async=y` for every repository count. In synchronous mode each WAL
-segment costs a full process start, config load, repo connection and
-`archive.info` read, and pgBackRest cannot push more than one segment per
-invocation, so `[global:archive-push] process-max` buys no parallelism
-there. In asynchronous mode the first invocation forks one detached
-archive-push process that drains `pg_wal/archive_status` in parallel over a
-reused connection, and every later invocation just looks for that process's
-acknowledgement. With more than one repository async is also what keeps a
-down repository from holding the healthy ones one segment behind.
+Postgres runs the `pgbackrest-archive-wal` executable in `archive_command`
+and `pgbackrest-restore-wal` in `restore_command` when archive recovery is
+configured. The executables use the Unix WAL socket to ask `pgbackrestd`
+to archive or fetch a segment. The WAL and control sockets live in separate
+directories; Postgres is given only the WAL socket. Neither API listens on TCP.
 
-What this does and does not change for durability:
+The sidecar runs pgBackRest with asynchronous WAL archiving. It acknowledges
+a push only after pgBackRest reports success; failed pushes return a nonzero
+exit to Postgres, which keeps the WAL for retry. The push queue is not capped
+with `archive-push-queue-max`: pgBackRest can drop WAL and report success if
+that cap is exceeded. During a prolonged repository outage, retained WAL can
+fill the primary's disk. Watch `pg_stat_archiver` and the `pg_wal/archive_status`
+backlog on the primary.
 
-- postgres is only told a segment is archived once the async process has
-  written it to the repository and left a `<segment>.ok` file in the spool.
-  WAL stays in `pg_wal` until then; a storage outage shows up as
-  `archive_command` failures and a growing `archive_status` backlog, exactly
-  as before, and archiving resumes on its own when storage recovers.
-- `archive-push-queue-max` is deliberately unset. With a limit pgBackRest
-  acknowledges and drops WAL once the backlog exceeds it, which silently
-  breaks PITR. The trade-off is unchanged from synchronous mode: if the
-  repository stays unreachable, WAL fills the primary's disk.
-- `spool-path` (`<pooler-dir>/pgbackrest/spool`) holds those tiny ack files
-  for archive-push and up to `archive-get-queue-max` (128MiB) of prefetched
-  WAL for archive-get. It needs no extra provisioning. pgBackRest prunes an
-  ack only when a later async run finds no matching `.ready` file, and it
-  trusts any ack it finds, so the spool must not survive a restart of the
-  host's WAL history: timeline IDs keep segment names unique within one
-  cluster, but a fresh `initdb` against a fresh repository in a reused
-  pooler directory could recycle a same-named segment that never reached
-  the repository. Nothing clears the spool today.
-- archive-push runs as the postgres OS user and now writes to `spool-path`
-  and takes a lock in `lock-path`, both created by multipooler. That works
-  because multipooler and postgres share a uid (postgres already has to read
-  the 0600 `pgbackrest.conf`). A uid split fails loudly: the foreground
-  archive-push reports the permission error in the postgres log, and the
-  bootstrap-time `pgbackrest check` aborts cluster creation.
-- `archive-async` also applies to `restore_command` (`archive-get`): a
-  standby catching up from the archive prefetches segments into the spool.
-  Its prefetcher detaches from the restore-wrapper's process group, so
-  `StopRestoreCommand` may leave it running until its queue is filled; it
-  only writes to the spool and never into `pg_wal`, and if it still holds
-  the archive lock when the node is promoted, the first async archive-push
-  waits it out (bounded by one prefetch batch) and postgres retries.
-
-`[global:archive-push] process-max` now matters: in synchronous mode it was
-inert, in asynchronous mode it is the number of segments pushed in
-parallel. It is fixed at 2 for now: the other process-max values are derived
-from `runtime.NumCPU()`, the node's CPU count, and a small pod on a large
-node must not fan out compression across node-sized parallelism. Tuning it
-from measurements is a follow-up.
-
-### Rolling out and rolling back
-
-The change is in the rendered `pgbackrest.conf`, which multipooler writes at
-startup; a restart of multipooler on each pod is enough, and postgres picks
-up the new mode on its next `archive_command` invocation. After rollout,
-watch `pg_stat_archiver` (`failed_count`, `last_failed_wal`) and the
-`archive_status` backlog on the primary, and check
-`<pooler-dir>/pgbackrest/log/multigres-archive-push-async.log` exists. To
-roll back, deploy the previous multipooler image and restart it: the conf is
-re-rendered with `archive-async=n`, in-flight async pushes finish or are
-retried by postgres, and nothing in the repository or WAL changes shape.
+The sidecar owns the spool and lock directories. First-backup bootstrap resets
+the archive spool before archiving a newly initialized instance so an old
+acknowledgement cannot be reused. Archive recovery prefetches into a bounded
+spool; the restore executable publishes a destination only after receiving a
+complete segment.
 
 ## Ongoing backups default to replicas
 

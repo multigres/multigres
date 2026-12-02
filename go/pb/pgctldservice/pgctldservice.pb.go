@@ -676,8 +676,11 @@ type StatusResponse struct {
 	// A transient probe failure is not a negative capability observation.
 	// Keep the last known version when this is true.
 	WalWrapperProbeUnknown bool `protobuf:"varint,18,opt,name=wal_wrapper_probe_unknown,json=walWrapperProbeUnknown,proto3" json:"wal_wrapper_probe_unknown,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Observed in pg_control. Absent when the control file does not exist.
+	// Present zero means the observation failed; it is not a valid WAL size.
+	ObservedWalSegmentSizeBytes *uint64 `protobuf:"varint,19,opt,name=observed_wal_segment_size_bytes,json=observedWalSegmentSizeBytes,proto3,oneof" json:"observed_wal_segment_size_bytes,omitempty"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
@@ -834,6 +837,13 @@ func (x *StatusResponse) GetWalWrapperProbeUnknown() bool {
 		return x.WalWrapperProbeUnknown
 	}
 	return false
+}
+
+func (x *StatusResponse) GetObservedWalSegmentSizeBytes() uint64 {
+	if x != nil && x.ObservedWalSegmentSizeBytes != nil {
+		return *x.ObservedWalSegmentSizeBytes
+	}
+	return 0
 }
 
 // pgBackRest TLS server status
@@ -1517,7 +1527,7 @@ const file_pgctldservice_proto_rawDesc = "" +
 	"\x14ReloadConfigResponse\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\"A\n" +
 	"\rStatusRequest\x120\n" +
-	"\x14recheck_wal_wrappers\x18\x01 \x01(\bR\x12recheckWalWrappers\"\xb0\x06\n" +
+	"\x14recheck_wal_wrappers\x18\x01 \x01(\bR\x12recheckWalWrappers\"\x9f\a\n" +
 	"\x0eStatusResponse\x123\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1b.pgctldservice.ServerStatusR\x06status\x12\x10\n" +
 	"\x03pid\x18\x02 \x01(\x05R\x03pid\x12\x18\n" +
@@ -1538,9 +1548,11 @@ const file_pgctldservice_proto_rawDesc = "" +
 	"\x14reserved_connections\x18\x10 \x01(\x05H\x01R\x13reservedConnections\x88\x01\x01\x12.\n" +
 	"\x13pgbackrest_cert_dir\x18\x0e \x01(\tR\x11pgbackrestCertDir\x12.\n" +
 	"\x13wal_wrapper_version\x18\x11 \x01(\rR\x11walWrapperVersion\x129\n" +
-	"\x19wal_wrapper_probe_unknown\x18\x12 \x01(\bR\x16walWrapperProbeUnknownB!\n" +
+	"\x19wal_wrapper_probe_unknown\x18\x12 \x01(\bR\x16walWrapperProbeUnknown\x12I\n" +
+	"\x1fobserved_wal_segment_size_bytes\x18\x13 \x01(\x04H\x02R\x1bobservedWalSegmentSizeBytes\x88\x01\x01B!\n" +
 	"\x1f_superuser_reserved_connectionsB\x17\n" +
-	"\x15_reserved_connections\"\xb5\x01\n" +
+	"\x15_reserved_connectionsB\"\n" +
+	" _observed_wal_segment_size_bytes\"\xb5\x01\n" +
 	"\x10PgBackRestStatus\x12\x18\n" +
 	"\arunning\x18\x01 \x01(\bR\arunning\x12#\n" +
 	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage\x12#\n" +

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ import (
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multipoolermanagerdata "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	"github.com/multigres/multigres/go/provisioner/local"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/s3mock"
 	"github.com/multigres/multigres/go/test/utils"
@@ -55,11 +57,14 @@ func TestBootstrapRecoversAfterFailureFollowingStanzaCreate(t *testing.T) {
 	const bucket = "multigres"
 
 	var failWALPush atomic.Bool
+	var firstRejected atomic.Pointer[string]
 	failWALPush.Store(true)
 
 	s3Server, err := s3mock.NewServer(0, s3mock.WithPutCallback(
 		func(_ context.Context, _ string, key string) error {
 			if failWALPush.Load() && strings.Contains(key, "/archive/") && walSegmentKey.MatchString(key) {
+				segment := filepath.Base(key)[:24]
+				firstRejected.CompareAndSwap(nil, &segment)
 				return fmt.Errorf("injected archive-push failure for %s", key)
 			}
 			return nil
@@ -116,6 +121,13 @@ func TestBootstrapRecoversAfterFailureFollowingStanzaCreate(t *testing.T) {
 	}
 	require.True(t, bootstrapMarked(), "the aborted attempt must leave the bootstrap marker")
 
+	// The next initdb reuses WAL names. An acknowledgement for the old
+	// cluster must not acknowledge the segment of the new cluster.
+	reused := firstRejected.Load()
+	require.NotNil(t, reused)
+	out := filepath.Join(local.NewPgBackRestdPaths(inst.Pgctld.PoolerDir).StateDir, "spool", "archive", "multigres", "out")
+	require.NoError(t, os.MkdirAll(out, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(out, *reused+".ok"), nil, 0o640))
 	failWALPush.Store(false)
 	t.Log("First attempt aborted after stanza-create, WAL archiving is healthy again")
 
@@ -154,6 +166,11 @@ func TestBootstrapRecoversAfterFailureFollowingStanzaCreate(t *testing.T) {
 			"and gets a system id that does not match the stanza left by the failed attempt",
 			mismatches, pgBackRestInfoMismatch)
 	}
+	archived := false
+	for _, key := range s3Server.ListKeys(bucket, "") {
+		archived = archived || (strings.Contains(key, "/archive/") && strings.HasPrefix(filepath.Base(key), *reused+"-"))
+	}
+	require.True(t, archived, "retry must actually archive the reused WAL name, not accept the preseeded .ok")
 	require.True(t, pollUntil(t, func() bool { return !bootstrapMarked() }, 30*time.Second, time.Second),
 		"the bootstrap marker must be cleared once a complete backup exists")
 }
