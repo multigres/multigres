@@ -126,6 +126,41 @@ func stub(t *testing.T, dir, body string) string {
 	return bin
 }
 
+func TestServeLocksDataDirectoryBeforePrepare(t *testing.T) {
+	c, dir := fixture(t)
+	bin := stub(t, dir, "exit 0\n")
+	_, stop := boot(t, c, bin)
+	lockPath := filepath.Join(dir, ".pgbackrestd.lock")
+	lockInfo, err := os.Stat(lockPath)
+	require.NoError(t, err)
+
+	other := c
+	other.StateDir = filepath.Join(dir, "other-state")
+	other.WALSocket = filepath.Join(dir, "other-wal", "wal.sock")
+	other.ControlSocket = filepath.Join(dir, "other-ctl", "control.sock")
+	for _, cfg := range []Config{c, other} {
+		workingFile := cfg.stateSub("restore/lock/in-progress")
+		require.NoError(t, os.MkdirAll(filepath.Dir(workingFile), 0o700))
+		require.NoError(t, os.WriteFile(workingFile, nil, 0o600))
+		contender, err := New(cfg, slog.Default())
+		require.NoError(t, err)
+		contender.bin = bin
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err = contender.Serve(ctx)
+		cancel()
+		require.ErrorContains(t, err, "another pgbackrestd holds lock")
+		require.ErrorContains(t, err, lockPath)
+		require.FileExists(t, workingFile)
+	}
+
+	stop()
+	afterStop, err := os.Stat(lockPath)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(lockInfo, afterStop))
+	boot(t, other, bin)
+	require.NoFileExists(t, other.stateSub("restore/lock/in-progress"))
+}
+
 func TestUnixWALRoutesAndRetry(t *testing.T) {
 	c, dir := fixture(t)
 	bin := stub(t, dir, `while [ "${1#--}" != "$1" ]; do shift; done
@@ -177,6 +212,137 @@ func TestUnixWALRoutesAndRetry(t *testing.T) {
 	entries, err := os.ReadDir(c.stateSub(dirTmp))
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestRestoreRefusedWhileBackupWaitsForWAL(t *testing.T) {
+	c, dir := fixture(t)
+	bin := stub(t, dir, `while [ "${1#--}" != "$1" ]; do shift; done
+ case "$1" in
+ server) exit 1;;
+ backup)
+   touch "$HOME/backup-waiting"
+   while [ ! -f "$HOME/archived" ]; do sleep 0.01; done;;
+ archive-push) touch "$HOME/archived";;
+ esac
+ `)
+	api, _ := boot(t, c, bin)
+	configureFixture(t, c, api)
+	status := func() *pb.StatusResponse {
+		t.Helper()
+		reply, err := api.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
+		require.NoError(t, err)
+		return reply.Msg
+	}
+	id := status().GetNextRestoreId()
+	backupDone := make(chan error, 1)
+	go func() {
+		code, err := runRPC(t.Context(), api, &pb.RunRequest{Command: pb.Command_COMMAND_BACKUP})
+		if err == nil && code != 0 {
+			err = fmt.Errorf("backup exited %d", code)
+		}
+		backupDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(c.stateSub("backup-waiting"))
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	restore := &pb.RunRequest{Command: pb.Command_COMMAND_RESTORE, RestoreId: id}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err := runRPC(ctx, api, restore)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.ErrorContains(t, err, "repository command in progress")
+	state := status()
+	require.Equal(t, id, state.GetNextRestoreId())
+	require.Empty(t, state.GetRunningRestoreId())
+	require.Equal(t, []pb.Command{pb.Command_COMMAND_BACKUP}, state.GetActiveCommands())
+
+	wal := unixHTTP(t, c.WALSocket)
+	push, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://pgbackrestd/wal/000000010000000000000001", nil)
+	require.NoError(t, err)
+	resp, err := wal.Do(push)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	select {
+	case err := <-backupDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("backup did not finish after archiving WAL")
+	}
+	code, err := runRPC(t.Context(), api, restore)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Equal(t, id, status().GetLastSettledRestoreId())
+}
+
+func TestRestoreDrainsInFlightWAL(t *testing.T) {
+	c, dir := fixture(t)
+	bin := stub(t, dir, `while [ "${1#--}" != "$1" ]; do shift; done
+ case "$1" in
+ server) exit 1;;
+ archive-push)
+   touch "$HOME/wal-started"
+   while [ ! -f "$HOME/release-wal" ]; do sleep 0.01; done
+   touch "$HOME/wal-finished";;
+ restore) test -f "$HOME/wal-finished";;
+ esac
+ `)
+	api, _ := boot(t, c, bin)
+	configureFixture(t, c, api)
+	status, err := api.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
+	require.NoError(t, err)
+	id := status.Msg.GetNextRestoreId()
+	wal := unixHTTP(t, c.WALSocket)
+	push := func() (int, error) {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://pgbackrestd/wal/000000010000000000000001", nil)
+		if err != nil {
+			return 0, err
+		}
+		resp, err := wal.Do(r)
+		if err != nil {
+			return 0, err
+		}
+		return resp.StatusCode, resp.Body.Close()
+	}
+	walDone := make(chan error, 1)
+	go func() {
+		code, err := push()
+		if err == nil && code != http.StatusOK {
+			err = fmt.Errorf("WAL push returned HTTP %d", code)
+		}
+		walDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(c.stateSub("wal-started"))
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	restoreDone := make(chan error, 1)
+	go func() {
+		code, err := runRPC(t.Context(), api, &pb.RunRequest{Command: pb.Command_COMMAND_RESTORE, RestoreId: id})
+		if err == nil && code != 0 {
+			err = fmt.Errorf("restore exited %d", code)
+		}
+		restoreDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		reply, err := api.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
+		return err == nil && reply.Msg.GetRunningRestoreId() == id
+	}, 5*time.Second, 10*time.Millisecond, "restore must be admitted while WAL is still live")
+	code, err := push()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.NoError(t, os.WriteFile(c.stateSub("release-wal"), nil, 0o600))
+	for _, done := range []<-chan error{walDone, restoreDone} {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("WAL and restore did not finish after releasing WAL")
+		}
+	}
 }
 
 func TestExclusiveCleanupRetriesStart(t *testing.T) {
@@ -769,6 +935,42 @@ func TestWALWithoutPGPassword(t *testing.T) {
 	require.NoError(t, os.Remove(c.CipherKeyFile))
 	for _, method := range []string{"POST", "GET"} {
 		require.Contains(t, string(request(t, method, http.StatusServiceUnavailable)), "cannot load backup cipher key file")
+	}
+}
+
+func TestOfflineRunWithoutPGPassword(t *testing.T) {
+	c, dir := fixture(t)
+	c.PGPasswordFile = filepath.Join(dir, "postgres-password")
+	bin := stub(t, dir, `while [ "${1#--}" != "$1" ]; do shift; done
+ case "$1" in
+ server) exit 1;;
+ restore|info) touch "$HOME/launched-$1";;
+ esac
+ `)
+	api, _ := boot(t, c, bin)
+	configureFixture(t, c, api)
+	for _, state := range []string{"missing", "empty"} {
+		t.Run(state, func(t *testing.T) {
+			if state == "empty" {
+				require.NoError(t, os.WriteFile(c.PGPasswordFile, nil, 0o600))
+			}
+			status, err := api.Status(t.Context(), connect.NewRequest(&pb.StatusRequest{}))
+			require.NoError(t, err)
+			code, err := runRPC(t.Context(), api, &pb.RunRequest{
+				Command: pb.Command_COMMAND_RESTORE, RestoreId: status.Msg.NextRestoreId,
+			})
+			require.NoError(t, err)
+			require.Zero(t, code)
+			code, err = runRPC(t.Context(), api, &pb.RunRequest{Command: pb.Command_COMMAND_INFO})
+			require.NoError(t, err)
+			require.Zero(t, code)
+			for _, name := range []string{"restore", "info"} {
+				marker := c.stateSub("launched-" + name)
+				require.FileExists(t, marker)
+				require.NoError(t, os.Remove(marker))
+			}
+			require.NoFileExists(t, c.stateSub(filePgpass))
+		})
 	}
 }
 
