@@ -125,7 +125,7 @@ func parseSynchronousStandbyNames(value string) (*SyncStandbyConfig, error) {
 
 // buildPrimaryConnInfo renders a PrimaryConnInfo into a PostgreSQL
 // primary_conninfo connection string. This is the ONE place the string is
-// constructed: setPrimaryConnInfoLocked writes it via ALTER SYSTEM, and
+// constructed: setPrimaryConnInfoEventuallyLocked writes it via ALTER SYSTEM, and
 // expectedPrimaryConnInfo assembles the value the drift check compares against,
 // so a field added here is emitted on the write path and (via connInfoDrifted)
 // forced through the comparison — the two can no longer silently diverge.

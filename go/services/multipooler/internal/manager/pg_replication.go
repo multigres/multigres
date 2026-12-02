@@ -972,7 +972,8 @@ func (pm *MultipoolerManager) queryReplayProgress(ctx context.Context) (replayPr
 }
 
 // waitForReceiverDisconnect waits for the WAL receiver to fully disconnect after clearing primary_conninfo.
-// It polls pg_stat_wal_receiver to confirm the receiver has stopped.
+// It polls pg_stat_wal_receiver to confirm the receiver has stopped. Recruit must
+// not reply until this returns: the reply promises that replication has stopped.
 func (pm *MultipoolerManager) waitForReceiverDisconnect(ctx context.Context) (*multipoolermanagerdatapb.StandbyReplicationStatus, error) {
 	// Track the latest poll snapshot so a timeout has diagnostic detail without
 	// needing another query after the ctx has already expired.
@@ -1045,6 +1046,11 @@ func (pm *MultipoolerManager) waitForReceiverDisconnect(ctx context.Context) (*m
 // pauseReplication pauses replication based on the specified mode.
 // If wait is true, it waits for the pause operation to complete before returning.
 // Returns the replication status after pausing (if wait is true) or nil (if wait is false).
+//
+// With RECEIVER_ONLY and wait=true this is the atomic stop: it returns only once
+// no WAL receiver is running. Recruit relies on that, since replying makes a
+// promise to stop replicating. setPrimaryConnInfoEventuallyLocked is the opposite: it
+// redirects the receiver with a delayed effect and must not be used for that.
 func (pm *MultipoolerManager) pauseReplication(ctx context.Context, mode multipoolermanagerdatapb.ReplicationPauseMode, wait bool) (*multipoolermanagerdatapb.StandbyReplicationStatus, error) {
 	switch mode {
 	case multipoolermanagerdatapb.ReplicationPauseMode_REPLICATION_PAUSE_MODE_REPLAY_ONLY:

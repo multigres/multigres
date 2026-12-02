@@ -720,7 +720,7 @@ func (pm *MultipoolerManager) expectedPrimaryConnInfo(target *clustermetadatapb.
 // before the pool manager exists), this pooler's application_name
 // (servicePoolerID), the database (connPoolMgr.PgDatabase(), the default postgres
 // database before the pool manager exists), and the pgpass path (pgpassFilePath(), the ONLY read of
-// pgpassPath). Both the write path (setPrimaryConnInfoLocked) and the drift
+// pgpassPath). Both the write path (setPrimaryConnInfoEventuallyLocked) and the drift
 // check assemble their value here, so there is one source of truth for what the
 // conninfo should contain.
 func (pm *MultipoolerManager) expectedPrimaryConnInfoAt(host string, port int32) *multipoolermanagerdatapb.PrimaryConnInfo {
@@ -760,7 +760,7 @@ func connInfoPointsAt(actual *multipoolermanagerdatapb.PrimaryConnInfo, host str
 // there is an expected value to reconcile toward.
 //
 // The passfile comparison is asymmetric: expected.Passfile is "" until
-// pgpassPath is known, and setPrimaryConnInfoLocked cannot write a passfile in
+// pgpassPath is known, and setPrimaryConnInfoEventuallyLocked cannot write a passfile in
 // that state. Treating "" as "expect no passfile" would flag drift we can't fix
 // and reconcile in a loop that keeps producing the same passwordless conninfo,
 // so an unknown expected passfile is treated as a match (nothing to reconcile
@@ -795,7 +795,7 @@ func connInfoDrifted(actual, expected *multipoolermanagerdatapb.PrimaryConnInfo)
 // address to reconcile toward. It is the "may we touch it?" predicate — every
 // early-return gate, no comparison (that is connInfoDrifted):
 //
-//   - manual-stop: StopReplication set the flag, so setPrimaryConnInfoLocked
+//   - manual-stop: StopReplication set the flag, so setPrimaryConnInfoEventuallyLocked
 //     would refuse every rewrite until StartReplication clears it. Reconciling
 //     anyway would fire the action on every tick and log a noisy
 //     FAILED_PRECONDITION each time.
@@ -1003,8 +1003,7 @@ func (pm *MultipoolerManager) reconcilePrimaryConnInfoToRecorded(ctx context.Con
 		"target_primary", target.GetId().GetName(),
 		"target_host", target.GetHost(),
 		"target_port", target.GetPostgresPort())
-	if err := pm.setPrimaryConnInfoLocked(ctx, target.GetHost(), target.GetPostgresPort(),
-		true /* stopReplicationBefore */, true /* startReplicationAfter */); err != nil {
+	if err := pm.setPrimaryConnInfoEventuallyLocked(ctx, target.GetHost(), target.GetPostgresPort()); err != nil {
 		pm.logger.ErrorContext(ctx, logPrefix+": failed to reconcile primary_conninfo", "error", err)
 	}
 }
