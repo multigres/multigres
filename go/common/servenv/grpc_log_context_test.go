@@ -32,7 +32,7 @@ import (
 
 func TestShortMethodName(t *testing.T) {
 	tests := map[string]string{
-		"/multipoolermanager.MultiPoolerManager/Promote": "MultiPoolerManager/Promote",
+		"/multipoolermanager.MultipoolerManager/Promote": "MultipoolerManager/Promote",
 		"/a.b.Service/Method":                            "Service/Method",
 		"/Service/Method":                                "Service/Method",
 		"/nomethod":                                      "nomethod",
@@ -49,7 +49,7 @@ func TestLogContextUnaryInterceptor(t *testing.T) {
 	ctx := peer.NewContext(t.Context(), &peer.Peer{
 		Addr: &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 54321},
 	})
-	info := &grpc.UnaryServerInfo{FullMethod: "/multipoolermanager.MultiPoolerManager/Promote"}
+	info := &grpc.UnaryServerInfo{FullMethod: "/multipoolermanager.MultipoolerManager/Promote"}
 
 	_, err := logContextUnaryInterceptor(ctx, nil, info, func(ctx context.Context, _ any) (any, error) {
 		logger.ErrorContext(ctx, "inside handler")
@@ -59,6 +59,6 @@ func TestLogContextUnaryInterceptor(t *testing.T) {
 
 	var rec map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &rec))
-	assert.Equal(t, "MultiPoolerManager/Promote", rec[telemetry.LogKeyTask])
+	assert.Equal(t, "MultipoolerManager/Promote", rec[telemetry.LogKeyTask])
 	assert.Equal(t, "10.1.2.3", rec[telemetry.LogKeyClientAddress])
 }

@@ -61,7 +61,7 @@ func TestLogAttrs_ReplaceNotAppend(t *testing.T) {
 }
 
 func TestLogAttrs_NewTaskClearsStep(t *testing.T) {
-	parent := WithStep(WithTask(t.Context(), "MultiPoolerManager/Promote"), "wait-for-catchup")
+	parent := WithStep(WithTask(t.Context(), "MultipoolerManager/Promote"), "wait-for-catchup")
 	child := WithTask(parent, "post-promotion-checkpoint")
 
 	rec := logOnce(t, child)

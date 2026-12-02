@@ -99,7 +99,7 @@ func TestDetach_WorksWithNoBaggage(t *testing.T) {
 // TestDetach_PreservesLogAttrs checks that a detached context's logs still
 // name the work it continues.
 func TestDetach_PreservesLogAttrs(t *testing.T) {
-	parent, cancel := context.WithCancel(telemetry.WithStep(telemetry.WithTask(t.Context(), "MultiPoolerManager/SetPrimary"), "rewind-to-leader"))
+	parent, cancel := context.WithCancel(telemetry.WithStep(telemetry.WithTask(t.Context(), "MultipoolerManager/SetPrimary"), "rewind-to-leader"))
 	cancel()
 
 	detached := Detach(parent)
@@ -109,7 +109,7 @@ func TestDetach_PreservesLogAttrs(t *testing.T) {
 	slog.New(telemetry.NewTelemetry().WrapSlogHandler(slog.NewJSONHandler(&buf, nil))).InfoContext(detached, "msg")
 	var rec map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &rec))
-	assert.Equal(t, "MultiPoolerManager/SetPrimary", rec[telemetry.LogKeyTask])
+	assert.Equal(t, "MultipoolerManager/SetPrimary", rec[telemetry.LogKeyTask])
 	assert.Equal(t, "rewind-to-leader", rec[telemetry.LogKeyStep])
 }
 
