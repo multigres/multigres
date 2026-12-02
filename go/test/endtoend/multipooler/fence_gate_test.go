@@ -33,6 +33,7 @@ import (
 	"github.com/multigres/multigres/go/common/shardingcatalog"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mdpb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
 )
@@ -76,11 +77,12 @@ func (c routingClients) refresh(t *testing.T, minVersion int64, drainTimeout tim
 }
 
 // TestFenceGate drives the primary's fence gate end to end through a
-// gateway: fencing default and refreshing refuses writes with MTF02 (or the
-// gateway retries them when the fence lifts in time); the drain lets an open
-// transaction finish or force-closes it at the timeout; the fence survives a
-// pooler restart and a failover; unfencing restores traffic; and finishing an
-// operation removes its fences from the snapshot.
+// gateway: fencing default drains its primary and refuses writes with MTF02
+// (or the gateway retries them when the fence lifts in time); the drain lets
+// an open transaction finish or force-closes it at the timeout, and
+// FenceScopes returns once the drained primary acknowledged; the fence
+// survives a pooler restart and a failover; unfencing restores traffic; and
+// finishing an operation removes its fences from the snapshot.
 //
 // Uses an isolated shard: it fences the catalog shard and fails it over.
 func TestFenceGate(t *testing.T) {
@@ -128,10 +130,20 @@ func TestFenceGate(t *testing.T) {
 	require.NoError(t, write(ctx))
 
 	var fencedAt int64
-	fence := func(t *testing.T) {
-		t.Helper()
-		fencedAt = pc.fence(t, fenceGateOp, pc.snapshot(t).GetRoutingVersion(), fenceSpec("default", ""))
+	// fenceRequest fences default, its primary drained within drainTimeout.
+	fenceRequest := func(t *testing.T, drainTimeout time.Duration) *mdpb.FenceScopesRequest {
+		return &mdpb.FenceScopesRequest{
+			Database: routingE2EDatabase, OperationId: fenceGateOp, ExpectedRoutingVersion: pc.snapshot(t).GetRoutingVersion(),
+			Scopes: []*mdpb.FenceScopeSpec{fenceSpec("default", "")}, DrainTimeout: durationpb.New(drainTimeout),
+		}
 	}
+	fenceWithin := func(t *testing.T, drainTimeout time.Duration) {
+		t.Helper()
+		resp, err := pc.manager.FenceScopes(ctx, fenceRequest(t, drainTimeout))
+		require.NoError(t, err, "FenceScopes")
+		fencedAt = resp.GetRoutingVersion()
+	}
+	fence := func(t *testing.T) { t.Helper(); fenceWithin(t, 10*time.Second) }
 	unfence := func(t *testing.T, c routingClients) int64 {
 		t.Helper()
 		return c.unfence(t, fenceGateOp, fencedAt, fenceSpec("default", ""))
@@ -139,15 +151,18 @@ func TestFenceGate(t *testing.T) {
 
 	t.Run("a fenced primary refuses writes with MTF02", func(t *testing.T) {
 		fence(t)
-		require.NoError(t, write(ctx), "nothing is enforced before the pooler refreshes")
+		_, fences := pc.fences(t)
+		require.Len(t, fences, 1)
+		assert.Equal(t, shardingcatalogpb.FenceState_FENCE_STATE_FENCED, fences[0].state, "FenceScopes returns once the fence is FENCED")
+		assert.Equal(t, fencedAt, fences[0].version)
 
+		// FenceScopes refreshed the primary itself; a refresh with nothing
+		// changed is a no-op.
 		resp := pc.refresh(t, fencedAt, 10*time.Second)
 		assert.True(t, resp.GetFenced())
 		assert.GreaterOrEqual(t, resp.GetRoutingVersion(), fencedAt)
-		// A refresh with nothing changed is a no-op.
-		assert.True(t, pc.refresh(t, fencedAt, 10*time.Second).GetFenced())
 
-		// The drained primary acknowledged the fence before the refresh
+		// The drained primary acknowledged the fence before FenceScopes
 		// returned: one ack, for the catalog shard.
 		acks := fenceAcksOf(t, direct, fenceGateOp)
 		require.Len(t, acks, 1)
@@ -216,14 +231,15 @@ func TestFenceGate(t *testing.T) {
 		assert.Equal(t, fencedAt, pc.fence(t, fenceGateOp, 0, fenceSpec("default", "")), "a FenceScopes retry is a no-op")
 		require.True(t, isFenced(write(ctx)), "application work is still refused")
 
-		// Lift the fence and raise it again, without refreshing in between,
-		// so the gate stays closed through both writes.
+		// Lift the fence, which reopens the gate at once (UnfenceScopes
+		// refreshes the primary), and raise it again: both catalog writes,
+		// and the acks in between, go through.
 		unfence(t, pc)
 		require.False(t, pc.hasFenceOf(t, fenceGateOp), "UnfenceScopes wrote")
 		assert.Empty(t, fenceAcksOf(t, direct, fenceGateOp), "unfencing deletes the fence's acks")
+		require.NoError(t, write(ctx), "the unfence reopened the primary without waiting for its re-read")
 		fence(t)
 		require.True(t, pc.hasFenceOf(t, fenceGateOp), "FenceScopes wrote")
-		assert.True(t, pc.refresh(t, fencedAt, 10*time.Second).GetFenced())
 		acks := fenceAcksOf(t, direct, fenceGateOp)
 		require.Len(t, acks, 1, "the new fence is acknowledged")
 	})
@@ -260,35 +276,36 @@ func TestFenceGate(t *testing.T) {
 		_, err = tx.ExecContext(ctx, `INSERT INTO fence_gate_t (v) VALUES ('in-tx')`)
 		require.NoError(t, err)
 
-		fence(t)
-		type refreshResult struct {
-			resp *mdpb.RefreshFencesResponse
+		type fenceResult struct {
+			resp *mdpb.FenceScopesResponse
 			err  error
 		}
-		refreshed := make(chan refreshResult, 1)
+		fenced := make(chan fenceResult, 1)
+		req := fenceRequest(t, 30*time.Second)
 		go func() {
-			resp, err := pc.manager.RefreshFences(context.Background(), &mdpb.RefreshFencesRequest{
-				MinRoutingVersion: fencedAt, DrainTimeout: durationpb.New(30 * time.Second),
-			})
-			refreshed <- refreshResult{resp, err}
+			resp, err := pc.manager.FenceScopes(context.Background(), req)
+			fenced <- fenceResult{resp, err}
 		}()
 
 		// Stage 1: the transaction goes on, and single queries still run.
 		time.Sleep(300 * time.Millisecond)
 		select {
-		case r := <-refreshed:
-			t.Fatalf("the refresh returned with a transaction open: %+v", r)
+		case r := <-fenced:
+			t.Fatalf("FenceScopes returned with a transaction open: %+v", r)
 		default:
 		}
+		_, fences := pc.fences(t)
+		require.Len(t, fences, 1)
+		assert.Equal(t, shardingcatalogpb.FenceState_FENCE_STATE_FENCING, fences[0].state, "FENCING until the primary acknowledges")
 		_, err = tx.ExecContext(ctx, `INSERT INTO fence_gate_t (v) VALUES ('in-tx-2')`)
 		require.NoError(t, err, "the open transaction continues")
 		require.NoError(t, write(ctx), "single queries run while transactions finish")
 
 		require.NoError(t, tx.Commit(), "the open transaction commits")
 		select {
-		case r := <-refreshed:
-			require.NoError(t, r.err, "RefreshFences")
-			assert.True(t, r.resp.GetFenced())
+		case r := <-fenced:
+			require.NoError(t, r.err, "FenceScopes")
+			fencedAt = r.resp.GetRoutingVersion()
 		case <-time.After(10 * time.Second):
 			t.Fatal("the drain did not complete once the transaction committed")
 		}
@@ -318,11 +335,10 @@ func TestFenceGate(t *testing.T) {
 		require.Eventually(t, func() bool { return running() == 1 }, 10*time.Second, 50*time.Millisecond,
 			"the single query is running")
 
-		fence(t)
 		start := time.Now()
-		assert.True(t, pc.refresh(t, fencedAt, time.Second).GetFenced())
+		fenceWithin(t, time.Second)
 		assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond, "the drain waited for its timeout")
-		assert.Zero(t, running(), "the query's backend is gone when the refresh reports drained")
+		assert.Zero(t, running(), "the query's backend is gone when FenceScopes reports drained")
 		select {
 		case err := <-queryDone:
 			require.Error(t, err, "the killed query fails")
@@ -342,10 +358,10 @@ func TestFenceGate(t *testing.T) {
 		_, err = tx.ExecContext(ctx, `INSERT INTO fence_gate_t (v) VALUES ('killed')`)
 		require.NoError(t, err)
 
-		fence(t)
 		start := time.Now()
-		assert.True(t, pc.refresh(t, fencedAt, time.Second).GetFenced())
+		fenceWithin(t, time.Second)
 		assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond, "the drain waited for its timeout")
+		require.Len(t, fenceAcksOf(t, direct, fenceGateOp), 1, "the primary acknowledged once it killed the transaction")
 
 		_, err = tx.ExecContext(ctx, `INSERT INTO fence_gate_t (v) VALUES ('killed-2')`)
 		if err == nil {
