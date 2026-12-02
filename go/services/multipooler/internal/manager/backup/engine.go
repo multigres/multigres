@@ -31,7 +31,6 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
-	"github.com/multigres/multigres/go/tools/executil"
 )
 
 // stanzaName is the fixed pgBackRest stanza name used by multigres.
@@ -46,10 +45,9 @@ type Identity interface {
 // Settings are the static settings fixed at construction (from the pooler's
 // static config / environment).
 type Settings struct {
+	Sidecar SidecarRunFunc
 	// WALReadiness inventories persisted commands independently of the conversion switch or SQL availability.
 	WALReadiness func(context.Context) string
-	// PgpassPath, when set, is exported as PGPASSFILE for pgbackrest commands.
-	PgpassPath string
 	// PgDataDir is the PostgreSQL data directory (for archive-command config in
 	// postgresql.auto.conf).
 	PgDataDir string
@@ -58,11 +56,6 @@ type Settings struct {
 	// action lock already excludes every other backup.
 	NoBackupLease bool
 }
-
-// RunFunc executes a (possibly long-running) command with progress logging. It
-// is injected (the manager's runLongCommand) so the engine doesn't own command
-// lifecycle/logging policy.
-type RunFunc func(ctx context.Context, cmd *executil.Cmd, operationName string) ([]byte, error)
 
 // RoleFunc reports the local PostgreSQL's physical recovery mode. It is injected
 // by the manager (which owns the pg connection) so the health poller can be
@@ -113,18 +106,13 @@ type PGSettingsFunc func(ctx context.Context) (PGSettings, error)
 type Engine struct {
 	listCache listCache
 	logger    *slog.Logger
-	run       RunFunc
 	metrics   *Metrics
 	health    *HealthTracker
 	id        Identity
 	settings  Settings
 
-	// mu guards the config resolved at runtime: the pgbackrest.conf path and
-	// pgpass file (resolved when topology loads), the repo config (resolved
-	// at DB-open), and the role provider. All may be re-set on reopen.
+	// mu guards the repository config and PostgreSQL providers.
 	mu         sync.Mutex
-	configPath string
-	pgpassPath string
 	backupCfg  *commonbackup.Config
 	roleFn     RoleFunc
 	archiverFn ArchiverStatsFunc
@@ -136,14 +124,13 @@ type Engine struct {
 }
 
 // NewEngine constructs a backup engine and its metrics from the given fixed
-// dependencies. The pgbackrest.conf path and repo config are supplied later via
-// SetConfigPath / SetBackupConfig.
+// dependencies. The repository config is supplied later by SetBackupConfig.
 //
 // Metric registration is best-effort: NewMetrics always returns usable (no-op on
 // failure) counters, so a registration error is logged and a working engine is
 // still returned rather than failing construction (which previously left the
 // manager with a nil engine that panicked on first use).
-func NewEngine(logger *slog.Logger, run RunFunc, id Identity, settings Settings) *Engine {
+func NewEngine(logger *slog.Logger, id Identity, settings Settings) *Engine {
 	health := NewHealthTracker()
 	metrics, err := NewMetrics()
 	if err != nil {
@@ -152,16 +139,7 @@ func NewEngine(logger *slog.Logger, run RunFunc, id Identity, settings Settings)
 	if err := metrics.RegisterHealthCallback(health); err != nil {
 		logger.Warn("pgBackRest health gauge registration failed; backup health metrics may be missing", "error", err)
 	}
-	return &Engine{logger: logger, run: run, metrics: metrics, health: health, id: id, settings: settings, pgpassPath: settings.PgpassPath}
-}
-
-// SetConfigPath sets the path to this pooler's pgbackrest.conf, resolved once
-// topology is loaded (and again on reopen).
-func (e *Engine) SetConfigPath(path string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.configPath = path
-	e.listCache.Invalidate()
+	return &Engine{logger: logger, metrics: metrics, health: health, id: id, settings: settings}
 }
 
 // SetBackupConfig sets (or replaces) the resolved pgBackRest repo config. The
@@ -170,16 +148,6 @@ func (e *Engine) SetBackupConfig(cfg *commonbackup.Config) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.backupCfg = cfg
-	e.listCache.Invalidate()
-}
-
-// SetPgpassPath sets (or replaces) the path to the libpq password file exported
-// as PGPASSFILE for pgbackrest commands. It is resolved alongside the config
-// path when topology loads (and again on reopen).
-func (e *Engine) SetPgpassPath(path string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.pgpassPath = path
 	e.listCache.Invalidate()
 }
 
@@ -230,17 +198,6 @@ func (e *Engine) settingsProvider() PGSettingsFunc {
 	return e.settingsFn
 }
 
-// requireConfigPath returns the pgbackrest.conf path or an error if topology
-// has not been loaded yet.
-func (e *Engine) requireConfigPath() (string, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.configPath == "" {
-		return "", mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "pgbackrest config not yet generated (topology not loaded)")
-	}
-	return e.configPath, nil
-}
-
 // requireBackupConfig returns the repo config or an error if it has not been
 // resolved yet.
 func (e *Engine) requireBackupConfig() (*commonbackup.Config, error) {
@@ -250,26 +207,6 @@ func (e *Engine) requireBackupConfig() (*commonbackup.Config, error) {
 		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "backup config not set: database backup location has not been resolved")
 	}
 	return e.backupCfg, nil
-}
-
-// pgbackrestIOTimeoutCmd is pgbackrestCmd plus --io-timeout derived from ctx's
-// deadline, so pgbackrest fails before the context kills it. Only for commands
-// that use the repository.
-func (e *Engine) pgbackrestIOTimeoutCmd(ctx context.Context, args ...string) *executil.Cmd {
-	return e.pgbackrestCmd(ctx, append(commonbackup.IOTimeoutArgs(ctx), args...)...)
-}
-
-// pgbackrestCmd builds a pgbackrest command, exporting PGPASSFILE when configured.
-func (e *Engine) pgbackrestCmd(ctx context.Context, args ...string) *executil.Cmd {
-	e.mu.Lock()
-	pgpassPath := e.pgpassPath
-	e.mu.Unlock()
-
-	cmd := executil.Command(ctx, "pgbackrest", args...)
-	if pgpassPath != "" {
-		cmd.AddEnv("PGPASSFILE=" + pgpassPath)
-	}
-	return cmd
 }
 
 // shardID returns this pooler's shard identifier.

@@ -15,11 +15,15 @@
 package main
 
 import (
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -53,24 +57,35 @@ func TestInstalledArchiveSurvivesPgctldRollback(t *testing.T) {
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	file := filepath.Join(dir, "segment")
 	require.NoError(t, os.WriteFile(file, []byte("WAL contents"), 0o600))
-	dest := filepath.Join(dir, "archived")
-	t.Setenv("ARCHIVED", dest)
-	t.Setenv("WAL_EXIT", "37")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "pgbackrest"), []byte(`#!/bin/sh
-[ "$3" = --reset-archive-push-queue-max ] && [ "$4" = archive-push ] || exit 2
-[ "$WAL_EXIT" = 0 ] || exit "$WAL_EXIT"
-cp "$5" "$ARCHIVED"
-`), 0o755))
+	socketDir, err := os.MkdirTemp("/tmp", "pgctld-wal-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	listener, err := net.Listen("unix", filepath.Join(socketDir, "wal.sock"))
+	require.NoError(t, err)
+	t.Setenv(backup.WALSocketEnv, listener.Addr().String())
+	var allow atomic.Bool
+	var attempts atomic.Int32
+	server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/wal/segment" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		attempts.Add(1)
+		if !allow.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() { _ = server.Serve(listener) }()
 	push := func() error {
 		return executil.Command(t.Context(), "sh", "-c", strings.ReplaceAll(backup.ArchiveWALCommand, "%p", "$1"), "sh", file).Run()
 	}
 	var exit *exec.ExitError
 	require.ErrorAs(t, push(), &exit)
-	require.Equal(t, 37, exit.ExitCode())
-	require.NoFileExists(t, dest)
-	t.Setenv("WAL_EXIT", "0")
+	require.NotZero(t, exit.ExitCode())
+	allow.Store(true)
 	require.NoError(t, push())
-	got, err := os.ReadFile(dest)
-	require.NoError(t, err)
-	require.Equal(t, "WAL contents", string(got))
+	require.EqualValues(t, 2, attempts.Load())
 }

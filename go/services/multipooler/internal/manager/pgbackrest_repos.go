@@ -16,13 +16,11 @@ package manager
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/mterrors"
 
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
@@ -34,25 +32,6 @@ import (
 // (the key-rotation flow), which also own the backfill for clusters that
 // predate the table.
 // ============================================================================
-
-// requireInitialRepoEncryptionError returns the error to surface when the
-// backup location requires encryption but keys hold no usable generation-1
-// cipher key, and nil when the requirement is satisfied. Checked at startup
-// (before the conf renders) and again at bootstrap (before stanza-create
-// fixes the cipher forever).
-func requireInitialRepoEncryptionError(loc *clustermetadatapb.BackupLocation, keys backup.CipherKeys) error {
-	if !loc.GetRequireInitialRepoEncryption() {
-		return nil
-	}
-	pass, declared := keys[backup.InitialRepoGeneration]
-	if pass != "" {
-		return nil
-	}
-	if declared {
-		return fmt.Errorf("backup encryption is required but generation %d is declared unencrypted in the cipher key file", backup.InitialRepoGeneration)
-	}
-	return fmt.Errorf("backup encryption is required but no cipher key for generation %d is configured; set --pgbackrest-cipher-key-file", backup.InitialRepoGeneration)
-}
 
 // createPgBackRestReposTable creates multigres.pgbackrest_repos. IF NOT
 // EXISTS so future lazy provisioning on pre-existing clusters (there is no
@@ -89,12 +68,18 @@ func (pm *MultipoolerManager) createPgBackRestReposTable(ctx context.Context) er
 // tears the database down and starts over — so this is a plain INSERT into a
 // freshly created, empty table with no conflict handling needed.
 func (pm *MultipoolerManager) insertInitialPgBackRestRepo(ctx context.Context) error {
-	repo := backup.InitialPgBackRestRepo(pm.config.BackupCipherKeys)
+	status, err := pm.ensureSidecar(ctx)
+	if err != nil {
+		return err
+	}
+	repo := backup.InitialPgBackRestRepo(nil)
+	repo.Encrypted = status.GetCipherKeyPresent()
+	repo.KeyFingerprint = status.GetCipherKeyFingerprint()
 	pm.logger.InfoContext(ctx, "seeding pgbackrest_repos",
 		"generation", repo.Generation, "repo_number", repo.RepoNumber, "key_fingerprint", repo.KeyFingerprint, "encrypted", repo.Encrypted)
 	execCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	err := pm.adminExecArgs(execCtx, `INSERT INTO multigres.pgbackrest_repos (generation, repo_number, encrypted, key_fingerprint, state, authoritative)
+	err = pm.adminExecArgs(execCtx, `INSERT INTO multigres.pgbackrest_repos (generation, repo_number, encrypted, key_fingerprint, state, authoritative)
 		VALUES ($1, $2, $3, $4, $5, TRUE)`,
 		repo.Generation, repo.RepoNumber, repo.Encrypted, repo.KeyFingerprint, repo.State)
 	if err != nil {

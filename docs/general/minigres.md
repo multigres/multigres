@@ -343,8 +343,9 @@ it, locally (`pg1` only):
   so it takes none of them (`withBackupLease`). This assumes each Minigres
   instance has its own topology root and backup location, as Multigres projects
   do, so two instances never share a shard's keys.
-- **No pgBackRest TLS server.** It exists so a replica can reach the primary
-  during a replica backup; a static leader backs up and restores locally.
+- **Same backup sidecar.** The static leader sends backup and restore requests
+  to `pgbackrestd` over its local control socket. Postgres uses the separate WAL
+  socket. With no replica, backups do not use the pgBackRest peer TLS listener.
 - **Restore** is automatic, as in Multigres: with an empty data directory and a
   backup in the repository, the pooler restores the latest backup, starts
   PostgreSQL as a standby and promotes itself.

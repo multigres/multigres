@@ -15,12 +15,13 @@
 package backup
 
 import (
+	"context"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,28 +46,24 @@ func walSegments(timelineLog string, count int) []string {
 	return append(entries, timelineLog+"00000002.00000028.backup:file")
 }
 
-// stubRepoLs serves `repo-ls` from listings keyed by the listed path. A path
-// without a listing lists as empty. A listing of "FAIL" makes the command exit 1.
-func stubRepoLs(t *testing.T, listings map[string]string) {
-	t.Helper()
-	dir := t.TempDir()
-	for path, listing := range listings {
-		name := strings.ReplaceAll(path, "/", "_")
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(listing), 0o644))
+func repoListReply(listings map[string]string) SidecarRunFunc {
+	return func(_ context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		path := "archive/multigres"
+		if id := req.GetArchiveId(); id != "" {
+			path += "/" + id
+		}
+		if wal := req.GetWalDir(); wal != "" {
+			path += "/" + wal
+		}
+		switch listing := listings[path]; listing {
+		case "":
+			return []byte(repoLsJSON()), nil, 0, nil
+		case "FAIL":
+			return nil, []byte("[039]"), 39, nil
+		default:
+			return []byte(listing), nil, 0, nil
+		}
 	}
-	script := fmt.Sprintf(`#!/bin/bash
-last="${@: -1}"
-f=%q/"${last//\//_}"
-if [ ! -f "$f" ]; then
-  echo '{".":{"type":"path"}}'
-elif [ "$(cat "$f")" = FAIL ]; then
-  echo "ERROR: [039]: unable to connect to repository"
-  exit 1
-else
-  cat "$f"
-fi
-`, dir)
-	stubPgbackrest(t, script)
 }
 
 func TestArchiveInUse(t *testing.T) {
@@ -142,10 +139,9 @@ func TestArchiveInUse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stubRepoLs(t, tt.listings)
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = repoListReply(tt.listings)
 
 			got, err := e.ArchiveInUse(t.Context())
 
@@ -179,10 +175,9 @@ func TestArchiveInUse_ErrorsWhenArchiveCannotBeListed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			listings := maps.Clone(healthy)
 			tt.mutate(listings)
-			stubRepoLs(t, listings)
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = repoListReply(listings)
 
 			inUse, err := e.ArchiveInUse(t.Context())
 
@@ -192,11 +187,11 @@ func TestArchiveInUse_ErrorsWhenArchiveCannotBeListed(t *testing.T) {
 	}
 }
 
-func TestArchiveInUse_ErrorsWhenConfigPathMissing(t *testing.T) {
+func TestArchiveInUse_ErrorsWhenControlClientMissing(t *testing.T) {
 	e, _ := newTestEngine(t, t.TempDir(), "tg1", "0", "/tmp/backups")
 
 	_, err := e.ArchiveInUse(t.Context())
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pgbackrest config not found")
+	assert.Contains(t, err.Error(), "pgbackrestd control client is not configured")
 }

@@ -410,20 +410,8 @@ func (e *Engine) resolveRole(ctx context.Context) pgmode.Mode {
 // transient repo failure it leaves the cached age/count untouched (so the
 // gauges don't thrash to zero) and reports repo_unreachable.
 func (e *Engine) refreshFromRepo(ctx context.Context) (reachable bool, reason string) {
-	configPath, err := e.requireConfigPath()
+	output, err := e.runInfoCmd(ctx)
 	if err != nil {
-		// pgbackrest.conf not generated yet (topology not loaded).
-		e.logger.DebugContext(ctx, "backup health: config path not set; repo unreachable", "error", err)
-		return false, ReadyReasonRepoUnreachable
-	}
-
-	output, err := e.runInfoCmd(ctx, configPath)
-	if err != nil {
-		if isStanzaMissing(output) {
-			// Stanza not created yet: there are genuinely no backups.
-			e.health.applyRepoInfo(time.Time{}, 0)
-			return false, ReadyReasonStanzaMissing
-		}
 		e.logger.DebugContext(ctx, "backup health: pgbackrest info failed; keeping cached age/count", "error", err)
 		return false, ReadyReasonRepoUnreachable
 	}
@@ -442,6 +430,13 @@ func (e *Engine) refreshFromRepo(ctx context.Context) (reachable bool, reason st
 	if err := repoStatusError(infoData); err != nil {
 		e.logger.DebugContext(ctx, "backup health: repo status error; keeping cached age/count", "error", err)
 		return false, ReadyReasonRepoUnreachable
+	}
+
+	for _, stanza := range infoData {
+		if len(stanza.Repo) == 1 && stanza.Repo[0].Status.Code == pgBackRestRepoStatusMissingStanzaPath {
+			e.health.applyRepoInfo(time.Time{}, 0)
+			return false, ReadyReasonStanzaMissing
+		}
 	}
 
 	var completeCount int64

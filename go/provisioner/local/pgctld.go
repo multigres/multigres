@@ -31,67 +31,6 @@ import (
 	"github.com/multigres/multigres/go/tools/grpccommon"
 )
 
-// startPostgreSQLViaPgctld checks PostgreSQL status via pgctld gRPC.
-// It does NOT auto-initialize PostgreSQL - that's handled by multiorch's bootstrap process.
-// This function only starts PostgreSQL if the data directory is already initialized.
-func (p *localProvisioner) startPostgreSQLViaPgctld(ctx context.Context, address string) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	conn, err := grpccommon.NewClient(address, grpccommon.WithDialOptions(grpccommon.LocalClientDialOptions()...))
-	if err != nil {
-		return fmt.Errorf("failed to connect to pgctld gRPC server: %w", err)
-	}
-	defer conn.Close()
-
-	client := pb.NewPgCtldClient(conn)
-
-	// First, check if PostgreSQL is already running
-	statusResp, err := client.Status(ctx, &pb.StatusRequest{})
-	if err != nil {
-		return fmt.Errorf("failed to get pgctld status: %w", err)
-	}
-
-	// If already running, we're good
-	if statusResp.GetStatus() == pb.ServerStatus_RUNNING {
-		fmt.Printf(" PostgreSQL already running ✓")
-		return nil
-	}
-
-	// If not initialized, skip starting PostgreSQL.
-	// Multiorch will handle initialization through the bootstrap process.
-	if statusResp.GetStatus() == pb.ServerStatus_NOT_INITIALIZED {
-		fmt.Printf(" PostgreSQL not initialized (multiorch will bootstrap) ✓")
-		return nil
-	}
-
-	// Data directory exists but PostgreSQL is not running - start it
-	fmt.Printf(" starting PostgreSQL...")
-	startResp, err := client.Start(ctx, &pb.StartRequest{})
-	if err != nil {
-		return fmt.Errorf("failed to start PostgreSQL: %w", err)
-	}
-
-	// Verify PostgreSQL is now running
-	statusResp, err = client.Status(ctx, &pb.StatusRequest{})
-	if err != nil {
-		return fmt.Errorf("failed to verify PostgreSQL status after start: %w", err)
-	}
-
-	if statusResp.GetStatus() != pb.ServerStatus_RUNNING {
-		return fmt.Errorf("PostgreSQL failed to start - status: %s, message: %s",
-			statusResp.GetStatus().String(), statusResp.GetMessage())
-	}
-
-	fmt.Printf(" PostgreSQL started (PID: %d) ✓\n", statusResp.GetPid())
-	if startResp.GetMessage() != "" {
-		fmt.Printf(" - %s", startResp.GetMessage())
-	}
-
-	return nil
-}
-
-// stopPostgreSQLViaPgctld stops PostgreSQL via pgctld gRPC
 func (p *localProvisioner) stopPostgreSQLViaPgctld(ctx context.Context, address string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -143,7 +82,7 @@ func (p *localProvisioner) stopPostgreSQLViaPgctld(ctx context.Context, address 
 }
 
 // provisionPgctld provisions a pgctld instance for a multipooler with the new directory structure
-func (p *localProvisioner) provisionPgctld(ctx context.Context, dbName, tableGroup, serviceID, cell string) (*PgctldProvisionResult, error) {
+func (p *localProvisioner) provisionPgctld(ctx context.Context, dbName, tableGroup, shard, serviceID, cell string) (_ *PgctldProvisionResult, retErr error) {
 	// Create unique pgctld service ID using multipooler's service ID
 	pgctldServiceID := "pgctld-" + serviceID
 
@@ -281,21 +220,22 @@ func (p *localProvisioner) provisionPgctld(ctx context.Context, dbName, tableGro
 		serverArgs = append(serverArgs, "--grpc-socket-file", socketFile)
 	}
 
-	// Add pgBackRest configuration if certificates are available
-	if p.pgBackRestCertPaths != nil {
-		// Get pgbackrest port from config or use default
-		pgbackrestPort := ports.DefaultPgbackRestPort
-		if port, ok := pgctldConfig["pgbackrest_port"].(int); ok && port > 0 {
-			pgbackrestPort = port
-		}
-
-		serverArgs = append(serverArgs,
-			"--pgbackrest-port", strconv.Itoa(pgbackrestPort),
-			"--pgbackrest-cert-dir", p.certDir(),
-		)
+	tlsPort := ports.DefaultPgbackRestPort
+	if port, ok := pgctldConfig["pgbackrest_port"].(int); ok && port > 0 {
+		tlsPort = port
 	}
-
+	sidecarPID, err := p.startPgBackRestd(ctx, poolerDir, dbName, tableGroup, shard, pgUser, pgPassword, pgPort, tlsPort)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, stopPgBackRestd(ctx, sidecarPID))
+		}
+	}()
 	pgctldCmd := executil.Command(ctx, pgctldBinary, serverArgs...)
+	pgctldCmd.SetEnv(withoutLocalS3Keys(os.Environ()))
+	pgctldCmd.AddEnv(constants.WALSocketEnv + "=" + NewPgBackRestdPaths(poolerDir).WALSocket)
 
 	// On macOS, ensure a valid locale is set for pgctld and its children (initdb, pg_ctl).
 	// Without LC_ALL or LANG, initdb fails with "invalid locale settings".
@@ -328,18 +268,12 @@ func (p *localProvisioner) provisionPgctld(ctx context.Context, dbName, tableGro
 		return nil, fmt.Errorf("pgctld readiness check failed: %w\n\nLast 20 lines from pgctld logs:\n%s", err, logs)
 	}
 
-	// Now that pgctld is healthy, start PostgreSQL
-	grpcAddress := fmt.Sprintf("localhost:%d", grpcPort)
-	if err := p.startPostgreSQLViaPgctld(ctx, grpcAddress); err != nil {
-		logs := p.readServiceLogs(pgctldLogFile, 20)
-		return nil, fmt.Errorf("failed to start PostgreSQL: %w\n\nLast 20 lines from pgctld logs:\n%s", err, logs)
-	}
-
 	fmt.Printf(" ready ✓\n")
 
 	// Create provision state for pgctld
 	service := &LocalProvisionedService{
 		ID:         pgctldServiceID,
+		SidecarPID: sidecarPID,
 		Service:    "pgctld",
 		PID:        pgctldCmd.Process.Pid,
 		BinaryPath: pgctldBinary,
@@ -380,6 +314,12 @@ func (p *localProvisioner) deprovisionPgctld(ctx context.Context, service *Local
 	fmt.Printf("Stopping pgctld process...")
 	if err := p.stopProcessByPID(ctx, service.Service, service.PID); err != nil {
 		return fmt.Errorf("failed to stop pgctld process: %w", err)
+	}
+
+	if service.SidecarPID > 0 {
+		if err := stopPgBackRestd(ctx, service.SidecarPID); err != nil {
+			return err
+		}
 	}
 
 	// Clean up log file

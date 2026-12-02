@@ -16,10 +16,9 @@ package backup
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
+
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 
 	"github.com/stretchr/testify/require"
 )
@@ -28,7 +27,7 @@ func TestCheck(t *testing.T) {
 	// The real `pgbackrest check` invocation is exercised by integration
 	// tests (endtoend/multipooler). This validates the config-missing guard.
 	t.Run("errors when pgbackrest config is missing", func(t *testing.T) {
-		e := &Engine{}
+		e, _ := newTestEngine(t, t.TempDir(), "", "", "/tmp/backups")
 		err := e.Check(context.Background())
 		require.Error(t, err)
 	})
@@ -59,14 +58,11 @@ func TestCheck_ExecPaths(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			binDir := t.TempDir()
-			script := fmt.Sprintf("#!/bin/bash\necho 'P00   INFO: check command end: completed successfully'\nexit %d\n", tt.exitCode)
-			require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(script), 0o755))
-			t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
-			poolerDir := t.TempDir()
-			e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e, _ := newTestEngine(t, t.TempDir(), "", "", "/tmp/backups")
+			e.settings.Sidecar = func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+				require.Equal(t, pb.Command_COMMAND_CHECK, req.GetCommand())
+				return exitReply("", "", int32(tt.exitCode))(ctx, req)
+			}
 
 			err := e.Check(context.Background())
 			if tt.wantErr {

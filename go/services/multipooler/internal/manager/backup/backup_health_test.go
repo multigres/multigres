@@ -156,10 +156,9 @@ func TestRefreshHealth_DisabledWhenNoBackupConfig(t *testing.T) {
 }
 
 func TestRefreshHealth_OKWhenRepoReachableAndConfigured(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	e.SetPGSettingsProvider(func(context.Context) (PGSettings, error) {
 		return PGSettings{ArchiveCommand: "x", ArchiveMode: "on", RestoreCommand: "x"}, nil
@@ -174,10 +173,9 @@ func TestRefreshHealth_OKWhenRepoReachableAndConfigured(t *testing.T) {
 }
 
 func TestRefreshHealth_StanzaMissing(t *testing.T) {
-	stubPgbackrest(t, "#!/bin/bash\necho \"ERROR: [055]: stanza 'multigres' does not exist\" >&2\nexit 1\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(repositoryInfoJSON(pgBackRestRepoStatusMissingStanzaPath))
 
 	e.settings.WALReadiness = func(context.Context) string { return ReadyReasonWALCommandUnrecognized }
 	e.refreshHealth(t.Context())
@@ -187,10 +185,9 @@ func TestRefreshHealth_StanzaMissing(t *testing.T) {
 }
 
 func TestRefreshHealth_ArchiveCommandUnset(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	e.SetPGSettingsProvider(func(context.Context) (PGSettings, error) {
 		return PGSettings{ArchiveCommand: "", ArchiveMode: "on", RestoreCommand: "x"}, nil
@@ -203,10 +200,9 @@ func TestRefreshHealth_ArchiveCommandUnset(t *testing.T) {
 }
 
 func TestRefreshHealth_ArchiveModeOff(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	e.SetPGSettingsProvider(func(context.Context) (PGSettings, error) {
 		return PGSettings{ArchiveCommand: "x", ArchiveMode: "off", RestoreCommand: "x"}, nil
@@ -219,10 +215,9 @@ func TestRefreshHealth_ArchiveModeOff(t *testing.T) {
 }
 
 func TestRefreshHealth_RestoreCommandUnset(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	e.SetPGSettingsProvider(func(context.Context) (PGSettings, error) {
 		return PGSettings{ArchiveCommand: "x", ArchiveMode: "on", RestoreCommand: ""}, nil
@@ -235,10 +230,9 @@ func TestRefreshHealth_RestoreCommandUnset(t *testing.T) {
 }
 
 func TestRefreshHealth_ArchivingFailing(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	// Config is healthy, so archiving failure is the dominant reason.
 	e.SetPGSettingsProvider(func(context.Context) (PGSettings, error) {
@@ -266,10 +260,9 @@ func TestRefreshHealth_ArchivingFailing(t *testing.T) {
 // readiness stays pinned to whatever archiving looked like when the archiver
 // query last succeeded, for as long as it keeps failing.
 func TestRefreshHealth_StaleArchiverReadingDoesNotDriveReadiness(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	e.SetPGSettingsProvider(func(context.Context) (PGSettings, error) {
 		return PGSettings{ArchiveCommand: "x", ArchiveMode: "on", RestoreCommand: "x"}, nil
@@ -299,10 +292,9 @@ func TestSnapshot_ArchiverFresh(t *testing.T) {
 // split: refreshHealth no longer reads the archiver, so repeated provider calls
 // can only come from the archiver's own ticker.
 func TestRunHealthPoller_RefreshesArchiverOnItsOwnTicker(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	var reads atomic.Int32
 	e.SetArchiverStatsProvider(func(context.Context) (ArchiverStats, error) {
@@ -327,10 +319,9 @@ func TestRunHealthPoller_RefreshesArchiverOnItsOwnTicker(t *testing.T) {
 }
 
 func TestRefreshHealthNow_TakesArchiverReading(t *testing.T) {
-	stubPgbackrest(t, pgbackrestInfoStub(`[{"backup":[]}]`))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(`[{"backup":[]}]`)
 	e.SetRoleProvider(func(context.Context) (pgmode.Mode, error) { return pgmode.Primary, nil })
 	e.SetArchiverStatsProvider(func(context.Context) (ArchiverStats, error) {
 		return ArchiverStats{LastArchived: time.Unix(1735984900, 0), PendingCount: 1, OldestPending: time.Now().Add(-8 * time.Second)}, nil
@@ -373,10 +364,9 @@ func TestRefreshArchiver_WarnsOncePerFailureStreak(t *testing.T) {
 func TestRefreshHealth_RepoUnreachable(t *testing.T) {
 	// info fails with a non-stanza-missing error → the whole poll lands on
 	// repo_unreachable.
-	stubPgbackrest(t, "#!/bin/bash\necho \"ERROR: [049]: unable to connect to repository host\" >&2\nexit 1\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = exitReply("", "[049]", 49)
 
 	e.refreshHealth(t.Context())
 	snap := e.Health().Snapshot()
@@ -406,10 +396,9 @@ func TestRefreshFromRepo(t *testing.T) {
 		{"label":"20250104-110000F","type":"full","timestamp":{"start":1735984800,"stop":1735984860},"annotation":{"table_group":"tg1","shard":"0","job_id":"j2"}},
 		{"label":"20250104-120000F","type":"full","error":true,"timestamp":{"start":1735985000,"stop":1735985060},"annotation":{"table_group":"tg1","shard":"0","job_id":"j3"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	e.refreshFromRepo(t.Context())
 	snap := e.Health().Snapshot()
@@ -422,7 +411,7 @@ func TestRefreshFromRepo_RetainsValuesOnError(t *testing.T) {
 	// ListBackups errors; the cached values must be retained.
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	// No SetConfigPath → ListBackups returns an error.
+	// No control client is configured.
 	primed := time.Unix(1735984860, 0)
 	e.Health().applyRepoInfo(primed, 5)
 
@@ -434,10 +423,9 @@ func TestRefreshFromRepo_RetainsValuesOnError(t *testing.T) {
 
 func TestRunHealthPoller_StopsOnContextCancel(t *testing.T) {
 	json := `[{"backup":[]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -572,10 +560,9 @@ func TestBackupHealthSnapshot_ReflectsState(t *testing.T) {
 func TestRefreshFromRepo_RepoUnreachableRetainsCache(t *testing.T) {
 	// `pgbackrest info` fails with a non-stanza-missing error → repo_unreachable,
 	// and the previously cached age/count must be retained (not thrashed to 0).
-	stubPgbackrest(t, "#!/bin/bash\necho \"ERROR: [049]: unable to connect to repository host\" >&2\nexit 1\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = exitReply("", "[049]", 49)
 	primed := time.Unix(1735984860, 0)
 	e.Health().applyRepoInfo(primed, 7)
 
@@ -589,10 +576,9 @@ func TestRefreshFromRepo_RepoUnreachableRetainsCache(t *testing.T) {
 
 func TestRefreshFromRepo_MalformedJSONRetainsCache(t *testing.T) {
 	// info returns non-JSON (exit 0) → decode fails → repo_unreachable, retained.
-	stubPgbackrest(t, "#!/bin/bash\nif [[ \"$*\" == *info* ]]; then echo \"not json\"; exit 0; fi\nexit 0\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply("not json")
 	primed := time.Unix(1735984860, 0)
 	e.Health().applyRepoInfo(primed, 7)
 
@@ -610,10 +596,9 @@ func TestRefreshFromRepo_UnreadableRepoStatusRetainsCache(t *testing.T) {
 	json := `[{"archive":[],"backup":[],"cipher":"aes-256-cbc","db":[],"name":"multigres",` +
 		`"repo":[{"cipher":"aes-256-cbc","key":1,"status":{"code":99,"message":"[FormatError] unable to load info file: repo is unreadable"}}],` +
 		`"status":{"code":99,"lock":{"backup":{"held":false},"restore":{"held":false}},"message":"other"}}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 	primed := time.Unix(1735984860, 0)
 	e.Health().applyRepoInfo(primed, 7)
 

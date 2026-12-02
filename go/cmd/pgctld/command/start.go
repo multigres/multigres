@@ -28,6 +28,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/services/pgctld"
@@ -134,12 +135,20 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 	logger := s.logger
 	config := s.pgConfig
 
+	// A restore marker blocks both a new launch and an already-running result.
+	if err := checkNoIncompleteRestore(config.PoolerDir); err != nil {
+		return nil, err
+	}
+
 	// Check if PostgreSQL is already running
 	running, err := checkPostgreSQLRunning(ctx, logger, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check if PostgreSQL is running: %w", err)
 	}
 	if running {
+		if err := backup.RequireSidecarPostmaster(config.PostgresDataDir); err != nil {
+			return nil, err
+		}
 		logger.Info("Postgres is already running") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		result := &StartResult{AlreadyRunning: true, Message: "PostgreSQL is already running"}
 
@@ -149,14 +158,6 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 		}
 
 		return result, nil
-	}
-
-	// Checked here so it covers every start path: the start command, the Start
-	// RPC and restarts (including the demote and rewind restarts), which both
-	// also check before touching the data directory. It guards starting
-	// postgres; one that is already running is reported as such above.
-	if err := checkNoIncompleteRestore(config.PoolerDir); err != nil {
-		return nil, err
 	}
 
 	result := &StartResult{}
@@ -169,6 +170,10 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 			return nil, fmt.Errorf("failed to create Unix socket directory %s: %w", config.UnixSocketDirectories, err)
 		}
 		logger.InfoContext(ctx, "ensured Unix socket directory exists", "socket_dir", config.UnixSocketDirectories)
+	}
+
+	if err := backup.NormalizeStoppedWALCommands(ctx, config.PostgresDataDir, config.PoolerDir); err != nil {
+		return nil, err
 	}
 
 	// Enforce PGDATA permission invariant before pg_ctl start
@@ -207,7 +212,7 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 // sentinel is also refused, so a partial restore is never started by mistake.
 func checkNoIncompleteRestore(poolerDir string) error {
 	path := filepath.Join(poolerDir, constants.RestoreSentinelFile)
-	_, err := os.Stat(path)
+	_, err := os.Lstat(path)
 	switch {
 	case err == nil:
 		return fmt.Errorf("refusing to start PostgreSQL: restore sentinel %s is present, so the data directory may be a partial restore", path)
@@ -359,8 +364,8 @@ func startPostgreSQLWithConfig(ctx context.Context, logger *slog.Logger, config 
 
 	// Use pg_ctl to start PostgreSQL properly as a daemon
 	// Pass port, listen_addresses, and unix_socket_directories as command-line parameters for portability
-	postgresOpts := fmt.Sprintf("-c config_file=%s -c port=%d -c listen_addresses=%s -c unix_socket_directories=%s",
-		config.PostgresConfigFile, config.Port, config.ListenAddresses, config.UnixSocketDirectories)
+	postgresOpts := fmt.Sprintf("-c config_file=%s -c port=%d -c listen_addresses=%s -c unix_socket_directories=%s -c %s",
+		config.PostgresConfigFile, config.Port, config.ListenAddresses, config.UnixSocketDirectories, backup.SidecarPostmasterOption)
 
 	args := []string{
 		"start",

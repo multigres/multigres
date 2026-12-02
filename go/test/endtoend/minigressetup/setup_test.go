@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -39,6 +41,9 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	brpb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
+	brconnect "github.com/multigres/multigres/go/pb/pgbackrestdservice/pgbackrestdserviceconnect"
+	"github.com/multigres/multigres/go/provisioner/local"
 	adminserver "github.com/multigres/multigres/go/services/multiadmin"
 	"github.com/multigres/multigres/go/test/endtoend/clustersetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -252,7 +257,7 @@ func TestMinigres_ConfigFile(t *testing.T) {
 // into an empty data directory.
 func TestMinigres_BackupAndRestore(t *testing.T) {
 	skipIfShort(t)
-	setup, cleanup := NewIsolated(t)
+	setup, cleanup := NewIsolated(t, WithPgInitdbArgs("--wal-segsize=32"))
 	defer cleanup()
 
 	db, err := sql.Open("postgres", clustersetup.GetTestUserDSN("localhost", setup.ClientPort(), "sslmode=disable", "connect_timeout=5"))
@@ -260,6 +265,31 @@ func TestMinigres_BackupAndRestore(t *testing.T) {
 	defer db.Close()
 	_, err = db.ExecContext(t.Context(), "CREATE TABLE backup_check (v text); INSERT INTO backup_check VALUES ('kept')")
 	require.NoError(t, err)
+
+	// The monitor must configure a replacement even before this test issues a
+	// backup, while the original postmaster stays in service.
+	var startTime time.Time
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT pg_postmaster_start_time()").Scan(&startTime))
+	node := setup.Pgctld
+	path := local.NewPgBackRestdPaths(node.PoolerDir).ControlSocket
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}
+	defer transport.CloseIdleConnections()
+	client := brconnect.NewPgBackRestdClient(&http.Client{Transport: transport, Timeout: time.Second}, "http://pgbackrestd")
+	initial, err := client.Status(t.Context(), connect.NewRequest(&brpb.StatusRequest{}))
+	require.NoError(t, err)
+	require.True(t, initial.Msg.GetConfigured())
+	require.EqualValues(t, 32<<20, initial.Msg.GetWalSegmentSizeBytes())
+	require.NoError(t, node.RestartPgBackRestd(t.Context()))
+	require.Eventually(t, func() bool {
+		resp, err := client.Status(t.Context(), connect.NewRequest(&brpb.StatusRequest{}))
+		return err == nil && resp.Msg.GetConfigured() &&
+			resp.Msg.GetNextRestoreId() != initial.Msg.GetNextRestoreId()
+	}, 10*time.Second, 100*time.Millisecond, "replacement sidecar must be configured before a new backup")
+	var after time.Time
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT pg_postmaster_start_time()").Scan(&after))
+	require.True(t, startTime.Equal(after), "replacement must retain the same postmaster")
 
 	admin := adminserver.NewMultiadminServer(setup.TopoServer, slog.Default(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	defer admin.Stop()
@@ -297,6 +327,26 @@ func TestMinigres_BackupAndRestore(t *testing.T) {
 	var v string
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT v FROM backup_check").Scan(&v))
 	assert.Equal(t, "kept", v)
+	var walBytes int64
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT pg_size_bytes(current_setting('wal_segment_size'))").Scan(&walBytes))
+	require.EqualValues(t, 32<<20, walBytes, "fresh restore must retain the non-default WAL segment size")
+
+	// Keep the restored volume but replace the sidecar with a conflicting
+	// launcher value. pgctld must observe the retained size and veto startup.
+	setup.Minigres.TerminateGracefully(t.Logf, 10*time.Second)
+	node.StopPostgres(t)
+	node.PgInitdbArgs = "--wal-segsize=16"
+	require.NoError(t, node.RestartPgBackRestd(t.Context()))
+	require.NoError(t, setup.Minigres.Start(t.Context(), t))
+	require.Eventually(t, func() bool {
+		log, err := os.ReadFile(setup.Minigres.LogFile)
+		return err == nil && strings.Contains(string(log), "WAL segment size mismatch: pg_control reports 33554432 bytes, pgbackrestd expects 16777216")
+	}, 15*time.Second, 100*time.Millisecond)
+	mismatch, err := client.Status(t.Context(), connect.NewRequest(&brpb.StatusRequest{}))
+	require.NoError(t, err)
+	require.False(t, mismatch.Msg.GetConfigured())
+	require.NoFileExists(t, filepath.Join(node.PoolerDir, "pg_data", "postmaster.pid"))
+	require.FileExists(t, filepath.Join(node.PoolerDir, "pg_data", "PG_VERSION"))
 }
 
 // TestMinigres_ShutdownWaitsForRunningQuery sends SIGTERM while a query runs

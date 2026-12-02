@@ -49,7 +49,7 @@ container=$(docker run -d --init=false --network "$network" \
   --entrypoint /fixture/pgbackrestd "$pgctld" serve --state-dir=/tmp/w2/state \
   --wal-socket=/tmp/w2/wal/socket --control-socket=/tmp/w2/control/socket --pgdata=/tmp/w2/pg \
   --pg-socket-dir=/tmp/w2 --pg-user=postgres --pg-password-file=/tmp/w2/password --tls-cert-dir=/tmp/w2/cert \
-  --location-type=filesystem --fs-repo-path=/tmp/w2/repo --table-group=app --tablegroup-id=99 --shard=0-80)
+  --wal-segment-size-bytes=16777216 --location-type=filesystem --fs-repo-path=/tmp/w2/repo --table-group=app --tablegroup-id=99 --shard=0-80)
 for _ in {1..30}; do
   if docker exec "$container" /fixture/pgbackrestd health --control-socket=/tmp/w2/control/socket >/dev/null 2>&1; then break; fi
   sleep 0.1

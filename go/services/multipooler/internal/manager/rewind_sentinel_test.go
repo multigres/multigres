@@ -220,9 +220,9 @@ func TestRunPgRewind_RestoreTargetWAL(t *testing.T) {
 
 		pm := newSentinelTestManager(t)
 		pm.config = &Config{WALCommandWrappers: true}
-		pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+		pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 		if withBackupConfig {
-			pm.backup.SetConfigPath("/etc/pgbackrest.conf")
+			pm.sidecar = &sidecarClient{}
 		}
 		return pm, &mockPgctldClient{
 			statusResponse:   &pgctldpb.StatusResponse{WalWrapperVersion: commonbackup.WALWrapperVersion, PoolerDir: pm.record.PoolerDir()},

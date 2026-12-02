@@ -88,6 +88,8 @@ func TestBootstrapSentinelCrashRecovery(t *testing.T) {
 				inst = v
 			}
 			poolerDir := inst.Pgctld.PoolerDir
+			// Stage the sentinel's parent without creating PGDATA in the absent case.
+			require.NoError(t, os.MkdirAll(poolerDir, 0o755))
 
 			pgDataDir := filepath.Join(poolerDir, "pg_data")
 			if tc.plantDataDir {

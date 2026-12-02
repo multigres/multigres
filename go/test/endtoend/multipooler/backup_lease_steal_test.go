@@ -17,7 +17,6 @@ package multipooler
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -116,10 +115,6 @@ func TestBackup_LeaseStealingOnConcurrentBackup(t *testing.T) {
 	standbyClient := createBackupClient(t, standbyInst.Multipooler.GrpcPort)
 	primaryClient := createBackupClient(t, primary.Multipooler.GrpcPort)
 
-	// pg2-path override for standby backups
-	primaryPg2Path := filepath.Join(primary.Pgctld.PoolerDir, "pg_data")
-	standbyOverrides := map[string]string{"pg2_path": primaryPg2Path}
-
 	// === Phase 1: Start first backup from standby (will be blocked in s3mock) ===
 	phase.Store(1)
 
@@ -131,9 +126,8 @@ func TestBackup_LeaseStealingOnConcurrentBackup(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		_, err := standbyClient.Backup(ctx, &multipoolermanagerdata.BackupRequest{
-			Type:      "full",
-			JobId:     firstJobID,
-			Overrides: standbyOverrides,
+			Type:  "full",
+			JobId: firstJobID,
 		})
 		firstBackupErrCh <- err
 	}()

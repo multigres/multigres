@@ -43,34 +43,21 @@ const archiveConfigHeader = "# Archive mode for pgbackrest backups"
 
 // ConfigureArchiveMode configures archiving after InitDataDir and before
 // starting PostgreSQL. It leaves an already-configured archive_mode alone.
-func (e *Engine) ConfigureArchiveMode(ctx context.Context, wrappers bool) error {
-	return e.configureWALCommands(ctx, wrappers, "", false)
+func (e *Engine) ConfigureArchiveMode(ctx context.Context) error {
+	return e.configureWALCommands(ctx, false)
 }
 
 // FinalizeRestore replaces the restored archive and recovery settings with
 // commands for this pooler, before PostgreSQL can start. Both commands use the
 // same freshly selected ABI and are made durable together.
-func (e *Engine) FinalizeRestore(ctx context.Context, wrappers bool, poolerDir string) error {
-	return e.configureWALCommands(ctx, wrappers, poolerDir, true)
+func (e *Engine) FinalizeRestore(ctx context.Context) error {
+	return e.configureWALCommands(ctx, true)
 }
 
-func (e *Engine) configureWALCommands(ctx context.Context, wrappers bool, poolerDir string, afterRestore bool) error {
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return mterrors.Wrap(err, "failed to initialize pgbackrest")
-	}
+func (e *Engine) configureWALCommands(ctx context.Context, afterRestore bool) error {
 	cfg, err := e.requireBackupConfig()
 	if err != nil {
 		return err
-	}
-	configInfo, err := os.Stat(configPath)
-	if err != nil {
-		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-			fmt.Sprintf("failed to stat pgbackrest config file at %s: %v", configPath, err))
-	}
-	if !configInfo.Mode().IsRegular() {
-		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-			"pgbackrest config is not a regular file: "+configPath)
 	}
 
 	path, err := e.autoConfPath()
@@ -124,14 +111,13 @@ func (e *Engine) configureWALCommands(ctx context.Context, wrappers bool, pooler
 		}
 	}
 
-	archive, restore := commonbackup.WALCommands(wrappers, configPath, poolerDir)
-	archiveValue, err := ast.QuoteConfValue(archive)
+	archiveValue, err := ast.QuoteConfValue(commonbackup.ArchiveWALCommand)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(&updated, "%s\narchive_mode = 'on'\narchive_command = %s\n", archiveConfigHeader, archiveValue)
 	if afterRestore {
-		restoreValue, err := ast.QuoteConfValue(restore)
+		restoreValue, err := ast.QuoteConfValue(commonbackup.RestoreWALCommand)
 		if err != nil {
 			return err
 		}
@@ -149,6 +135,6 @@ func (e *Engine) configureWALCommands(ctx context.Context, wrappers bool, pooler
 	if err != nil {
 		return mterrors.Wrap(err, "failed to write postgresql.auto.conf")
 	}
-	e.logger.InfoContext(ctx, "configured WAL commands in postgresql.auto.conf", "config_path", configPath, "stanza", stanzaName, "backup_type", cfg.Type())
+	e.logger.InfoContext(ctx, "configured WAL commands in postgresql.auto.conf", "stanza", stanzaName, "backup_type", cfg.Type())
 	return nil
 }

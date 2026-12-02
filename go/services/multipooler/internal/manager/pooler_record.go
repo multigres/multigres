@@ -54,9 +54,9 @@ var (
 // current values, so a caller can read and conditionally update them.
 //
 // All other Multipooler proto fields (Id, ShardRef, PoolerDir, PgDataDir,
-// Hostname, PortMap) are set at construction and the record treats them as
-// immutable — exposing only this struct in the mutation API makes that
-// contract a property of the type system rather than a runtime check.
+// Hostname, and ports other than pgBackRest) are immutable after construction.
+// Exposing only this struct in the mutation API makes that contract a property
+// of the type system rather than a runtime check.
 type MutablePoolerRecordState struct {
 	// TODO: ServingStatus and LifecycleStatus are still owned here (the record is
 	// their source of truth). The direction is to move their ownership into the
@@ -69,6 +69,9 @@ type MutablePoolerRecordState struct {
 	// leader not yet writable — leave it nil. Published into etcd so multigateway
 	// can bootstrap write routing on discovery.
 	RoutingState *clustermetadatapb.RoutingState
+
+	// Set from control Status if marked restore recovery deferred discovery.
+	pgBackRestPort int32
 }
 
 // poolerTopoStore is the subset of topoclient.Store used by poolerRecord.
@@ -266,12 +269,19 @@ func (r *poolerRecord) applyMutation(fn func(*MutablePoolerRecordState)) {
 		ServingStatus:   current.ServingStatus,
 		LifecycleStatus: current.LifecycleStatus,
 		RoutingState:    current.RoutingState,
+		pgBackRestPort:  current.PortMap["pgbackrest"],
 	}
 	fn(&state)
 	next := proto.Clone(current).(*clustermetadatapb.Multipooler)
 	next.ServingStatus = state.ServingStatus
 	next.LifecycleStatus = state.LifecycleStatus
 	next.RoutingState = state.RoutingState
+	if state.pgBackRestPort != 0 {
+		if next.PortMap == nil {
+			next.PortMap = make(map[string]int32)
+		}
+		next.PortMap["pgbackrest"] = state.pgBackRestPort
+	}
 	r.desired.Store(next)
 }
 

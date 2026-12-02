@@ -840,7 +840,7 @@ func (p *localProvisioner) provisionMultipooler(ctx context.Context, req *provis
 	}
 
 	// Provision pgctld for this multipooler
-	pgctldResult, err := p.provisionPgctld(ctx, database, tableGroup, serviceID, cell)
+	pgctldResult, err := p.provisionPgctld(ctx, database, tableGroup, shard, serviceID, cell)
 	if err != nil {
 		return nil, fmt.Errorf("failed to provision pgctld for multipooler: %w", err)
 	}
@@ -873,15 +873,8 @@ func (p *localProvisioner) provisionMultipooler(ctx context.Context, req *provis
 	// Add service map configuration to enable grpc-pooler service
 	args = append(args, "--service-map", "grpc-pooler")
 
-	// No --pgbackrest-port or --pgbackrest-{cert,key,ca}-file: the multipooler
-	// adopts them from pgctld's Status RPC (pgctld serves the pgBackRest
-	// endpoint and owns the cert directory).
-
-	// When backup encryption is enabled, point the multipooler at the shared
-	// cipher key file so it renders the initial repository encrypted.
-	if p.cipherKeyFilePath != "" {
-		args = append(args, "--pgbackrest-cipher-key-file", p.cipherKeyFilePath)
-	}
+	paths := NewPgBackRestdPaths(pgctldResult.PoolerDir)
+	args = append(args, "--pgbackrest-control-socket", paths.ControlSocket)
 
 	// Start multipooler process
 	multipoolerCmd := executil.Command(ctx, multipoolerBinary, args...)
@@ -890,7 +883,7 @@ func (p *localProvisioner) provisionMultipooler(ctx context.Context, req *provis
 	// using itself). Both services agree on the credential because they
 	// resolve it from the same file. Required: multipooler refuses to start
 	// without it (pg_hba.conf uses scram-sha-256 for every connection).
-	multipoolerCmd.Env = append(os.Environ(),
+	multipoolerCmd.Env = append(withoutLocalS3Keys(os.Environ()),
 		constants.PgPasswordFileEnvVar+"="+pgctldResult.PasswordFile,
 		constants.PgDataDirEnvVar+"="+filepath.Join(pgctldResult.PoolerDir, "pg_data"),
 	)
@@ -1207,7 +1200,7 @@ func (p *localProvisioner) provisionMinigres(ctx context.Context, req *provision
 	}
 
 	// Provision pgctld for this minigres instance, same as a multipooler does
-	pgctldResult, err := p.provisionPgctld(ctx, database, tableGroup, serviceID, cell)
+	pgctldResult, err := p.provisionPgctld(ctx, database, tableGroup, shard, serviceID, cell)
 	if err != nil {
 		return nil, fmt.Errorf("failed to provision pgctld for minigres: %w", err)
 	}
@@ -1232,12 +1225,15 @@ func (p *localProvisioner) provisionMinigres(ctx context.Context, req *provision
 		"--hostname", "localhost",
 	}
 
+	paths := NewPgBackRestdPaths(pgctldResult.PoolerDir)
+	args = append(args, "--pgbackrest-control-socket", paths.ControlSocket)
+
 	// Start minigres process
 	minigresCmd := executil.Command(ctx, minigresBinary, args...)
 
 	// Point minigres at the password file pgctld already wrote, same as
 	// multipooler: both services resolve the credential from the same file.
-	minigresCmd.Env = append(os.Environ(),
+	minigresCmd.Env = append(withoutLocalS3Keys(os.Environ()),
 		constants.PgPasswordFileEnvVar+"="+pgctldResult.PasswordFile,
 		constants.PgDataDirEnvVar+"="+filepath.Join(pgctldResult.PoolerDir, "pg_data"),
 	)
@@ -1988,6 +1984,8 @@ func (p *localProvisioner) buildBackupLocation() (*clustermetadatapb.BackupLocat
 					Endpoint:          p.config.Backup.S3.Endpoint,
 					KeyPrefix:         p.config.Backup.S3.KeyPrefix,
 					UseEnvCredentials: p.config.Backup.S3.UseEnvCredentials,
+					CaFile:            p.config.Backup.S3.CAFile,
+					SkipTlsVerify:     p.config.Backup.S3.SkipTLSVerify,
 				},
 			},
 		}

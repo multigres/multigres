@@ -17,6 +17,8 @@ package manager
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -100,6 +102,53 @@ func TestTrackRecoveryOutcome_QuarantinesAfterTimeoutAndAttempts(t *testing.T) {
 	assert.Equal(t, clustermetadatapb.CohortEligibilitySignal_COHORT_ELIGIBILITY_SIGNAL_INELIGIBLE,
 		pm.consensusMgr.CohortEligibility())
 	assert.True(t, pm.postgresRestartsDisabled.Load(), "restarts should be disabled after quarantine")
+}
+
+func TestMarkedRestoreFailuresQuarantineWithoutDisposingData(t *testing.T) {
+	for _, contents := range []string{"malformed", "0123456789abcdef0123456789abcdef\n"} {
+		t.Run(contents[:4], func(t *testing.T) {
+			root := t.TempDir()
+			pm := createTestManagerWithBackupLocation(t, root, "", "", clustermetadatapb.PoolerType_REPLICA, t.TempDir())
+			clock := newFakeClock()
+			pm.nowFn = clock.now
+			pm.unrecoverableTimeout = 30 * time.Second
+			pm.unrecoverableMinAttempts = 3
+			socketDir, err := os.MkdirTemp("/tmp", "w3q-")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, os.RemoveAll(socketDir)) })
+			client, err := newSidecarClient(filepath.Join(socketDir, "control.sock"))
+			require.NoError(t, err)
+			pm.sidecar = client
+			data := filepath.Join(root, "pg_data")
+			t.Setenv("PGDATA", data)
+			require.NoError(t, os.Mkdir(data, 0o700))
+			partial := filepath.Join(data, "partial")
+			require.NoError(t, os.WriteFile(partial, nil, 0o600))
+			marker := pm.restoreSentinel().path
+			require.NoError(t, os.WriteFile(marker, []byte(contents), 0o600))
+			withLock(t, pm, func(ctx context.Context) {
+				for i := range 3 {
+					state, err := pm.discoverPostgresState(ctx)
+					require.NoError(t, err)
+					action := pm.determineRemedialAction(ctx, state)
+					require.Equal(t, remedialActionRestoreFromBackup, action)
+					err = pm.takeRemedialAction(ctx, action, state)
+					if contents == "malformed" {
+						require.ErrorContains(t, err, "no valid ticket")
+					} else {
+						require.ErrorContains(t, err, "restore settlement unconfirmed")
+					}
+					pm.trackRecoveryOutcome(ctx, action, state, err)
+					quarantined, _, _ := quarantineState(pm)
+					require.Equal(t, i == 2, quarantined)
+					require.FileExists(t, partial)
+					require.FileExists(t, marker)
+					require.Error(t, pm.requireNoRestore())
+					clock.advance(15 * time.Second)
+				}
+			})
+		})
+	}
 }
 
 // TestTrackRecoveryOutcome_RetriesCohortIneligibilityAfterPartialApply covers a
