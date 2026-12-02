@@ -16,9 +16,14 @@ package pgbackrestd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -26,6 +31,29 @@ const (
 	restoreLock  = "restore/lock"
 	restoreSpool = "restore/spool"
 )
+
+// Keep the lock beside PGDATA, outside the files a restore may replace.
+// The state and socket directories can be private to each pod.
+func (s *Server) lockDataDirectory() (int, error) {
+	dir := filepath.Dir(s.cfg.PGData)
+	path := filepath.Join(dir, ".pgbackrestd.lock")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return -1, fmt.Errorf("prepare pgbackrestd lock %q: %w", path, err)
+	}
+	// Close-on-exec keeps pgBackRest children from inheriting ownership.
+	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return -1, fmt.Errorf("open pgbackrestd lock %q: %w", path, err)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return -1, fmt.Errorf("another pgbackrestd holds lock %q: %w", path, err)
+		}
+		return -1, fmt.Errorf("acquire pgbackrestd lock %q: %w", path, err)
+	}
+	return fd, nil
+}
 
 func (s *Server) prepare() error {
 	stale := []string{dirTmp, "restore"}

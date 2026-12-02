@@ -60,13 +60,14 @@ func (s *Server) child(ctx context.Context, name string, args []string) (*exec.C
 	switch name {
 	case "server", "start", "stop", "version":
 		env, err = s.cfg.envFor(name, "")
-	case "archive-get", "archive-push":
-		// WAL commands access the repository without authenticating to PostgreSQL.
-		env, err = s.cfg.repositoryEnv(name)
-	default:
+	case "backup", "check", "stanza-create":
+		// These commands open a database connection. Restore and repository
+		// maintenance do not, even when they read files from PGDATA.
 		if err = s.cfg.writePgpass(); err == nil {
 			env, err = s.cfg.repositoryEnv(name)
 		}
+	default:
+		env, err = s.cfg.repositoryEnv(name)
 	}
 	if err != nil {
 		return nil, unavailable(err.Error())

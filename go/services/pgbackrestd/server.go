@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 )
 
@@ -76,6 +78,19 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 
 // Serve owns both Unix listeners and the local pgBackRest TLS process.
 func (s *Server) Serve(parent context.Context) error {
+	fd, err := s.lockDataDirectory()
+	if err != nil {
+		return err
+	}
+	keepLock := false
+	defer func() {
+		// Leave the file in place so every contender locks the same inode.
+		// If shutdown times out, a restore may still be writing. In that
+		// case only process exit releases the descriptor.
+		if !keepLock {
+			_ = unix.Close(fd)
+		}
+	}()
 	if err := s.prepare(); err != nil {
 		return err
 	}
@@ -125,12 +140,14 @@ func (s *Server) Serve(parent context.Context) error {
 		select {
 		case <-r.done:
 		case <-shutdown.Done():
+			keepLock = true
 			return shutdown.Err()
 		}
 	}
 	select {
 	case <-pgDone:
 	case <-shutdown.Done():
+		keepLock = true
 		return shutdown.Err()
 	}
 	return err
