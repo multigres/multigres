@@ -268,10 +268,6 @@ type MultipoolerManager struct {
 	tenureSchemaFailures   atomic.Uint64
 	catalogSchemaFailures  atomic.Uint64
 
-	// connectionDir replaces the sharding catalog as the directory of backing connections
-	// the default primary serves. Nil outside tests.
-	connectionDir connectionDirectory
-
 	// fenceGateEnabled is set unless the pooler has nothing to fence (a
 	// static leader: Minigres). It arms the query server's fence gate and
 	// enables the fence reader (fence_refresh.go). Immutable.
@@ -380,7 +376,7 @@ func newMultipoolerManager(logger *slog.Logger, multipooler *clustermetadatapb.M
 	// holds cluster metadata: it would take over the whole shard as far as
 	// gateways and the orchestrator are concerned.
 	if unmanaged {
-		if err := ValidateUnmanagedTableGroup(multipooler.GetShardRef().GetTableGroup()); err != nil {
+		if err := validateUnmanagedTableGroup(multipooler.GetShardRef().GetTableGroup()); err != nil {
 			return nil, err
 		}
 	}
@@ -632,8 +628,7 @@ func (pm *MultipoolerManager) adminExecArgs(ctx context.Context, sql string, arg
 // ctx must carry an action lock. The state transition publishes through
 // pm.record.Mutate, which asserts the lock.
 func (pm *MultipoolerManager) Open(ctx context.Context) {
-	// An unmanaged pooler starts closed: it does not serve until the readiness of its
-	// backend has been checked.
+	// An unmanaged pooler starts closed; its monitor opens it once the backend is ready.
 	if pm.IsUnmanaged() {
 		pm.openLocked(ctx, clustermetadatapb.PoolerServingStatus_DISABLED)
 		return
@@ -667,11 +662,14 @@ func (pm *MultipoolerManager) openLocked(ctx context.Context, targetServingStatu
 	pm.logger.InfoContext(pm.ctx, "MultipoolerManager opened database connection") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 
 	// The postgres monitor belongs to a managed postgres: it repairs, restarts and rewinds
-	// it. An external endpoint is not repaired by us. The sidecar schemas are not ensured
-	// here: the StateManager ensures them before this pooler serves as the primary (see
-	// beforeServingPrimary), which the transition below or the monitor's next drift fix
-	// reaches once postgres is known to be out of recovery.
-	if !pm.IsUnmanaged() {
+	// it. An external endpoint is only observed (a failed probe withdraws readiness). The
+	// sidecar schemas are not ensured here: the StateManager ensures them before a managed
+	// pooler serves as the primary (see beforeServingPrimary), which the transition below or
+	// the monitor's next drift fix reaches once postgres is known to be out of recovery; an
+	// external endpoint gets none.
+	if pm.IsUnmanaged() {
+		pm.pgMonitor.StartWithOptions(func(ctx context.Context) { pm.checkExternalReadiness(ctx) }, timer.WithFastStart())
+	} else {
 		pm.startPostgresMonitorPollerLocked()
 	}
 
@@ -891,6 +889,16 @@ func (pm *MultipoolerManager) startSchemaTracker(ctx context.Context) error {
 	return pm.stateManager.RegisterAndSync(ctx, pm.schemaTracker)
 }
 
+// ensurePubSubListener starts the LISTEN/NOTIFY listener unless it runs.
+func (pm *MultipoolerManager) ensurePubSubListener() {
+	if pm.pubsubListener != nil {
+		return
+	}
+	if err := pm.startPubSubListener(context.TODO()); err != nil {
+		pm.logger.Error("failed to start PubSub listener", "error", err)
+	}
+}
+
 // startPubSubListener creates the shared LISTEN/NOTIFY listener and registers
 // it with the state manager. The listener runs only when PRIMARY+SERVING.
 func (pm *MultipoolerManager) startPubSubListener(ctx context.Context) error {
@@ -982,8 +990,10 @@ func (pm *MultipoolerManager) openConnectionsLocked() {
 
 	// An unmanaged pooler must not create sidecar schema, heartbeat rows or any
 	// other object on the external database, and it has no replication or
-	// logical-slot machinery to poll.
+	// logical-slot machinery to poll. The LISTEN/NOTIFY listener does run: it only issues
+	// LISTEN on pooled connections.
 	if pm.IsUnmanaged() {
+		pm.ensurePubSubListener()
 		return
 	}
 
@@ -1008,11 +1018,7 @@ func (pm *MultipoolerManager) openConnectionsLocked() {
 	}
 
 	// Start PubSub listener for LISTEN/NOTIFY support.
-	if pm.pubsubListener == nil {
-		if err := pm.startPubSubListener(context.TODO()); err != nil {
-			pm.logger.Error("failed to start PubSub listener", "error", err)
-		}
-	}
+	pm.ensurePubSubListener()
 
 	// Start the replication-stats poller (reserved connection metrics for
 	// logical replication), alongside heartbeat/pubsub.

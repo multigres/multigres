@@ -243,6 +243,10 @@ type MultipoolerClient interface {
 	// database's catalog primary and apply the ones on its scope, draining it
 	// when it has just become fenced. Served by every pooler.
 	RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error)
+	// EnsureImportTarget creates an import's operation on the catalog primary
+	// pooler, if absent, for a foreign tablegroup, already served from its
+	// external database.
+	EnsureImportTarget(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.EnsureImportTargetRequest) (*multipoolermanagerdatapb.EnsureImportTargetResponse, error)
 
 	// AckFences records on the catalog primary pooler that the sender's shard
 	// is drained for each fence.
