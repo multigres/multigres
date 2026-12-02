@@ -67,6 +67,13 @@ message RecruitRequest {
 // promotion candidate.
 message RecruitResponse {
   clustermetadata.ConsensusStatus consensus_status = 1;
+
+  // availability_status is the pooler's availability signals as of the end of the
+  // Recruit. A Recruit waits for any in-flight ResignLeadership, so a leader that
+  // resigned reports its REQUESTING_DEMOTION here even when the coordinator's
+  // earlier health snapshot predates it. The coordinator reads it when choosing
+  // among recruits tied on WAL position.
+  clustermetadata.AvailabilityStatus availability_status = 2;
 }
 
 // PromoteRequest carries the coordinator's complete proposal for a new shard

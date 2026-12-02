@@ -40,13 +40,41 @@ import (
 type coordinatorLedRuleChange struct {
 	coordinator           *Coordinator
 	reason                string
-	tryBuildProposal      func(*clustermetadatapb.TermRevocation, []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error)
+	tryBuildProposal      buildFromRecruits
 	checkProposalPossible func(*clustermetadatapb.TermRevocation, []*clustermetadatapb.ConsensusStatus) error
+}
+
+// buildFromRecruits builds a proposal from the Recruit responses so far. Each
+// response has a consensus status; recruitedStatuses extracts them.
+type buildFromRecruits func(
+	revocation *clustermetadatapb.TermRevocation,
+	recruits []*consensusdatapb.RecruitResponse,
+) (*consensusdatapb.CoordinatorProposal, error)
+
+// recruitedStatuses returns the consensus status of each recruit.
+func recruitedStatuses(recruits []*consensusdatapb.RecruitResponse) []*clustermetadatapb.ConsensusStatus {
+	statuses := make([]*clustermetadatapb.ConsensusStatus, 0, len(recruits))
+	for _, r := range recruits {
+		statuses = append(statuses, r.GetConsensusStatus())
+	}
+	return statuses
+}
+
+// recruitedAvailability returns the availability status each recruit reported,
+// keyed by topoclient.ClusterIDString. Poolers that predate the field report none.
+func recruitedAvailability(recruits []*consensusdatapb.RecruitResponse) map[string]*clustermetadatapb.AvailabilityStatus {
+	out := make(map[string]*clustermetadatapb.AvailabilityStatus, len(recruits))
+	for _, r := range recruits {
+		if av := r.GetAvailabilityStatus(); av != nil {
+			out[topoclient.ClusterIDString(r.GetConsensusStatus().GetId())] = av
+		}
+	}
+	return out
 }
 
 func (c *Coordinator) newRuleChange(
 	reason string,
-	tryBuildProposal func(*clustermetadatapb.TermRevocation, []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error),
+	tryBuildProposal buildFromRecruits,
 	checkProposalPossible func(*clustermetadatapb.TermRevocation, []*clustermetadatapb.ConsensusStatus) error,
 ) *coordinatorLedRuleChange {
 	return &coordinatorLedRuleChange{
@@ -211,7 +239,7 @@ func (r *coordinatorLedRuleChange) Run(
 
 type recruitResult struct {
 	pooler *multiorchdatapb.PoolerHealthState
-	cs     *clustermetadatapb.ConsensusStatus // nil if recruit failed
+	resp   *consensusdatapb.RecruitResponse // nil if recruit failed
 }
 
 // dispatchRecruit issues Recruit RPCs to all cohort members concurrently and
@@ -222,7 +250,7 @@ func (r *coordinatorLedRuleChange) dispatchRecruit(ctx context.Context, cohort [
 	recruited := make(chan recruitResult, len(cohort))
 	for _, p := range cohort {
 		go func() {
-			recruited <- recruitResult{pooler: p, cs: r.recruit(ctx, p, revocation)}
+			recruited <- recruitResult{pooler: p, resp: r.recruit(ctx, p, revocation)}
 		}()
 	}
 	return recruited
@@ -236,18 +264,18 @@ func (r *coordinatorLedRuleChange) dispatchRecruit(ctx context.Context, cohort [
 func (r *coordinatorLedRuleChange) collectRecruitsAndBuildProposal(cohort []*multiorchdatapb.PoolerHealthState, revocation *clustermetadatapb.TermRevocation, recruited chan recruitResult) (*consensusdatapb.PromoteRequest, string, error) {
 	var err error
 	var p *consensusdatapb.CoordinatorProposal
-	statuses := make([]*clustermetadatapb.ConsensusStatus, 0, len(cohort))
+	recruits := make([]*consensusdatapb.RecruitResponse, 0, len(cohort))
 	for range len(cohort) {
 		rr := <-recruited
-		if rr.cs == nil {
+		if rr.resp == nil {
 			continue
 		}
-		statuses = append(statuses, rr.cs)
-		p, err = r.tryBuildProposal(revocation, statuses)
+		recruits = append(recruits, rr.resp)
+		p, err = r.tryBuildProposal(revocation, recruits)
 		if err == nil {
-			ids := make([]*clustermetadatapb.ID, 0, len(statuses))
-			for _, s := range statuses {
-				ids = append(ids, s.GetId())
+			ids := make([]*clustermetadatapb.ID, 0, len(recruits))
+			for _, rec := range recruits {
+				ids = append(ids, rec.GetConsensusStatus().GetId())
 			}
 			leaderKey := topoclient.ClusterIDString(p.GetProposalLeader().GetId())
 			propReq := &consensusdatapb.PromoteRequest{
@@ -314,13 +342,14 @@ func (r *coordinatorLedRuleChange) waitForPromotes(ctx context.Context, cohort [
 	return nil
 }
 
-// recruit issues a Recruit RPC to a single pooler and returns the resulting
-// ConsensusStatus, or nil if the call failed or returned an empty status.
+// recruit issues a Recruit RPC to a single pooler and returns its response, or
+// nil if the call failed or returned no consensus status, or one that names a
+// different pooler than the one contacted.
 func (r *coordinatorLedRuleChange) recruit(
 	ctx context.Context,
 	p *multiorchdatapb.PoolerHealthState,
 	revocation *clustermetadatapb.TermRevocation,
-) *clustermetadatapb.ConsensusStatus {
+) *consensusdatapb.RecruitResponse {
 	resp, err := r.coordinator.rpcClient.Recruit(ctx, p.Multipooler, &consensusdatapb.RecruitRequest{
 		TermRevocation: revocation,
 	})
@@ -333,12 +362,19 @@ func (r *coordinatorLedRuleChange) recruit(
 		r.coordinator.logger.WarnContext(ctx, "recruit returned nil ConsensusStatus",
 			"pooler", p.Multipooler.Id.Name)
 		return nil
+	case topoclient.ClusterIDString(resp.GetConsensusStatus().GetId()) != topoclient.ClusterIDString(p.Multipooler.Id):
+		// The response is attributed to the pooler it names, so one that names
+		// another cohort member could overwrite that member's availability.
+		r.coordinator.logger.WarnContext(ctx, "recruit response names a different pooler",
+			"pooler", p.Multipooler.Id.Name,
+			"response_pooler", resp.GetConsensusStatus().GetId().GetName())
+		return nil
 	default:
 		cs := resp.GetConsensusStatus()
 		r.coordinator.logger.InfoContext(ctx, "recruited pooler",
 			"pooler", p.Multipooler.Id.Name,
 			"lsn", cs.GetCurrentPosition().GetLsn())
-		return cs
+		return resp
 	}
 }
 
