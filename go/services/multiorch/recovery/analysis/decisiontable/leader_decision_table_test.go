@@ -114,6 +114,8 @@ func keepaliveAgo(d time.Duration) edit    { return func(c *leaderCase) { c.keep
 func notSeenAgo(d time.Duration) edit      { return func(c *leaderCase) { c.notSeenAge = d } }
 func recruitedAgo(d time.Duration) edit    { return func(c *leaderCase) { c.recruitAge = d } }
 
+func withDefect(d ruleDefect) edit { return func(c *leaderCase) { c.defect = d } }
+
 func stopped(d time.Duration) edit {
 	return func(c *leaderCase) { c.postgres, c.silentFor = pgDown, d }
 }
@@ -338,6 +340,15 @@ func decisionSections() []decisionSection {
 			tc("every pooler reporting, none holds a rule", noRuleYet),
 			tc("only one pooler reporting, none holds a rule", noRuleYet, followers(fsNotSeen, fsNotSeen)),
 		}},
+		{"Rule states that should be impossible", []tableCase{
+			tc("follower-2 holds a different rule with the same number, naming itself", withDefect(defectSameNumberOtherLeader)),
+			tc("follower-2 holds the same rule number with a smaller cohort", withDefect(defectSameNumberOtherCohort)),
+			tc("follower-2 has a proposal outstanding that is older than its decision", withDefect(defectProposalBehindDecision)),
+			tc("the shard's rule names a leader outside its cohort", withDefect(defectLeaderOutsideCohort)),
+			tc("the shard's rule lists follower-1 twice", withDefect(defectDuplicateMember)),
+			tc("the shard's rule needs 4 confirmations from 3 members", withDefect(defectUnsatisfiablePolicy)),
+			tc("the shard's rule has a durability policy of unknown type", withDefect(defectUnreadablePolicy)),
+		}},
 		{"Writes stalling", []tableCase{
 			tc("no pooler reports a quorum commit", quorumCommitAgo(0)),
 			tc("last quorum commit 1s ago", quorumCommitAgo(sec)),
@@ -439,6 +450,14 @@ var problemReasons = map[types.ProblemCode][]struct{ phrase, tag string }{
 		{"self-reported INELIGIBLE", "ineligible"},
 		{"SHUTDOWN", "shut-down"},
 		{"no longer tracked", "untracked"},
+	},
+	types.ProblemShardRuleStateInvalid: {
+		{"different rules numbered", "same-number"},
+		{"already decided", "proposal-behind"},
+		{"outside its cohort", "leader-outside"},
+		{"twice", "duplicate-member"},
+		{"can never confirm", "unsatisfiable"},
+		{"can't be read", "unreadable-policy"},
 	},
 	types.ProblemShardStuck: {
 		{"needs a new leader", "no-takeover"},

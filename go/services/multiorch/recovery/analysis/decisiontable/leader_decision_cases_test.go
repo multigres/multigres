@@ -177,6 +177,28 @@ func (p cohortPolicy) durabilityPolicy() *clustermetadatapb.DurabilityPolicy {
 	panic(fmt.Sprintf("unknown policy %d", int(p)))
 }
 
+// ruleDefect plants a rule that no correct run of the protocol produces.
+type ruleDefect int
+
+const (
+	defectNone ruleDefect = iota
+	// follower-2 holds a different rule with the shard rule's number, naming
+	// itself as leader.
+	defectSameNumberOtherLeader
+	// follower-2 holds the shard rule's number with a different cohort.
+	defectSameNumberOtherCohort
+	// follower-2 has a proposal outstanding that is older than its decision.
+	defectProposalBehindDecision
+	// The shard's rule names a leader outside its cohort.
+	defectLeaderOutsideCohort
+	// The shard's rule lists follower-1 twice.
+	defectDuplicateMember
+	// The shard's rule requires more confirmations than it has members.
+	defectUnsatisfiablePolicy
+	// The shard's rule has a durability policy of unknown type.
+	defectUnreadablePolicy
+)
+
 // neverSeen as leaderReportAge means multiorch holds no report from the leader.
 const neverSeen time.Duration = -1
 
@@ -207,6 +229,7 @@ type leaderCase struct {
 	// takeover's recruit reached the followers.
 	replicationStopped bool
 	followersRecruited bool
+	defect             ruleDefect
 }
 
 // commitsAsTheyWouldBe as quorumCommitAge has realistic derive the age from
@@ -505,6 +528,7 @@ func buildLeaderCase(c leaderCase) *snapshot.Shard {
 	if c.tombstoned {
 		sa.TombstoneIDs = map[topoclient.ComponentID]struct{}{topoclient.ComponentIDString(dtLeader): {}}
 	}
+	plantDefect(sa, c.defect, m)
 	if c.noRuleYet {
 		// Every pooler is up, but none holds a rule; the shard bootstraps with
 		// the policy configured for it.
@@ -514,6 +538,62 @@ func buildLeaderCase(c leaderCase) *snapshot.Shard {
 		sa.BootstrapDurabilityPolicy = m.policy
 	}
 	return sa
+}
+
+// plantDefect changes sa's rules to show defect: the shard's rule as every
+// pooler holds it, or follower-2's own rule.
+func plantDefect(sa *snapshot.Shard, defect ruleDefect, m ruleMaker) {
+	if defect == defectNone {
+		return
+	}
+	follower2 := sa.Poolers[2]
+	self := follower2.GetMultipooler().GetId()
+	setFollower2 := func(pos *clustermetadatapb.RulePosition) {
+		follower2.ConsensusStatus.CurrentPosition.Position = pos
+	}
+	// editShardRule edits, once each, the rules the poolers hold or were told as
+	// decisions; poolers share them.
+	editShardRule := func(edit func(*clustermetadatapb.ShardRule)) {
+		edited := map[*clustermetadatapb.ShardRule]bool{}
+		for _, p := range sa.Poolers {
+			cs := p.GetConsensusStatus()
+			for _, d := range []*clustermetadatapb.ShardRule{
+				cs.GetCurrentPosition().GetPosition().GetDecision(),
+				cs.GetReplicationPrimary().GetPosition().GetDecision(),
+			} {
+				if d != nil && !edited[d] {
+					edited[d] = true
+					edit(d)
+				}
+			}
+		}
+	}
+	switch defect {
+	case defectSameNumberOtherLeader:
+		setFollower2(&clustermetadatapb.RulePosition{Decision: m.rule(5, 0, self)})
+	case defectSameNumberOtherCohort:
+		r := m.rule(5, 0, dtLeader)
+		r.CohortMembers = r.CohortMembers[:2]
+		setFollower2(&clustermetadatapb.RulePosition{Decision: r})
+	case defectProposalBehindDecision:
+		setFollower2(&clustermetadatapb.RulePosition{Decision: m.rule(5, 0, dtLeader), Proposal: m.rule(4, 0, dtLeader)})
+	case defectLeaderOutsideCohort:
+		editShardRule(func(r *clustermetadatapb.ShardRule) { r.CohortMembers = r.CohortMembers[1:] })
+	case defectDuplicateMember:
+		editShardRule(func(r *clustermetadatapb.ShardRule) {
+			r.CohortMembers = slices.Concat(r.CohortMembers, r.CohortMembers[1:2])
+		})
+	case defectUnsatisfiablePolicy:
+		editShardRule(func(r *clustermetadatapb.ShardRule) {
+			r.DurabilityPolicy = &clustermetadatapb.DurabilityPolicy{QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_AT_LEAST_N, RequiredCount: 4}
+		})
+	case defectUnreadablePolicy:
+		editShardRule(func(r *clustermetadatapb.ShardRule) {
+			r.DurabilityPolicy = &clustermetadatapb.DurabilityPolicy{QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN}
+		})
+	default:
+		panic(fmt.Sprintf("unknown rule defect %d", int(defect)))
+	}
 }
 
 // casePrior is the previous leader, which last reported long ago, before it

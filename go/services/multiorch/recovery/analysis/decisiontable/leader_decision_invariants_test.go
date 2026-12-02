@@ -61,6 +61,15 @@ func always(leaderCase) bool { return true }
 
 var leaderInvariants = []leaderInvariant{
 	{
+		// The sweep plants no defects, so this checks for false alerts; the
+		// curated cases show the alert firing.
+		name:    "rule states are reported invalid only when a case plants a defect",
+		applies: always,
+		holds: func(c leaderCase, problems []types.Problem) bool {
+			return hasCode(problems, types.ProblemShardRuleStateInvalid) == (c.defect != defectNone)
+		},
+	},
+	{
 		name:    "only a step-down or a rule naming no leader acts without a fresh report",
 		applies: always,
 		holds: func(_ leaderCase, problems []types.Problem) bool {

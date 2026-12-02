@@ -861,6 +861,59 @@ follower-2  reported 1h ago; postgres is a standby; configured for the leader, n
 -> keep
 
 
+## Rule states that should be impossible
+
+### follower-2 holds a different rule with the same number, naming itself
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names follower-2 as leader (decided); told: rule 5.0 names leader-1 as leader (decided)
+-> demote follower-2 [StaleLeader]; keep, alert [ShardRuleStateInvalid(same-number)]
+
+### follower-2 holds the same rule number with a smaller cohort
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader over leader-1, follower-1 (decided); told: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(same-number)]
+
+### follower-2 has a proposal outstanding that is older than its decision
+shard       rule 4.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided), then rule 4.0 names leader-1 as leader (proposed); told: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(proposal-behind)]
+
+### the shard's rule names a leader outside its cohort
+shard       rule 5.0 names leader-1 as leader over follower-1, follower-2; any 2 of 2 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(leader-outside)]
+
+### the shard's rule lists follower-1 twice
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-1; any 2 of 4 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(duplicate-member)]
+
+### the shard's rule needs 4 confirmations from 3 members
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 4 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(unsatisfiable)]
+
+### the shard's rule has a durability policy of unknown type
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; durability policy of unknown type QUORUM_TYPE_UNKNOWN, 3 members; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(unreadable-policy)]
+   ERROR: LeaderNeedsReplacement failed: leader-needs-replacement: durability policy unavailable: unsupported quorum type: QUORUM_TYPE_UNKNOWN
+
+
 ## Writes stalling
 
 ### no pooler reports a quorum commit
@@ -1129,6 +1182,12 @@ ReplicaNotReplicating: Replica <pooler> has no replication configured
 ReplicaRecruitAbandoned: Follower <pooler> is stranded by an abandoned recruit (revocation outranks the committed rule)
 ShardAtRisk: Shard <shard> could not recover if its leader were lost: cohort members are unreachable
 ShardNeedsInitialization: Shard <shard> needs initialization
+ShardRuleStateInvalid(duplicate-member): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> lists <pooler> in its cohort twice
+ShardRuleStateInvalid(leader-outside): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> names <pooler> as leader, outside its cohort
+ShardRuleStateInvalid(proposal-behind): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: <pooler> has proposal <rule> outstanding but has already decided <rule>
+ShardRuleStateInvalid(same-number): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: <pooler> and <pooler> report different rules numbered <rule>
+ShardRuleStateInvalid(unreadable-policy): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> has a durability policy that can't be read: unsupported quorum type: QUORUM_TYPE_UNKNOWN
+ShardRuleStateInvalid(unsatisfiable): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> can never confirm a write: its cohort can't satisfy its durability policy: durability not satisfied: 3 poolers, required 4
 ShardStuck(no-takeover): Shard <shard> needs a new leader (<cause>) but cannot reach a sufficient recruitment quorum
 ShardStuck(unconfirmed): Shard <shard> cannot confirm leader progress and cannot reach a sufficient recruitment quorum
 StaleLeader: Stale leader detected: <pooler> (stale_leader_position <rule>) is stale, current leader <pooler> (leader_position <rule>)
