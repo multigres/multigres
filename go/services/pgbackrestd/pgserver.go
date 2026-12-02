@@ -64,6 +64,7 @@ func (s *Server) superviseServer(ctx context.Context) {
 }
 
 func (s *Server) servePG(ctx context.Context) {
+	// Remote backup workers can open a local PostgreSQL connection.
 	if err := s.cfg.writePgpass(); err != nil {
 		s.logger.ErrorContext(ctx, "cannot start pgBackRest TLS server", "error", err)
 		return

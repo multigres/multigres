@@ -54,6 +54,15 @@ func (s *Server) admit(ctx context.Context, cmd pb.Command, id string, exclusive
 	if id != "" && id != s.ticket {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("restore ticket is not current"))
 	}
+	if exclusive {
+		// Repository commands can wait for new WAL pushes. Only WAL handlers
+		// (COMMAND_UNSPECIFIED) can drain after WAL admission closes.
+		for other := range s.live {
+			if other.command != pb.Command_COMMAND_UNSPECIFIED {
+				return nil, unavailable("repository command in progress")
+			}
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	r := &request{ctx: ctx, cancel: cancel, done: make(chan struct{}), command: cmd, id: id}
 	if id != "" {
