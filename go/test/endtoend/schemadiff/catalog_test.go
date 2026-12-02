@@ -42,8 +42,7 @@ import (
 // Only the frozen snapshots have their diffs pinned (EachReleaseDiff), so a
 // catalog change elsewhere fails these tests only when it stops converging or
 // stops being additive. Freeze a snapshot here when a pull request changes
-// the catalog. Introspect models tables only, so a release that adds only
-// views or functions (pr1677) diffs to nothing.
+// the catalog.
 var catalogSnapshots = []struct {
 	name string
 	path string
@@ -256,7 +255,8 @@ func TestCatalogHistory_SnapshotIsItsOwnFixpoint(t *testing.T) {
 // versioned snapshot to every later one. The catalog only ever appends tables
 // and nullable or defaulted columns, so every upgrade must apply over the
 // seed rows, keep them, and contain no breaking change. An upgrade may be
-// empty: a release can change only what the model does not hold.
+// empty: a release can change only what the model does not hold, such as a
+// type or a comment.
 func TestCatalogHistory_UpgradesAreAdditive(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)[1:] // without legacy
@@ -315,8 +315,12 @@ func TestCatalogHistory_EachReleaseDiff(t *testing.T) {
 		"pr1693_to_pr1732": {
 			"ALTER TABLE catalog_state ADD COLUMN definition_hash text",
 		},
-		// pr1677 adds a view and a function, which the model does not hold.
-		"pr1732_to_pr1677": {},
+		// pr1677 adds a view and a function.
+		"pr1732_to_pr1677": {
+			"CREATE VIEW operations AS SELECT operation_id,\n    kind,\n    state,\n    (request ->> 'tablegroup_id'::text)::bigint AS tablegroup_id,\n    request ->> 'name'::text AS tablegroup_name,\n    request -> 'shards'::text AS shards,\n    cancel_requested,\n    last_error,\n    created_at,\n    updated_at\n   FROM operation",
+			"CREATE OR REPLACE FUNCTION cancel_operation(uuid)\n RETURNS boolean\n LANGUAGE plpgsql\nAS $function$\n\t\tBEGIN\n\t\t\t-- The catalog_state row lock every catalog writer takes first\n\t\t\t-- (writeCatalog in routing_snapshot.go).\n\t\t\tPERFORM 1 FROM multigres.catalog_state FOR UPDATE;\n\t\t\tUPDATE multigres.operation SET cancel_requested = true, updated_at = now()\n\t\t\tWHERE operation_id = $1 AND kind = 'create_tablegroup' AND state = 'creating' AND NOT cancel_requested;\n\t\t\tRETURN FOUND;\n\t\tEND\n\t\t$function$",
+			"REVOKE EXECUTE ON FUNCTION cancel_operation(uuid) FROM PUBLIC",
+		},
 	}
 	ctx := t.Context()
 	all := readCatalogSnapshots(t)

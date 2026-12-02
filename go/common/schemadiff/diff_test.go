@@ -308,3 +308,126 @@ func TestDiff_VirtualGeneratedColumn(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"CREATE TABLE t (\n\ta integer,\n\tb integer GENERATED ALWAYS AS (a + 1) VIRTUAL\n)"}, sqls(changes))
 }
+
+func view(name, query string, uses ...Use) *View {
+	return &View{Name: name, Query: query, Uses: uses}
+}
+
+func function(name, args, body string, publicExecute bool, uses ...Use) *Function {
+	return &Function{
+		Name: name, Arguments: args, PublicExecute: publicExecute, Uses: uses,
+		Definition: "CREATE OR REPLACE FUNCTION " + name + "(" + args + ") RETURNS integer LANGUAGE sql AS $$" + body + "$$",
+	}
+}
+
+func withObjects(s *Schema, views []*View, fns []*Function) *Schema {
+	s.Views, s.Functions = map[string]*View{}, map[string]*Function{}
+	for _, v := range views {
+		s.Views[v.Name] = v
+	}
+	for _, f := range fns {
+		s.Functions[f.Key()] = f
+	}
+	return s
+}
+
+func TestDiff_CreatesViewsAndFunctionsDependenciesFirst(t *testing.T) {
+	tbl := table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)
+	f := function("f", "x integer", "SELECT x", false)
+	// b reads a, and a calls f: f, then a, then b.
+	a := view("a", "SELECT f(t.a) AS a FROM t", Use{UseTable, "t"}, Use{UseFunction, "f(x integer)"})
+	b := view("b", "SELECT a.a FROM a", Use{UseView, "a"})
+
+	changes, err := Diff(schema(), withObjects(schema(tbl), []*View{b, a}, []*Function{f}), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE TABLE t (\n\ta integer\n)",
+		"CREATE OR REPLACE FUNCTION f(x integer) RETURNS integer LANGUAGE sql AS $$SELECT x$$",
+		"REVOKE EXECUTE ON FUNCTION f(x integer) FROM PUBLIC",
+		"CREATE VIEW a AS SELECT f(t.a) AS a FROM t",
+		"CREATE VIEW b AS SELECT a.a FROM a",
+	}, sqls(changes))
+}
+
+func TestDiff_ChangedViewRebuildsTheViewsThatUseIt(t *testing.T) {
+	tbl := table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)
+	b := view("b", "SELECT a.a FROM a", Use{UseView, "a"})
+	from := withObjects(schema(tbl), []*View{view("a", "SELECT t.a FROM t", Use{UseTable, "t"}), b}, nil)
+	to := withObjects(schema(tbl), []*View{view("a", "SELECT t.a + 1 AS a FROM t", Use{UseTable, "t"}), b}, nil)
+
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "b", SQL: "DROP VIEW b"},
+		{Object: "a", SQL: "DROP VIEW a"},
+		{Object: "a", SQL: "CREATE VIEW a AS SELECT t.a + 1 AS a FROM t"},
+		{Object: "b", SQL: "CREATE VIEW b AS SELECT a.a FROM a"},
+	}, changes)
+}
+
+func TestDiff_RetypedColumnRebuildsTheViewsOnItsTable(t *testing.T) {
+	v := view("v", "SELECT t.a FROM t", Use{UseTable, "t"})
+	other := view("other", "SELECT 1 AS one")
+	from := withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), []*View{v, other}, nil)
+	to := withObjects(schema(table("t", []*Column{{Name: "a", Type: "bigint"}}, nil, nil)), []*View{v, other}, nil)
+
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"DROP VIEW v",
+		"ALTER TABLE t ALTER COLUMN a TYPE bigint",
+		"CREATE VIEW v AS SELECT t.a FROM t",
+	}, sqls(changes))
+
+	// An added column changes nothing a view uses.
+	to = withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}, {Name: "b", Type: "text"}}, nil, nil)), []*View{v, other}, nil)
+	changes, err = Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE t ADD COLUMN b text"}, sqls(changes))
+}
+
+func TestDiff_PublicExecuteAloneIsAGrantOrRevoke(t *testing.T) {
+	from := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", true)})
+	to := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", false)})
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC"}, sqls(changes))
+
+	changes, err = Diff(to, from, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"GRANT EXECUTE ON FUNCTION f() TO PUBLIC"}, sqls(changes))
+}
+
+func TestDiff_ExtraViewsAndFunctions(t *testing.T) {
+	p := &Function{Name: "p", Arguments: "", Procedure: true, PublicExecute: true, Definition: "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$SELECT 1$$"}
+	v := view("v", "SELECT t.a FROM t", Use{UseTable, "t"})
+	from := withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), []*View{v}, []*Function{p})
+
+	changes, err := Diff(from, withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), nil, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "v", SQL: "DROP VIEW v", Breaking: true},
+		{Object: "p()", SQL: "DROP PROCEDURE p()", Breaking: true},
+	}, changes)
+
+	// Kept, they are left alone, unless one uses what changes.
+	to := withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), nil, nil)
+	changes, err = Diff(from, to, Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+
+	to = withObjects(schema(table("t", []*Column{{Name: "a", Type: "text"}}, nil, nil)), nil, nil)
+	_, err = Diff(from, to, Options{KeepExtra: true})
+	require.ErrorContains(t, err, "view v, which the target schema does not have, uses t, which changes")
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+}
+
+func TestDiff_RefusesACycleOfViews(t *testing.T) {
+	// PostgreSQL cannot create such views; a model with a cycle is refused,
+	// not looped over.
+	a := view("a", "SELECT 1", Use{UseView, "b"})
+	b := view("b", "SELECT 2", Use{UseView, "a"})
+	_, err := Diff(schema(), withObjects(schema(), []*View{a, b}, nil), Options{})
+	require.ErrorContains(t, err, "cycle")
+	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
+}
