@@ -128,22 +128,22 @@ func TestDiff_ExistingTable(t *testing.T) {
 	changes, err := Diff(from, to, Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []Change{
-		{Table: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_fk"},
-		{Table: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_check"},
-		{Table: "t", SQL: "DROP INDEX t_old_idx"},
-		{Table: "t", SQL: "ALTER TABLE t DROP COLUMN gone", Breaking: true},
-		{Table: "t", SQL: "ALTER TABLE t ALTER COLUMN id TYPE bigint", Breaking: true},
-		{Table: "t", SQL: "ALTER TABLE t ALTER COLUMN d DROP DEFAULT"},
-		{Table: "t", SQL: "ALTER TABLE t ALTER COLUMN n DROP NOT NULL"},
-		{Table: "t", SQL: "ALTER TABLE t ADD COLUMN added jsonb DEFAULT '{}'::jsonb NOT NULL"},
-		{Table: "t", SQL: "ALTER TABLE t ADD CONSTRAINT t_check CHECK (id > 1)"},
-		{Table: "t", SQL: "CREATE INDEX t_new_idx ON t USING btree (added)"},
+		{Object: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_fk"},
+		{Object: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_check"},
+		{Object: "t", SQL: "DROP INDEX t_old_idx"},
+		{Object: "t", SQL: "ALTER TABLE t DROP COLUMN gone", Breaking: true},
+		{Object: "t", SQL: "ALTER TABLE t ALTER COLUMN id TYPE bigint", Breaking: true},
+		{Object: "t", SQL: "ALTER TABLE t ALTER COLUMN d DROP DEFAULT"},
+		{Object: "t", SQL: "ALTER TABLE t ALTER COLUMN n DROP NOT NULL"},
+		{Object: "t", SQL: "ALTER TABLE t ADD COLUMN added jsonb DEFAULT '{}'::jsonb NOT NULL"},
+		{Object: "t", SQL: "ALTER TABLE t ADD CONSTRAINT t_check CHECK (id > 1)"},
+		{Object: "t", SQL: "CREATE INDEX t_new_idx ON t USING btree (added)"},
 	}, changes)
 }
 
-func TestDiff_KeepExtraTablesLeavesATableOnlyInFromAlone(t *testing.T) {
+func TestDiff_KeepExtraLeavesATableOnlyInFromAlone(t *testing.T) {
 	from := schema(table("legacy", []*Column{{Name: "id", Type: "integer"}}, nil, nil))
-	changes, err := Diff(from, schema(), Options{KeepExtraTables: true})
+	changes, err := Diff(from, schema(), Options{KeepExtra: true})
 	require.NoError(t, err)
 	assert.Empty(t, changes)
 }
@@ -208,14 +208,14 @@ func TestDiff_RekeyedTableRebuildsTheForeignKeysReferencingIt(t *testing.T) {
 	assert.Equal(t, []string{"ALTER TABLE p ADD CONSTRAINT p_check CHECK (id > 0)"}, sqls(changes))
 }
 
-func TestDiff_KeepExtraTablesRefusesAnExtraTableReferencingARekeyedTable(t *testing.T) {
+func TestDiff_KeepExtraRefusesAnExtraTableReferencingARekeyedTable(t *testing.T) {
 	fk := &Constraint{Name: "c_p_fkey", Type: ast.CONSTR_FOREIGN, Definition: "FOREIGN KEY (p) REFERENCES p(id)", References: "p"}
 	from := schema(
 		table("c", []*Column{{Name: "p", Type: "bigint"}}, []*Constraint{fk}, nil),
 		table("p", []*Column{{Name: "id", Type: "bigint", NotNull: true}},
 			[]*Constraint{{Name: "p_pkey", Type: ast.CONSTR_PRIMARY, Definition: "PRIMARY KEY (id)"}}, nil))
 	to := schema(table("p", []*Column{{Name: "id", Type: "bigint", NotNull: true}}, nil, nil))
-	_, err := Diff(from, to, Options{KeepExtraTables: true})
+	_, err := Diff(from, to, Options{KeepExtra: true})
 	require.ErrorContains(t, err, "foreign key c_p_fkey of table c, which the target schema does not have, references table p")
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 }
@@ -243,17 +243,17 @@ func TestDiff_DropsTheTablesOnlyInFrom(t *testing.T) {
 	changes, err := Diff(from, to, Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []Change{
-		{Table: "a", SQL: "ALTER TABLE a DROP CONSTRAINT a_b_fkey"},
-		{Table: "b", SQL: "ALTER TABLE b DROP CONSTRAINT b_a_fkey"},
-		{Table: "k", SQL: "ALTER TABLE k DROP CONSTRAINT k_a_fkey"},
-		{Table: "a", SQL: "DROP TABLE a", Breaking: true},
-		{Table: "b", SQL: "DROP TABLE b", Breaking: true},
-		{Table: "p", SQL: "ALTER TABLE p DROP CONSTRAINT p_pkey"},
-		{Table: "p", SQL: "ALTER TABLE p ADD CONSTRAINT p_pkey PRIMARY KEY (id, r)"},
+		{Object: "a", SQL: "ALTER TABLE a DROP CONSTRAINT a_b_fkey"},
+		{Object: "b", SQL: "ALTER TABLE b DROP CONSTRAINT b_a_fkey"},
+		{Object: "k", SQL: "ALTER TABLE k DROP CONSTRAINT k_a_fkey"},
+		{Object: "a", SQL: "DROP TABLE a", Breaking: true},
+		{Object: "b", SQL: "DROP TABLE b", Breaking: true},
+		{Object: "p", SQL: "ALTER TABLE p DROP CONSTRAINT p_pkey"},
+		{Object: "p", SQL: "ALTER TABLE p ADD CONSTRAINT p_pkey PRIMARY KEY (id, r)"},
 	}, changes)
 
 	// Keeping the extra tables, b's foreign key would pin p_pkey.
-	_, err = Diff(from, to, Options{KeepExtraTables: true})
+	_, err = Diff(from, to, Options{KeepExtra: true})
 	require.ErrorContains(t, err, "foreign key b_p_fkey of table b")
 }
 

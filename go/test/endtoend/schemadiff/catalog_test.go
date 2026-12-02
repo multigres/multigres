@@ -205,7 +205,7 @@ func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 		opts schemadiff.Options
 	}{
 		{"drop_extra", schemadiff.Options{}},
-		{"keep_extra", schemadiff.Options{KeepExtraTables: true}},
+		{"keep_extra", schemadiff.Options{KeepExtra: true}},
 	} {
 		for _, from := range snaps {
 			for _, to := range snaps {
@@ -216,7 +216,7 @@ func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 					c := s.createDB(t, ctx, "have", from.tables...)
 					if to.name == "legacy" {
 						want := "is a serial column"
-						if mode.opts.KeepExtraTables {
+						if mode.opts.KeepExtra {
 							want = "which the target schema does not have, references table"
 						}
 						_, err := schemadiff.Diff(introspectCatalog(t, ctx, c), s.want[to.name], mode.opts)
@@ -226,7 +226,7 @@ func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 					changes := requireConverges(t, ctx, c, s.want[to.name], mode.opts)
 					for _, ch := range changes {
 						if strings.HasPrefix(ch.SQL, "DROP TABLE") {
-							require.False(t, mode.opts.KeepExtraTables, ch.SQL)
+							require.False(t, mode.opts.KeepExtra, ch.SQL)
 						}
 					}
 				})
