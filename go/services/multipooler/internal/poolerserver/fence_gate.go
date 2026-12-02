@@ -467,7 +467,7 @@ func (s *QueryPoolerServer) ApplyFence(ctx context.Context, read FenceRead, drai
 	drainErr := s.runDrain(drainCtx, drainSpec{
 		reason:  drainReasonFence,
 		role:    role,
-		timeout: s.fenceDrainTimeout(drainTimeout),
+		timeout: s.FenceDrainTimeout(drainTimeout),
 		phase:   &g.drainPhase,
 		seal:    d.seal,
 		refusal: mterrors.MTF02.New(),
@@ -528,9 +528,9 @@ func (s *QueryPoolerServer) awaitFenceDrain(ctx context.Context, epoch uint64, d
 	return errFenceDrainCancelled()
 }
 
-// fenceDrainTimeout bounds a fence drain: requested if positive, else the
-// drain grace period if positive, else defaultFenceDrainTimeout.
-func (s *QueryPoolerServer) fenceDrainTimeout(requested time.Duration) time.Duration {
+// FenceDrainTimeout is the bound of a fence drain: requested if positive, else
+// the drain grace period if positive, else defaultFenceDrainTimeout.
+func (s *QueryPoolerServer) FenceDrainTimeout(requested time.Duration) time.Duration {
 	switch {
 	case requested > 0:
 		return requested

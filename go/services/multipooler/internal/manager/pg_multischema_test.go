@@ -75,6 +75,14 @@ func (m *mockPoolerController) ApplyFence(context.Context, poolerserver.FenceRea
 	return nil
 }
 
+// FenceDrainTimeout resolves as a pooler with no drain grace period does.
+func (m *mockPoolerController) FenceDrainTimeout(requested time.Duration) time.Duration {
+	if requested > 0 {
+		return requested
+	}
+	return 30 * time.Second
+}
+
 func (m *mockPoolerController) AwaitStateChange(context.Context, servingstate.RoutingRole, clustermetadatapb.PoolerServingStatus) {
 }
 func (m *mockPoolerController) Executor() (queryservice.QueryService, error) { return nil, nil }

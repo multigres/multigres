@@ -545,10 +545,10 @@ func TestFenceGate_RoleChangeCancelsTheDrain(t *testing.T) {
 // period, else the default.
 func TestFenceDrainTimeout(t *testing.T) {
 	s := newStartRequestTestServer()
-	assert.Equal(t, 7*time.Second, s.fenceDrainTimeout(7*time.Second))
-	assert.Equal(t, s.gracePeriod, s.fenceDrainTimeout(0))
+	assert.Equal(t, 7*time.Second, s.FenceDrainTimeout(7*time.Second))
+	assert.Equal(t, s.gracePeriod, s.FenceDrainTimeout(0))
 	s.gracePeriod = 0
-	assert.Equal(t, defaultFenceDrainTimeout, s.fenceDrainTimeout(0))
+	assert.Equal(t, defaultFenceDrainTimeout, s.FenceDrainTimeout(0))
 }
 
 // FenceClosedOnPrimary holds only for a primary whose gate closed after a

@@ -86,6 +86,11 @@ type PoolerController interface {
 	// UNAVAILABLE. Calls may run concurrently. See fence_gate.go.
 	ApplyFence(ctx context.Context, read FenceRead, drainTimeout time.Duration) error
 
+	// FenceDrainTimeout returns the bound ApplyFence drains with for a
+	// requested drainTimeout: it if positive, else the pooler's drain grace
+	// period if positive, else 30 seconds.
+	FenceDrainTimeout(requested time.Duration) time.Duration
+
 	// FenceGateChanged receives a value whenever the fence gate is armed,
 	// reset (the pooler became primary) or closed.
 	FenceGateChanged() <-chan struct{}
