@@ -4533,8 +4533,8 @@ func (x *FenceScopeSpec) GetShard() string {
 	return ""
 }
 
-// FenceScopesRequest raises an operation's fences on a list of scopes, in one
-// catalog write.
+// FenceScopesRequest raises an operation's fences on a list of scopes and
+// waits until every shard in them is drained.
 type FenceScopesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// database must be the database the pooler serves.
@@ -4547,11 +4547,18 @@ type FenceScopesRequest struct {
 	// operation has already fenced are skipped.
 	Scopes []*FenceScopeSpec `protobuf:"bytes,3,rep,name=scopes,proto3" json:"scopes,omitempty"`
 	// expected_routing_version is the routing version the change is based on,
-	// as GetRoutingSnapshot returned it. A change whose every scope is already
-	// fenced succeeds whatever its value.
+	// as GetRoutingSnapshot returned it. It is checked only when the call has a
+	// fence to insert: a call whose every scope the operation already holds,
+	// FENCED or still FENCING, succeeds or resumes whatever its value.
 	ExpectedRoutingVersion int64 `protobuf:"varint,4,opt,name=expected_routing_version,json=expectedRoutingVersion,proto3" json:"expected_routing_version,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// drain_timeout bounds the drain of each primary pooler in scope, at most
+	// 10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+	// uses the catalog primary's drain grace period, or 30 seconds when that is
+	// zero, and every pooler is asked for that same bound. The call waits for
+	// the acks for the drain timeout plus a fixed margin (see FenceScopes).
+	DrainTimeout  *durationpb.Duration `protobuf:"bytes,5,opt,name=drain_timeout,json=drainTimeout,proto3" json:"drain_timeout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FenceScopesRequest) Reset() {
@@ -4612,10 +4619,20 @@ func (x *FenceScopesRequest) GetExpectedRoutingVersion() int64 {
 	return 0
 }
 
+func (x *FenceScopesRequest) GetDrainTimeout() *durationpb.Duration {
+	if x != nil {
+		return x.DrainTimeout
+	}
+	return nil
+}
+
 // FenceScopesResponse returns the routing version after the change.
 type FenceScopesResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoutingVersion int64                  `protobuf:"varint,1,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// routing_version is the routing version at which every fence of the call
+	// is FENCED: the version of the write that made them FENCED, or the current
+	// version when they all already were.
+	RoutingVersion int64 `protobuf:"varint,1,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -5323,12 +5340,13 @@ const file_multipoolermanagerdata_proto_rawDesc = "" +
 	"\n" +
 	"tablegroup\x18\x01 \x01(\tR\n" +
 	"tablegroup\x12\x14\n" +
-	"\x05shard\x18\x02 \x01(\tR\x05shard\"\xcd\x01\n" +
+	"\x05shard\x18\x02 \x01(\tR\x05shard\"\x8d\x02\n" +
 	"\x12FenceScopesRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12!\n" +
 	"\foperation_id\x18\x02 \x01(\tR\voperationId\x12>\n" +
 	"\x06scopes\x18\x03 \x03(\v2&.multipoolermanagerdata.FenceScopeSpecR\x06scopes\x128\n" +
-	"\x18expected_routing_version\x18\x04 \x01(\x03R\x16expectedRoutingVersion\">\n" +
+	"\x18expected_routing_version\x18\x04 \x01(\x03R\x16expectedRoutingVersion\x12>\n" +
+	"\rdrain_timeout\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\fdrainTimeout\">\n" +
 	"\x13FenceScopesResponse\x12'\n" +
 	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\"\xcf\x01\n" +
 	"\x14UnfenceScopesRequest\x12\x1a\n" +
@@ -5575,15 +5593,16 @@ var file_multipoolermanagerdata_proto_depIdxs = []int32{
 	87, // 64: multipoolermanagerdata.GetRoutingSnapshotResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
 	63, // 65: multipoolermanagerdata.SetRoutingRulesRequest.rules:type_name -> multipoolermanagerdata.ShardRoutingRuleSpec
 	68, // 66: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	68, // 67: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	81, // 68: multipoolermanagerdata.RefreshFencesRequest.drain_timeout:type_name -> google.protobuf.Duration
-	87, // 69: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
-	75, // 70: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
-	71, // [71:71] is the sub-list for method output_type
-	71, // [71:71] is the sub-list for method input_type
-	71, // [71:71] is the sub-list for extension type_name
-	71, // [71:71] is the sub-list for extension extendee
-	0,  // [0:71] is the sub-list for field type_name
+	81, // 67: multipoolermanagerdata.FenceScopesRequest.drain_timeout:type_name -> google.protobuf.Duration
+	68, // 68: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
+	81, // 69: multipoolermanagerdata.RefreshFencesRequest.drain_timeout:type_name -> google.protobuf.Duration
+	87, // 70: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
+	75, // 71: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
+	72, // [72:72] is the sub-list for method output_type
+	72, // [72:72] is the sub-list for method input_type
+	72, // [72:72] is the sub-list for extension type_name
+	72, // [72:72] is the sub-list for extension extendee
+	0,  // [0:72] is the sub-list for field type_name
 }
 
 func init() { file_multipoolermanagerdata_proto_init() }

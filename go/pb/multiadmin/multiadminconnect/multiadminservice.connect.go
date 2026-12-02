@@ -372,9 +372,12 @@ type MultiadminServiceClient interface {
 	SetRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.SetRoutingRulesResponse], error)
 	// DeleteRoutingRules deletes every routing rule of an operation.
 	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
-	// FenceScopes raises an operation's admission fences on a list of scopes,
-	// in one catalog write. Scopes already fenced are skipped, so a retry
-	// succeeds. It records intent only: nothing enforces fences yet.
+	// FenceScopes raises an operation's admission fences on a list of scopes
+	// and returns once the primary of every shard in them has drained and
+	// acknowledged. Scopes already fenced are skipped, so a retry succeeds or
+	// resumes. The call can take up to drain_timeout plus 30 seconds, and
+	// multiadmin adds no deadline of its own: set the request's deadline above
+	// that. See the multipooler manager's FenceScopes for the full contract.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes,
 	// in one catalog write.
@@ -1035,9 +1038,12 @@ type MultiadminServiceHandler interface {
 	SetRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.SetRoutingRulesResponse], error)
 	// DeleteRoutingRules deletes every routing rule of an operation.
 	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
-	// FenceScopes raises an operation's admission fences on a list of scopes,
-	// in one catalog write. Scopes already fenced are skipped, so a retry
-	// succeeds. It records intent only: nothing enforces fences yet.
+	// FenceScopes raises an operation's admission fences on a list of scopes
+	// and returns once the primary of every shard in them has drained and
+	// acknowledged. Scopes already fenced are skipped, so a retry succeeds or
+	// resumes. The call can take up to drain_timeout plus 30 seconds, and
+	// multiadmin adds no deadline of its own: set the request's deadline above
+	// that. See the multipooler manager's FenceScopes for the full contract.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes,
 	// in one catalog write.

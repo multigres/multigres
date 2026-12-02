@@ -542,9 +542,12 @@ export const MultiadminService = {
       kind: MethodKind.Unary,
     },
     /**
-     * FenceScopes raises an operation's admission fences on a list of scopes,
-     * in one catalog write. Scopes already fenced are skipped, so a retry
-     * succeeds. It records intent only: nothing enforces fences yet.
+     * FenceScopes raises an operation's admission fences on a list of scopes
+     * and returns once the primary of every shard in them has drained and
+     * acknowledged. Scopes already fenced are skipped, so a retry succeeds or
+     * resumes. The call can take up to drain_timeout plus 30 seconds, and
+     * multiadmin adds no deadline of its own: set the request's deadline above
+     * that. See the multipooler manager's FenceScopes for the full contract.
      *
      * @generated from rpc multiadmin.MultiadminService.FenceScopes
      */
