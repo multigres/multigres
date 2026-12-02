@@ -28,13 +28,64 @@ import (
 	"time"
 )
 
-// Run starts listening for RPC and HTTP requests,
-// and blocks until it the process gets a signal.
+// runState records how far Start got, so that Stop knows how much there is to
+// unwind. Every value except runStateStopped is set by Start; Stop reads it
+// once and then moves to runStateStopped.
+type runState int
+
+const (
+	// runStateIdle means Start has not run, or returned before it bound
+	// anything. There is nothing to unwind.
+	runStateIdle runState = iota
+	// runStateStarting means the HTTP listener is bound and its serving
+	// goroutine is running, but no gRPC server is serving yet. The listener
+	// has to be closed, but there is no in-flight gRPC work to drain.
+	runStateStarting
+	// runStateServing means Start ran to completion: the gRPC servers are
+	// serving and the full graceful-shutdown sequence applies.
+	runStateServing
+	// runStateStopped means Stop has already run. It makes Stop idempotent.
+	runStateStopped
+)
+
+// Run starts listening for RPC and HTTP requests, blocks until the process
+// gets a signal, and then shuts down gracefully.
+//
+// It is Start, Wait and Stop in the order those are meant to be used; a
+// caller that needs to drive the phases itself can call them directly
+// instead.
+func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer) error {
+	defer sv.Stop()
+	if err := sv.Start(bindAddress, port, grpcServers...); err != nil {
+		return err
+	}
+	return sv.Wait()
+}
+
+// Start brings the process up to serving: it binds the HTTP port and starts
+// serving it, creates the gRPC servers, fires the run hooks, and then serves
+// the gRPC servers. It does not block.
+//
+// Every error return leaves the ServEnv in a state Stop can unwind, so a
+// caller must call Stop (directly or through Run's deferred call) even when
+// Start fails. Half-started is the dangerous state here: by the time a late
+// phase fails, the gRPC port may already be accepting and the run hooks may
+// already hold resources nothing else will release.
 //
 // The gRPC servers are created before the run hooks, so services can register
 // on any of them, and served after. The serving hooks (OnServing) run last,
 // once they serve.
-func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer) error {
+func (sv *ServEnv) Start(bindAddress string, port int, grpcServers ...*GrpcServer) error {
+	// Install the signal handler first, before anything below can block or
+	// bind a port. Until signal.Notify runs, SIGTERM keeps its default
+	// disposition and kills the process outright - which, for a SIGTERM
+	// arriving during a late startup phase, means dying with the gRPC port
+	// already accepting connections and nothing unwinding. In particular it
+	// covers the serving hooks, which make the process reachable to the rest
+	// of the cluster. With the handler in place such a SIGTERM lands in
+	// exitChan instead, and the shutdown that follows is the ordinary one.
+	signal.Notify(sv.exitChan, syscall.SIGTERM, syscall.SIGINT)
+
 	sv.PopulateListeningURL(int32(port))
 
 	// Start the HTTP server early so liveness/startup probes respond
@@ -45,9 +96,7 @@ func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer)
 	if err != nil {
 		return fmt.Errorf("failed to listen on HTTP port %d: %w", port, err)
 	}
-
-	// Close the HTTP listener on every early return; the normal shutdown below closes it first.
-	defer func() { _ = l.Close() }()
+	sv.setRunState(runStateStarting, l)
 
 	// If port was 0, log the actual allocated port
 	if port == 0 {
@@ -101,27 +150,73 @@ func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer)
 		}
 	}
 
-	// Catch SIGTERM before the serving hooks make the process reachable: a signal
-	// while they run is held in exitChan and handled below, with lameduck and
-	// OnClose, instead of killing the process.
-	signal.Notify(sv.exitChan, syscall.SIGTERM, syscall.SIGINT)
+	// Serving before the serving hooks, not after: the gRPC servers really are
+	// serving by now, and the hooks are what make this process reachable to
+	// the rest of the cluster. A SIGTERM that lands while they run therefore
+	// gets the full shutdown sequence, OnTermSync hooks included, which is
+	// what takes a published record back out again.
+	sv.setRunState(runStateServing, l)
 	sv.FireServingHooks()
 
 	slog.Info("service successfully started", "port", port)
-	// Wait for signal
+	return nil
+}
+
+// Wait blocks until the process is asked to terminate, by SIGTERM, SIGINT or
+// InitiateShutdown. It returns nil; the error return is there so callers do
+// not have to change if a future failure needs propagating.
+func (sv *ServEnv) Wait() error {
 	<-sv.exitChan
+	return nil
+}
+
+// Stop shuts the process down gracefully: asynchronous OnTerm hooks, then the
+// OnTermSync hooks and the remainder of the lameduck period, then the HTTP
+// listener, the OnClose hooks and finally telemetry.
+//
+// It is safe to call after a Start that failed partway, and safe to call more
+// than once - repeat calls do nothing. How much it does depends on how far
+// Start got: after a Start that never bound the HTTP port there is nothing to
+// unwind at all, and after one that failed before the gRPC servers were
+// serving it closes the HTTP listener and runs the OnClose hooks but does not
+// drain servers that never served or sit out the lameduck period for callers
+// that never reached them.
+func (sv *ServEnv) Stop() {
+	state, l := sv.takeRunState()
+	if state == runStateStopped {
+		return
+	}
+
+	// Stop routing signals to exitChan. Nothing reads it any more, and a
+	// second SIGTERM arriving mid-shutdown should take its default
+	// disposition rather than sit in the buffer unread.
+	signal.Stop(sv.exitChan)
+
+	if state == runStateIdle {
+		return
+	}
 
 	startTime := time.Now()
-	slog.Info("entering lameduck mode", "period", sv.lameduckPeriod.Get())
 	slog.Info("firing asynchronous OnTerm hooks")
 	go sv.onTermHooks.Fire()
 
-	sv.fireOnTermSyncHooks(sv.onTermTimeout.Get())
-	if remain := sv.lameduckPeriod.Get() - time.Since(startTime); remain > 0 {
-		slog.Info(fmt.Sprintf("sleeping an extra %v after OnTermSync to finish lameduck period", remain))
-		time.Sleep(remain)
+	// OnTermSync hooks drain in-flight work from servers that are serving -
+	// GrpcServer.Serve registers its GracefulStop as one. After a Start that
+	// failed before any server served there is nothing to drain, and no
+	// reason to hold the process in lameduck for callers that never reached
+	// it.
+	if state == runStateServing {
+		slog.Info("entering lameduck mode", "period", sv.lameduckPeriod.Get())
+		sv.fireOnTermSyncHooks(sv.onTermTimeout.Get())
+		if remain := sv.lameduckPeriod.Get() - time.Since(startTime); remain > 0 {
+			slog.Info(fmt.Sprintf("sleeping an extra %v after OnTermSync to finish lameduck period", remain))
+			time.Sleep(remain)
+		}
 	}
-	_ = l.Close()
+
+	if l != nil {
+		_ = l.Close()
+	}
 
 	slog.Info("shutting down gracefully")
 	sv.fireOnCloseHooks(sv.onCloseTimeout.Get())
@@ -136,5 +231,25 @@ func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer)
 	}
 
 	sv.SetListeningURL(url.URL{})
-	return nil
+}
+
+// setRunState records the phase Start has reached, along with the HTTP
+// listener Stop has to close.
+func (sv *ServEnv) setRunState(state runState, l net.Listener) {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	sv.state = state
+	sv.httpListener = l
+}
+
+// takeRunState returns the phase Start reached and the HTTP listener it bound,
+// and marks the ServEnv stopped in the same critical section, so that only the
+// first Stop gets anything to unwind.
+func (sv *ServEnv) takeRunState() (runState, net.Listener) {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	state, l := sv.state, sv.httpListener
+	sv.state = runStateStopped
+	sv.httpListener = nil
+	return state, l
 }

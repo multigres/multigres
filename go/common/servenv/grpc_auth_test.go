@@ -22,6 +22,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// registerAuthPluginForTest registers an auth plugin and unregisters it again
+// when the test ends. authPlugins is a process-global registry with no removal
+// of its own, so a test that left its entry behind would make the next run in
+// the same process fail on the duplicate - which is what any -count above one
+// does.
+func registerAuthPluginForTest(t *testing.T, name string, authPlugin func() (Authenticator, error)) error {
+	t.Helper()
+	t.Cleanup(func() { delete(authPlugins, name) })
+	return RegisterAuthPlugin(name, authPlugin)
+}
+
 func TestGetAuthenticator_UnknownPlugin(t *testing.T) {
 	_, err := GetAuthenticator("nonexistent-plugin")
 	require.Error(t, err)
@@ -37,11 +48,11 @@ func TestRegisterAuthPlugin_Duplicate(t *testing.T) {
 	dummyPlugin := func() (Authenticator, error) {
 		return nil, nil
 	}
-	err := RegisterAuthPlugin(pluginName, dummyPlugin)
+	err := registerAuthPluginForTest(t, pluginName, dummyPlugin)
 	require.NoError(t, err)
 
 	// Second registration with same name should fail
-	err = RegisterAuthPlugin(pluginName, dummyPlugin)
+	err = registerAuthPluginForTest(t, pluginName, dummyPlugin)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), pluginName)
 	assert.Contains(t, err.Error(), "already registered")
@@ -57,7 +68,7 @@ func TestRegisterAndGetAuthPlugin(t *testing.T) {
 	}
 
 	// Register the plugin
-	err := RegisterAuthPlugin(pluginName, pluginInit)
+	err := registerAuthPluginForTest(t, pluginName, pluginInit)
 	require.NoError(t, err)
 
 	// Get the plugin
