@@ -50,6 +50,9 @@ type RuleStorer interface {
 	// Always returns a non-nil position when err is nil (the initial row guarantees a row exists).
 	ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error)
 	UpdateRule(ctx context.Context, update *RuleUpdateBuilder) (*clustermetadatapb.PoolerPosition, error)
+	// DecideStuckProposal decides an undecided proposal exactly as proposed,
+	// once its quorum is confirmed. Requires the action lock.
+	DecideStuckProposal(ctx context.Context) (*clustermetadatapb.PoolerPosition, error)
 	// CreateRuleTables creates multigres.current_rule and multigres.rule_history
 	// if they do not already exist, and inserts the initial row for the default
 	// shard, populated with the given durability policy. bootstrapID is recorded
@@ -740,7 +743,6 @@ func (rs *ruleStore) maybeDecideStuckProposal(
 	}
 
 	stuckProposal := current.GetPosition().GetProposal()
-	stuckRuleNumber := stuckProposal.GetRuleNumber()
 
 	var decidePolicy consensus.PolicyWithCohort
 	if update.skipOutgoingQuorum {
@@ -752,43 +754,92 @@ func (rs *ruleStore) maybeDecideStuckProposal(
 			return nil, false, fmt.Errorf("propagation: computing decision->proposal transition: %w", err)
 		}
 	}
-	if err := rs.syncStandby.SetPolicy(lockedCtx, decidePolicy); err != nil {
-		return nil, false, fmt.Errorf("propagation: pre-promote GUC: %w", err)
-	}
-
-	promoted := false
+	var promotionHook promotionFn
 	if isPromotion {
-		if err := update.promotionHook(lockedCtx); err != nil {
-			return nil, false, fmt.Errorf("propagation: promotion hook: %w", err)
-		}
-		promoted = true
+		promotionHook = update.promotionHook
 	}
-
-	// Confirm the stuck proposal's own quorum before trusting it: a no-op
-	// write under the policy above only succeeds if that proposal's WAL is
-	// already durable across the required standbys. Under skipOutgoingQuorum
-	// this isn't proving anything about the old proposal specifically — the
-	// cert already establishes safety — it's just an ordinary commit needed
-	// to make progress.
-	confirmStartedAt := time.Now()
-	confirmedLSN, err := rs.confirmProposalQuorum(lockedCtx, stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm())
+	// Under skipOutgoingQuorum the confirm write proves nothing about the old
+	// proposal — the cert already establishes safety — it's just an ordinary
+	// commit needed to make progress.
+	decidedPos, err := rs.decideAsProposed(ctx, lockedCtx, stuckProposal, decidePolicy, promotionHook)
 	if err != nil {
-		return nil, false, fmt.Errorf("propagation: failed to confirm stuck proposal quorum: %w", err)
+		return nil, false, fmt.Errorf("propagation: %w", err)
 	}
+	return decidedPos, isPromotion, nil
+}
 
-	// coordinatorID and createdAt are decided exactly as the proposal
-	// already stands too, same as leader/cohort/policy: this call decides
-	// what was already proposed, it doesn't write anything new, so every
-	// field of the resulting decision comes from the proposal itself.
+// decideAsProposed decides proposal with every field as proposed, including
+// its coordinator and creation time: it writes nothing new. It applies policy
+// to the GUC, runs promotionHook if non-nil (pg_promote), then confirms the
+// proposal's quorum with a no-op write on it, which succeeds only once the
+// proposal's WAL is durable on the standbys policy requires. Propagation and
+// DecideStuckProposal both decide a stuck proposal this way. Requires the rule
+// row to have been read under lock (lockedCtx).
+func (rs *ruleStore) decideAsProposed(
+	ctx, lockedCtx context.Context,
+	proposal *clustermetadatapb.ShardRule,
+	policy consensus.PolicyWithCohort,
+	promotionHook promotionFn,
+) (*clustermetadatapb.PoolerPosition, error) {
+	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
+		return nil, fmt.Errorf("pre-decide GUC: %w", err)
+	}
+	if promotionHook != nil {
+		if err := promotionHook(lockedCtx); err != nil {
+			return nil, fmt.Errorf("promotion hook: %w", err)
+		}
+	}
+	ruleNumber := proposal.GetRuleNumber()
+	confirmStartedAt := time.Now()
+	confirmedLSN, err := rs.confirmProposalQuorum(lockedCtx, ruleNumber.GetCoordinatorTerm(), ruleNumber.GetLeaderSubterm())
+	if err != nil {
+		return nil, fmt.Errorf("failed to confirm stuck proposal quorum: %w", err)
+	}
 	decidedPos, err := rs.markProposalAsDecision(ctx,
-		stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm(),
-		topoclient.ClusterIDString(stuckProposal.GetCoordinatorId()), stuckProposal.GetCreationTime().AsTime(),
+		ruleNumber.GetCoordinatorTerm(), ruleNumber.GetLeaderSubterm(),
+		topoclient.ClusterIDString(proposal.GetCoordinatorId()), proposal.GetCreationTime().AsTime(),
 		&quorumProof{lsn: confirmedLSN, startedAt: confirmStartedAt})
 	if err != nil {
-		return nil, false, fmt.Errorf("propagation: failed to finish deciding stuck proposal: %w", err)
+		return nil, fmt.Errorf("failed to finish deciding stuck proposal: %w", err)
+	}
+	return decidedPos, nil
+}
+
+// DecideStuckProposal decides an undecided proposal exactly as proposed, as
+// when the write that made it timed out waiting on standbys. It confirms the
+// proposal's quorum under the policy of the decision and proposal combined, the
+// same GUC the interrupted write used, so it succeeds only if the proposal is
+// durable; then it applies the decided rule's policy. Returns the position
+// unchanged if nothing is undecided. When to try is the caller's choice.
+// Requires the action lock, and postgres to be a primary.
+func (rs *ruleStore) DecideStuckProposal(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
+	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
+		return nil, fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	current, lockedCtx, err := rs.readCurrentRuleLocked(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	if consensus.IsRuleDecided(current.GetPosition()) {
+		return current, nil
 	}
 
-	return decidedPos, promoted, nil
+	both, err := expectedSyncStandbyPolicy(current.GetPosition())
+	if err != nil {
+		return nil, fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	decided, err := rs.decideAsProposed(ctx, lockedCtx, current.GetPosition().GetProposal(), both, nil)
+	if err != nil {
+		return nil, fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	incoming, err := expectedSyncStandbyPolicy(decided.GetPosition())
+	if err != nil {
+		return nil, fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	if err := rs.syncStandby.SetPolicy(lockedCtx, incoming); err != nil {
+		return nil, fmt.Errorf("DecideStuckProposal: post-decide GUC: %w", err)
+	}
+	return decided, nil
 }
 
 // UpdateRule writes a new rule to current_rule and rule_history.

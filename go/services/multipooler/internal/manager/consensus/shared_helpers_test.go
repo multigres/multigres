@@ -64,11 +64,14 @@ func testBootstrapID() *clustermetadatapb.ID {
 type failingSyncStandbyManager struct {
 	setPolicyErrs  []error
 	setPolicyCalls int
+	// policies is every policy SetPolicy was called with, in order.
+	policies []commonconsensus.PolicyWithCohort
 }
 
-func (f *failingSyncStandbyManager) SetPolicy(_ context.Context, _ commonconsensus.PolicyWithCohort) error {
+func (f *failingSyncStandbyManager) SetPolicy(_ context.Context, policy commonconsensus.PolicyWithCohort) error {
 	i := f.setPolicyCalls
 	f.setPolicyCalls++
+	f.policies = append(f.policies, policy)
 	if i < len(f.setPolicyErrs) {
 		return f.setPolicyErrs[i]
 	}

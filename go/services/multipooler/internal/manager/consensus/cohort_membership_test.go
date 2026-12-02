@@ -38,6 +38,10 @@ func (f *fakeCohortRuleStore) UpdateRule(context.Context, *RuleUpdateBuilder) (*
 	return f.pos, nil
 }
 
+func (f *fakeCohortRuleStore) DecideStuckProposal(context.Context) (*clustermetadatapb.PoolerPosition, error) {
+	return f.pos, nil
+}
+
 func (f *fakeCohortRuleStore) CreateRuleTables(context.Context, *clustermetadatapb.DurabilityPolicy, *clustermetadatapb.ID) error {
 	return nil
 }

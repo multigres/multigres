@@ -75,6 +75,21 @@ type fakeRuleStore struct {
 	reconcileGUCErr    error
 	clearSyncCalled    bool
 	clearSyncErr       error
+	decideStuckCalls   int
+}
+
+// DecideStuckProposal counts the call and makes the proposal the decision.
+func (f *fakeRuleStore) DecideStuckProposal(_ context.Context) (*clustermetadatapb.PoolerPosition, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.decideStuckCalls++
+	if proposal := f.pos.GetPosition().GetProposal(); proposal != nil {
+		f.pos = &clustermetadatapb.PoolerPosition{
+			Position: &clustermetadatapb.RulePosition{Decision: proposal},
+			Lsn:      f.pos.GetLsn(),
+		}
+	}
+	return f.pos, nil
 }
 
 func (f *fakeRuleStore) observePositionCallCount() int {
