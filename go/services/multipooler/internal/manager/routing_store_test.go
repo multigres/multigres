@@ -72,7 +72,9 @@ func (f *fakeRoutingTx) writes() []fakeRoutingCall {
 	for _, c := range f.calls {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectRoutingRulesSQL,
-			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL:
+			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL,
+			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery, snapshotShardIndicesQuery,
+			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery:
 			continue
 		}
 		out = append(out, c)
@@ -113,6 +115,16 @@ func routingCatalogResults(rules ...[]any) map[string]*sqltypes.Result {
 			"rule_id", "operation_id", "scope", "from_tablegroup_id", "from_table_id",
 			"to_tablegroup_id", "to_shard_id", "to_shard_key_id", "created_version",
 		}, rules),
+		// The same layout, as loadRoutingSnapshot reads it.
+		snapshotTableGroupsQuery: mock.MakeQueryResult([]string{"tablegroup_id", "name", "state"}, [][]any{
+			{1, "default", "active"}, {2, "srctg", "active"}, {3, "commerce", "active"},
+		}),
+		snapshotShardsQuery: mock.MakeQueryResult([]string{"shard_id", "tablegroup_id", "shard_name", "range_start", "range_end", "state"}, [][]any{
+			{1, 1, "0-inf", "", "", "active"},
+			{2, 2, "0-inf", "", "", "active"},
+			{11, 3, "0-80", "", "80", "active"},
+			{12, 3, "80-inf", "80", "", "active"},
+		}),
 		countDefaultTablesSQL: mock.MakeQueryResult([]string{"count"}, [][]any{{0}}),
 		selectOperationSQL:    mock.MakeQueryResult([]string{"kind", "state"}, [][]any{{importOperationKind, "preparing"}}),
 		selectFencesSQL: fenceResult(

@@ -510,10 +510,11 @@ func TestApplyFenceChange(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, catalogRoutingChange, got)
 		assert.Equal(t, []fakeRoutingCall{{sql: deleteFenceSQL, args: []any{int64(70)}}, {sql: deleteFenceSQL, args: []any{int64(71)}}}, tx.writes())
-		assert.Equal(t, []fenceShard{
-			{id: 11, tablegroup: "commerce", name: "0-80", state: "active"},
-			{id: 2, tablegroup: "srctg", name: "0-inf", state: "active"},
-		}, result.liftedShards)
+		var lifted []string
+		for _, sh := range result.liftedShards {
+			lifted = append(lifted, shardName(sh))
+		}
+		assert.Equal(t, []string{"commerce/0-80", "srctg/0-inf"}, lifted, "read from the catalog before the delete")
 	})
 	for name, c := range map[string]fenceChange{
 		"already fenced": fence(importOp, "commerce", ""),

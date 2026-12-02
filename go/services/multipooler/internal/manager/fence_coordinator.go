@@ -23,10 +23,12 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/tools/retry"
 )
@@ -140,8 +142,8 @@ const fenceCleanupTimeout = 10 * time.Second
 //
 // Any other state needs an ack, so a state this binary does not know waits
 // rather than skips.
-func shardNeedsFenceAck(state string) bool {
-	return state != shardStateRetired
+func shardNeedsFenceAck(state shardingcatalogpb.ShardState) bool {
+	return state != shardingcatalogpb.ShardState_SHARD_STATE_RETIRED
 }
 
 // fenceProgress is how far the acks of a call's fences have come.
@@ -152,44 +154,59 @@ type fenceProgress struct {
 	// missing are the shards that still owe an ack, in fence order and then
 	// shard id order. A shard is in the scope of at most one fence of a call,
 	// since a call's scopes do not overlap.
-	missing []fenceShard
+	missing []*shardingcatalog.Shard
 }
 
-// fenceAckProgress reports, against cat and the recorded acks, how far the
+// fenceAckProgress reports, against snap and the recorded acks, how far the
 // acks of fences, the FENCING fences of operationID's call, have come. A
 // fence that is already FENCED, committed by another call of the operation,
-// owes nothing.
-func (cat *routingCatalog) fenceAckProgress(operationID string, fences []catalogFence, acks map[fenceAckKey]bool) fenceProgress {
+// owes nothing. The fences are looked up by id, so the acks of another fence
+// on the same scope never count.
+func fenceAckProgress(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks map[fenceAckKey]bool) fenceProgress {
 	var p fenceProgress
 	for _, c := range fences {
-		f := cat.fenceByID(c.fenceID)
-		if f == nil || f.operationID != operationID {
+		f, ok := snap.FenceByID(c.fenceID)
+		if !ok || f.OperationID() != operationID {
 			if p.lifted == nil {
 				p.lifted = mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 					"the fence of operation %s on %s was lifted while FenceScopes waited for its acks",
-					operationID, cat.describeLiftedScope(c.scope))
+					operationID, describeSnapshotScope(snap, c.scope))
 			}
 			continue
 		}
-		if f.state == fenceStateFenced {
+		if f.State() == shardingcatalogpb.FenceState_FENCE_STATE_FENCED {
 			continue
 		}
-		for _, s := range cat.scopeShards(f.scope) {
-			if shardNeedsFenceAck(s.state) && !acks[fenceAckKey{fenceID: f.fenceID, shardID: s.id}] {
-				p.missing = append(p.missing, s)
+		for _, sh := range f.Shards() {
+			if shardNeedsFenceAck(sh.State()) && !acks[fenceAckKey{fenceID: f.ID(), shardID: sh.ID()}] {
+				p.missing = append(p.missing, sh)
 			}
 		}
 	}
 	return p
 }
 
-// describeLiftedScope names the scope of a lifted fence. Its tablegroup may
-// have been dropped since, which describeFenceScope cannot name.
-func (cat *routingCatalog) describeLiftedScope(scope fenceScope) string {
-	if _, ok := cat.tablegroups[scope.tablegroupID]; ok {
-		return cat.describeFenceScope(scope)
+// describeSnapshotScope names scope, the scope of a lifted fence, for an
+// error message. Its tablegroup, or shard, may be gone from snap since.
+func describeSnapshotScope(snap *shardingcatalog.Snapshot, scope fenceScope) string {
+	g, ok := snap.TableGroupByID(scope.tablegroupID)
+	if !ok {
+		return fmt.Sprintf("tablegroup %d", scope.tablegroupID)
 	}
-	return fmt.Sprintf("tablegroup %d", scope.tablegroupID)
+	if scope.shardID == 0 {
+		return fmt.Sprintf("tablegroup %q", g.Name())
+	}
+	for _, sh := range g.Shards() {
+		if sh.ID() == scope.shardID {
+			return fmt.Sprintf("shard %q of tablegroup %q", sh.Name(), g.Name())
+		}
+	}
+	return fmt.Sprintf("shard %d of tablegroup %q", scope.shardID, g.Name())
+}
+
+// shardName names a shard as tablegroup/shard, for logs and errors.
+func shardName(sh *shardingcatalog.Shard) string {
+	return sh.TableGroup().Name() + "/" + sh.Name()
 }
 
 // planFenceCommit is the validation of step 3: it returns the fences to move
@@ -197,8 +214,8 @@ func (cat *routingCatalog) describeLiftedScope(scope fenceScope) string {
 // written. A lifted fence fails it. The acks it checks were read under the
 // catalog_state lock, which every write that adds a shard or deletes a fence
 // takes, so a commit is exact: every shard in scope has acknowledged.
-func planFenceCommit(cat *routingCatalog, operationID string, fences []catalogFence, acks map[fenceAckKey]bool) ([]int64, []fenceShard, error) {
-	p := cat.fenceAckProgress(operationID, fences, acks)
+func planFenceCommit(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks map[fenceAckKey]bool) ([]int64, []*shardingcatalog.Shard, error) {
+	p := fenceAckProgress(snap, operationID, fences, acks)
 	if p.lifted != nil {
 		return nil, nil, p.lifted
 	}
@@ -207,7 +224,7 @@ func planFenceCommit(cat *routingCatalog, operationID string, fences []catalogFe
 	}
 	var ids []int64
 	for _, c := range fences {
-		if cat.fenceByID(c.fenceID).state == fenceStateFencing {
+		if f, _ := snap.FenceByID(c.fenceID); f.State() == shardingcatalogpb.FenceState_FENCE_STATE_FENCING {
 			ids = append(ids, c.fenceID)
 		}
 	}
@@ -218,14 +235,14 @@ func planFenceCommit(cat *routingCatalog, operationID string, fences []catalogFe
 // inserted, to delete when the call cannot finish: those that still exist as
 // operationID's FENCING fences. One that another call of the operation
 // committed stays.
-func planFenceAbandon(cat *routingCatalog, operationID string, inserted []int64) []int64 {
-	var ids []int64
+func planFenceAbandon(snap *shardingcatalog.Snapshot, operationID string, inserted []int64) []*shardingcatalog.Fence {
+	var out []*shardingcatalog.Fence
 	for _, id := range inserted {
-		if f := cat.fenceByID(id); f != nil && f.operationID == operationID && f.state == fenceStateFencing {
-			ids = append(ids, id)
+		if f, ok := snap.FenceByID(id); ok && f.OperationID() == operationID && f.State() == shardingcatalogpb.FenceState_FENCE_STATE_FENCING {
+			out = append(out, f)
 		}
 	}
-	return ids
+	return out
 }
 
 // fenceStore is the catalog side of FenceScopes: catalogFenceStore on the
@@ -241,11 +258,11 @@ type fenceStore interface {
 	// commitFences is step 3: it moves fences to FENCED once every shard
 	// that needs to has acknowledged, and returns the shards that still owe
 	// an ack otherwise, writing nothing.
-	commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []fenceShard, error)
+	commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error)
 	// abandonFences deletes the fences of inserted that are still
 	// operationID's FENCING fences (planFenceAbandon), and returns the
 	// shards of the deleted fences.
-	abandonFences(ctx context.Context, operationID string, inserted []int64) (catalogVersions, []fenceShard, error)
+	abandonFences(ctx context.Context, operationID string, inserted []int64) (catalogVersions, []*shardingcatalog.Shard, error)
 }
 
 // fenceScopes raises change's fences and waits for every shard in scope to
@@ -310,13 +327,13 @@ func (pm *MultipoolerManager) fenceScopes(ctx context.Context, store fenceStore,
 
 // describeFenceShards names shards for an error message. No shards means the
 // wait never read the acks.
-func describeFenceShards(shards []fenceShard) string {
+func describeFenceShards(shards []*shardingcatalog.Shard) string {
 	if len(shards) == 0 {
 		return "the shards in scope (the acks could not be read)"
 	}
 	names := make([]string, len(shards))
-	for i, s := range shards {
-		names[i] = s.String()
+	for i, sh := range shards {
+		names[i] = shardName(sh)
 	}
 	return fmt.Sprintf("shards %v", names)
 }
@@ -327,7 +344,7 @@ func describeFenceShards(shards []fenceShard) string {
 // refresh still running when it returns is left to end on its own: its RPC
 // is bounded by ctx, and an in-process refresh of this pooler by its drain
 // timeout.
-func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceStore, operationID string, fences []catalogFence, refresh *multipoolermanagerdatapb.RefreshFencesRequest) (catalogVersions, []fenceShard, error) {
+func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceStore, operationID string, fences []catalogFence, refresh *multipoolermanagerdatapb.RefreshFencesRequest) (catalogVersions, []*shardingcatalog.Shard, error) {
 	type nudge struct {
 		running bool
 		next    time.Time
@@ -335,14 +352,16 @@ func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceSto
 	}
 	nudges := map[int64]*nudge{}
 	returned := make(chan int64)
-	var missing []fenceShard
+	var missing []*shardingcatalog.Shard
 	var lastErr string
 	for {
 		progress, err := store.readFenceProgress(ctx, operationID, fences)
 		switch {
 		case ctx.Err() != nil:
 			return catalogVersions{}, missing, ctx.Err()
-		case mterrors.Code(err) == mtrpcpb.Code_UNAVAILABLE:
+		case mterrors.Code(err) == mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err) == mtrpcpb.Code_INTERNAL:
+			// Not the catalog primary any more, or a catalog that does not
+			// validate, which waiting does not fix.
 			return catalogVersions{}, nil, err
 		case err != nil:
 			if msg := err.Error(); msg != lastErr {
@@ -371,23 +390,23 @@ func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceSto
 		}
 
 		now := time.Now()
-		for _, s := range missing {
-			n := nudges[s.id]
+		for _, sh := range missing {
+			n := nudges[sh.ID()]
 			if n == nil {
 				n = &nudge{backoff: retry.NewExponentialBackoff(fenceNudgeRetryBase, fenceNudgeRetryMax)}
-				nudges[s.id] = n
+				nudges[sh.ID()] = n
 			}
 			if n.running || now.Before(n.next) {
 				continue
 			}
 			n.running = true
 			go func() {
-				if err := pm.nudgeFenceShard(ctx, s, refresh); err != nil && ctx.Err() == nil {
+				if err := pm.nudgeFenceShard(ctx, sh, refresh); err != nil && ctx.Err() == nil {
 					pm.logger.WarnContext(ctx, "failed to refresh the fences of a shard in scope; retrying while it has not acknowledged",
-						"operation_id", operationID, "shard", s.String(), "error", err)
+						"operation_id", operationID, "shard", shardName(sh), "error", err)
 				}
 				select {
-				case returned <- s.id:
+				case returned <- sh.ID():
 				case <-ctx.Done():
 				}
 			}()
@@ -409,9 +428,9 @@ func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceSto
 // shard, found again in the topology on every call, whatever its serving
 // status: an unmanaged pooler whose postgres is down stays routing primary
 // and still answers. The catalog primary refreshes its own shard in process.
-func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, shard fenceShard, req *multipoolermanagerdatapb.RefreshFencesRequest) error {
+func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingcatalog.Shard, req *multipoolermanagerdatapb.RefreshFencesRequest) error {
 	own := pm.record.ShardRef()
-	if shard.tablegroup == own.GetTableGroup() && shard.name == own.GetShard() {
+	if sh.TableGroup().Name() == own.GetTableGroup() && sh.Name() == own.GetShard() {
 		_, err := pm.RefreshFences(ctx, req)
 		return err
 	}
@@ -419,7 +438,7 @@ func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, shard fenceSh
 		return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler has no client to reach the poolers in scope with")
 	}
 	primary, err := commonconsensus.FindRoutingPrimary(ctx, pm.topoClient, &clustermetadatapb.ShardRef{
-		Database: own.GetDatabase(), TableGroup: shard.tablegroup, Shard: shard.name,
+		Database: own.GetDatabase(), TableGroup: sh.TableGroup().Name(), Shard: sh.Name(),
 	})
 	if err != nil {
 		return err
@@ -435,7 +454,7 @@ func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, shard fenceSh
 // opens now rather than at its next periodic re-read. Best effort: failures
 // are logged, and it returns after unfenceNudgeTimeout whatever is left
 // running.
-func (pm *MultipoolerManager) nudgeUnfencedShards(ctx context.Context, shards []fenceShard, version int64) {
+func (pm *MultipoolerManager) nudgeUnfencedShards(ctx context.Context, shards []*shardingcatalog.Shard, version int64) {
 	if len(shards) == 0 {
 		return
 	}
@@ -443,12 +462,12 @@ func (pm *MultipoolerManager) nudgeUnfencedShards(ctx context.Context, shards []
 	defer cancel()
 	req := &multipoolermanagerdatapb.RefreshFencesRequest{MinRoutingVersion: version}
 	done := make(chan struct{}, len(shards))
-	for _, s := range shards {
+	for _, sh := range shards {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			if err := pm.nudgeFenceShard(ctx, s, req); err != nil {
+			if err := pm.nudgeFenceShard(ctx, sh, req); err != nil {
 				pm.logger.InfoContext(ctx, "failed to refresh the fences of an unfenced shard; it reopens at its next re-read",
-					"shard", s.String(), "error", err)
+					"shard", shardName(sh), "error", err)
 			}
 		}()
 	}
@@ -471,8 +490,8 @@ func (s catalogFenceStore) raiseFences(ctx context.Context, change fenceChange) 
 	return s.pm.changeFences(ctx, change)
 }
 
-// readFenceProgress reads the layout, the fences and the acks in one
-// read-only snapshot, after checking that this pooler is still the catalog
+// readFenceProgress reads the catalog and the acks in one read-only
+// snapshot, after checking that this pooler is still the catalog
 // primary: a demoted one would wait on a catalog no pooler acknowledges to.
 func (s catalogFenceStore) readFenceProgress(ctx context.Context, operationID string, fences []catalogFence) (fenceProgress, error) {
 	pm := s.pm
@@ -493,17 +512,17 @@ func (s catalogFenceStore) readFenceProgress(ctx context.Context, operationID st
 	if _, err := tx.Query(execCtx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
 		return fenceProgress{}, mterrors.Wrap(err, "failed to set fence ack read isolation")
 	}
-	cat, acks, err := loadFenceAcks(execCtx, tx, catalogVersions{})
+	snap, acks, err := loadFenceAcks(execCtx, tx)
 	if err != nil {
 		return fenceProgress{}, err
 	}
-	return cat.fenceAckProgress(operationID, fences, acks), nil
+	return fenceAckProgress(snap, operationID, fences, acks), nil
 }
 
-func (s catalogFenceStore) commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []fenceShard, error) {
-	var missing []fenceShard
-	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64) (catalogChange, error) {
-		change, m, err := applyFenceCommit(ctx, tx, current, next, operationID, fences)
+func (s catalogFenceStore) commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
+	var missing []*shardingcatalog.Shard
+	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, next int64) (catalogChange, error) {
+		change, m, err := applyFenceCommit(ctx, tx, next, operationID, fences)
 		missing = m
 		return change, err
 	})
@@ -513,10 +532,10 @@ func (s catalogFenceStore) commitFences(ctx context.Context, operationID string,
 	return versions, missing, nil
 }
 
-func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string, inserted []int64) (catalogVersions, []fenceShard, error) {
-	var shards []fenceShard
-	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, current catalogVersions, _ int64) (catalogChange, error) {
-		change, sh, err := applyFenceAbandon(ctx, tx, current, operationID, inserted)
+func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string, inserted []int64) (catalogVersions, []*shardingcatalog.Shard, error) {
+	var shards []*shardingcatalog.Shard
+	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+		change, sh, err := applyFenceAbandon(ctx, tx, operationID, inserted)
 		shards = sh
 		return change, err
 	})
@@ -526,31 +545,28 @@ func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string
 	return versions, shards, nil
 }
 
-// loadFenceAcks reads the tablegroups, shards and fences into a
-// routingCatalog at current, and every ack, in the caller's transaction.
-func loadFenceAcks(ctx context.Context, tx executor.InternalTx, current catalogVersions) (*routingCatalog, map[fenceAckKey]bool, error) {
-	cat, err := loadCatalogLayout(ctx, tx, current)
+// loadFenceAcks reads the catalog, as a snapshot, and every ack, in the
+// caller's transaction.
+func loadFenceAcks(ctx context.Context, tx executor.InternalTx) (*shardingcatalog.Snapshot, map[fenceAckKey]bool, error) {
+	snap, err := loadCatalogSnapshot(ctx, tx)
 	if err != nil {
-		return nil, nil, err
-	}
-	if cat.fences, err = readFences(ctx, tx); err != nil {
 		return nil, nil, err
 	}
 	acks, err := readFenceAcks(ctx, tx)
 	if err != nil {
 		return nil, nil, err
 	}
-	return cat, acks, nil
+	return snap, acks, nil
 }
 
 // applyFenceCommit is the catalogWriter body of step 3 (planFenceCommit),
 // stamping the fences it moves to FENCED with next.
-func applyFenceCommit(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64, operationID string, fences []catalogFence) (catalogChange, []fenceShard, error) {
-	cat, acks, err := loadFenceAcks(ctx, tx, current)
+func applyFenceCommit(ctx context.Context, tx executor.InternalTx, next int64, operationID string, fences []catalogFence) (catalogChange, []*shardingcatalog.Shard, error) {
+	snap, acks, err := loadFenceAcks(ctx, tx)
 	if err != nil {
 		return catalogNoSnapshotChange, nil, err
 	}
-	ids, missing, err := planFenceCommit(cat, operationID, fences, acks)
+	ids, missing, err := planFenceCommit(snap, operationID, fences, acks)
 	if err != nil || len(ids) == 0 {
 		return catalogNoSnapshotChange, missing, err
 	}
@@ -565,20 +581,20 @@ func applyFenceCommit(ctx context.Context, tx executor.InternalTx, current catal
 // applyFenceAbandon is the catalogWriter body of the cleanup of a call that
 // cannot finish (planFenceAbandon). The deletes take the fences' acks with
 // them. It returns the shards of the deleted fences.
-func applyFenceAbandon(ctx context.Context, tx executor.InternalTx, current catalogVersions, operationID string, inserted []int64) (catalogChange, []fenceShard, error) {
-	cat, _, err := loadFenceAcks(ctx, tx, current)
+func applyFenceAbandon(ctx context.Context, tx executor.InternalTx, operationID string, inserted []int64) (catalogChange, []*shardingcatalog.Shard, error) {
+	snap, err := loadCatalogSnapshot(ctx, tx)
 	if err != nil {
 		return catalogNoSnapshotChange, nil, err
 	}
-	ids := planFenceAbandon(cat, operationID, inserted)
-	var shards []fenceShard
-	for _, id := range ids {
-		if _, err := tx.QueryArgs(ctx, deleteFenceSQL, id); err != nil {
-			return catalogNoSnapshotChange, nil, mterrors.Wrapf(err, "failed to delete admission fence %d", id)
+	abandoned := planFenceAbandon(snap, operationID, inserted)
+	var shards []*shardingcatalog.Shard
+	for _, f := range abandoned {
+		if _, err := tx.QueryArgs(ctx, deleteFenceSQL, f.ID()); err != nil {
+			return catalogNoSnapshotChange, nil, mterrors.Wrapf(err, "failed to delete admission fence %d", f.ID())
 		}
-		shards = append(shards, cat.scopeShards(cat.fenceByID(id).scope)...)
+		shards = append(shards, f.Shards()...)
 	}
-	if len(ids) == 0 {
+	if len(abandoned) == 0 {
 		return catalogNoSnapshotChange, nil, nil
 	}
 	return catalogRoutingChange, shards, nil

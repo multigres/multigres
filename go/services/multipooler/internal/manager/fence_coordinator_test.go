@@ -30,9 +30,11 @@ import (
 	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/rpcclient"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 )
 
@@ -93,20 +95,20 @@ func (s *fakeFenceStore) readFenceProgress(_ context.Context, operationID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
-	return s.cat.fenceAckProgress(operationID, fences, s.acks), nil
+	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.acks), nil
 }
 
-func (s *fakeFenceStore) commitFences(_ context.Context, operationID string, fences []catalogFence) (catalogVersions, []fenceShard, error) {
+func (s *fakeFenceStore) commitFences(_ context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ids, missing, err := planFenceCommit(s.cat, operationID, fences, s.acks)
+	ids, missing, err := planFenceCommit(snapshotOf(s.cat), operationID, fences, s.acks)
 	if err != nil || len(ids) == 0 {
 		return catalogVersions{routingVersion: s.cat.routingVersion}, missing, err
 	}
 	next := s.cat.routingVersion + 1
 	var changed []catalogFence
 	for _, id := range ids {
-		f := s.cat.fenceByID(id)
+		f := catFence(s.cat, id)
 		f.state, f.version = fenceStateFenced, next
 		changed = append(changed, *f)
 	}
@@ -115,19 +117,62 @@ func (s *fakeFenceStore) commitFences(_ context.Context, operationID string, fen
 	return catalogVersions{routingVersion: next}, nil, nil
 }
 
-func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, inserted []int64) (catalogVersions, []fenceShard, error) {
+func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, inserted []int64) (catalogVersions, []*shardingcatalog.Shard, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ids := planFenceAbandon(s.cat, operationID, inserted)
-	if len(ids) == 0 {
+	abandoned := planFenceAbandon(snapshotOf(s.cat), operationID, inserted)
+	if len(abandoned) == 0 {
 		return catalogVersions{routingVersion: s.cat.routingVersion}, nil, nil
 	}
-	var shards []fenceShard
-	for _, id := range ids {
-		shards = append(shards, s.cat.scopeShards(s.cat.fenceByID(id).scope)...)
+	var ids []int64
+	var shards []*shardingcatalog.Shard
+	for _, f := range abandoned {
+		ids = append(ids, f.ID())
+		shards = append(shards, f.Shards()...)
 	}
 	s.deleteLocked("abandon", ids...)
 	return catalogVersions{routingVersion: s.cat.routingVersion}, shards, nil
+}
+
+// catFence returns the fence row of cat with id, or nil.
+func catFence(cat *routingCatalog, id int64) *catalogFence {
+	for i := range cat.fences {
+		if cat.fences[i].fenceID == id {
+			return &cat.fences[i]
+		}
+	}
+	return nil
+}
+
+// snapshotOf returns cat as a validated snapshot, as loadCatalogSnapshot
+// reads it from the catalog tables.
+func snapshotOf(cat *routingCatalog) *shardingcatalog.Snapshot {
+	p := &shardingcatalogpb.Snapshot{}
+	for _, tg := range cat.tablegroups {
+		p.Tablegroups = append(p.Tablegroups, &shardingcatalogpb.TableGroup{
+			TablegroupId: tg.id, Name: tg.name, State: snapshotTableGroupStates[tg.state],
+		})
+	}
+	for _, sh := range cat.shards {
+		kr, err := keyrange.ParseShardName(sh.name)
+		if err != nil {
+			panic(err)
+		}
+		p.Shards = append(p.Shards, &shardingcatalogpb.Shard{
+			ShardId: sh.id, TablegroupId: sh.tablegroupID, Name: sh.name, KeyRange: kr, State: snapshotShardStates[sh.state],
+		})
+	}
+	for _, f := range cat.fences {
+		p.Fences = append(p.Fences, &shardingcatalogpb.Fence{
+			FenceId: f.fenceID, OperationId: f.operationID, TablegroupId: f.scope.tablegroupID,
+			ShardId: nullableID(f.scope.shardID), State: snapshotFenceStates[f.state], Version: f.version,
+		})
+	}
+	snap, err := shardingcatalog.New(p)
+	if err != nil {
+		panic(err)
+	}
+	return snap
 }
 
 // deleteLocked deletes fences, and their acks as the cascade does, in one
@@ -355,10 +400,10 @@ func (env *coordinatorEnv) awaitReads(t *testing.T, from, n int) {
 var ordersShards = []int64{shardOrders, shardO0080, shardO80Inf}
 
 func TestShardNeedsFenceAck(t *testing.T) {
-	assert.True(t, shardNeedsFenceAck(shardStateActive))
-	assert.True(t, shardNeedsFenceAck(shardStatePreparing), "a preparing shard can have a serving primary")
-	assert.False(t, shardNeedsFenceAck(shardStateRetired))
-	assert.True(t, shardNeedsFenceAck("splitting"), "a state this binary does not know waits")
+	assert.True(t, shardNeedsFenceAck(shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE))
+	assert.True(t, shardNeedsFenceAck(shardingcatalogpb.ShardState_SHARD_STATE_PREPARING), "a preparing shard can have a serving primary")
+	assert.False(t, shardNeedsFenceAck(shardingcatalogpb.ShardState_SHARD_STATE_RETIRED))
+	assert.True(t, shardNeedsFenceAck(shardingcatalogpb.ShardState_SHARD_STATE_UNSPECIFIED), "a state this binary does not know waits")
 }
 
 func TestFenceAckProgress(t *testing.T) {
@@ -366,30 +411,30 @@ func TestFenceAckProgress(t *testing.T) {
 	shard := fenceRow(8, importOp, tgCommerce, shardC0040, fenceStateFencing)
 	names := func(p fenceProgress) []string {
 		var out []string
-		for _, s := range p.missing {
-			out = append(out, s.String())
+		for _, sh := range p.missing {
+			out = append(out, shardName(sh))
 		}
 		return out
 	}
 
 	t.Run("a tablegroup fence needs every preparing and active shard", func(t *testing.T) {
 		cat := unfencedCatalog(orders, shard)
-		p := cat.fenceAckProgress(importOp, []catalogFence{orders, shard}, map[fenceAckKey]bool{{7, shardOrders}: true})
+		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders, shard}, map[fenceAckKey]bool{{7, shardOrders}: true})
 		require.NoError(t, p.lifted)
 		assert.Equal(t, []string{"orders/0-80", "orders/80-inf", "commerce/0-40"}, names(p))
 	})
 	t.Run("a retired shard needs none", func(t *testing.T) {
 		cat := unfencedCatalog(orders)
 		cat.shards[shardO80Inf].state = shardStateRetired
-		p := cat.fenceAckProgress(importOp, []catalogFence{orders}, map[fenceAckKey]bool{{7, shardOrders}: true})
+		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, map[fenceAckKey]bool{{7, shardOrders}: true})
 		assert.Equal(t, []string{"orders/0-80"}, names(p))
 	})
 	t.Run("the shards are those of the catalog read, not of the raise", func(t *testing.T) {
 		cat := unfencedCatalog(orders)
 		acks := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
-		assert.Empty(t, cat.fenceAckProgress(importOp, []catalogFence{orders}, acks).missing)
+		assert.Empty(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, acks).missing)
 		cat.shards[90] = &catalogShard{id: 90, tablegroupID: tgOrders, name: "80-c0", state: shardStatePreparing}
-		assert.Equal(t, []string{"orders/80-c0"}, names(cat.fenceAckProgress(importOp, []catalogFence{orders}, acks)))
+		assert.Equal(t, []string{"orders/80-c0"}, names(fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, acks)))
 	})
 	t.Run("acks of another fence on the scope never count", func(t *testing.T) {
 		// Fence 7 was lifted, and 9 raised on the same scope: 7's acks, had
@@ -397,15 +442,15 @@ func TestFenceAckProgress(t *testing.T) {
 		again := fenceRow(9, importOp, tgOrders, 0, fenceStateFencing)
 		cat := unfencedCatalog(again)
 		acks := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
-		assert.Len(t, cat.fenceAckProgress(importOp, []catalogFence{again}, acks).missing, 3)
+		assert.Len(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{again}, acks).missing, 3)
 	})
 	t.Run("a FENCED fence owes nothing", func(t *testing.T) {
 		done := orders
 		done.state = fenceStateFenced
-		assert.Empty(t, unfencedCatalog(done).fenceAckProgress(importOp, []catalogFence{orders}, nil).missing)
+		assert.Empty(t, fenceAckProgress(snapshotOf(unfencedCatalog(done)), importOp, []catalogFence{orders}, nil).missing)
 	})
 	t.Run("a lifted fence fails", func(t *testing.T) {
-		p := unfencedCatalog(shard).fenceAckProgress(importOp, []catalogFence{orders, shard}, nil)
+		p := fenceAckProgress(snapshotOf(unfencedCatalog(shard)), importOp, []catalogFence{orders, shard}, nil)
 		requireRoutingCode(t, p.lifted, mtrpcpb.Code_FAILED_PRECONDITION,
 			`the fence of operation `+importOp+` on tablegroup "orders" was lifted while FenceScopes waited for its acks`)
 	})
@@ -416,20 +461,20 @@ func TestPlanFenceCommit(t *testing.T) {
 	done := fenceRow(8, importOp, tgSrc, 0, fenceStateFenced)
 	all := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
 
-	ids, missing, err := planFenceCommit(unfencedCatalog(orders, done), importOp, []catalogFence{orders, done}, all)
+	ids, missing, err := planFenceCommit(snapshotOf(unfencedCatalog(orders, done)), importOp, []catalogFence{orders, done}, all)
 	require.NoError(t, err)
 	assert.Empty(t, missing)
 	assert.Equal(t, []int64{7}, ids, "only FENCING fences are written")
 
 	cat := unfencedCatalog(orders)
 	delete(all, fenceAckKey{7, shardO80Inf})
-	ids, missing, err = planFenceCommit(cat, importOp, []catalogFence{orders}, all)
+	ids, missing, err = planFenceCommit(snapshotOf(cat), importOp, []catalogFence{orders}, all)
 	require.NoError(t, err)
 	assert.Empty(t, ids)
 	require.Len(t, missing, 1)
-	assert.Equal(t, int64(shardO80Inf), missing[0].id)
+	assert.Equal(t, int64(shardO80Inf), missing[0].ID())
 
-	_, _, err = planFenceCommit(unfencedCatalog(), importOp, []catalogFence{orders}, all)
+	_, _, err = planFenceCommit(snapshotOf(unfencedCatalog()), importOp, []catalogFence{orders}, all)
 	requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, "was lifted")
 }
 
@@ -440,7 +485,9 @@ func TestPlanFenceAbandon(t *testing.T) {
 		fenceRow(9, otherOp, tgCommerce, 0, fenceStateFencing),
 	)
 	// 6 is gone, 8 was committed by another call, 9 is not the operation's.
-	assert.Equal(t, []int64{7}, planFenceAbandon(cat, importOp, []int64{6, 7, 8, 9}))
+	abandoned := planFenceAbandon(snapshotOf(cat), importOp, []int64{6, 7, 8, 9})
+	require.Len(t, abandoned, 1)
+	assert.Equal(t, int64(7), abandoned[0].ID())
 }
 
 func TestFenceScopes_FencedOnlyOnceEveryShardAcked(t *testing.T) {

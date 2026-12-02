@@ -22,6 +22,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 )
@@ -175,7 +176,7 @@ type fenceChangeResult struct {
 	insertedFenceIDs []int64
 	// liftedShards are, for a lift, the shards of the scopes it unfenced,
 	// whose primaries UnfenceScopes refreshes so they reopen at once.
-	liftedShards []fenceShard
+	liftedShards []*shardingcatalog.Shard
 }
 
 // changeFences validates change and, when it alters any fence, writes it
@@ -211,11 +212,22 @@ func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catal
 		return catalogNoSnapshotChange, fenceChangeResult{}, err
 	}
 	var result fenceChangeResult
+	if len(plan.deletes) > 0 {
+		// The shards of the lifted fences, read before the fences go.
+		snap, err := loadCatalogSnapshot(ctx, tx)
+		if err != nil {
+			return catalogNoSnapshotChange, fenceChangeResult{}, err
+		}
+		for _, f := range plan.deletes {
+			if sf, ok := snap.FenceByID(f.fenceID); ok {
+				result.liftedShards = append(result.liftedShards, sf.Shards()...)
+			}
+		}
+	}
 	for _, f := range plan.deletes {
 		if _, err := tx.QueryArgs(ctx, deleteFenceSQL, f.fenceID); err != nil {
 			return catalogNoSnapshotChange, fenceChangeResult{}, mterrors.Wrap(err, "failed to delete admission fence")
 		}
-		result.liftedShards = append(result.liftedShards, cat.scopeShards(f.scope)...)
 	}
 	for _, scope := range plan.inserts {
 		res, err := tx.QueryArgs(ctx, insertFenceSQL, change.operationID, scope.tablegroupID,
@@ -362,43 +374,6 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 func (cat *routingCatalog) fencedByOther(f catalogFence) error {
 	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 		"%s is fenced by operation %s, which has not finished", cat.describeFenceScope(f.scope), f.operationID)
-}
-
-// fenceShard is a shard in the scope of a fence, with the names its poolers
-// are registered under in the topology.
-type fenceShard struct {
-	id         int64
-	tablegroup string
-	name       string
-	state      string
-}
-
-// String names the shard for logs and errors.
-func (s fenceShard) String() string { return s.tablegroup + "/" + s.name }
-
-// scopeShards returns the shards of scope, in shard id order: its own shard,
-// or every shard of its tablegroup, in any state.
-func (cat *routingCatalog) scopeShards(scope fenceScope) []fenceShard {
-	tg := cat.tablegroups[scope.tablegroupID]
-	var out []fenceShard
-	for _, s := range cat.shards {
-		if s.tablegroupID != scope.tablegroupID || (scope.shardID != 0 && s.id != scope.shardID) {
-			continue
-		}
-		out = append(out, fenceShard{id: s.id, tablegroup: tg.name, name: s.name, state: s.state})
-	}
-	slices.SortFunc(out, func(a, b fenceShard) int { return cmp.Compare(a.id, b.id) })
-	return out
-}
-
-// fenceByID returns the fence row with id, or nil.
-func (cat *routingCatalog) fenceByID(id int64) *catalogFence {
-	for i := range cat.fences {
-		if cat.fences[i].fenceID == id {
-			return &cat.fences[i]
-		}
-	}
-	return nil
 }
 
 // checkFenceChangeRequest checks the shape of a change, before it is resolved

@@ -132,8 +132,8 @@ func (c routingClients) standInAcks(ctx context.Context, op string) {
 						f.TableGroup().Name() == constants.DefaultTableGroup {
 						continue
 					}
-					for _, sh := range f.TableGroup().Shards() {
-						if (f.Shard() == nil || f.Shard().ID() == sh.ID()) && sh.State() != shardingcatalogpb.ShardState_SHARD_STATE_RETIRED {
+					for _, sh := range f.Shards() {
+						if sh.State() != shardingcatalogpb.ShardState_SHARD_STATE_RETIRED {
 							acks = append(acks, &mdpb.FenceAck{FenceId: f.ID(), ShardId: sh.ID(), PoolerId: "test-stand-in"})
 						}
 					}
