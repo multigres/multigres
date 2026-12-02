@@ -50,7 +50,12 @@ func PgRewindWithResult(ctx context.Context, logger *slog.Logger, poolerDir, sou
 		"target_pgdata", dataDir,
 		"dry_run", dryRun)
 
-	cmd := executil.Command(ctx, "pg_rewind", args...).AddEnv(walChildEnv(poolerDir)...)
+	env, err := walChildEnv(ctx, poolerDir)
+	if err != nil {
+		result.Message = "Rewind failed"
+		return result, fmt.Errorf("prepare WAL environment: %w", err)
+	}
+	cmd := executil.Command(ctx, "pg_rewind", args...).AddEnv(env...)
 
 	// Set PGPASSWORD environment variable for pg_rewind to use
 	// pg_rewind doesn't reliably use passwords from connection strings

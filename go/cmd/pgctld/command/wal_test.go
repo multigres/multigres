@@ -163,7 +163,9 @@ func TestInvalidWALPoolerDir(t *testing.T) {
 		t.Setenv(backup.WALPoolerDirEnv, dir)
 		require.ErrorContains(t, RunWALCommand(backup.ArchiveWALExecutable, []string{"--probe", "wal-wrapper", "version"}), "absolute path")
 	}
-	for _, v := range walChildEnv("") {
+	env, err := walChildEnv(t.Context(), "")
+	require.NoError(t, err)
+	for _, v := range env {
 		require.False(t, strings.HasPrefix(v, backup.WALPoolerDirEnv+"="))
 	}
 }
@@ -299,6 +301,67 @@ exec /bin/sleep 10
 	require.NoError(t, status.Err())
 }
 
+func TestWALChildEnvRetriesInconclusiveCheck(t *testing.T) {
+	bin := t.TempDir()
+	calls := 0
+	check := func(_ context.Context, dir string, force bool) (uint32, bool) {
+		require.Equal(t, bin, dir)
+		require.True(t, force)
+		calls++
+		if calls == 1 {
+			return 0, true
+		}
+		return backup.WALWrapperVersion, false
+	}
+	env, err := walChildEnvForInstall(t.Context(), check, bin, "/pooler")
+	require.NoError(t, err)
+	require.Equal(t, []string{backup.WALBinDirEnv + "=" + bin, backup.WALPoolerDirEnv + "=/pooler"}, env)
+	require.Equal(t, 2, calls)
+}
+
+func TestWALChildEnvRejectsInconclusiveCheck(t *testing.T) {
+	calls := 0
+	check := func(context.Context, string, bool) (uint32, bool) {
+		calls++
+		return 0, true
+	}
+	env, err := walChildEnvForInstall(t.Context(), check, t.TempDir(), "/pooler")
+	require.ErrorContains(t, err, "remained inconclusive")
+	require.Nil(t, env)
+	require.Equal(t, 3, calls)
+}
+
+func TestWALChildEnvKeepsDefinitiveIncompatibilityFailClosed(t *testing.T) {
+	bin := t.TempDir()
+	// A definite result ends the check, even if it follows a transient failure.
+	for _, unknownBefore := range []int{1, 0} {
+		calls := 0
+		check := func(context.Context, string, bool) (uint32, bool) {
+			calls++
+			return 0, calls <= unknownBefore
+		}
+		env, err := walChildEnvForInstall(t.Context(), check, bin, "/pooler")
+		require.NoError(t, err)
+		require.Equal(t, []string{backup.WALBinDirEnv + "=", backup.WALPoolerDirEnv + "=/pooler"}, env)
+		require.Equal(t, unknownBefore+1, calls, "retry only inconclusive checks")
+	}
+}
+
+func TestWALChildEnvStopsRetryingOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	check := func(context.Context, string, bool) (uint32, bool) {
+		calls++
+		cancel()
+		return 0, true
+	}
+	env, err := walChildEnvForInstall(ctx, check, t.TempDir(), "/pooler")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, env)
+	require.Equal(t, 1, calls)
+}
+
 func TestWALChildEnvDoesNotUsePATHFallback(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "approved bin with spaces")
 	require.NoError(t, os.Mkdir(bin, 0o700))
@@ -311,7 +374,8 @@ func TestWALChildEnvDoesNotUsePATHFallback(t *testing.T) {
 	var cache walInstallCache
 	assertResolution := func(binDir string, wantOK bool) {
 		t.Helper()
-		env := walChildEnvForInstall(t.Context(), &cache, binDir, "/pooler")
+		env, err := walChildEnvForInstall(t.Context(), cache.check, binDir, "/pooler")
+		require.NoError(t, err)
 		for _, command := range []string{backup.ArchiveWALCommand, backup.RestoreWALCommand} {
 			cmd := executil.Command(t.Context(), "/bin/sh", "-c", command).AddEnv(env...)
 			if wantOK {
@@ -342,9 +406,10 @@ fi
 	assertResolution(bin, true)
 
 	// A sibling disappearing after launch must not send execution to PATH.
-	launchedEnv := walChildEnvForInstall(t.Context(), &cache, bin, "/pooler")
+	launchedEnv, err := walChildEnvForInstall(t.Context(), cache.check, bin, "/pooler")
+	require.NoError(t, err)
 	require.NoError(t, os.Remove(archive))
-	err := executil.Command(t.Context(), "/bin/sh", "-c", backup.ArchiveWALCommand).AddEnv(launchedEnv...).Run()
+	err = executil.Command(t.Context(), "/bin/sh", "-c", backup.ArchiveWALCommand).AddEnv(launchedEnv...).Run()
 	var exit *exec.ExitError
 	require.ErrorAs(t, err, &exit)
 	require.Equal(t, 127, exit.ExitCode())

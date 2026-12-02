@@ -89,25 +89,47 @@ func RunWALCommand(name string, args []string) error {
 
 // The postgres launcher and pg_rewind must agree on the absolute executable
 // directory and pooler root, including standalone CLI starts and restarts.
-func walChildEnv(dir string) []string {
+func walChildEnv(ctx context.Context, dir string) ([]string, error) {
 	binDir, _ := walSiblingDir()
-	return walChildEnvForInstall(context.TODO(), &walInstall, binDir, dir)
+	return walChildEnvForInstall(ctx, walInstall.check, binDir, dir)
 }
 
-func walChildEnvForInstall(ctx context.Context, cache *walInstallCache, binDir, dir string) []string {
-	// Always override the inherited value, even when we cannot validate the
-	// siblings. An empty value fails the stored shell command's expansion.
+func walChildEnvForInstall(ctx context.Context, check func(context.Context, string, bool) (uint32, bool), binDir, dir string) ([]string, error) {
+	// Always override the inherited value. For a definitively unusable install,
+	// an empty value fails the stored shell command's expansion.
 	approved := ""
 	if filepath.IsAbs(binDir) {
-		if version, _ := cache.check(ctx, binDir, true); version == backup.WALWrapperVersion {
-			approved = binDir
+		const attempts = 3
+		for attempt := range attempts {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			version, unknown := check(ctx, binDir, true)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !unknown {
+				if version == backup.WALWrapperVersion {
+					approved = binDir
+				}
+				break
+			}
+			// Do not freeze a transient probe failure into the postmaster's
+			// environment. If retries are exhausted, let the caller retry launch.
+			if attempt == attempts-1 {
+				return nil, fmt.Errorf("WAL executable check in %q remained inconclusive after %d attempts", binDir, attempts)
+			}
 		}
 	}
 	env := []string{backup.WALBinDirEnv + "=" + approved}
 	if dir != "" {
 		env = append(env, backup.WALPoolerDirEnv+"="+dir)
 	}
-	return env
+	return env, nil
 }
 
 // Cache definitive results by file identity. Transient failures are retried.

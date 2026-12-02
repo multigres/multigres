@@ -178,7 +178,7 @@ func (s *PgCtldService) StartPostgreSQLWithResult(ctx context.Context) (*StartRe
 
 	// Start PostgreSQL
 	logger.InfoContext(ctx, "starting Postgres server", "data_dir", config.PostgresDataDir)
-	if err := startPostgreSQLWithConfig(logger, config); err != nil {
+	if err := startPostgreSQLWithConfig(ctx, logger, config, walChildEnv); err != nil {
 		return nil, fmt.Errorf("failed to start PostgreSQL: %w", err)
 	}
 
@@ -351,7 +351,12 @@ func removeStalePostmasterPID(logger *slog.Logger, pidFile string, pid int) {
 	}
 }
 
-func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlConfig) error {
+func startPostgreSQLWithConfig(ctx context.Context, logger *slog.Logger, config *pgctld.PostgresCtlConfig, walEnv func(context.Context, string) ([]string, error)) error {
+	env, err := walEnv(ctx, config.PoolerDir)
+	if err != nil {
+		return fmt.Errorf("prepare WAL environment: %w", err)
+	}
+
 	// Use pg_ctl to start PostgreSQL properly as a daemon
 	// Pass port, listen_addresses, and unix_socket_directories as command-line parameters for portability
 	postgresOpts := fmt.Sprintf("-c config_file=%s -c port=%d -c listen_addresses=%s -c unix_socket_directories=%s",
@@ -365,10 +370,10 @@ func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlCo
 		"-W", // don't wait - we'll check readiness ourselves
 	}
 
-	logger.Info("starting Postgres with configuration", "port", config.Port, "data_dir", config.PostgresDataDir, "config_file", config.PostgresConfigFile)
+	logger.InfoContext(ctx, "starting Postgres with configuration", "port", config.Port, "data_dir", config.PostgresDataDir, "config_file", config.PostgresConfigFile)
 
 	cmd := exec.Command("pg_ctl", args...)
-	cmd.Env = append(os.Environ(), walChildEnv(config.PoolerDir)...)
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -379,7 +384,7 @@ func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlCo
 	// If orphan detection environment variables are set, spawn a watchdog process
 	// that will stop postgres if the test parent dies or testdata dir is deleted
 	if servenv.IsTestOrphanDetectionEnabled() {
-		logger.Info("spawning watchdog process for orphan detection")
+		logger.InfoContext(ctx, "spawning watchdog process for orphan detection")
 		watchdogCmd := exec.Command(
 			"run_command_if_parent_dies.sh",
 			"pg_ctl", "stop",
@@ -394,10 +399,10 @@ func startPostgreSQLWithConfig(logger *slog.Logger, config *pgctld.PostgresCtlCo
 		}
 		// Environment variables automatically inherit
 		if err := watchdogCmd.Start(); err != nil {
-			logger.Warn("failed to start watchdog process", "error", err)
+			logger.WarnContext(ctx, "failed to start watchdog process", "error", err)
 			// Don't fail the start operation if watchdog fails to start
 		} else {
-			logger.Info("watchdog process started", "pid", watchdogCmd.Process.Pid)
+			logger.InfoContext(ctx, "watchdog process started", "pid", watchdogCmd.Process.Pid)
 		}
 	}
 
