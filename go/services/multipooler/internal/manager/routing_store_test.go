@@ -37,6 +37,9 @@ import (
 type fakeRoutingTx struct {
 	results map[string]*sqltypes.Result
 	calls   []fakeRoutingCall
+	// insertedFences counts insertFenceSQL calls, each of which returns fence
+	// id 500 plus its count.
+	insertedFences int64
 }
 
 type fakeRoutingCall struct {
@@ -50,6 +53,10 @@ func (f *fakeRoutingTx) Query(ctx context.Context, sql string) (*sqltypes.Result
 
 func (f *fakeRoutingTx) QueryArgs(_ context.Context, sql string, args ...any) (*sqltypes.Result, error) {
 	f.calls = append(f.calls, fakeRoutingCall{sql: sql, args: args})
+	if sql == insertFenceSQL {
+		f.insertedFences++
+		return mock.MakeQueryResult([]string{"fence_id"}, [][]any{{500 + f.insertedFences}}), nil
+	}
 	if r, ok := f.results[sql]; ok {
 		return r, nil
 	}
@@ -65,7 +72,7 @@ func (f *fakeRoutingTx) writes() []fakeRoutingCall {
 	for _, c := range f.calls {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectRoutingRulesSQL,
-			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL:
+			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL:
 			continue
 		}
 		out = append(out, c)
@@ -315,8 +322,8 @@ func (env *tableGroupTestEnv) expectCatalogWrite(results map[string]*sqltypes.Re
 	env.expect("^"+regexp.QuoteMeta(selectOtherOperationsSQL)+"$", []string{"operation_id", "tablegroup_id"}, nil)
 	env.expect("^"+regexp.QuoteMeta(deleteOperationRulesSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(insertRoutingRuleSQL)+"$", nil, nil)
-	env.expect("^"+regexp.QuoteMeta(insertFenceSQL)+"$", nil, nil)
-	env.expect("^"+regexp.QuoteMeta(updateFenceSQL)+"$", nil, nil)
+	env.expect("^"+regexp.QuoteMeta(insertFenceSQL)+"$", []string{"fence_id"}, [][]any{{int64(500)}})
+	env.expect("^"+regexp.QuoteMeta(markFenceFencedSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(deleteFenceSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(snapshotTableGroupsQuery)+"$", []string{"tablegroup_id", "name", "state"}, [][]any{
 		{int64(1), "default", "active"}, {int64(2), "srctg", "active"}, {int64(3), "commerce", "active"},

@@ -36,11 +36,16 @@ import (
 // same data accept writes at once.
 //
 // A scope has at most one fence row, which exists only while the scope is
-// fenced: raising a fence writes FENCED, stamped with the routing_version it
-// commits at, and lifting it deletes the row. Like rule writes, fence writes
-// are writeCatalog writers, validated here against a routingCatalog loaded
-// under the catalog_state row lock. One change fences or unfences a list of
-// scopes, all or nothing, at one routing version.
+// fenced, and a row always belongs to the operation that inserted it: no
+// write changes a row's operation or scope, so its fence_id names one fence of
+// one operation, and the acks recorded for it (fence_acks.go) are acks of that
+// fence. Raising a fence inserts a FENCING row, stamped with the
+// routing_version it commits at; FenceScopes moves it to FENCED once every
+// shard in its scope has acknowledged it (fence_coordinator.go); lifting it
+// deletes the row and its acks. Like rule writes, fence writes are
+// writeCatalog writers, validated here against a routingCatalog loaded under
+// the catalog_state row lock. One change fences or unfences a list of scopes,
+// all or nothing, at one routing version.
 //
 // Only an unfinished operation holds fences: a fence can be raised only by an
 // operation that has not finished, and every catalog write that finishes an
@@ -64,15 +69,10 @@ import (
 // Primary poolers enforce fences (see the fence gate in poolerserver and
 // fence_refresh.go): a pooler whose scope is fenced refuses new application
 // work with MTF02 once it has read the fence, which it does on RefreshFences,
-// on start and on promotion. FenceScopes does not refresh any pooler yet, so a
-// fence it raises is enforced only once each pooler of the scope refreshes. A
-// later change raises a list as FENCING, refreshes and drains every pooler of
-// every scope, and only then writes FENCED; if that fails, it deletes the rows
-// it inserted.
-//
-// A primary pooler drained for a fence records an ack of it in
-// multigres.admission_fence_ack (fence_acks.go), which deleting the fence
-// deletes in the same transaction. Nothing reads the acks yet.
+// on start and on promotion, and once drained it acknowledges the fence. A
+// fence in either state closes the gate; FENCED says, in addition, that every
+// shard of the scope has acknowledged it, which is what a rule change needs
+// (checkRuleFences).
 // ============================================================================
 
 // Fence states, as stored in multigres.admission_fence.state.
@@ -86,9 +86,11 @@ const (
 FROM multigres.admission_fence ORDER BY fence_id`
 
 	insertFenceSQL = `INSERT INTO multigres.admission_fence (operation_id, tablegroup_id, shard_id, state, version)
-VALUES ($1::uuid, $2, $3, $4, $5)`
+VALUES ($1::uuid, $2, $3, $4, $5) RETURNING fence_id`
 
-	updateFenceSQL = `UPDATE multigres.admission_fence SET operation_id = $2::uuid, state = $3, version = $4 WHERE fence_id = $1`
+	// markFenceFencedSQL moves a fence to FENCED. Like every fence write, it
+	// leaves the row's operation and scope as they are.
+	markFenceFencedSQL = `UPDATE multigres.admission_fence SET state = $2, version = $3 WHERE fence_id = $1`
 
 	deleteFenceSQL = `DELETE FROM multigres.admission_fence WHERE fence_id = $1`
 
@@ -142,70 +144,99 @@ type fenceChange struct {
 	expectedRoutingVersion int64
 }
 
-// fenceWrite is one fence row a validated change writes.
-type fenceWrite struct {
-	// fenceID is the row at the scope to update or, for a lift, delete; 0 to
-	// insert one.
-	fenceID int64
-	scope   fenceScope
-	// state is the state to write, unset for a lift.
-	state string
-	// version is the routing version the existing row was set at, 0 for a
-	// new row.
-	version int64
+// fencePlan is what a validated fence change writes: the scopes of the change
+// whose fence does not already hold, all at one routing version. A plan that
+// inserts and deletes nothing is a no-op: nothing is written and the routing
+// version does not change.
+type fencePlan struct {
+	// inserts are, for a raise, the scopes to insert a FENCING fence on.
+	inserts []fenceScope
+	// deletes are, for a lift, the operation's fences to delete.
+	deletes []catalogFence
+	// pending are, for a raise, the fences on scopes of the change that the
+	// operation already holds FENCING, from an earlier call that did not
+	// finish. They are kept as they are, with the acks they have, and
+	// FenceScopes waits on them with the fences it inserts.
+	pending []catalogFence
 }
 
-// fencePlan is what a validated fence change writes: the scopes of the change
-// whose fence does not already hold, all at one routing version. An empty plan
-// is a no-op: nothing is written and the routing version does not change.
-type fencePlan struct {
-	writes []fenceWrite
+// fenceChangeResult is what a committed fence change leaves for its RPC.
+type fenceChangeResult struct {
+	// versions are the catalog versions after the write: the routing version
+	// a raise's FENCING fences commit at, or the current versions when the
+	// change wrote nothing.
+	versions catalogVersions
+	// awaitedFences are, for a raise, the FENCING fences FenceScopes waits on
+	// for acks: those the raise inserted, then the pending ones the operation
+	// already held. Empty when every scope was FENCED.
+	awaitedFences []catalogFence
+	// insertedFenceIDs are, for a raise, the ids of the fences it inserted:
+	// the only ones a FenceScopes that cannot finish deletes.
+	insertedFenceIDs []int64
+	// liftedShards are, for a lift, the shards of the scopes it unfenced,
+	// whose primaries UnfenceScopes refreshes so they reopen at once.
+	liftedShards []fenceShard
 }
 
 // changeFences validates change and, when it alters any fence, writes it
-// through writeCatalog. It returns the versions after the change; a change
-// that already holds writes nothing and returns the current versions.
-func (pm *MultipoolerManager) changeFences(ctx context.Context, change fenceChange) (catalogVersions, error) {
-	return pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64) (catalogChange, error) {
-		return applyFenceChange(ctx, tx, current, next, change)
+// through writeCatalog. It returns the versions after the change with what the
+// change did; a change that already holds writes nothing and returns the
+// current versions.
+func (pm *MultipoolerManager) changeFences(ctx context.Context, change fenceChange) (fenceChangeResult, error) {
+	var result fenceChangeResult
+	versions, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64) (catalogChange, error) {
+		written, r, err := applyFenceChange(ctx, tx, current, next, change)
+		result = r
+		return written, err
 	})
+	if err != nil {
+		return fenceChangeResult{}, err
+	}
+	result.versions = versions
+	return result, nil
 }
 
 // applyFenceChange is the catalogWriter body of a fence write: it validates
 // change against the catalog at current and writes its fence rows in tx, all
-// stamped with next.
-func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64, change fenceChange) (catalogChange, error) {
+// stamped with next. A raise inserts FENCING rows; a lift deletes rows, with
+// their acks.
+func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64, change fenceChange) (catalogChange, fenceChangeResult, error) {
 	change.operationID = canonicalOperationID(change.operationID)
 	cat, err := loadRoutingCatalog(ctx, tx, current, change.operationID)
 	if err != nil {
-		return catalogNoSnapshotChange, err
+		return catalogNoSnapshotChange, fenceChangeResult{}, err
 	}
 	plan, err := planFenceChange(cat, change)
 	if err != nil {
-		return catalogNoSnapshotChange, err
+		return catalogNoSnapshotChange, fenceChangeResult{}, err
 	}
-	if len(plan.writes) == 0 {
-		return catalogNoSnapshotChange, nil
-	}
-	for _, w := range plan.writes {
-		if change.lift {
-			if _, err := tx.QueryArgs(ctx, deleteFenceSQL, w.fenceID); err != nil {
-				return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to delete admission fence")
-			}
-			continue
+	var result fenceChangeResult
+	for _, f := range plan.deletes {
+		if _, err := tx.QueryArgs(ctx, deleteFenceSQL, f.fenceID); err != nil {
+			return catalogNoSnapshotChange, fenceChangeResult{}, mterrors.Wrap(err, "failed to delete admission fence")
 		}
-		if w.fenceID == 0 {
-			if _, err := tx.QueryArgs(ctx, insertFenceSQL, change.operationID, w.scope.tablegroupID,
-				nullableID(w.scope.shardID), w.state, next); err != nil {
-				return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to insert admission fence")
-			}
-		} else {
-			if _, err := tx.QueryArgs(ctx, updateFenceSQL, w.fenceID, change.operationID, w.state, next); err != nil {
-				return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to update admission fence")
-			}
-		}
+		result.liftedShards = append(result.liftedShards, cat.scopeShards(f.scope)...)
 	}
-	return catalogRoutingChange, nil
+	for _, scope := range plan.inserts {
+		res, err := tx.QueryArgs(ctx, insertFenceSQL, change.operationID, scope.tablegroupID,
+			nullableID(scope.shardID), fenceStateFencing, next)
+		if err != nil {
+			return catalogNoSnapshotChange, fenceChangeResult{}, mterrors.Wrap(err, "failed to insert admission fence")
+		}
+		var id int64
+		if err := executor.ScanSingleRow(res, &id); err != nil {
+			return catalogNoSnapshotChange, fenceChangeResult{}, mterrors.Wrap(err, "failed to read the new admission fence's id")
+		}
+		result.awaitedFences = append(result.awaitedFences, catalogFence{
+			fenceID: id, operationID: change.operationID, scope: scope, state: fenceStateFencing, version: next,
+		})
+		result.insertedFenceIDs = append(result.insertedFenceIDs, id)
+	}
+	result.awaitedFences = append(result.awaitedFences, plan.pending...)
+	if len(plan.inserts) == 0 && len(plan.deletes) == 0 {
+		return catalogNoSnapshotChange, result, nil
+	}
+	return catalogRoutingChange, result, nil
 }
 
 // planFenceChange validates change against cat and returns what to write.
@@ -214,9 +245,17 @@ func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catal
 // expectedRoutingVersion or a change the catalog does not allow fails with
 // FAILED_PRECONDITION.
 //
-// Each scope whose fence already holds is skipped, and a change in which every
-// scope already holds returns an empty plan whatever its
-// expectedRoutingVersion, so a retry of a change that committed succeeds.
+// A raise inserts a FENCING fence on each scope that has none. A scope the
+// operation already holds is not written: FENCED, it is skipped; FENCING, it
+// is pending, kept with its acks for FenceScopes to wait on. A scope another
+// operation holds is refused, so a raise never takes over another
+// operation's row, or the acks recorded for it. A lift deletes the
+// operation's fence on each scope, in either state.
+//
+// A change with nothing to write returns an empty plan whatever its
+// expectedRoutingVersion, so a retry of a change that committed succeeds, and
+// a retry of a raise whose FenceScopes did not finish resumes waiting on its
+// pending fences.
 //
 // A fence is checked against the catalog's routing version; a lift only
 // against the versions of the fences it lifts (see the comment at the lift).
@@ -251,23 +290,24 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 	for _, r := range scopes {
 		existing := cat.fenceAt(r.scope)
 		ours := existing != nil && existing.operationID == change.operationID
-		w := fenceWrite{scope: r.scope, state: fenceStateFenced}
 		if change.lift {
 			// An operation lifts only its own fences; a scope it holds no
 			// fence on is already unfenced as far as it is concerned.
-			if !ours {
-				continue
+			if ours {
+				plan.deletes = append(plan.deletes, *existing)
 			}
-			w.state = ""
-		} else if ours && existing.state == fenceStateFenced {
 			continue
 		}
-		if existing != nil {
-			w.fenceID, w.version = existing.fenceID, existing.version
+		switch {
+		case existing == nil:
+			plan.inserts = append(plan.inserts, r.scope)
+		case !ours:
+			return fencePlan{}, cat.fencedByOther(*existing)
+		case existing.state == fenceStateFencing:
+			plan.pending = append(plan.pending, *existing)
 		}
-		plan.writes = append(plan.writes, w)
 	}
-	if len(plan.writes) == 0 {
+	if len(plan.inserts) == 0 && len(plan.deletes) == 0 {
 		return plan, nil
 	}
 
@@ -279,11 +319,11 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 		// against the versions the fences it lifts were set at rather than
 		// the catalog's routing version: catalog writes that did not touch
 		// them do not force a retry.
-		for _, w := range plan.writes {
-			if w.version > change.expectedRoutingVersion {
+		for _, f := range plan.deletes {
+			if f.version > change.expectedRoutingVersion {
 				return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 					"the fence on %s was set at routing version %d, after the expected %d",
-					cat.describeFenceScope(w.scope), w.version, change.expectedRoutingVersion)
+					cat.describeFenceScope(f.scope), f.version, change.expectedRoutingVersion)
 			}
 		}
 		return plan, nil
@@ -310,12 +350,55 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 		// being fenced.
 		for _, f := range cat.fences {
 			if f.operationID != change.operationID && f.scope.overlaps(r.scope) {
-				return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-					"%s is fenced by operation %s, which has not finished", cat.describeFenceScope(f.scope), f.operationID)
+				return fencePlan{}, cat.fencedByOther(f)
 			}
 		}
 	}
 	return plan, nil
+}
+
+// fencedByOther refuses to fence a scope that overlaps f, a fence of another
+// operation.
+func (cat *routingCatalog) fencedByOther(f catalogFence) error {
+	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
+		"%s is fenced by operation %s, which has not finished", cat.describeFenceScope(f.scope), f.operationID)
+}
+
+// fenceShard is a shard in the scope of a fence, with the names its poolers
+// are registered under in the topology.
+type fenceShard struct {
+	id         int64
+	tablegroup string
+	name       string
+	state      string
+}
+
+// String names the shard for logs and errors.
+func (s fenceShard) String() string { return s.tablegroup + "/" + s.name }
+
+// scopeShards returns the shards of scope, in shard id order: its own shard,
+// or every shard of its tablegroup, in any state.
+func (cat *routingCatalog) scopeShards(scope fenceScope) []fenceShard {
+	tg := cat.tablegroups[scope.tablegroupID]
+	var out []fenceShard
+	for _, s := range cat.shards {
+		if s.tablegroupID != scope.tablegroupID || (scope.shardID != 0 && s.id != scope.shardID) {
+			continue
+		}
+		out = append(out, fenceShard{id: s.id, tablegroup: tg.name, name: s.name, state: s.state})
+	}
+	slices.SortFunc(out, func(a, b fenceShard) int { return cmp.Compare(a.id, b.id) })
+	return out
+}
+
+// fenceByID returns the fence row with id, or nil.
+func (cat *routingCatalog) fenceByID(id int64) *catalogFence {
+	for i := range cat.fences {
+		if cat.fences[i].fenceID == id {
+			return &cat.fences[i]
+		}
+	}
+	return nil
 }
 
 // checkFenceChangeRequest checks the shape of a change, before it is resolved

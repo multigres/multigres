@@ -111,38 +111,9 @@ func applyRoutingRuleChange(ctx context.Context, tx executor.InternalTx, current
 // loadRoutingCatalog reads what rule validation needs, in a transaction that
 // holds the catalog_state lock at current.
 func loadRoutingCatalog(ctx context.Context, tx executor.InternalTx, current catalogVersions, operationID string) (*routingCatalog, error) {
-	cat := &routingCatalog{
-		routingVersion: current.routingVersion,
-		planEpoch:      current.planEpoch,
-		tablegroups:    map[int64]*catalogTablegroup{},
-		shards:         map[int64]*catalogShard{},
-	}
-
-	result, err := tx.Query(ctx, selectTablegroupsSQL)
+	cat, err := loadCatalogLayout(ctx, tx, current)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read tablegroups")
-	}
-	for _, row := range result.Rows {
-		tg := &catalogTablegroup{}
-		if err := executor.ScanRow(row, &tg.id, &tg.name, &tg.state); err != nil {
-			return nil, mterrors.Wrap(err, "failed to read tablegroup")
-		}
-		cat.tablegroups[tg.id] = tg
-	}
-
-	result, err = tx.Query(ctx, selectShardsSQL)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read shards")
-	}
-	for _, row := range result.Rows {
-		s := &catalogShard{}
-		if err := executor.ScanRow(row, &s.id, &s.tablegroupID, &s.name, &s.state); err != nil {
-			return nil, mterrors.Wrap(err, "failed to read shard")
-		}
-		if s.keyRange, err = keyrange.ParseShardName(s.name); err != nil {
-			return nil, mterrors.Wrapf(err, "shard %d has an invalid name", s.id)
-		}
-		cat.shards[s.id] = s
+		return nil, err
 	}
 
 	if cat.rules, err = readRoutingRules(ctx, tx); err != nil {
@@ -152,7 +123,7 @@ func loadRoutingCatalog(ctx context.Context, tx executor.InternalTx, current cat
 		return nil, err
 	}
 
-	result, err = tx.QueryArgs(ctx, countDefaultTablesSQL, constants.DefaultTableGroup)
+	result, err := tx.QueryArgs(ctx, countDefaultTablesSQL, constants.DefaultTableGroup)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to count default tablegroup tables")
 	}
@@ -190,6 +161,45 @@ func loadRoutingCatalog(ctx context.Context, tx executor.InternalTx, current cat
 				cat.otherOperations[tablegroupID] = id
 			}
 		}
+	}
+	return cat, nil
+}
+
+// loadCatalogLayout reads every tablegroup and shard into a routingCatalog at
+// current, in the caller's transaction, which need not lock anything.
+func loadCatalogLayout(ctx context.Context, tx executor.InternalTx, current catalogVersions) (*routingCatalog, error) {
+	cat := &routingCatalog{
+		routingVersion: current.routingVersion,
+		planEpoch:      current.planEpoch,
+		tablegroups:    map[int64]*catalogTablegroup{},
+		shards:         map[int64]*catalogShard{},
+	}
+
+	result, err := tx.Query(ctx, selectTablegroupsSQL)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read tablegroups")
+	}
+	for _, row := range result.Rows {
+		tg := &catalogTablegroup{}
+		if err := executor.ScanRow(row, &tg.id, &tg.name, &tg.state); err != nil {
+			return nil, mterrors.Wrap(err, "failed to read tablegroup")
+		}
+		cat.tablegroups[tg.id] = tg
+	}
+
+	result, err = tx.Query(ctx, selectShardsSQL)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read shards")
+	}
+	for _, row := range result.Rows {
+		s := &catalogShard{}
+		if err := executor.ScanRow(row, &s.id, &s.tablegroupID, &s.name, &s.state); err != nil {
+			return nil, mterrors.Wrap(err, "failed to read shard")
+		}
+		if s.keyRange, err = keyrange.ParseShardName(s.name); err != nil {
+			return nil, mterrors.Wrapf(err, "shard %d has an invalid name", s.id)
+		}
+		cat.shards[s.id] = s
 	}
 	return cat, nil
 }

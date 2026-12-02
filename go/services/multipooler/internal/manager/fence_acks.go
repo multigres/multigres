@@ -32,7 +32,9 @@ import (
 // gate unread and refuses work until it reads the fence. Deleting a fence
 // deletes its acks (ON DELETE CASCADE), so a missing ack means no guarantee.
 // Acks are not in the routing snapshot: recording one takes no catalog_state
-// lock and advances no version. Nothing reads them yet.
+// lock and advances no version. FenceScopes reads them, to move a fence to
+// FENCED once every shard in its scope has acknowledged it
+// (fence_coordinator.go).
 //
 // Each ack takes a FOR KEY SHARE lock on its fence row before inserting, so a
 // concurrent unfence either committed first (the ack is skipped) or waits and
@@ -64,6 +66,10 @@ ON CONFLICT (fence_id, shard_id) DO UPDATE
 		leader_subterm = EXCLUDED.leader_subterm, acked_at = now()
 	WHERE a.coordinator_term IS NULL OR EXCLUDED.coordinator_term IS NULL
 		OR (EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (a.coordinator_term, a.leader_subterm)`
+
+	// selectFenceAcksSQL reads every ack. The table holds at most one row per
+	// shard of each fence, and fences are few.
+	selectFenceAcksSQL = `SELECT fence_id, shard_id FROM multigres.admission_fence_ack`
 )
 
 // AckFences records that the sender's shard is drained for each fence. See
@@ -106,6 +112,29 @@ func checkFenceAcks(acks []*multipoolermanagerdatapb.FenceAck) error {
 		}
 	}
 	return nil
+}
+
+// fenceAckKey names one ack: a fence and a shard in its scope.
+type fenceAckKey struct {
+	fenceID int64
+	shardID int64
+}
+
+// readFenceAcks returns every recorded ack, in the caller's transaction.
+func readFenceAcks(ctx context.Context, tx executor.InternalTx) (map[fenceAckKey]bool, error) {
+	result, err := tx.Query(ctx, selectFenceAcksSQL)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read admission fence acks")
+	}
+	acks := make(map[fenceAckKey]bool, len(result.Rows))
+	for _, row := range result.Rows {
+		var k fenceAckKey
+		if err := executor.ScanRow(row, &k.fenceID, &k.shardID); err != nil {
+			return nil, mterrors.Wrap(err, "failed to read admission fence ack")
+		}
+		acks[k] = true
+	}
+	return acks, nil
 }
 
 // recordFenceAcks records acks in one transaction (see the file comment). An
