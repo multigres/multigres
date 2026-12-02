@@ -303,8 +303,7 @@ func (s *ShardSetup) newMultipoolerInstance(t *testing.T, name string, grpcPort,
 	// Create multipooler instance with pgBackRest cert paths and port
 	// The name (e.g., "primary") is used as the service-id, combined with cell in the topology
 	multipooler := CreateMultipoolerProcessInstance(t, name, s.TempDir, multipoolerPort, multipoolerHttpPort,
-		"localhost:"+strconv.Itoa(grpcPort), pgctld.PoolerDir, pgPort, s.EtcdClientAddr, s.CellName,
-		s.PgBackRestCertPaths, pgbackrestPort)
+		"localhost:"+strconv.Itoa(grpcPort), pgctld.PoolerDir, pgPort, s.EtcdClientAddr, s.CellName)
 
 	return &MultipoolerInstance{
 		Name:        name,
@@ -315,7 +314,7 @@ func (s *ShardSetup) newMultipoolerInstance(t *testing.T, name string, grpcPort,
 
 // CreateMultipoolerProcessInstance creates a new multipooler process instance configuration.
 // Follows the pattern from multipooler/setup_test.go:createMultipoolerInstance.
-func CreateMultipoolerProcessInstance(t *testing.T, name, baseDir string, grpcPort, httpPort int, pgctldAddr string, pgctldDataDir string, pgPort int, etcdAddr string, cell string, certPaths *local.PgBackRestCertPaths, pgbackrestPort int) *ProcessInstance {
+func CreateMultipoolerProcessInstance(t *testing.T, name, baseDir string, grpcPort, httpPort int, pgctldAddr string, pgctldDataDir string, pgPort int, etcdAddr string, cell string) *ProcessInstance {
 	t.Helper()
 
 	logFile := filepath.Join(baseDir, name, "multipooler.log")
@@ -341,10 +340,6 @@ func CreateMultipoolerProcessInstance(t *testing.T, name, baseDir string, grpcPo
 		SocketFile:  socketFile,
 		Environment: append(utils.BaseTestEnv(), "PGCONNECT_TIMEOUT=5", "POSTGRES_PASSWORD="+TestPostgresPassword, constants.PgDataDirEnvVar+"="+filepath.Join(pgctldDataDir, "pg_data")),
 	}
-
-	// Store pgBackRest cert paths struct and port for later use when starting multipooler
-	inst.PgBackRestCertPaths = certPaths
-	inst.PgBackRestPort = pgbackrestPort
 
 	return inst
 }

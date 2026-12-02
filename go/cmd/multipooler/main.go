@@ -25,6 +25,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/removedflags"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/common/topoclient"
 	"github.com/multigres/multigres/go/services/multipooler"
@@ -74,6 +75,9 @@ func (s *standaloneMultipooler) registerFlags(cmd *cobra.Command) {
 }
 
 func (s *standaloneMultipooler) preRun(cmd *cobra.Command) error {
+	if err := removedflags.Check(cmd.Flags(), removedflags.Multipooler); err != nil {
+		return err
+	}
 	return s.senv.CobraPreRunE(cmd)
 }
 

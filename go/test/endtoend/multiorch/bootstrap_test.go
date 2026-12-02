@@ -21,6 +21,7 @@ package multiorch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonbackup "github.com/multigres/multigres/go/common/backup"
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -391,10 +393,43 @@ func TestBootstrapInitialization(t *testing.T) {
 		t.Logf("Auto-restore succeeded: IsInitialized=%v, HasDataDirectory=%v, PostgresReady=%v, ServerStatus=%s",
 			status.Status.IsInitialized, status.Status.HasDataDirectory,
 			status.Status.PostgresReady, status.Status.PostgresStatus)
+
+		waitForStreaming := func() {
+			require.Eventually(t, func() bool {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				v, err := shardsetup.QueryStringValue(ctx, client.Pooler, "SELECT status FROM pg_stat_wal_receiver")
+				return err == nil && v == "streaming"
+			}, 30*time.Second, 250*time.Millisecond)
+		}
+		waitForStreaming()
+		standbyInst.Multipooler.TerminateGracefully(t.Logf, 5*time.Second)
+		standbyInst.Pgctld.StopPostgres(t)
+		poolerDir := standbyInst.Pgctld.PoolerDir
+		passfile := filepath.Join(poolerDir, "replication.pgpass")
+		legacy := filepath.Join(poolerDir, "pgbackrest", "pgpass")
+		autoConf := filepath.Join(pgDataDir, "postgresql.auto.conf")
+		before, err := os.ReadFile(autoConf)
+		require.NoError(t, err)
+		require.True(t, bytes.Contains(before, []byte(passfile)))
+		require.NoError(t, os.WriteFile(autoConf, bytes.ReplaceAll(before, []byte(passfile), []byte(legacy)), 0o600))
+		require.NoError(t, os.Remove(passfile))
+		require.NoFileExists(t, legacy)
+		// The retained standby has no usable passfile until the restarted
+		// manager rewrites primary_conninfo and restores the SCRAM credential.
+		require.NoError(t, standbyInst.Multipooler.Start(t.Context(), t))
+		waitForStreaming()
+		info, err := os.Stat(passfile)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		after, err := os.ReadFile(autoConf)
+		require.NoError(t, err)
+		require.True(t, bytes.Contains(after, []byte(passfile)))
+		require.False(t, bytes.Contains(after, []byte(legacy)))
 	})
 
 	t.Run("verify archive_command config on all nodes", func(t *testing.T) {
-		// Verify each pooler has archive_command pointing to its own local pgbackrest.conf
+		// Verify each postmaster uses the WAL socket wrapper.
 		for name, inst := range setup.Multipoolers {
 			// Read postgresql.auto.conf
 			autoConfPath := filepath.Join(inst.Pgctld.PoolerDir, "pg_data", "postgresql.auto.conf")
@@ -407,10 +442,8 @@ func TestBootstrapInitialization(t *testing.T) {
 			assert.Contains(t, autoConfStr, "archive_mode = 'on'",
 				"Node %s should have archive_mode enabled", name)
 
-			// Verify archive_command points to this pooler's local pgbackrest.conf
-			expectedConfigPath := filepath.Join(inst.Pgctld.PoolerDir, "pgbackrest", "pgbackrest.conf")
-			assert.Contains(t, autoConfStr, "--config="+expectedConfigPath,
-				"Node %s should have archive_command pointing to local pgbackrest.conf at %s", name, expectedConfigPath)
+			assert.Contains(t, autoConfStr, "archive_command = '"+commonbackup.ArchiveWALCommand+"'",
+				"Node %s should use the local sidecar WAL wrapper", name)
 		}
 	})
 }

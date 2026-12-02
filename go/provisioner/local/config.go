@@ -32,8 +32,7 @@ type BackupConfig struct {
 	Local *LocalBackup `yaml:"local,omitempty"`
 	S3    *S3Backup    `yaml:"s3,omitempty"`
 	// Encrypt requires client-side backup encryption. When true the provisioner
-	// generates a cipher key file (if absent) and starts every multipooler with
-	// --pgbackrest-cipher-key-file, so the initial repository is encrypted at
+	// generates a cipher key file (if absent) and supplies it to every sidecar, so the initial repository is encrypted at
 	// stanza creation. Applies to both local and S3 backups.
 	Encrypt bool `yaml:"encrypt,omitempty"`
 	// CipherKeyFile is the path to the JSON cipher key file mapping repository
@@ -51,6 +50,8 @@ type LocalBackup struct {
 
 // S3Backup holds S3 backup configuration
 type S3Backup struct {
+	CAFile            string `yaml:"ca-file,omitempty"`
+	SkipTLSVerify     bool   `yaml:"skip-tls-verify,omitempty"`
 	Bucket            string `yaml:"bucket"`
 	Region            string `yaml:"region"`
 	Endpoint          string `yaml:"endpoint,omitempty"`
@@ -231,11 +232,47 @@ func (p *localProvisioner) LoadConfig(configPaths []string) error {
 				return fmt.Errorf("failed to unmarshal provisioner config: %w", err)
 			}
 
+			if p.config.Backup.Type == "s3" {
+				return p.config.resolveS3LocalPaths()
+			}
 			return nil
 		}
 	}
 
 	return fmt.Errorf("multigres.yaml not found in any of the provided paths: %v", configPaths)
+}
+
+// Resolve paths once before S3 provisioning so pgctld, sidecar, TLS peers
+// and the topology fingerprint see the same clean absolute paths as refresh.
+func (c *LocalProvisionerConfig) resolveS3LocalPaths() error {
+	resolve := func(paths ...*string) error {
+		for _, path := range paths {
+			if *path == "" {
+				continue
+			}
+			abs, err := filepath.Abs(*path)
+			if err != nil {
+				return err
+			}
+			*path = abs
+		}
+		return nil
+	}
+	if err := resolve(&c.RootWorkingDir, &c.Etcd.DataDir, &c.Backup.CipherKeyFile); err != nil {
+		return err
+	}
+	if c.Backup.S3 != nil {
+		if err := resolve(&c.Backup.S3.CAFile); err != nil {
+			return err
+		}
+	}
+	for zone, cell := range c.Cells {
+		if err := resolve(&cell.Pgctld.PoolerDir, &cell.Pgctld.PgBackRestCertDir, &cell.Pgctld.GRPCSocketFile, &cell.Multipooler.GRPCSocketFile); err != nil {
+			return err
+		}
+		c.Cells[zone] = cell
+	}
+	return nil
 }
 
 // buildBackupConfig creates a BackupConfig from flag values
@@ -259,6 +296,8 @@ func buildBackupConfig(backupConfig map[string]string, baseDir string) BackupCon
 		}
 	case "s3":
 		config.S3 = &S3Backup{
+			CAFile:            backupConfig["s3-ca-file"],
+			SkipTLSVerify:     backupConfig["s3-skip-tls-verify"] == "true",
 			Bucket:            backupConfig["s3-bucket"],
 			Region:            backupConfig["s3-region"],
 			Endpoint:          backupConfig["s3-endpoint"],

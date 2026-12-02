@@ -17,14 +17,12 @@ package backup
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 
 	"github.com/stretchr/testify/require"
 
@@ -32,13 +30,13 @@ import (
 )
 
 func TestCachedListClonesInvalidatesAndFreshAPIsBypass(t *testing.T) {
-	counter := filepath.Join(t.TempDir(), "calls")
+	var calls atomic.Int32
 	json := `[{"backup":[{"label":"backup-one","type":"full","annotation":{"table_group":"tg1","shard":"0"}}]}]`
-	stubPgbackrest(t, strings.Replace(pgbackrestInfoStub(json), "#!/bin/bash\n", fmt.Sprintf("#!/bin/bash\nprintf x >> %q\n", counter), 1))
-	dir := t.TempDir()
-	e, _ := newTestEngine(t, dir, "tg1", "0", "/tmp/backups")
-	config := setupMockPgBackRestConfig(t, dir)
-	e.SetConfigPath(config)
+	e, _ := newTestEngine(t, t.TempDir(), "tg1", "0", "/tmp/backups")
+	e.settings.Sidecar = func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		calls.Add(1)
+		return infoReply(json)(ctx, req)
+	}
 	first, err := e.CachedList(t.Context(), 0)
 	require.NoError(t, err)
 	require.Len(t, first, 1)
@@ -46,19 +44,15 @@ func TestCachedListClonesInvalidatesAndFreshAPIsBypass(t *testing.T) {
 	second, err := e.CachedList(t.Context(), 1)
 	require.NoError(t, err)
 	require.Equal(t, "backup-one", second[0].BackupId)
-	b, err := os.ReadFile(counter)
-	require.NoError(t, err)
-	require.Equal(t, "x", string(b))
+	require.EqualValues(t, 1, calls.Load())
 	_, err = e.ListBackups(t.Context())
 	require.NoError(t, err)
 	_, err = e.List(t.Context(), 0)
 	require.NoError(t, err)
-	e.SetConfigPath(config)
+	e.SetBackupConfig(e.backupCfg)
 	_, err = e.CachedList(t.Context(), 0)
 	require.NoError(t, err)
-	b, err = os.ReadFile(counter)
-	require.NoError(t, err)
-	require.Equal(t, "xxxx", string(b))
+	require.EqualValues(t, 4, calls.Load())
 }
 
 // listOf builds a distinguishable list for the coalescing tests below.

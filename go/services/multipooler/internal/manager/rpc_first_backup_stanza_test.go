@@ -15,9 +15,11 @@
 package manager
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
 )
 
@@ -43,52 +46,44 @@ type stanzaStub struct {
 func newStanzaStub(t *testing.T, infoJSON, createErr string, failAlways bool, failCommands ...string) *stanzaStub {
 	t.Helper()
 	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-
 	callLog := filepath.Join(tmpDir, "calls")
-	infoFile := filepath.Join(tmpDir, "info.json")
-	require.NoError(t, os.WriteFile(infoFile, []byte(infoJSON), 0o644))
-	deletedMarker := filepath.Join(tmpDir, "deleted")
-
 	listingDir := filepath.Join(tmpDir, "listings")
 	require.NoError(t, os.MkdirAll(listingDir, 0o755))
-
-	script := fmt.Sprintf(`#!/bin/bash
-last="${@: -1}"
-cmd="$last"
-case " $* " in
-  *" repo-ls "*) cmd=repo-ls ;;
-esac
-echo "$cmd" >> %[1]s
-case " %[6]s " in
-  *" $cmd "*) echo "ERROR: injected failure of $cmd"; exit 1 ;;
-esac
-case "$cmd" in
-  repo-ls)
-    f=%[7]q/"${last//\//_}"
-    if [ -f "$f" ]; then cat "$f"; else echo '{".":{"type":"path"}}'; fi ;;
-  info) cat %[2]s ;;
-  stanza-delete) touch %[3]s ;;
-  stanza-create)
-    if [ -n %[4]q ] && { [ %[5]t = true ] || [ ! -f %[3]s ]; }; then
-      echo %[4]q
-      exit 1
-    fi ;;
-esac
-exit 0
-`, callLog, infoFile, deletedMarker, createErr, failAlways, strings.Join(failCommands, " "), listingDir)
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
 	poolerDir := filepath.Join(tmpDir, "pooler")
-	pgbackrestDir := filepath.Join(poolerDir, "pgbackrest")
-	require.NoError(t, os.MkdirAll(pgbackrestDir, 0o755))
-	configPath := filepath.Join(pgbackrestDir, "pgbackrest.conf")
-	require.NoError(t, os.WriteFile(configPath, []byte("[global]\nlog-path=/tmp/pgbackrest/logs\n"), 0o600))
-
+	require.NoError(t, os.MkdirAll(poolerDir, 0o755))
 	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
-	pm.backup.SetConfigPath(configPath)
+	deleted := false
+	attachTestSidecar(t, pm, poolerDir, func(_ context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		cmd := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(req.GetCommand().String(), "COMMAND_")), "_", "-")
+		appendLine(t, callLog, cmd)
+		if slices.Contains(failCommands, cmd) || (cmd == "stanza-delete" && slices.Contains(failCommands, "stop")) {
+			return nil, nil, 1, nil
+		}
+		switch req.GetCommand() {
+		case pb.Command_COMMAND_INFO:
+			return []byte(infoJSON), nil, 0, nil
+		case pb.Command_COMMAND_REPO_LS:
+			name := "archive_multigres"
+			if id := req.GetArchiveId(); id != "" {
+				name += "_" + id
+			}
+			if wal := req.GetWalDir(); wal != "" {
+				name += "_" + wal
+			}
+			data, err := os.ReadFile(filepath.Join(listingDir, name))
+			if os.IsNotExist(err) {
+				return []byte(`{".":{"type":"path"}}`), nil, 0, nil
+			}
+			return data, nil, 0, err
+		case pb.Command_COMMAND_STANZA_DELETE:
+			deleted = true
+		case pb.Command_COMMAND_STANZA_CREATE:
+			if createErr != "" && (failAlways || !deleted) {
+				return nil, []byte(createErr), 1, nil
+			}
+		}
+		return nil, nil, 0, nil
+	})
 	return &stanzaStub{callLog: callLog, listingDir: listingDir, pm: pm}
 }
 
@@ -175,7 +170,7 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			name:      "stanza without backups is reset first",
 			marked:    true,
 			info:      stanzaInfoJSON(noValidBackups),
-			wantCalls: []string{"info", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls: []string{"info", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 		{
 			name:      "complete backup of this shard skips stanza work",
@@ -195,7 +190,7 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			marked:    true,
 			info:      stanzaInfoJSON(missingStanzaPath),
 			createErr: "ERROR: [055]: unable to open missing file backup.info",
-			wantCalls: []string{"info", "stanza-create", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls: []string{"info", "stanza-create", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 		{
 			name:        "stale stanza after a reset is not reset twice",
@@ -205,7 +200,7 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			failAlways:  true,
 			wantErrCode: mtrpcpb.Code_INTERNAL,
 			wantErr:     "failed to create pgbackrest stanza",
-			wantCalls:   []string{"info", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls:   []string{"info", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 		{
 			name:        "unrelated stanza-create failure does not delete anything",
@@ -238,7 +233,7 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			failOn:      []string{"stop"},
 			wantErrCode: mtrpcpb.Code_INTERNAL,
 			wantErr:     "failed to remove stale pgbackrest stanza",
-			wantCalls:   []string{"info", "repo-ls", "stop"},
+			wantCalls:   []string{"info", "repo-ls", "stanza-delete"},
 		},
 		{
 			name:        "stanza is not created when the delete fails",
@@ -247,14 +242,14 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			failOn:      []string{"stanza-delete"},
 			wantErrCode: mtrpcpb.Code_INTERNAL,
 			wantErr:     "failed to remove stale pgbackrest stanza",
-			wantCalls:   []string{"info", "repo-ls", "stop", "stanza-delete", "start"},
+			wantCalls:   []string{"info", "repo-ls", "stanza-delete"},
 		},
 		{
 			name:      "stale stanza found only by stanza-create is reset after error 028",
 			marked:    true,
 			info:      stanzaInfoJSON(missingStanzaPath),
 			createErr: "ERROR: [028]: backup and archive info files exist but do not match the database",
-			wantCalls: []string{"info", "stanza-create", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls: []string{"info", "stanza-create", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 		{
 			name:        "retry stops when its delete fails",
@@ -264,7 +259,7 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			failOn:      []string{"stanza-delete"},
 			wantErrCode: mtrpcpb.Code_INTERNAL,
 			wantErr:     "failed to remove stale pgbackrest stanza",
-			wantCalls:   []string{"info", "stanza-create", "repo-ls", "stop", "stanza-delete", "start"},
+			wantCalls:   []string{"info", "stanza-create", "repo-ls", "stanza-delete"},
 		},
 		{
 			name:        "stanza without backups but with a live archive is not reset",
@@ -312,7 +307,7 @@ func TestPrepareStanzaLocked(t *testing.T) {
 			failAlways:  true,
 			wantErrCode: mtrpcpb.Code_INTERNAL,
 			wantErr:     "failed to create pgbackrest stanza",
-			wantCalls:   []string{"info", "stanza-create", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls:   []string{"info", "stanza-create", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 	}
 	for _, tt := range tests {
@@ -379,7 +374,7 @@ func TestPrepareStanzaLocked_BootstrapMarker(t *testing.T) {
 			info:       stanzaInfoJSON(noValidBackups),
 			marked:     true,
 			wantMarked: true,
-			wantCalls:  []string{"info", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls:  []string{"info", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 		{
 			name:      "stanza with no backups and no marker is never reset",
@@ -393,7 +388,7 @@ func TestPrepareStanzaLocked_BootstrapMarker(t *testing.T) {
 			createErr:  stale028,
 			marked:     true,
 			wantMarked: true,
-			wantCalls:  []string{"info", "stanza-create", "repo-ls", "stop", "stanza-delete", "start", "stanza-create"},
+			wantCalls:  []string{"info", "stanza-create", "repo-ls", "stanza-delete", "stanza-create"},
 		},
 		{
 			name:      "existing stanza from no bootstrap is left alone and leaves no marker",

@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/multigres/multigres/go/common/backup"
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
@@ -1096,13 +1097,9 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 		// start; keeping it set means the retry re-runs pg_rewind against the
 		// (by-then-checkpointed) leader and actually recovers.
 		//
-		// pg_rewind copies postgresql.auto.conf from source, baking source's
-		// own pooler paths into pgbackrest commands (restore_command,
-		// archive_command). Patch them back to this pooler's paths before
-		// restart so postgres reads the corrected file. Best-effort: log and
-		// continue on error rather than abort the demote.
-		if err := pm.fixPgBackRestPaths(ctx); err != nil {
-			pm.logger.ErrorContext(ctx, "failed to fix pgbackrest paths after pg_rewind; WAL archiving may fail until next rewind", "error", err)
+		// pg_rewind copies auto.conf from the source. Convert only known WAL commands.
+		if err := backup.NormalizeStoppedWALCommands(ctx, postgresDataDir(), pm.record.PoolerDir()); err != nil {
+			return false, mterrors.Wrap(err, "normalize WAL commands after pg_rewind")
 		}
 		// pg_rewind copied the source's postgresql.auto.conf, which may carry a
 		// (previously inert) restore_command. Strip it so the restarted standby
@@ -1153,6 +1150,9 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 	// redundant on the divergence path (runPgRewind passes -R, which already
 	// wrote it) but necessary on the no-divergence and no-rewind paths where
 	// postgres was just stopped and needs to come back as a standby.
+	if err := pm.prepareSidecarStart(ctx); err != nil {
+		return false, err
+	}
 	if _, err := pm.pgctldClient.Restart(ctx, &pgctldpb.RestartRequest{
 		Mode:      "fast",
 		AsStandby: true,
@@ -1327,24 +1327,16 @@ func (pm *MultipoolerManager) runPgRewind(ctx context.Context, sourceHost string
 // Returns nil, meaning rewind without -c, if no backup config is available or
 // the setting cannot be written.
 func (pm *MultipoolerManager) prepareRewindRestoreSource(ctx context.Context) []string {
-	if pm.backup == nil {
+	if pm.sidecar == nil {
 		return nil
 	}
-	restoreCommand, err := pm.backup.RestoreCommand(pm.supportsWALWrappers(ctx), pm.record.PoolerDir())
-	if err != nil {
-		pm.logger.InfoContext(ctx, "no backup config; running pg_rewind without --restore-target-wal", "reason", err.Error())
-		return nil
-	}
-	if err := pm.setAutoConfSetting(ctx, "restore_command", restoreCommand); err != nil {
+	if err := pm.setAutoConfSetting(ctx, "restore_command", backup.RestoreWALCommand); err != nil {
 		pm.logger.WarnContext(ctx, "failed to set restore_command for pg_rewind; running without --restore-target-wal", "error", err)
 		return nil
 	}
 	return []string{"--restore-target-wal"}
 }
 
-// fixPgBackRestPaths fixes the pgbackrest paths in postgresql.auto.conf
-// After pg_rewind, the restore_command and archive_command may have paths from another pooler
-// This function updates them to point to the current pooler's directories
 // dropRestoreCommandFromAutoConf removes any restore_command entry from
 // postgresql.auto.conf by editing the file directly. Used after pg_rewind, which
 // overwrites the target's postgresql.auto.conf with the source's copy — and the
@@ -1497,27 +1489,5 @@ func (pm *MultipoolerManager) setAutoConfSetting(ctx context.Context, name, valu
 			changed = true
 		}
 		return strings.Join(out, "\n"), changed
-	})
-}
-
-func (pm *MultipoolerManager) fixPgBackRestPaths(ctx context.Context) error {
-	pm.mu.Lock()
-	poolerDir := pm.record.PoolerDir()
-	pm.mu.Unlock()
-
-	if poolerDir == "" {
-		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "pooler directory not set")
-	}
-
-	// Replace all occurrences of old pooler paths with current pooler paths.
-	// pgbackrest args (--config, --lock-path, --log-path, --pg1-path) follow the
-	// pattern /some/path/pooler-X/data/...; rewrite the pooler-X/data segment to
-	// this pooler's own dir. poolerDir is like /tmp/test_12345/pooler-1/data, so
-	// go up two levels for the base and match /base/pooler-<anything>/data.
-	baseDir := filepath.Dir(filepath.Dir(poolerDir))
-	re := regexp.MustCompile(regexp.QuoteMeta(baseDir) + `/pooler-[^/]+/data`)
-	return pm.editAutoConf(ctx, func(content string) (string, bool) {
-		updated := re.ReplaceAllString(content, poolerDir)
-		return updated, updated != content
 	})
 }

@@ -67,12 +67,12 @@ func TestStaticLeader_StartsFromItsCopyOfTheDatabaseRecord(t *testing.T) {
 	require.Equal(t, ManagerStateReady, loadDatabaseRecord(t, ts, poolerDir, true))
 	require.FileExists(t, filepath.Join(poolerDir, databaseCacheFile), "the record read from the topology is kept")
 
-	// The topology becomes unreachable and the pgbackrest conf is gone: the
-	// restarted static leader is ready from its copy and rewrites the conf.
+	// The topology becomes unreachable and the replication passfile is gone: the
+	// restarted static leader is ready from its copy and recreates the passfile.
 	factory.AddOperationError(memorytopo.Get, databaseRecordPath, assert.AnError)
-	require.NoError(t, os.RemoveAll(filepath.Join(poolerDir, "pgbackrest")))
+	require.NoError(t, os.Remove(filepath.Join(poolerDir, "replication.pgpass")))
 	assert.Equal(t, ManagerStateReady, loadDatabaseRecord(t, ts, poolerDir, true))
-	assert.FileExists(t, filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf"))
+	assert.FileExists(t, filepath.Join(poolerDir, "replication.pgpass"))
 }
 
 func TestStaticLeader_DoesNotServeADeletedDatabaseFromItsCopy(t *testing.T) {

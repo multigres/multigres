@@ -273,7 +273,7 @@ func WithS3Backup(bucket, region, endpoint string) SetupOption {
 // WithBackupEncryption requires client-side backup encryption: the setup
 // generates a random cipher passphrase, writes the generation-keyed key file
 // ({"1": "<pass>"}) into the temp dir, points every multipooler at it via
-// --pgbackrest-cipher-key-file, and sets require_initial_repo_encryption on the
+// its sidecar startup config, and sets require_initial_repo_encryption on the
 // database's BackupLocation. The passphrase is exposed as
 // ShardSetup.BackupCipherKey for fingerprint assertions.
 func WithBackupEncryption() SetupOption {
@@ -499,7 +499,8 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		// S3/MinIO backend
 		opts := []utils.S3Option{utils.WithS3EnvCredentials()}
 		if config.S3BackupEndpoint != "" {
-			opts = append(opts, utils.WithS3Endpoint(config.S3BackupEndpoint))
+			// Fixture endpoints use self-signed certificates.
+			opts = append(opts, utils.WithS3Endpoint(config.S3BackupEndpoint), func(s3 *clustermetadatapb.S3Backup) { s3.SkipTlsVerify = true })
 		}
 		backupLocation = utils.S3BackupLocation(config.S3BackupBucket, config.S3BackupRegion, opts...)
 		if config.S3BackupEndpoint != "" {
@@ -518,9 +519,9 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	}
 
 	// Backup encryption: mint a passphrase, write the key file every
-	// multipooler reads at startup, and require encryption in topology so a
+	// sidecar reads at startup, and require encryption in topology so a
 	// pooler without the key refuses to serve.
-	var backupCipherKey string
+	var backupCipherKey, backupCipherFile string
 	if config.RequireBackupEncryption {
 		backupLocation.RequireInitialRepoEncryption = true
 		backupCipherKey = stringutil.RandomString(64)
@@ -528,7 +529,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		if err := os.WriteFile(keyFilePath, fmt.Appendf(nil, `{"1": %q}`, backupCipherKey), 0o600); err != nil {
 			t.Fatalf("failed to write backup cipher key file: %v", err)
 		}
-		config.MultipoolerExtraArgs = append(config.MultipoolerExtraArgs, "--pgbackrest-cipher-key-file", keyFilePath)
+		backupCipherFile = keyFilePath
 		t.Logf("Backup encryption required: cipher key file at %s", keyFilePath)
 	}
 
@@ -615,12 +616,21 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		inst.Multipooler.LogLevel = config.LogLevel
 		inst.Pgctld.InitdbSQLFiles = config.InitdbSQLFiles
 		inst.Pgctld.InitdbSQLDirs = config.InitdbSQLDirs
+		inst.Pgctld.PgBackRestCipherFile = backupCipherFile
 		inst.Pgctld.PgInitdbArgs = config.PgInitdbArgs
 		inst.Pgctld.PgInitdbExtraConfFiles = append(inst.Pgctld.PgInitdbExtraConfFiles, config.PgInitdbExtraConfFiles...)
 		multipoolerInstances = append(multipoolerInstances, inst)
 
 		t.Logf("Created multipooler instance '%s': pgctld gRPC=%d, PG=%d, multipooler gRPC=%d",
 			name, grpcPort, pgPort, multipoolerPort)
+	}
+
+	peers := make(map[int]string, len(multipoolerInstances))
+	for _, inst := range multipoolerInstances {
+		peers[inst.Pgctld.PgBackRestPort] = filepath.Join(inst.Pgctld.PoolerDir, "pg_data")
+	}
+	for _, inst := range multipoolerInstances {
+		inst.Pgctld.PgBackRestPeers = peers
 	}
 
 	// Start all processes (pgctld, multipooler, pgbackrest) for all nodes

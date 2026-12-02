@@ -21,6 +21,8 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/removedflags"
 )
 
 // newTestMinigres returns a minigres with its flags registered on fs.
@@ -184,4 +186,15 @@ func TestPreRun_KeepsServiceIDFromEnvironment(t *testing.T) {
 
 	assert.Equal(t, "svc-env", m.pooler.ServiceIdentity().ServiceInstanceID)
 	assert.False(t, cmd.Flags().Lookup("service-id").Changed, "an ID from the environment must not be replaced")
+}
+
+func TestRetiredPgBackRestFlagsFailBeforeStartup(t *testing.T) {
+	for _, flag := range removedflags.Multipooler {
+		t.Run(flag, func(t *testing.T) {
+			cmd, err := CreateMinigresCommand()
+			require.NoError(t, err)
+			cmd.SetArgs([]string{"--" + flag + "=unused"})
+			require.ErrorContains(t, cmd.Execute(), "removed: pgBackRest runs in the pgbackrestd sidecar")
+		})
+	}
 }

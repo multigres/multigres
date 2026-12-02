@@ -27,10 +27,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/queryservice"
+	"github.com/multigres/multigres/go/common/removedflags"
 	"github.com/multigres/multigres/go/common/rpcclient"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/common/topoclient"
@@ -102,6 +102,7 @@ type Multipooler struct {
 	// it makes the pooler unmanaged (see leadershipModeFor).
 	backingConnection   viperutil.Value[string]
 	pgctldAddr          viperutil.Value[string]
+	backupControlSocket viperutil.Value[string]
 	cell                viperutil.Value[string]
 	database            viperutil.Value[string]
 	tableGroup          viperutil.Value[string]
@@ -129,11 +130,6 @@ type Multipooler struct {
 	replicationStatsPollIntervalMs viperutil.Value[int]
 	schemaTokenInterval            viperutil.Value[time.Duration]
 	// pgBackRest TLS certificate paths for client authentication to primary's pgBackRest server
-	pgBackRestCertFile               viperutil.Value[string]
-	pgBackRestKeyFile                viperutil.Value[string]
-	pgBackRestCAFile                 viperutil.Value[string]
-	pgBackRestPort                   viperutil.Value[int]
-	pgBackRestCipherKeyFile          viperutil.Value[string]
 	walCommandWrappers               viperutil.Value[bool]
 	backendVpidTrackingEnabled       viperutil.Value[bool]
 	postgresUnrecoverableTimeout     viperutil.Value[time.Duration]
@@ -219,8 +215,9 @@ func NewMultipooler(telemetry *telemetry.Telemetry, reg *viperutil.Registry, res
 		panic("multipooler: reg is required")
 	}
 	mp := &Multipooler{
-		reg:         reg,
-		connections: unconfiguredSource{},
+		reg:                 reg,
+		connections:         unconfiguredSource{},
+		backupControlSocket: viperutil.Configure(reg, "pgbackrest-control-socket", viperutil.Options[string]{FlagName: "pgbackrest-control-socket"}),
 		pgctldAddr: viperutil.Configure(reg, "pgctld-addr", viperutil.Options[string]{
 			Default:  "localhost:15200",
 			FlagName: "pgctld-addr",
@@ -309,33 +306,6 @@ func NewMultipooler(telemetry *telemetry.Telemetry, reg *viperutil.Registry, res
 			FlagName: "schema-token-interval",
 			Dynamic:  false,
 		}),
-		pgBackRestCertFile: viperutil.Configure(reg, "pgbackrest-cert-file", viperutil.Options[string]{
-			Default:  "/certs/pgbackrest.crt",
-			FlagName: "pgbackrest-cert-file",
-			Dynamic:  false,
-		}),
-		pgBackRestKeyFile: viperutil.Configure(reg, "pgbackrest-key-file", viperutil.Options[string]{
-			Default:  "/certs/pgbackrest.key",
-			FlagName: "pgbackrest-key-file",
-			Dynamic:  false,
-		}),
-		pgBackRestCAFile: viperutil.Configure(reg, "pgbackrest-ca-file", viperutil.Options[string]{
-			Default:  "/certs/ca.crt",
-			FlagName: "pgbackrest-ca-file",
-			Dynamic:  false,
-		}),
-		pgBackRestPort: viperutil.Configure(reg, "pgbackrest-port", viperutil.Options[int]{
-			Default:  8432,
-			FlagName: "pgbackrest-port",
-			Dynamic:  false,
-		}),
-		pgBackRestCipherKeyFile: viperutil.Configure(reg, "pgbackrest-cipher-key-file", viperutil.Options[string]{
-			Default:  "",
-			FlagName: "pgbackrest-cipher-key-file",
-			EnvVars:  []string{backup.CipherKeyFileEnvVar},
-			Dynamic:  false,
-		}),
-		// Ship the executables for one release before enabling conversion by default.
 		walCommandWrappers: viperutil.Configure(reg, "wal-command-wrappers", viperutil.Options[bool]{
 			Default:  false,
 			FlagName: "wal-command-wrappers",
@@ -421,11 +391,8 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 	flags.Int("migration-target-advertise-port", mp.migrationTargetAdvertisePort.Default(), "Postgres-facing port paired with --migration-target-advertise-host; 0 selects the gateway's default Postgres protocol port")
 	flags.Int("replication-stats-poll-interval-milliseconds", mp.replicationStatsPollIntervalMs.Default(), "interval in milliseconds between logical-replication connection metrics polls")
 	flags.Duration("schema-token-interval", mp.schemaTokenInterval.Default(), "how often the primary recomputes the schema token it reports on the health stream, which tells the gateway the schema changed")
-	flags.String("pgbackrest-cert-file", mp.pgBackRestCertFile.Default(), "TLS client certificate for connecting to primary's pgBackRest server")
-	flags.String("pgbackrest-key-file", mp.pgBackRestKeyFile.Default(), "TLS client key for connecting to primary's pgBackRest server")
-	flags.String("pgbackrest-ca-file", mp.pgBackRestCAFile.Default(), "TLS CA certificate for validating primary's pgBackRest server")
-	flags.Int("pgbackrest-port", mp.pgBackRestPort.Default(), "pgBackRest TLS server port")
-	flags.String("pgbackrest-cipher-key-file", mp.pgBackRestCipherKeyFile.Default(), "Path to a JSON file mapping backup repository generation to cipher passphrase, e.g. {\"1\": \"<passphrase>\"} (env: "+backup.CipherKeyFileEnvVar+"). When set, the initial repository is encrypted at stanza creation.")
+	removedflags.Register(flags, removedflags.Multipooler)
+	flags.String("pgbackrest-control-socket", mp.backupControlSocket.Default(), "Absolute pgbackrestd Unix control socket path")
 	flags.Bool("wal-command-wrappers", mp.walCommandWrappers.Default(), "Write and migrate to standalone WAL commands when pgctld reports support. Enable only after all postgres images and rollback targets contain the executables.")
 	flags.Bool("backend-vpid-tracking-enabled", mp.backendVpidTrackingEnabled.Default(), "Track active gateway virtual pid to PostgreSQL backend pid mappings in multigres.backend_vpid")
 	flags.Duration("postgres-unrecoverable-timeout", mp.postgresUnrecoverableTimeout.Default(), "How long postgres may continuously fail to start/rewind/restore before the pooler quarantines itself for replacement. Default 5m; set 0 to disable (do so where no actor replaces quarantined nodes).")
@@ -451,11 +418,7 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 		mp.migrationTargetAdvertisePort,
 		mp.replicationStatsPollIntervalMs,
 		mp.schemaTokenInterval,
-		mp.pgBackRestCertFile,
-		mp.pgBackRestKeyFile,
-		mp.pgBackRestCAFile,
-		mp.pgBackRestPort,
-		mp.pgBackRestCipherKeyFile,
+		mp.backupControlSocket,
 		mp.walCommandWrappers,
 		mp.backendVpidTrackingEnabled,
 		mp.postgresUnrecoverableTimeout,
@@ -468,41 +431,6 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 	if mp.managerClientConfig != nil {
 		mp.managerClientConfig.RegisterFlags(flags)
 	}
-}
-
-// resolvePgBackRestCipherKeys loads the backup cipher key file if one is
-// configured. Same principles as the postgres password file: an explicitly
-// configured path is authoritative — an empty path, unreadable file, or
-// invalid content fails startup, never a silent fallthrough to "no keys".
-// Returns nil keys when no key file is configured.
-func (mp *Multipooler) resolvePgBackRestCipherKeys() (backup.CipherKeys, error) {
-	path, explicit := mp.pgBackRestCipherKeyFilePath()
-	if !explicit {
-		return nil, nil
-	}
-	if path == "" {
-		return nil, errors.New("backup cipher key file path is set to the empty string; unset it or provide a path")
-	}
-	return backup.LoadCipherKeys(path)
-}
-
-// pgBackRestCipherKeyFilePath reports the configured key file path and whether it
-// was explicitly set. Flag and env are checked directly (pflag.Flag.Changed /
-// os.LookupEnv) so an explicitly-empty value is distinguishable from an unset
-// one; a value from a viperutil config file is honored last.
-func (mp *Multipooler) pgBackRestCipherKeyFilePath() (string, bool) {
-	if mp.flagSet != nil {
-		if f := mp.flagSet.Lookup("pgbackrest-cipher-key-file"); f != nil && f.Changed {
-			return f.Value.String(), true
-		}
-	}
-	if v, ok := os.LookupEnv(backup.CipherKeyFileEnvVar); ok {
-		return v, true
-	}
-	if v := mp.pgBackRestCipherKeyFile.Get(); v != "" {
-		return v, true
-	}
-	return "", false
 }
 
 // resolveLeadershipMode derives the leadership mode from --backing-connection
@@ -598,15 +526,10 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 	multipooler.LeadershipMode = mode
 
 	// An unmanaged pooler takes its endpoint and credentials from the named backing
-	// connection, and has no pgctld, no data directory and no backups. A managed one takes the
-	// admin password from its own configuration, manages backup keys, and adopts the
-	// configuration pgctld owns (postgres port, pooler dir, pgBackRest port and cert paths)
-	// from its Status RPC, unless explicitly configured here: pgctld is the process that
-	// actually applies these values, so adopting them removes a class of hand-balanced flag
-	// duplication.
+	// connection. A managed pooler adopts the postgres port and pooler directory
+	// from pgctld and the pgBackRest TLS port from pgbackrestd.
 	var (
 		externalBackend *manager.ExternalBackend
-		cipherKey       backup.CipherKeys
 		adopted         adoptedPgctldValues
 	)
 	if unmanaged {
@@ -628,10 +551,6 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 		if err := mp.connPoolConfig.ResolvePgPassword(); err != nil {
 			return fmt.Errorf("resolve admin password: %w", err)
 		}
-		cipherKey, err = mp.resolvePgBackRestCipherKeys()
-		if err != nil {
-			return fmt.Errorf("resolve backup cipher keys: %w", err)
-		}
 		if os.Getenv(constants.PgDataDirEnvVar) == "" {
 			return errors.New("PGDATA environment variable is required")
 		}
@@ -640,7 +559,13 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 			return err
 		}
 		multipooler.PortMap["postgres"] = int32(adopted.pgPort)
-		multipooler.PortMap["pgbackrest"] = int32(adopted.pgBackRestPort)
+		port, err := manager.SidecarStartupPort(startCtx, mp.backupControlSocket.Get(), adopted.poolerDir)
+		if err != nil {
+			return err
+		}
+		if port != 0 {
+			multipooler.PortMap["pgbackrest"] = port
+		}
 		multipooler.PoolerDir = adopted.poolerDir
 		multipooler.PgDataDir = os.Getenv(constants.PgDataDirEnvVar)
 	}
@@ -711,11 +636,7 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 		WALCommandWrappers:             mp.walCommandWrappers.Get(),
 		BackendVpidTrackingEnabled:     mp.backendVpidTrackingEnabled.Get() && !unmanaged,
 		SlotBasedReplicationEnabled:    mp.slotBasedReplicationEnabled.Get,
-		// pgBackRest TLS certificate paths for connecting to primary's pgBackRest server
-		PgBackRestCertFile: adopted.pgBackRestCertFile,
-		PgBackRestKeyFile:  adopted.pgBackRestKeyFile,
-		PgBackRestCAFile:   adopted.pgBackRestCAFile,
-		BackupCipherKeys:   cipherKey,
+		BackupControlSocket:            mp.backupControlSocket.Get(),
 
 		PostgresUnrecoverableTimeout:     mp.postgresUnrecoverableTimeout.Get(),
 		PostgresUnrecoverableMinAttempts: minAttempts,
@@ -899,36 +820,25 @@ func resolveSocketFilePath(configured string, explicitlySet bool, poolerDir stri
 // kill — is what lands in the logs when pgctld never comes up.
 const pgctldAdoptTimeout = 30 * time.Second
 
-// adoptedPgctldValues are the settings pgctld owns that the multipooler
-// adopts from its Status RPC instead of redeclaring: the postgres port and
-// pooler directory (pgctld is the process that applies both), and the
-// pgBackRest port and TLS material paths (pgctld serves that endpoint).
+// adoptedPgctldValues are the Postgres port and pooler directory pgctld owns.
 type adoptedPgctldValues struct {
-	pgPort             int
-	poolerDir          string
-	pgBackRestPort     int
-	pgBackRestCertFile string
-	pgBackRestKeyFile  string
-	pgBackRestCAFile   string
+	pgPort    int
+	poolerDir string
 }
 
 // flagValues returns the flag-configured values, used both as the
 // no-adoption-needed fast path and as the per-value explicit override.
 func (mp *Multipooler) flagValues() adoptedPgctldValues {
 	return adoptedPgctldValues{
-		pgPort:             mp.pgPort.Get(),
-		poolerDir:          mp.poolerDir.Get(),
-		pgBackRestPort:     mp.pgBackRestPort.Get(),
-		pgBackRestCertFile: mp.pgBackRestCertFile.Get(),
-		pgBackRestKeyFile:  mp.pgBackRestKeyFile.Get(),
-		pgBackRestCAFile:   mp.pgBackRestCAFile.Get(),
+		pgPort:    mp.pgPort.Get(),
+		poolerDir: mp.poolerDir.Get(),
 	}
 }
 
 // resolveAdoptedValues merges the flag-configured values with a pgctld
 // StatusResponse: an explicitly configured flag wins; otherwise the Status
 // value is adopted when pgctld reports one, and the flag default is kept when
-// it does not (e.g. pgBackRest not configured on pgctld).
+// it does not.
 func resolveAdoptedValues(flags adoptedPgctldValues, explicit map[string]bool, status *pgctldpb.StatusResponse) adoptedPgctldValues {
 	out := flags
 	if !explicit["pg-port"] && status.GetPort() > 0 {
@@ -937,46 +847,15 @@ func resolveAdoptedValues(flags adoptedPgctldValues, explicit map[string]bool, s
 	if !explicit["pooler-dir"] && status.GetPoolerDir() != "" {
 		out.poolerDir = status.GetPoolerDir()
 	}
-	if !explicit["pgbackrest-port"] && status.GetPgbackrestPort() > 0 {
-		out.pgBackRestPort = int(status.GetPgbackrestPort())
-	}
-	if certDir := status.GetPgbackrestCertDir(); certDir != "" {
-		certFile, keyFile, caFile := constants.PgBackRestCertFiles(certDir)
-		if !explicit["pgbackrest-cert-file"] {
-			out.pgBackRestCertFile = certFile
-		}
-		if !explicit["pgbackrest-key-file"] {
-			out.pgBackRestKeyFile = keyFile
-		}
-		if !explicit["pgbackrest-ca-file"] {
-			out.pgBackRestCAFile = caFile
-		}
-	}
 	return out
 }
 
-// adoptPgctldValues resolves the pgctld-owned settings. When every adoptable
-// flag is explicitly configured the flag values are returned without dialing
-// pgctld. Otherwise pgctld's Status is polled (it answers regardless of
-// postgres state, including before initdb) until pgctldAdoptTimeout.
-//
-// On timeout the outcome depends on what needed adopting. pg-port and
-// pooler-dir are identity: their defaults match no particular deployment, so
-// proceeding without them would be a silent misconfiguration — Init fails
-// with a clear error. The pgBackRest values have workable defaults and the
-// manager explicitly supports running with pgctld unavailable (degraded, so
-// multiorch keeps visibility), so a pgBackRest-only adoption falls back to
-// the flag values with a warning instead of refusing to start.
+// adoptPgctldValues polls Status up to pgctldAdoptTimeout when either identity
+// setting is omitted. Init fails if pgctld cannot be reached in that window.
 func (mp *Multipooler) adoptPgctldValues(ctx context.Context, logger *slog.Logger) (adoptedPgctldValues, error) {
-	requiredFlags, optionalFlags := pgctldRequiredFlags, pgctldOptionalFlags
-	explicit := make(map[string]bool, len(requiredFlags)+len(optionalFlags))
-	allExplicit, requiredExplicit := true, true
-	for _, name := range requiredFlags {
-		explicit[name] = mp.flagExplicitlySet(name)
-		allExplicit = allExplicit && explicit[name]
-		requiredExplicit = requiredExplicit && explicit[name]
-	}
-	for _, name := range optionalFlags {
+	explicit := make(map[string]bool, len(pgctldRequiredFlags))
+	allExplicit := true
+	for _, name := range pgctldRequiredFlags {
 		explicit[name] = mp.flagExplicitlySet(name)
 		allExplicit = allExplicit && explicit[name]
 	}
@@ -1002,12 +881,7 @@ func (mp *Multipooler) adoptPgctldValues(ctx context.Context, logger *slog.Logge
 		}
 		select {
 		case <-deadlineCtx.Done():
-			if !requiredExplicit {
-				return adoptedPgctldValues{}, fmt.Errorf("adopt config from pgctld at %s: %w (set --pg-port and --pooler-dir explicitly to start without pgctld); last error: %w", addr, context.Cause(deadlineCtx), err)
-			}
-			logger.WarnContext(ctx, "pgctld unreachable; keeping flag values for pgBackRest settings and starting degraded",
-				"pgctld_addr", addr, "error", err)
-			return mp.flagValues(), nil
+			return adoptedPgctldValues{}, fmt.Errorf("adopt config from pgctld at %s: %w (set --pg-port and --pooler-dir explicitly to start without pgctld); last error: %w", addr, context.Cause(deadlineCtx), err)
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
@@ -1032,7 +906,6 @@ func (mp *Multipooler) adoptPgctldValues(ctx context.Context, logger *slog.Logge
 		"pgctld_addr", addr,
 		"pg_port", adopted.pgPort,
 		"pooler_dir", adopted.poolerDir,
-		"pgbackrest_port", adopted.pgBackRestPort,
 	)
 	return adopted, nil
 }

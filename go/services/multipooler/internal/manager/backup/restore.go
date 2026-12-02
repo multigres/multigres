@@ -17,44 +17,20 @@ package backup
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	commonbackup "github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/mterrors"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
-// RestoreCommand returns the archive restore_command, or an error if the
-// pgbackrest config has not been generated.
-func (e *Engine) RestoreCommand(wrappers bool, dir string) (string, error) {
-	config, err := e.requireConfigPath()
-	if err != nil {
-		return "", err
-	}
-	_, restore := commonbackup.WALCommands(wrappers, config, dir)
-	return restore, nil
-}
-
 // Restore runs pgbackrest restore to recreate PGDATA from the given backup.
 // The manager orchestrates the surrounding PG lifecycle (archive config,
 // starting postgres, reopening the pooler).
-func (e *Engine) Restore(ctx context.Context, backupID string, wrappers bool, dir string) error {
+func (e *Engine) Restore(ctx context.Context, backupID, ticket string) error {
 	defer e.listCache.Invalidate()
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return mterrors.Wrap(err, "pgbackrest config not found")
-	}
-
 	restoreCtx, cancel := context.WithTimeout(ctx, commonbackup.RestoreTimeout)
 	defer cancel()
-
-	_, restore := commonbackup.WALCommands(wrappers, configPath, dir)
-	args := []string{
-		"--stanza=" + stanzaName,
-		"--config=" + configPath,
-		"--type=standby",
-		"--recovery-option=restore_command=" + strings.ReplaceAll(restore, "'", "''"),
-	}
+	args := []string{"--type=standby"}
 
 	if backupID != "" {
 		args = append(args, "--set="+backupID)
@@ -62,10 +38,11 @@ func (e *Engine) Restore(ctx context.Context, backupID string, wrappers bool, di
 
 	args = append(args, "restore")
 
-	cmd := e.pgbackrestCmd(restoreCtx, args...)
+	cmd := e.command(restoreCtx, args...)
+	cmd.request.RestoreId = ticket
 	e.health.RestoreStarted()
 	defer e.health.RestoreFinished()
-	output, err := safeCombinedOutput(cmd)
+	output, err := e.output(cmd)
 	if err != nil {
 		return mterrors.New(mtrpcpb.Code_INTERNAL,
 			fmt.Sprintf("pgbackrest restore failed: %v\nOutput: %s", err, output))

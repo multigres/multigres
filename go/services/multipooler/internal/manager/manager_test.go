@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -39,6 +40,8 @@ import (
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
+	rpc "github.com/multigres/multigres/go/pb/pgbackrestdservice/pgbackrestdserviceconnect"
 )
 
 func TestManagerState_InitialState(t *testing.T) {
@@ -432,127 +435,76 @@ func TestGetBackupLocation_S3(t *testing.T) {
 	assert.Equal(t, "/prod/backups/multigres", pgbrConfig["repo1-path"])
 }
 
-// TestManagerState_BackupCipherValidation verifies the initial-repo encryption
-// rules in loadShardConfigFromGlobalTopo: a required cipher must be present
-// before the manager becomes Ready (hence before any stanza-create), a present
-// key always encrypts, and the passphrase lands in the rendered conf.
+type backupConfigSidecar struct {
+	rpc.PgBackRestdClient
+	status     *pb.StatusResponse
+	configured bool
+}
+
+func (c *backupConfigSidecar) Status(context.Context, *connect.Request[pb.StatusRequest]) (*connect.Response[pb.StatusResponse], error) {
+	return connect.NewResponse(c.status), nil
+}
+
+func (c *backupConfigSidecar) Configure(_ context.Context, req *connect.Request[pb.ConfigureRequest]) (*connect.Response[pb.ConfigureResponse], error) {
+	c.configured = req.Msg.GetLocationFingerprint() == c.status.GetLocationFingerprint() && req.Msg.GetWalSegmentSizeBytes() == c.status.GetWalSegmentSizeBytes()
+	return connect.NewResponse(&pb.ConfigureResponse{Accepted: c.configured}), nil
+}
+
+// Topology selects generation 1. Its encryption policy must be applied before
+// Configure and before a managed postmaster may start.
 func TestManagerState_BackupCipherValidation(t *testing.T) {
-	tests := []struct {
-		name                    string
-		requireEncryption       bool
-		authoritativeGeneration int64
-		cipherKeys              backup.CipherKeys
-		wantErrContains         string // "" = expect Ready
-		wantCipherInConf        bool
+	for _, tt := range []struct {
+		name              string
+		generation        int64
+		required, present bool
+		wantErr           string
 	}{
-		{
-			name:                    "authoritative generation beyond the initial one is rejected",
-			authoritativeGeneration: 2,
-			wantErrContains:         "authoritative_generation 2 is not supported",
-		},
-		{
-			name:                    "explicit initial authoritative generation is accepted",
-			authoritativeGeneration: 1,
-		},
-		{
-			name:              "required encryption with no cipher key fails",
-			requireEncryption: true,
-			cipherKeys:        nil,
-			wantErrContains:   "no cipher key for generation 1",
-		},
-		{
-			name:              "required encryption with declared-unencrypted generation fails",
-			requireEncryption: true,
-			cipherKeys:        backup.CipherKeys{1: ""},
-			wantErrContains:   "declared unencrypted",
-		},
-		{
-			name:            "key file without a generation-1 entry fails even when encryption is optional",
-			cipherKeys:      backup.CipherKeys{2: "test-cipher-pass"},
-			wantErrContains: "declares no key for generation 1",
-		},
-		{
-			name:              "required encryption with key reaches ready and renders cipher",
-			requireEncryption: true,
-			cipherKeys:        backup.CipherKeys{1: "test-cipher-pass"},
-			wantCipherInConf:  true,
-		},
-		{
-			name:             "key without require flag still encrypts",
-			cipherKeys:       backup.CipherKeys{1: "test-cipher-pass"},
-			wantCipherInConf: true,
-		},
-		{
-			name: "no require and no key stays unencrypted",
-		},
-	}
-	for _, tt := range tests {
+		{name: "reject unknown generation", generation: 2, wantErr: "authoritative_generation 2 is not supported"},
+		{name: "accept explicit generation one", generation: 1},
+		{name: "required missing key", required: true, wantErr: "no usable cipher key"},
+		{name: "required declared unencrypted", required: true, wantErr: "no usable cipher key"},
+		{name: "required key present", required: true, present: true},
+		{name: "optional key present", present: true},
+		{name: "optional key absent"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 			ts, _ := memorytopo.NewServerAndFactory(ctx, "zone1")
 			defer ts.Close()
-
-			database := "testdb"
-			backupLocation := utils.FilesystemBackupLocation("/var/backups/pgbackrest")
-			backupLocation.RequireInitialRepoEncryption = tt.requireEncryption
-			backupLocation.AuthoritativeGeneration = tt.authoritativeGeneration
-			require.NoError(t, ts.CreateDatabase(context.Background(), database, &clustermetadatapb.Database{
-				Name:           database,
-				BackupLocation: backupLocation,
-			}))
-
-			poolerDir := filepath.Join(t.TempDir(), "pooler")
-			multipooler := &clustermetadatapb.Multipooler{
-				Id: &clustermetadatapb.ID{
-					Component: clustermetadatapb.ID_MULTIPOOLER,
-					Cell:      "zone1",
-					Name:      "test-service",
-				},
-				ShardRef: &clustermetadatapb.ShardRef{
-					Database:   database,
-					TableGroup: constants.DefaultTableGroup,
-					Shard:      constants.DefaultShard,
-				},
-				PoolerDir: poolerDir,
-			}
-			config := &Config{
-				TopoClient:       ts,
-				BackupCipherKeys: tt.cipherKeys,
-			}
-
-			manager, err := NewMultipoolerManager(logger, multipooler, config)
+			location := utils.FilesystemBackupLocation(t.TempDir())
+			location.RequireInitialRepoEncryption = tt.required
+			location.AuthoritativeGeneration = tt.generation
+			require.NoError(t, ts.CreateDatabase(ctx, "testdb", &clustermetadatapb.Database{Name: "testdb", BackupLocation: location}))
+			pooler := topoclient.NewMultipooler("test-service", "zone1", "localhost")
+			pooler.ShardRef = &clustermetadatapb.ShardRef{Database: "testdb", TableGroup: constants.DefaultTableGroup, Shard: constants.DefaultShard}
+			pooler.PoolerDir = t.TempDir()
+			pm, err := NewMultipoolerManager(slog.Default(), pooler, &Config{TopoClient: ts})
 			require.NoError(t, err)
-			defer manager.ShutdownForTest(t.Context())
-
-			go manager.loadShardConfigFromGlobalTopo()
-
-			if tt.wantErrContains != "" {
-				require.Eventually(t, func() bool {
-					return manager.GetState() == ManagerStateError
-				}, 10*time.Second, 100*time.Millisecond, "Manager should reach Error state")
-				_, stateErr := manager.GetStateAndError()
-				require.Error(t, stateErr)
-				assert.Contains(t, stateErr.Error(), tt.wantErrContains)
+			defer pm.ShutdownForTest(ctx)
+			pm.loadShardConfigFromGlobalTopo()
+			state, err := pm.GetStateAndError()
+			if tt.generation == 2 {
+				require.Equal(t, ManagerStateError, state)
+				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
-
-			require.Eventually(t, func() bool {
-				return manager.GetState() == ManagerStateReady
-			}, 10*time.Second, 100*time.Millisecond, "Manager should reach Ready state")
-
-			configPath := filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf")
-			content, err := os.ReadFile(configPath)
+			require.Equal(t, ManagerStateReady, state)
+			cfg, err := backup.NewConfig(location)
 			require.NoError(t, err)
-			if tt.wantCipherInConf {
-				assert.Contains(t, string(content), "repo1-cipher-type="+backup.CipherType)
-				assert.Contains(t, string(content), "repo1-cipher-pass=test-cipher-pass")
-				info, err := os.Stat(configPath)
-				require.NoError(t, err)
-				assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "conf carrying a cipher pass must not be world-readable")
+			sidecar := &backupConfigSidecar{status: &pb.StatusResponse{
+				LocationFingerprint: cfg.LocationFingerprint().Hash(), WalSegmentSizeBytes: 16 << 20, CipherKeyPresent: tt.present,
+			}}
+			pm.sidecar = &sidecarClient{PgBackRestdClient: sidecar}
+			pm.pgctldClient = &diskStatusPgctldClient{}
+			err = pm.prepareSidecarStart(ctx)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.False(t, sidecar.configured)
 			} else {
-				assert.NotContains(t, string(content), "repo1-cipher")
+				require.NoError(t, err)
+				require.True(t, sidecar.configured)
 			}
+			require.NoFileExists(t, filepath.Join(pooler.PoolerDir, "pgbackrest", "pgbackrest.conf"))
 		})
 	}
 }

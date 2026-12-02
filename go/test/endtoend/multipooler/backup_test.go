@@ -29,10 +29,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/multigres/multigres/go/common/backup"
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
+	"github.com/multigres/multigres/go/provisioner/local"
 	adminserver "github.com/multigres/multigres/go/services/multiadmin"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -501,16 +504,9 @@ func TestBackup_CreateListAndRestore(t *testing.T) {
 
 					t.Log("Running pgbackrest verify against a corrupted repo...")
 					verifyCtx := utils.WithTimeout(t, 30*time.Second)
-					resp, err := backupClient.VerifyBackups(verifyCtx, &multipoolermanagerdata.VerifyBackupsRequest{})
-					t.Logf("verify-after-corruption err=%v", err)
-					if resp != nil {
-						t.Logf("verify-after-corruption output:\n%s", resp.RawOutput)
-					}
-					require.Error(t, err, "VerifyBackups must fail when a backup file is corrupted")
-					assert.Contains(t, err.Error(), "verify found problems",
-						"error should surface the pgbackrest verify failure")
-					assert.Contains(t, err.Error(), "invalid checksum",
-						"error should include the pgbackrest output identifying the corrupt file")
+					_, err := backupClient.VerifyBackups(verifyCtx, &multipoolermanagerdata.VerifyBackupsRequest{})
+					require.Equal(t, codes.Internal, status.Code(err), "corruption must fail verification")
+					require.Equal(t, "pgbackrest verify found problems in stanza multigres", status.Convert(err).Message())
 				})
 			}
 		})
@@ -769,11 +765,15 @@ func TestBackup_MultiadminAPIs(t *testing.T) {
 	}
 }
 
+func sidecarClientConf(poolerDir string) string {
+	return filepath.Join(local.NewPgBackRestdPaths(poolerDir).StateDir, "conf", "pgbackrest.conf")
+}
+
 // overrideRetentionInConfig rewrites the pgbackrest.conf to use a custom retention-full value.
 // It registers a cleanup function to restore the original config when the test completes.
 func overrideRetentionInConfig(t *testing.T, poolerDir string, retentionFull string) {
 	t.Helper()
-	configPath := filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf")
+	configPath := sidecarClientConf(poolerDir)
 	original, err := os.ReadFile(configPath)
 	require.NoError(t, err, "Should be able to read pgbackrest.conf at %s", configPath)
 
@@ -1071,7 +1071,7 @@ func leaderTerm(cs *clustermetadatapb.ConsensusStatus) int64 {
 
 // TestBackup_Encrypted asserts the observable properties of client-side backup
 // encryption on the shared (encrypted) setup: cipher settings in each pooler's
-// conf (0600), the seeded pgbackrest_repos row with the key's fingerprint, and
+// sidecar conf (0600) and key file, the seeded row with the key's fingerprint, and
 // repo files that are unreadable as plaintext. Broad encrypted
 // backup/restore/expire coverage comes from every other test in this file
 // running against the same encrypted setup; TestBackup_Unencrypted is the mirror
@@ -1091,16 +1091,22 @@ func TestBackup_Encrypted(t *testing.T) {
 
 	t.Run("ConfCarriesCipher", func(t *testing.T) {
 		for _, pgctld := range []*ProcessInstance{setup.PrimaryPgctld, setup.StandbyPgctld} {
-			confPath := filepath.Join(pgctld.PoolerDir, "pgbackrest", "pgbackrest.conf")
+			confPath := sidecarClientConf(pgctld.PoolerDir)
 			content, err := os.ReadFile(confPath)
 			require.NoError(t, err, "pgbackrest.conf should exist at %s", confPath)
 			assert.Contains(t, string(content), "repo1-cipher-type="+backup.CipherType)
-			assert.Contains(t, string(content), "repo1-cipher-pass="+setup.BackupCipherKey)
+			require.False(t, strings.Contains(string(content), "repo1-cipher-pass="), "sidecar config must not carry the key")
+			keys, err := backup.LoadCipherKeys(pgctld.PgBackRestCipherFile)
+			require.NoError(t, err)
+			require.True(t, keys[backup.InitialRepoGeneration] == setup.BackupCipherKey, "sidecar key file must carry the expected key")
+			keyInfo, err := os.Stat(pgctld.PgBackRestCipherFile)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o600), keyInfo.Mode().Perm())
 
 			info, err := os.Stat(confPath)
 			require.NoError(t, err)
 			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(),
-				"conf carrying a cipher pass must not be world-readable")
+				"sidecar configuration must be private")
 		}
 	})
 
@@ -1157,7 +1163,7 @@ func TestBackup_Unencrypted(t *testing.T) {
 
 	t.Run("ConfHasNoCipher", func(t *testing.T) {
 		for _, pgctld := range []*ProcessInstance{setup.PrimaryPgctld, setup.StandbyPgctld} {
-			confPath := filepath.Join(pgctld.PoolerDir, "pgbackrest", "pgbackrest.conf")
+			confPath := sidecarClientConf(pgctld.PoolerDir)
 			content, err := os.ReadFile(confPath)
 			require.NoError(t, err, "pgbackrest.conf should exist at %s", confPath)
 			assert.NotContains(t, string(content), "cipher-type",
