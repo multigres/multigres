@@ -16,6 +16,7 @@ package schemadiff
 
 import (
 	"context"
+	"strings"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
@@ -51,6 +52,19 @@ type Querier interface {
 //   - kind 2, a constraint: v1..v3 are contype, the definition, and the
 //     referenced table when it is in the same schema.
 //   - kind 3, an index that backs no constraint: v1 is its definition.
+//   - kind 4, a view (table is its name): v1..v4 are relkind, its query, its
+//     options, and whether anyone but its owner holds a privilege on it.
+//   - kind 5, a function or procedure (table is its name, name its identity
+//     arguments): v1..v5 are prokind, its definition (NULL for an aggregate
+//     or window function, which pg_get_functiondef refuses), its name
+//     qualified as the definition writes it, whether PUBLIC may execute it,
+//     and whether anyone but its owner and PUBLIC holds a privilege on it.
+//   - kind 6, a use (table is the user, name what it uses, each as a useKey):
+//     a view's query, or a function's BEGIN ATOMIC body, depending on a
+//     table, view or function of the schema.
+//
+// A NULL ACL stands for the default one (acldefault): for a function, PUBLIC
+// may execute it; for a view, only its owner holds privileges.
 //
 // Every rendering function runs in pretty mode, the only mode in which
 // pg_get_indexdef leaves the table name unqualified when it is visible. The
@@ -100,6 +114,52 @@ WHERE n.nspname = $1 AND c.relkind = 'r'
 	AND NOT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_constraint con
 		WHERE con.conrelid = x.indrelid AND con.conindid = x.indexrelid AND con.contype IN ('p', 'u', 'x'))
+UNION ALL
+SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, true),
+	coalesce(pg_catalog.array_to_string(c.reloptions, ', '), ''),
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE a.grantee <> c.relowner)::text,
+	NULL, NULL
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
+UNION ALL
+SELECT 5, p.proname, 0, pg_catalog.pg_get_function_identity_arguments(p.oid), p.prokind::text,
+	CASE WHEN p.prokind IN ('f', 'p') THEN pg_catalog.pg_get_functiondef(p.oid) END,
+	pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(p.proname),
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+		WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')::text,
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+		WHERE a.grantee NOT IN (0, p.proowner))::text,
+	NULL
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = $1
+UNION ALL
+SELECT DISTINCT 6,
+	CASE WHEN vc.oid IS NOT NULL THEN 'v:' || vc.relname
+		ELSE 'f:' || dp.proname || '(' || pg_catalog.pg_get_function_identity_arguments(dp.oid) || ')' END,
+	0,
+	CASE WHEN rc.oid IS NOT NULL THEN CASE WHEN rc.relkind IN ('v', 'm') THEN 'v:' ELSE 't:' END || rc.relname
+		ELSE 'f:' || rp.proname || '(' || pg_catalog.pg_get_function_identity_arguments(rp.oid) || ')' END,
+	NULL, NULL, NULL, NULL, NULL, NULL
+FROM pg_catalog.pg_depend d
+JOIN pg_catalog.pg_namespace n ON n.nspname = $1
+LEFT JOIN pg_catalog.pg_rewrite rw
+	ON d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND rw.oid = d.objid
+LEFT JOIN pg_catalog.pg_class vc ON vc.oid = rw.ev_class AND vc.relnamespace = n.oid AND vc.relkind = 'v'
+LEFT JOIN pg_catalog.pg_proc dp
+	ON d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND dp.oid = d.objid AND dp.pronamespace = n.oid
+LEFT JOIN pg_catalog.pg_class rc
+	ON d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND rc.oid = d.refobjid
+	AND rc.relnamespace = n.oid AND rc.relkind IN ('r', 'p', 'v', 'm')
+LEFT JOIN pg_catalog.pg_proc rp
+	ON d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND rp.oid = d.refobjid AND rp.pronamespace = n.oid
+WHERE d.deptype = 'n'
+	AND (vc.oid IS NOT NULL OR dp.oid IS NOT NULL)
+	AND (rc.oid IS NOT NULL OR rp.oid IS NOT NULL)
+	AND (vc.oid IS NULL OR rc.oid IS DISTINCT FROM vc.oid)
+	AND (dp.oid IS NULL OR rp.oid IS DISTINCT FROM dp.oid)
 ) rows
 ORDER BY rows.kind, rows.tbl, rows.ord, rows.name`
 
@@ -109,10 +169,17 @@ const (
 	rowColumn     = "1"
 	rowConstraint = "2"
 	rowIndex      = "3"
+	rowView       = "4"
+	rowFunction   = "5"
+	rowUse        = "6"
 )
 
-// Introspect reads the ordinary tables of schema. A schema that does not
-// exist reads as one with no tables.
+// The prefixes of a useKey, which names a table, view or function in a kind
+// 6 row. Each is two bytes.
+var usePrefixes = map[string]UseKind{"t:": UseTable, "v:": UseView, "f:": UseFunction}
+
+// Introspect reads the tables, views and functions of schema. A schema that
+// does not exist reads as an empty one.
 //
 // q must run its queries in one open transaction, which the caller owns:
 // Introspect sets the search_path to schema alone for the transaction while
@@ -159,9 +226,30 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 	if err != nil {
 		return nil, mterrors.Wrapf(err, "failed to read schema %s", schema)
 	}
-	s := &Schema{Tables: map[string]*Table{}}
+	s := &Schema{Tables: map[string]*Table{}, Views: map[string]*View{}, Functions: map[string]*Function{}}
 	for _, r := range rows {
 		kind, name, v := r[0], r[3], r[4:]
+		switch kind {
+		case rowView:
+			view, err := readView(schema, r[1], v)
+			if err != nil {
+				return nil, err
+			}
+			s.Views[view.Name] = view
+			continue
+		case rowFunction:
+			fn, err := readFunction(schema, r[1], name, v)
+			if err != nil {
+				return nil, err
+			}
+			s.Functions[fn.Key()] = fn
+			continue
+		case rowUse:
+			if err := addUse(s, schema, r[1], name); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if kind == rowTable {
 			if v[0] == "p" {
 				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[1])
@@ -199,6 +287,74 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 		}
 	}
 	return s, nil
+}
+
+// readView returns the view of a kind 4 row.
+func readView(schema, name string, v []string) (*View, error) {
+	switch {
+	case v[0] == "m":
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "%s.%s is a materialized view, which schemadiff does not support", schema, name)
+	case v[2] != "":
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has options (%s), which schemadiff does not support", schema, name, v[2])
+	case v[3] == "true":
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has grants, which schemadiff does not support", schema, name)
+	}
+	return &View{Name: name, Query: strings.TrimSuffix(strings.TrimSpace(v[1]), ";")}, nil
+}
+
+// readFunction returns the function of a kind 5 row, with the name in its
+// definition unqualified.
+func readFunction(schema, name, arguments string, v []string) (*Function, error) {
+	fn := &Function{Name: name, Arguments: arguments, Procedure: v[0] == "p", PublicExecute: v[3] == "true"}
+	switch {
+	case v[0] != "f" && v[0] != "p":
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "%s.%s is an aggregate or window function, which schemadiff does not support", schema, fn.Key())
+	case v[4] == "true":
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "function %s.%s has grants, which schemadiff does not support", schema, fn.Key())
+	}
+	// pg_get_functiondef always qualifies the name.
+	head := "CREATE OR REPLACE " + fn.routine() + " "
+	qualified := head + v[2] + "("
+	if !strings.HasPrefix(v[1], qualified) {
+		return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "definition of function %s.%s does not start with %q", schema, fn.Key(), qualified)
+	}
+	fn.Definition = head + quote(name) + "(" + strings.TrimRight(strings.TrimPrefix(v[1], qualified), "\n")
+	return fn, nil
+}
+
+// addUse records that user, a view or function, uses used, each a useKey.
+func addUse(s *Schema, schema, user, used string) error {
+	use, err := parseUseKey(used)
+	if err != nil {
+		return mterrors.Wrapf(err, "schema %s", schema)
+	}
+	by, err := parseUseKey(user)
+	if err != nil {
+		return mterrors.Wrapf(err, "schema %s", schema)
+	}
+	switch by.Kind {
+	case UseView:
+		if view := s.Views[by.Name]; view != nil {
+			view.Uses = append(view.Uses, use)
+			return nil
+		}
+	case UseFunction:
+		if fn := s.Functions[by.Name]; fn != nil {
+			fn.Uses = append(fn.Uses, use)
+			return nil
+		}
+	}
+	return mterrors.Errorf(mtrpcpb.Code_INTERNAL, "schema %s: use by unknown %s", schema, user)
+}
+
+// parseUseKey parses a useKey: a prefix naming the kind, then the name.
+func parseUseKey(key string) (Use, error) {
+	if len(key) >= 2 {
+		if kind, ok := usePrefixes[key[:2]]; ok {
+			return Use{Kind: kind, Name: key[2:]}, nil
+		}
+	}
+	return Use{}, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "unexpected use %q", key)
 }
 
 // firstByte returns the first byte of a "char" column's text, or 0 for the
