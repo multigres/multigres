@@ -125,19 +125,27 @@ func (c *Coordinator) runFailover(ctx context.Context, cohort []*multiorchdatapb
 
 	poolerByID, healthByID := buildCohortMaps(cohort)
 	rng := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
-	buildProposal := func(r commonconsensus.RecruitmentResult) (*consensusdatapb.CoordinatorProposal, error) {
+	// buildProposal appoints the fittest candidate, judged by health.
+	buildProposal := func(r commonconsensus.RecruitmentResult, health map[string]*multiorchdatapb.PoolerHealthState) (*consensusdatapb.CoordinatorProposal, error) {
 		candidates, err := failoverCandidates(r)
 		if err != nil {
 			return nil, err
 		}
-		leader := selectFittestLeader(candidates, healthByID, rng)
+		leader := selectFittestLeader(candidates, health, rng)
 		return buildFailoverProposal(r, leader, poolerByID)
 	}
-	tryBuildProposal := func(rev *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
-		return commonconsensus.BuildSafeProposal(rev, statuses, buildProposal)
+	tryBuildProposal := func(rev *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		// Each recruit's availability as its Recruit response reported it.
+		health := withRecruitedAvailability(healthByID, recruitedAvailability(recruits))
+		return commonconsensus.BuildSafeProposal(rev, recruitedStatuses(recruits), func(r commonconsensus.RecruitmentResult) (*consensusdatapb.CoordinatorProposal, error) {
+			return buildProposal(r, health)
+		})
 	}
 	checkProposalPossible := func(rev *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) error {
-		return commonconsensus.CheckProposalPossible(rev, statuses, buildProposal)
+		// Before recruiting, only the cohort snapshot is known.
+		return commonconsensus.CheckProposalPossible(rev, statuses, func(r commonconsensus.RecruitmentResult) (*consensusdatapb.CoordinatorProposal, error) {
+			return buildProposal(r, healthByID)
+		})
 	}
 	if err := c.newRuleChange(reason, tryBuildProposal, checkProposalPossible).Run(ctx, cohort, revocation); err != nil {
 		if len(ineligible) > 0 {
@@ -238,8 +246,8 @@ func (c *Coordinator) AppointInitialLeader(ctx context.Context, shardRef *cluste
 	}
 	return c.newRuleChange(
 		"ShardInit",
-		func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
-			return commonconsensus.BuildExternallyCertifiedProposal(cert, cohortIDs, policy, statuses, buildProposalFn)
+		func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+			return commonconsensus.BuildExternallyCertifiedProposal(cert, cohortIDs, policy, recruitedStatuses(recruits), buildProposalFn)
 		},
 		func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) error {
 			return commonconsensus.CheckExternallyCertifiedProposalPossible(cert, cohortIDs, policy, statuses, buildProposalFn)

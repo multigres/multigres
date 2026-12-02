@@ -15,9 +15,11 @@
 package consensus
 
 import (
+	"maps"
 	"math/rand/v2"
 	"time"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/multigres/multigres/go/common/topoclient"
@@ -160,3 +162,28 @@ func QuorumCommitStale(quorumCommitTs *timestamppb.Timestamp, now time.Time, sta
 // DefaultQuorumCommitStaleAfter is the staleness threshold used by both the
 // analyzer's AvailabilityPolicy and AppointLeaderAction's live recheck.
 const DefaultQuorumCommitStaleAfter = 20 * time.Second
+
+// withRecruitedAvailability returns healthByID with each pooler's availability
+// status replaced by the one its Recruit response reported, keyed the same way.
+// Neither input is modified.
+//
+// The cohort snapshot can predate a resignation: a leader mid-ResignLeadership
+// is seen in recovery before it publishes REQUESTING_DEMOTION. Its Recruit waits
+// for the resignation to finish, so the response carries the signal, and the
+// leader choice doesn't depend on when the snapshot was taken.
+func withRecruitedAvailability(
+	healthByID map[string]*multiorchdatapb.PoolerHealthState,
+	availability map[string]*clustermetadatapb.AvailabilityStatus,
+) map[string]*multiorchdatapb.PoolerHealthState {
+	out := maps.Clone(healthByID)
+	for key, av := range availability {
+		current, ok := out[key]
+		if !ok {
+			continue
+		}
+		updated := proto.Clone(current).(*multiorchdatapb.PoolerHealthState)
+		updated.AvailabilityStatus = av
+		out[key] = updated
+	}
+	return out
+}

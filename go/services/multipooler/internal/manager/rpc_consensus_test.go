@@ -439,6 +439,9 @@ func TestRecruit(t *testing.T) {
 				require.NotNil(t, resp.ConsensusStatus)
 				require.NotNil(t, resp.ConsensusStatus.TermRevocation)
 				assert.Equal(t, tt.expectPersistedTerm, resp.ConsensusStatus.TermRevocation.GetRevokedBelowTerm())
+				// The coordinator reads the availability signals from the response.
+				require.NotNil(t, resp.AvailabilityStatus)
+				require.NotNil(t, resp.AvailabilityStatus.CohortEligibilityStatus)
 			}
 
 			// Verify persisted state matches expectations regardless of success/failure.
