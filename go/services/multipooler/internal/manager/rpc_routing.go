@@ -16,10 +16,14 @@ package manager
 
 import (
 	"context"
+	"time"
+
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	"github.com/multigres/multigres/go/services/multipooler/internal/poolerserver"
 )
 
 // checkRoutingRuleCaller checks that a rule or fence RPC for database reached the
@@ -86,30 +90,56 @@ func (pm *MultipoolerManager) DeleteRoutingRules(ctx context.Context, req *multi
 	return &multipoolermanagerdatapb.DeleteRoutingRulesResponse{RoutingVersion: versions.routingVersion}, nil
 }
 
-// FenceScopes raises an operation's admission fences on a list of scopes.
-// See the RPC's proto comment: the fences record intent and nothing enforces
-// them yet.
+// FenceScopes raises an operation's admission fences on a list of scopes and
+// returns once every shard in them has acknowledged them (fence_coordinator.go).
+// See the RPC's proto comment for the contract.
 func (pm *MultipoolerManager) FenceScopes(ctx context.Context, req *multipoolermanagerdatapb.FenceScopesRequest) (*multipoolermanagerdatapb.FenceScopesResponse, error) {
 	if err := pm.checkRoutingRuleCaller(ctx, req.GetDatabase()); err != nil {
 		return nil, err
 	}
-	versions, err := pm.writeFences(ctx, fenceChangeOf(req.GetOperationId(), req.GetScopes(), req.GetExpectedRoutingVersion(), false))
+	drainTimeout, err := checkFenceDrainTimeout(req.GetDrainTimeout())
 	if err != nil {
 		return nil, err
 	}
+	change := fenceChangeOf(req.GetOperationId(), req.GetScopes(), req.GetExpectedRoutingVersion(), false)
+	versions, err := pm.fenceScopes(ctx, catalogFenceStore{pm: pm}, change, pm.qsc.FenceDrainTimeout(drainTimeout))
+	if err != nil {
+		return nil, err
+	}
+	pm.logger.InfoContext(ctx, "admission fences FENCED",
+		"operation_id", change.operationID, "scopes", len(change.scopes), "routing_version", versions.routingVersion)
 	return &multipoolermanagerdatapb.FenceScopesResponse{RoutingVersion: versions.routingVersion}, nil
 }
 
-// UnfenceScopes lifts an operation's admission fences on a list of scopes.
+// checkFenceDrainTimeout validates a requested drain timeout, as
+// RefreshFences does: unset or between 0 and poolerserver.MaxFenceDrainTimeout.
+// It returns the requested duration, 0 when unset.
+func checkFenceDrainTimeout(d *durationpb.Duration) (time.Duration, error) {
+	if d == nil {
+		return 0, nil
+	}
+	if err := d.CheckValid(); err != nil || d.AsDuration() < 0 || d.AsDuration() > poolerserver.MaxFenceDrainTimeout {
+		return 0, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid drain_timeout %v: it must be between 0 and %v", d, poolerserver.MaxFenceDrainTimeout)
+	}
+	return d.AsDuration(), nil
+}
+
+// UnfenceScopes lifts an operation's admission fences on a list of scopes,
+// then refreshes the poolers of the lifted scopes, best effort.
 func (pm *MultipoolerManager) UnfenceScopes(ctx context.Context, req *multipoolermanagerdatapb.UnfenceScopesRequest) (*multipoolermanagerdatapb.UnfenceScopesResponse, error) {
 	if err := pm.checkRoutingRuleCaller(ctx, req.GetDatabase()); err != nil {
 		return nil, err
 	}
-	versions, err := pm.writeFences(ctx, fenceChangeOf(req.GetOperationId(), req.GetScopes(), req.GetExpectedRoutingVersion(), true))
+	change := fenceChangeOf(req.GetOperationId(), req.GetScopes(), req.GetExpectedRoutingVersion(), true)
+	result, err := pm.changeFences(ctx, change)
 	if err != nil {
 		return nil, err
 	}
-	return &multipoolermanagerdatapb.UnfenceScopesResponse{RoutingVersion: versions.routingVersion}, nil
+	pm.logger.InfoContext(ctx, "admission fences lifted",
+		"operation_id", change.operationID, "scopes", len(change.scopes), "shards", len(result.liftedShards),
+		"routing_version", result.versions.routingVersion)
+	pm.nudgeUnfencedShards(ctx, result.liftedShards, result.versions.routingVersion)
+	return &multipoolermanagerdatapb.UnfenceScopesResponse{RoutingVersion: result.versions.routingVersion}, nil
 }
 
 func fenceChangeOf(operationID string, scopes []*multipoolermanagerdatapb.FenceScopeSpec, expectedRoutingVersion int64, lift bool) fenceChange {
@@ -118,19 +148,6 @@ func fenceChangeOf(operationID string, scopes []*multipoolermanagerdatapb.FenceS
 		change.scopes = append(change.scopes, fenceScopeSpec{tablegroup: s.GetTablegroup(), shard: s.GetShard()})
 	}
 	return change
-}
-
-// writeFences writes change through changeFences and logs the routing
-// version it leaves.
-func (pm *MultipoolerManager) writeFences(ctx context.Context, change fenceChange) (catalogVersions, error) {
-	versions, err := pm.changeFences(ctx, change)
-	if err != nil {
-		return catalogVersions{}, err
-	}
-	pm.logger.InfoContext(ctx, "admission fences changed",
-		"operation_id", change.operationID, "scopes", len(change.scopes),
-		"unfence", change.lift, "routing_version", versions.routingVersion)
-	return versions, nil
 }
 
 // writeRoutingRules writes change through changeRoutingRules and logs the

@@ -111,12 +111,11 @@ func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoole
 	if err := pm.checkReady(); err != nil {
 		return nil, err
 	}
-	if d := req.GetDrainTimeout(); d != nil {
-		if err := d.CheckValid(); err != nil || d.AsDuration() < 0 || d.AsDuration() > poolerserver.MaxFenceDrainTimeout {
-			return nil, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid drain_timeout %v: it must be between 0 and %v", d, poolerserver.MaxFenceDrainTimeout)
-		}
+	drainTimeout, err := checkFenceDrainTimeout(req.GetDrainTimeout())
+	if err != nil {
+		return nil, err
 	}
-	version, fenced, err := pm.refreshFences(ctx, req.GetMinRoutingVersion(), req.GetDrainTimeout().AsDuration())
+	version, fenced, err := pm.refreshFences(ctx, req.GetMinRoutingVersion(), drainTimeout)
 	if err != nil {
 		return nil, err
 	}

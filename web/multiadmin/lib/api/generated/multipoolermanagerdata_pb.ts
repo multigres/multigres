@@ -4153,8 +4153,8 @@ export class FenceScopeSpec extends Message<FenceScopeSpec> {
 }
 
 /**
- * FenceScopesRequest raises an operation's fences on a list of scopes, in one
- * catalog write.
+ * FenceScopesRequest raises an operation's fences on a list of scopes and
+ * waits until every shard in them is drained.
  *
  * @generated from message multipoolermanagerdata.FenceScopesRequest
  */
@@ -4185,12 +4185,24 @@ export class FenceScopesRequest extends Message<FenceScopesRequest> {
 
   /**
    * expected_routing_version is the routing version the change is based on,
-   * as GetRoutingSnapshot returned it. A change whose every scope is already
-   * fenced succeeds whatever its value.
+   * as GetRoutingSnapshot returned it. It is checked only when the call has a
+   * fence to insert: a call whose every scope the operation already holds,
+   * FENCED or still FENCING, succeeds or resumes whatever its value.
    *
    * @generated from field: int64 expected_routing_version = 4;
    */
   expectedRoutingVersion = protoInt64.zero;
+
+  /**
+   * drain_timeout bounds the drain of each primary pooler in scope, at most
+   * 10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+   * uses the catalog primary's drain grace period, or 30 seconds when that is
+   * zero, and every pooler is asked for that same bound. The call waits for
+   * the acks for the drain timeout plus a fixed margin (see FenceScopes).
+   *
+   * @generated from field: google.protobuf.Duration drain_timeout = 5;
+   */
+  drainTimeout?: Duration;
 
   constructor(data?: PartialMessage<FenceScopesRequest>) {
     super();
@@ -4204,6 +4216,7 @@ export class FenceScopesRequest extends Message<FenceScopesRequest> {
     { no: 2, name: "operation_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 3, name: "scopes", kind: "message", T: FenceScopeSpec, repeated: true },
     { no: 4, name: "expected_routing_version", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 5, name: "drain_timeout", kind: "message", T: Duration },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): FenceScopesRequest {
@@ -4230,6 +4243,10 @@ export class FenceScopesRequest extends Message<FenceScopesRequest> {
  */
 export class FenceScopesResponse extends Message<FenceScopesResponse> {
   /**
+   * routing_version is the routing version at which every fence of the call
+   * is FENCED: the version of the write that made them FENCED, or the current
+   * version when they all already were.
+   *
    * @generated from field: int64 routing_version = 1;
    */
   routingVersion = protoInt64.zero;
