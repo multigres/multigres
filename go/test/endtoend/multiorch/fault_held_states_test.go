@@ -38,7 +38,7 @@ import (
 // proposal itself, and multiorch must not replace the healthy primary meanwhile.
 func TestLeaderOwnRuleChangeStuckIsDecided(t *testing.T) {
 	if testing.Short() {
-		t.Skip("skipping TestLeaderOwnRuleChangeStuckIsNotFailedOver in short mode")
+		t.Skip("skipping TestLeaderOwnRuleChangeStuckIsDecided in short mode")
 	}
 	if utils.ShouldSkipRealPostgres() {
 		t.Skip("skipping: no real postgres binaries available")
@@ -85,6 +85,9 @@ func TestLeaderOwnRuleChangeStuckIsDecided(t *testing.T) {
 		ExpectedOutgoingRule: decided,
 	})
 	require.Error(t, err, "the held rule change should time out")
+	// Release later writes: multiorch re-adds the removed standby once the
+	// change is decided, and that write must not be held too.
+	setup.SetFaults(t, leaderName, "")
 
 	// The proposal the held write left behind is the next rule in this term.
 	proposed := &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: decided.GetLeaderSubterm() + 1}
