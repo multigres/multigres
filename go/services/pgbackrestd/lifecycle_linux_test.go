@@ -43,6 +43,7 @@ import (
 
 	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 	rpc "github.com/multigres/multigres/go/pb/pgbackrestdservice/pgbackrestdserviceconnect"
+	"github.com/multigres/multigres/go/tools/executil"
 )
 
 // Run with check_pid1.sh. The daemon is the actual container entrypoint, before
@@ -62,7 +63,7 @@ func TestRealCommandsAsPID1(t *testing.T) {
 	api := rpc.NewPgBackRestdClient(unixHTTP(t, c.ControlSocket), "http://pgbackrestd")
 	run := func(bin string, args ...string) []byte {
 		t.Helper()
-		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		out, err := executil.Command(ctx, bin, args...).CombinedOutput()
 		require.NoError(t, err, "%s: %s", bin, out)
 		return out
 	}
@@ -148,7 +149,7 @@ func TestRealCommandsAsPID1(t *testing.T) {
 	async := make(chan int, 1)
 	go func() {
 		for ctx.Err() == nil {
-			out, _ := exec.CommandContext(ctx, "ps", "-ww", "-axo", "pid=,ppid=,args=").Output()
+			out, _ := executil.Command(ctx, "ps", "-ww", "-axo", "pid=,ppid=,args=").Output()
 			for line := range strings.SplitSeq(string(out), "\n") {
 				f := strings.Fields(line)
 				if len(f) > 3 && f[1] == "1" && f[2] == "/usr/bin/pgbackrest" && strings.Contains(line, " archive-push:async ") {
@@ -217,7 +218,7 @@ func testStandbyCancellation(t *testing.T, ctx context.Context, primary Config, 
 	c.PeerPGDataByPort = map[int]string{ServerPort: primary.PGData}
 	run := func(name string, args ...string) string {
 		t.Helper()
-		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+		out, err := executil.Command(ctx, name, args...).CombinedOutput()
 		require.NoError(t, err, "%s: %s", name, out)
 		return string(out)
 	}
@@ -319,8 +320,9 @@ func TestRealS3CARecovery(t *testing.T) {
 	api, _ := boot(t, c, "/usr/bin/pgbackrest")
 	run := func(name string, args ...string) {
 		t.Helper()
-		command := exec.CommandContext(ctx, name, args...)
-		command.Env = append(os.Environ(), "PGBACKREST_REPO1_S3_KEY="+access, "PGBACKREST_REPO1_S3_KEY_SECRET="+secret)
+		command := executil.Command(ctx, name, args...).AddEnv(
+			"PGBACKREST_REPO1_S3_KEY="+access, "PGBACKREST_REPO1_S3_KEY_SECRET="+secret,
+		)
 		out, err := command.CombinedOutput()
 		require.NoError(t, err, "%s: %s", name, out)
 	}
@@ -373,6 +375,7 @@ func TestRealSidecarTelemetry(t *testing.T) {
 	launch := func(exporter string, env ...string) {
 		t.Helper()
 		c, _ := fixture(t)
+		//nolint:gocritic // Preserve immediate SIGKILL on test context cancellation so cleanup only waits for reaping.
 		cmd := exec.CommandContext(t.Context(), "/fixture/pgbackrestd", "serve", "--state-dir="+c.StateDir, "--wal-socket="+c.WALSocket,
 			"--control-socket="+c.ControlSocket, "--pgdata="+c.PGData, "--pg-socket-dir="+c.PGSocketDir, "--pg-user=postgres",
 			"--tls-cert-dir="+c.TLSCertDir, "--location-type=filesystem", "--fs-repo-path="+c.FSRepoPath,
@@ -383,7 +386,7 @@ func TestRealSidecarTelemetry(t *testing.T) {
 		require.NoError(t, cmd.Start())
 		t.Cleanup(func() { _ = cmd.Wait() })
 		require.Eventually(t, func() bool {
-			return exec.CommandContext(t.Context(), "/fixture/pgbackrestd", "health", "--control-socket="+c.ControlSocket).Run() == nil
+			return executil.Command(t.Context(), "/fixture/pgbackrestd", "health", "--control-socket="+c.ControlSocket).Run() == nil
 		}, 5*time.Second, 50*time.Millisecond)
 	}
 	launch("prometheus")
