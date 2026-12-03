@@ -171,9 +171,6 @@ type fenceChangeResult struct {
 	// for acks: those the raise inserted, then the pending ones the operation
 	// already held. Empty when every scope was FENCED.
 	awaitedFences []catalogFence
-	// insertedFenceIDs are, for a raise, the ids of the fences it inserted:
-	// the only ones a FenceScopes that cannot finish deletes.
-	insertedFenceIDs []int64
 	// liftedShards are, for a lift, the shards of the scopes it unfenced,
 	// whose primaries UnfenceScopes refreshes so they reopen at once.
 	liftedShards []*shardingcatalog.Shard
@@ -242,7 +239,6 @@ func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catal
 		result.awaitedFences = append(result.awaitedFences, catalogFence{
 			fenceID: id, operationID: change.operationID, scope: scope, state: fenceStateFencing, version: next,
 		})
-		result.insertedFenceIDs = append(result.insertedFenceIDs, id)
 	}
 	result.awaitedFences = append(result.awaitedFences, plan.pending...)
 	if len(plan.inserts) == 0 && len(plan.deletes) == 0 {

@@ -86,7 +86,6 @@ func (s *fakeFenceStore) raiseFences(_ context.Context, change fenceChange) (fen
 			f := catalogFence{fenceID: s.nextID, operationID: change.operationID, scope: scope, state: fenceStateFencing, version: next}
 			s.cat.fences = append(s.cat.fences, f)
 			result.awaitedFences = append(result.awaitedFences, f)
-			result.insertedFenceIDs = append(result.insertedFenceIDs, f.fenceID)
 		}
 		s.cat.routingVersion = next
 		s.writes = append(s.writes, fakeFenceWrite{kind: "raise", version: next, fences: slices.Clone(result.awaitedFences)})
@@ -133,20 +132,19 @@ func (s *fakeFenceStore) commitFences(ctx context.Context, operationID string, f
 	return catalogVersions{routingVersion: next}, nil, nil
 }
 
-func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, awaited []catalogFence, inserted []int64) (catalogVersions, abandonedFences, error) {
+func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, awaited []catalogFence) (catalogVersions, []*shardingcatalog.Fence, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	deleted, kept := planFenceAbandon(snapshotOf(s.cat), operationID, awaited, inserted)
-	abandoned := abandonedFences{deleted: deleted, kept: kept}
+	deleted := planFenceAbandon(snapshotOf(s.cat), operationID, awaited)
 	if len(deleted) == 0 {
-		return catalogVersions{routingVersion: s.cat.routingVersion}, abandoned, nil
+		return catalogVersions{routingVersion: s.cat.routingVersion}, nil, nil
 	}
 	var ids []int64
 	for _, f := range deleted {
 		ids = append(ids, f.ID())
 	}
 	s.deleteLocked("abandon", ids...)
-	return catalogVersions{routingVersion: s.cat.routingVersion}, abandoned, nil
+	return catalogVersions{routingVersion: s.cat.routingVersion}, deleted, nil
 }
 
 // catFence returns the fence row of cat with id, or nil.
@@ -507,15 +505,14 @@ func TestPlanFenceAbandon(t *testing.T) {
 		awaited[3],
 		awaited[4],
 	)
-	// The call inserted 6 to 9: 6 is gone, 8 was committed by another call,
-	// 9 is not the operation's, so only 7 is deleted. It did not insert 10,
-	// which the operation held before it: kept.
-	deleted, kept := planFenceAbandon(snapshotOf(cat), importOp, awaited, []int64{6, 7, 8, 9})
-	require.Len(t, deleted, 1)
-	assert.Equal(t, int64(7), deleted[0].ID())
-	require.Len(t, kept, 1)
-	assert.Equal(t, int64(10), kept[0].ID())
-	assert.Equal(t, `tablegroup "orders"`, describeFences(deleted))
+	// 6 is gone, 8 was committed by another call and 9 is not the
+	// operation's. 7 and 10 are deleted, whichever call raised them.
+	deleted := planFenceAbandon(snapshotOf(cat), importOp, awaited)
+	var ids []int64
+	for _, f := range deleted {
+		ids = append(ids, f.ID())
+	}
+	assert.Equal(t, []int64{7, 10}, ids)
 }
 
 func TestFenceScopes_FencedOnlyOnceEveryShardAcked(t *testing.T) {
@@ -679,19 +676,15 @@ func TestFenceScopes_Deadline(t *testing.T) {
 	o := await(t, env.start(t.Context(), c, 10*time.Millisecond))
 	requireRoutingCode(t, o.err, mtrpcpb.Code_DEADLINE_EXCEEDED, "shards [orders/80-inf] did not acknowledge the fences of operation "+importOp)
 	assert.NotContains(t, o.err.Error(), "orders/0-inf")
-	assert.Contains(t, o.err.Error(), `the fences this call raised on tablegroup "orders" were lifted`)
-	assert.Contains(t, o.err.Error(), `the fences on shard "0-80" of tablegroup "commerce", raised by an earlier call, stay FENCING`,
-		"the error names what the cleanup left")
+	assert.NotContains(t, o.err.Error(), "FENCING", "nothing is left FENCING")
 
 	assert.Equal(t, []string{"raise", "abandon"}, env.store.writeKinds())
 	assert.Nil(t, env.store.fence(whole(tgOrders)), "the fence the call inserted is deleted")
-	assert.Empty(t, env.store.acks[fenceAckKey{501, shardOrders}], "with its acks")
-	kept := env.store.fence(onShard(tgCommerce, shardC0080))
-	require.NotNil(t, kept, "the fence held before the call is kept")
-	assert.Equal(t, held, *kept)
+	assert.Nil(t, env.store.fence(onShard(tgCommerce, shardC0080)), "and the one it resumed")
+	assert.Empty(t, env.store.acks, "with their acks")
 
-	// The primaries of the lifted fence are refreshed at the cleanup's
-	// version, to reopen at once; the kept fence's are not.
+	// Every primary of the lifted fences is refreshed at the cleanup's
+	// version, to reopen at once.
 	abandoned := env.store.writes[1].version
 	var reopened []string
 	for _, call := range env.client.calls {
@@ -699,7 +692,24 @@ func TestFenceScopes_Deadline(t *testing.T) {
 			reopened = append(reopened, call.pooler)
 		}
 	}
-	assert.ElementsMatch(t, []string{"orders-0-inf", "orders-0-80", "orders-80-inf"}, reopened)
+	assert.ElementsMatch(t, []string{"commerce-0-80", "orders-0-inf", "orders-0-80", "orders-80-inf"}, reopened)
+}
+
+// The case a failover of the catalog primary leaves: a call lost the catalog
+// primary and left its fences FENCING; the retry resumes them, runs out of
+// time, and lifts them all, though it inserted none.
+func TestFenceScopes_RetryOfResumedFencesCleansUp(t *testing.T) {
+	env := newCoordinatorEnv(t, fenceRow(7, importOp, tgOrders, 0, fenceStateFencing))
+	env.store.acks[fenceAckKey{7, shardOrders}] = true
+	fenceAckMargin = 50 * time.Millisecond
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+
+	c := fence(importOp, "orders", "")
+	c.expectedRoutingVersion = 1 // stale: a resume does not check it
+	o := await(t, env.start(t.Context(), c, 10*time.Millisecond))
+	requireRoutingCode(t, o.err, mtrpcpb.Code_DEADLINE_EXCEEDED, "shards [orders/0-80 orders/80-inf] did not acknowledge")
+	assert.Equal(t, []string{"abandon"}, env.store.writeKinds(), "nothing raised, the resumed fence lifted")
+	assert.Nil(t, env.store.fence(whole(tgOrders)))
 }
 
 func TestFenceScopes_CancelledCallerStillCleansUp(t *testing.T) {
@@ -821,7 +831,7 @@ func TestFenceScopes_CommitErrors(t *testing.T) {
 		env := newCoordinatorEnv(t)
 		env.store.commitErrs = []error{mterrors.New(mtrpcpb.Code_INTERNAL, "the catalog holds an invalid routing snapshot")}
 		o := env.run(t, fence(importOp, "orders", ""))
-		requireRoutingCode(t, o.err, mtrpcpb.Code_INTERNAL, `the fences this call raised on tablegroup "orders" were lifted`)
+		requireRoutingCode(t, o.err, mtrpcpb.Code_INTERNAL, "the catalog holds an invalid routing snapshot")
 		assert.Equal(t, []string{"raise", "abandon"}, env.store.writeKinds())
 		assert.Nil(t, env.store.fence(whole(tgOrders)))
 	})
@@ -851,7 +861,6 @@ func TestFenceScopes_OneOfSeveralScopesLifted(t *testing.T) {
 
 	o := await(t, out)
 	requireRoutingCode(t, o.err, mtrpcpb.Code_FAILED_PRECONDITION, `on tablegroup "srctg" was lifted while FenceScopes waited for its acks`)
-	assert.Contains(t, o.err.Error(), `the fences this call raised on tablegroup "orders" were lifted`)
 	assert.Equal(t, []string{"raise", "unfence", "abandon"}, env.store.writeKinds())
 	assert.Nil(t, env.store.fence(whole(tgOrders)), "the other fence the call raised is lifted too")
 }

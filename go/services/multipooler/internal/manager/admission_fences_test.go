@@ -488,7 +488,6 @@ func TestApplyFenceChange(t *testing.T) {
 		assert.Equal(t, []catalogFence{{
 			fenceID: 501, operationID: importOp, scope: onShard(3, 11), state: fenceStateFencing, version: next,
 		}}, result.awaitedFences)
-		assert.Equal(t, []int64{501}, result.insertedFenceIDs)
 	})
 	t.Run("the operation's FENCING fence is kept, with nothing written", func(t *testing.T) {
 		tx := newFakeRoutingTx()
@@ -500,7 +499,6 @@ func TestApplyFenceChange(t *testing.T) {
 		assert.Equal(t, []catalogFence{{
 			fenceID: 70, operationID: importOp, scope: onShard(3, 11), state: fenceStateFencing, version: 4,
 		}}, result.awaitedFences)
-		assert.Empty(t, result.insertedFenceIDs, "a fence held before the call is not the call's to delete")
 	})
 	t.Run("unfence deletes the row and returns its shards", func(t *testing.T) {
 		tx := newFakeRoutingTx()
@@ -542,7 +540,7 @@ func TestApplyFenceChange(t *testing.T) {
 			{sql: insertFenceSQL, args: []any{importOp, int64(3), &shard12, fenceStateFencing, next}},
 			{sql: insertFenceSQL, args: []any{importOp, int64(2), nilID, fenceStateFencing, next}},
 		}, tx.writes(), "the 0-80 fence already holds and is skipped")
-		assert.Equal(t, []int64{501, 502}, result.insertedFenceIDs)
+		assert.Len(t, result.awaitedFences, 2, "the two new fences, FENCING")
 	})
 	t.Run("an operation id in another spelling is the same operation", func(t *testing.T) {
 		tx := newFakeRoutingTx()
@@ -595,7 +593,8 @@ func TestChangeFence(t *testing.T) {
 		v, err := env.pm.changeFences(t.Context(), fence(importOp, "commerce", "0-80"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(6), v.versions.routingVersion)
-		assert.Equal(t, []int64{500}, v.insertedFenceIDs)
+		require.Len(t, v.awaitedFences, 1)
+		assert.Equal(t, int64(500), v.awaitedFences[0].fenceID, "the id the insert returned")
 		assert.Len(t, env.queriesMatching("INSERT INTO multigres.admission_fence"), 1)
 		assert.Len(t, env.queriesMatching("UPDATE multigres.catalog_state"), 1, "advanced once, by writeCatalog")
 		assert.Len(t, env.queriesMatching("ORDER BY tablegroup_id"), 1, "the resulting snapshot is validated")

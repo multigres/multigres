@@ -17,8 +17,6 @@ package manager
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strings"
 	"time"
 
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -77,21 +75,26 @@ import (
 // lifted meanwhile (UnfenceScopes by the same operation), which fails the call
 // with FAILED_PRECONDITION, as a stale expected version does, since the
 // catalog changed under the caller; or a catalog that does not validate
-// (INTERNAL). However the wait ends without a commit, one catalog write then
-// deletes the fences this call inserted that are still FENCING, with their
-// acks, and the primaries that closed for them are refreshed, as after an
-// unfence. Fences the operation held FENCING before the call stay as they
-// were, and the error names them. A call that ran out of time fails with
-// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or with its
-// own context's error. The cleanup runs on a detached context even when the
-// caller's context is what ended: a FENCING fence keeps its scope closed to
-// applications, and a caller that gave up may never retry, so leaving it
-// would be an outage only an unfence ends.
+// (INTERNAL). A call that ran out of time fails with DEADLINE_EXCEEDED naming
+// the shards that did not acknowledge, or with its own context's error.
 //
-// The one exit with no cleanup is losing the catalog primary (UNAVAILABLE):
-// this pooler can no longer write the catalog, so the fences stay FENCING for
-// a retry against the new catalog primary to resume, or for an unfence. A
-// cleanup that fails leaves them FENCING too, and the error says so.
+// However the wait ends without a commit, one catalog write then deletes
+// every fence of the call that is still FENCING, with its acks: those it
+// inserted and those it resumed. Nobody relies on a FENCING fence, since
+// only FENCED is ever reported as fenced; a fence another call of the
+// operation committed meanwhile is FENCED and stays. The primaries that
+// closed for the deleted fences are refreshed, as after an unfence. So a
+// failed call leaves none of its scopes FENCING, and the caller's choice is
+// the same whatever went wrong: retry, or UnfenceScopes. The cleanup runs on
+// a detached context even when the caller's context is what ended: a
+// FENCING fence keeps its scope closed to applications, and a caller that
+// gave up may never retry, so leaving it would be an outage only an unfence
+// ends.
+//
+// The cleanup cannot run if this pooler is no longer the catalog primary
+// (UNAVAILABLE), and can itself fail. Then the fences stay FENCING, the error
+// says so, and a retry (against the new catalog primary) resumes them from
+// their acks, or an unfence lifts them.
 //
 // A commit that lands is a success, even if the wait's deadline passes just
 // after it: the fences are FENCED, and reporting a failure would invite a
@@ -100,15 +103,15 @@ import (
 // Nothing is kept in memory across calls: a retry that finds every fence
 // FENCED returns success, and one that finds them FENCING, after a call that
 // lost the catalog primary or whose cleanup failed, resumes at step 2 with the
-// acks already recorded. A retry after a cleanup inserts the fences again, at
+// acks already recorded. A retry after a cleanup raises the fences again, at
 // a routing version the raise and the cleanup have moved on, so it must be
 // sent with the routing version read again. A second call by the same operation that arrives
 // while the first waits is such a retry: it waits on the same fences, and
 // whichever commits first makes them FENCED; the other's commit finds them
-// FENCED and succeeds without writing. The first call's cleanup at its
-// deadline deletes only fences still FENCING, so it never lifts a fence the
-// second committed; if it deletes fences the second still waits on, the
-// second fails as for any lifted fence. Calls of other operations are
+// FENCED and succeeds without writing. A cleanup deletes only fences still
+// FENCING, so it never lifts a fence the other call committed; if it deletes
+// fences the other call still waits on, that call fails as for any lifted
+// fence, and its own cleanup lifts the rest. Calls of other operations are
 // serialized by writeCatalog and refused by the overlap rule, as before.
 // ============================================================================
 
@@ -245,37 +248,18 @@ func planFenceCommit(snap *shardingcatalog.Snapshot, operationID string, fences 
 	return ids, nil, nil
 }
 
-// planFenceAbandon sorts the fences of a call that cannot finish, awaited,
-// those of them it inserted being inserted: the inserted ones that still exist
-// as operationID's FENCING fences are deleted; the others still FENCING, which
-// the operation held before the call, are kept. A fence that another call of
-// the operation committed, or that is gone, is in neither.
-func planFenceAbandon(snap *shardingcatalog.Snapshot, operationID string, awaited []catalogFence, inserted []int64) (deleted, kept []*shardingcatalog.Fence) {
+// planFenceAbandon returns the fences of awaited, the fences of a call that
+// cannot finish, to delete: every one that still exists as operationID's
+// FENCING fence, whether the call inserted or resumed it. One that another
+// call of the operation committed is FENCED and stays.
+func planFenceAbandon(snap *shardingcatalog.Snapshot, operationID string, awaited []catalogFence) []*shardingcatalog.Fence {
+	var out []*shardingcatalog.Fence
 	for _, c := range awaited {
-		f, ok := snap.FenceByID(c.fenceID)
-		if !ok || f.OperationID() != operationID || f.State() != shardingcatalogpb.FenceState_FENCE_STATE_FENCING {
-			continue
-		}
-		if slices.Contains(inserted, c.fenceID) {
-			deleted = append(deleted, f)
-		} else {
-			kept = append(kept, f)
+		if f, ok := snap.FenceByID(c.fenceID); ok && f.OperationID() == operationID && f.State() == shardingcatalogpb.FenceState_FENCE_STATE_FENCING {
+			out = append(out, f)
 		}
 	}
-	return deleted, kept
-}
-
-// describeFences names fences' scopes for an error message.
-func describeFences(fences []*shardingcatalog.Fence) string {
-	names := make([]string, len(fences))
-	for i, f := range fences {
-		if sh := f.Shard(); sh != nil {
-			names[i] = fmt.Sprintf("shard %q of tablegroup %q", sh.Name(), f.TableGroup().Name())
-		} else {
-			names[i] = fmt.Sprintf("tablegroup %q", f.TableGroup().Name())
-		}
-	}
-	return strings.Join(names, ", ")
+	return out
 }
 
 // fenceStore is the catalog side of FenceScopes: catalogFenceStore on the
@@ -293,17 +277,8 @@ type fenceStore interface {
 	// an ack otherwise, writing nothing.
 	commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error)
 	// abandonFences deletes the call's fences planFenceAbandon picks, and
-	// returns the deleted and the kept ones, as they were before the delete.
-	abandonFences(ctx context.Context, operationID string, awaited []catalogFence, inserted []int64) (catalogVersions, abandonedFences, error)
-}
-
-// abandonedFences is what the cleanup of a call that cannot finish did.
-type abandonedFences struct {
-	// deleted are the fences it deleted: the call's own, still FENCING.
-	deleted []*shardingcatalog.Fence
-	// kept are the fences it left FENCING: the operation held them before
-	// the call.
-	kept []*shardingcatalog.Fence
+	// returns them as they were before the delete.
+	abandonFences(ctx context.Context, operationID string, awaited []catalogFence) (catalogVersions, []*shardingcatalog.Fence, error)
 }
 
 // fenceScopes raises change's fences and waits for every shard in scope to
@@ -321,7 +296,7 @@ func (pm *MultipoolerManager) fenceScopes(ctx context.Context, store fenceStore,
 	}
 	operationID := canonicalOperationID(change.operationID)
 	pm.logger.InfoContext(ctx, "admission fences raised; waiting for acks",
-		"operation_id", operationID, "fences", len(raised.awaitedFences), "inserted", len(raised.insertedFenceIDs),
+		"operation_id", operationID, "fences", len(raised.awaitedFences),
 		"routing_version", raised.versions.routingVersion, "drain_timeout", drainTimeout)
 
 	wait := drainTimeout + fenceAckMargin
@@ -352,32 +327,26 @@ func (pm *MultipoolerManager) fenceScopes(ctx context.Context, store fenceStore,
 }
 
 // abandonFenceScopes runs the cleanup of a call that ended without a commit,
-// with err, on a detached context, and returns err with what the cleanup did:
-// which fences it lifted and which stay FENCING.
+// with err, on a detached context, and returns err, saying so when the
+// fences could not be lifted.
 func (pm *MultipoolerManager) abandonFenceScopes(ctx context.Context, store fenceStore, operationID string, raised fenceChangeResult, err error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceCleanupTimeout)
 	defer cancel()
-	lifted, abandoned, cleanupErr := store.abandonFences(cleanupCtx, operationID, raised.awaitedFences, raised.insertedFenceIDs)
+	lifted, deleted, cleanupErr := store.abandonFences(cleanupCtx, operationID, raised.awaitedFences)
 	if cleanupErr != nil {
 		pm.logger.WarnContext(ctx, "failed to lift the fences of a FenceScopes that did not finish",
 			"operation_id", operationID, "error", cleanupErr)
-		return mterrors.Wrapf(err, "and lifting the fences this call raised failed, so they stay FENCING until a retry or an unfence: %v", cleanupErr)
+		return mterrors.Wrapf(err, "and lifting the call's fences failed, so they stay FENCING until a retry or an unfence: %v", cleanupErr)
 	}
-	pm.logger.InfoContext(ctx, "cleaned up a FenceScopes that did not finish",
-		"operation_id", operationID, "lifted", len(abandoned.deleted), "kept", len(abandoned.kept))
-	if len(abandoned.deleted) > 0 {
-		err = mterrors.Wrapf(err, "the fences this call raised on %s were lifted", describeFences(abandoned.deleted))
-		// The primaries that closed for the lifted fences reopen now, as
-		// after an unfence.
-		var shards []*shardingcatalog.Shard
-		for _, f := range abandoned.deleted {
-			shards = append(shards, f.Shards()...)
-		}
-		pm.nudgeUnfencedShards(cleanupCtx, shards, lifted.routingVersion)
+	pm.logger.InfoContext(ctx, "lifted the fences of a FenceScopes that did not finish",
+		"operation_id", operationID, "lifted", len(deleted))
+	// The primaries that closed for the lifted fences reopen now, as after an
+	// unfence.
+	var shards []*shardingcatalog.Shard
+	for _, f := range deleted {
+		shards = append(shards, f.Shards()...)
 	}
-	if len(abandoned.kept) > 0 {
-		err = mterrors.Wrapf(err, "the fences on %s, raised by an earlier call, stay FENCING until a retry or an unfence", describeFences(abandoned.kept))
-	}
+	pm.nudgeUnfencedShards(cleanupCtx, shards, lifted.routingVersion)
 	return err
 }
 
@@ -605,17 +574,17 @@ func (s catalogFenceStore) commitFences(ctx context.Context, operationID string,
 	return versions, missing, nil
 }
 
-func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string, awaited []catalogFence, inserted []int64) (catalogVersions, abandonedFences, error) {
-	var abandoned abandonedFences
+func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string, awaited []catalogFence) (catalogVersions, []*shardingcatalog.Fence, error) {
+	var deleted []*shardingcatalog.Fence
 	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
-		change, a, err := applyFenceAbandon(ctx, tx, operationID, awaited, inserted)
-		abandoned = a
+		change, d, err := applyFenceAbandon(ctx, tx, operationID, awaited)
+		deleted = d
 		return change, err
 	})
 	if err != nil {
-		return catalogVersions{}, abandonedFences{}, err
+		return catalogVersions{}, nil, err
 	}
-	return versions, abandoned, nil
+	return versions, deleted, nil
 }
 
 // loadFenceAcks reads the catalog, as a snapshot, and every ack, in the
@@ -653,21 +622,20 @@ func applyFenceCommit(ctx context.Context, tx executor.InternalTx, next int64, o
 
 // applyFenceAbandon is the catalogWriter body of the cleanup of a call that
 // cannot finish (planFenceAbandon). The deletes take the fences' acks with
-// them.
-func applyFenceAbandon(ctx context.Context, tx executor.InternalTx, operationID string, awaited []catalogFence, inserted []int64) (catalogChange, abandonedFences, error) {
+// them. It returns the deleted fences.
+func applyFenceAbandon(ctx context.Context, tx executor.InternalTx, operationID string, awaited []catalogFence) (catalogChange, []*shardingcatalog.Fence, error) {
 	snap, err := loadCatalogSnapshot(ctx, tx)
 	if err != nil {
-		return catalogNoSnapshotChange, abandonedFences{}, err
+		return catalogNoSnapshotChange, nil, err
 	}
-	deleted, kept := planFenceAbandon(snap, operationID, awaited, inserted)
+	deleted := planFenceAbandon(snap, operationID, awaited)
 	for _, f := range deleted {
 		if _, err := tx.QueryArgs(ctx, deleteFenceSQL, f.ID()); err != nil {
-			return catalogNoSnapshotChange, abandonedFences{}, mterrors.Wrapf(err, "failed to delete admission fence %d", f.ID())
+			return catalogNoSnapshotChange, nil, mterrors.Wrapf(err, "failed to delete admission fence %d", f.ID())
 		}
 	}
-	abandoned := abandonedFences{deleted: deleted, kept: kept}
 	if len(deleted) == 0 {
-		return catalogNoSnapshotChange, abandoned, nil
+		return catalogNoSnapshotChange, nil, nil
 	}
-	return catalogRoutingChange, abandoned, nil
+	return catalogRoutingChange, deleted, nil
 }
