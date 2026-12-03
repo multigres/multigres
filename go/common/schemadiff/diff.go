@@ -27,22 +27,24 @@ import (
 
 // Change is one DDL statement of a diff.
 type Change struct {
-	// Table is the table the statement changes or creates.
-	Table string
+	// Object is the table or view the statement changes or creates, by name,
+	// or the function, by Function.Key.
+	Object string
 	// SQL is the statement, with names unqualified (see the package comment).
 	SQL string
-	// Breaking reports a statement that drops a table or a column, or changes
-	// a column's type: one that can lose data, or break a reader of the old
-	// shape.
+	// Breaking reports a statement that drops a table, a column, or a view or
+	// function to does not have or defines otherwise, or changes a column's
+	// type: one that can lose data, or break a reader of the old shape.
 	Breaking bool
 }
 
 // Options choose what Diff leaves alone. The zero value turns from into to
 // completely.
 type Options struct {
-	// KeepExtraTables leaves the tables only from has in place: Diff emits no
-	// DROP TABLE, and fails when it cannot leave one alone (see Diff).
-	KeepExtraTables bool
+	// KeepExtra leaves the tables, views and functions only from has in place:
+	// Diff drops none of them, and fails when it cannot leave one alone (see
+	// Diff).
+	KeepExtra bool
 }
 
 // phase is a stage of a diff. Diff emits every statement of a phase before
@@ -55,6 +57,11 @@ const (
 	// changes, the foreign keys that reference a rekeyed table (see
 	// rekeyedTables), and the foreign keys between two tables Diff drops.
 	phaseDropForeignKeys phase = iota
+	// phaseDropViewsAndFunctions drops the views and functions Diff drops or
+	// rebuilds (see diffViewsAndFunctions), dependents first. It runs before
+	// any table, column or key changes, since PostgreSQL refuses to drop or
+	// retype a column a view or function uses.
+	phaseDropViewsAndFunctions
 	// phaseDropTables drops the tables only from has. It runs before any key
 	// is dropped, since a dropped table's foreign keys may pin one.
 	phaseDropTables
@@ -72,13 +79,18 @@ const (
 	// phaseAddForeignKeys adds the new, changed and rebuilt foreign keys,
 	// once every table and key they reference exists.
 	phaseAddForeignKeys
+	// phaseCreateViewsAndFunctions creates the new, changed and rebuilt views
+	// and functions, dependencies first, once every table they use is in its
+	// final shape, and grants or revokes PUBLIC's EXECUTE on the functions
+	// that change only in that.
+	phaseCreateViewsAndFunctions
 
 	numPhases
 )
 
-// Diff returns the statements that turn the tables of from into the tables of
-// to, in an order in which they can run one after another: the phases above,
-// in order. Within a phase, tables come in name order, and the members of a
+// Diff returns the statements that turn the tables, views and functions of
+// from into those of to, in an order in which they can run one after another:
+// the phases above, in order. Within a phase, tables come in name order, and the members of a
 // table in name order, except columns, which come in to's column order.
 //
 // A changed constraint or index is dropped and created again. A foreign key
@@ -93,16 +105,24 @@ const (
 // column that becomes or stops being an identity, generated or serial column,
 // changes its identity kind, or changes its generation expression. It fails
 // to create a serial column, whose sequence the model does not hold. With
-// opts.KeepExtraTables it also fails when a table only from has holds a
-// foreign key referencing a table whose keys change, since that foreign key
-// would have to change and Diff leaves the table alone. Statements that
+// opts.KeepExtra it also fails when a table only from has holds a foreign key
+// referencing a table whose keys change, or a view or function only from has
+// uses something Diff drops or retypes, since that foreign key, view or
+// function would have to change and Diff leaves it alone. Statements that
 // PostgreSQL rejects for the data the table holds (a NOT NULL over NULLs, a
 // type the old values do not cast to) fail when they run.
 func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	var phases [numPhases][]Change
-	add := func(p phase, table, sql string, breaking bool) {
-		phases[p] = append(phases[p], Change{Table: table, SQL: sql, Breaking: breaking})
+	add := func(p phase, object, sql string, breaking bool) {
+		phases[p] = append(phases[p], Change{Object: object, SQL: sql, Breaking: breaking})
 	}
+
+	drops, creates, err := diffViewsAndFunctions(from, to, opts)
+	if err != nil {
+		return nil, err
+	}
+	phases[phaseDropViewsAndFunctions] = drops
+	phases[phaseCreateViewsAndFunctions] = creates
 
 	rekeyed := rekeyedTables(from, to)
 	for _, name := range slices.Sorted(maps.Keys(from.Tables)) {
@@ -110,7 +130,7 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 			continue
 		}
 		have := from.Tables[name]
-		if !opts.KeepExtraTables {
+		if !opts.KeepExtra {
 			// DROP TABLE removes the table's own foreign keys, but not one
 			// that references another table Diff drops before this one.
 			for _, cname := range slices.Sorted(maps.Keys(have.Constraints)) {
@@ -298,14 +318,14 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 	// migration. The default is converted with the same cast, so it needs no
 	// statement of its own before the TYPE.
 	if old.Type != col.Type {
-		changes = append(changes, Change{Table: table, SQL: prefix + "TYPE " + col.Type, Breaking: true})
+		changes = append(changes, Change{Object: table, SQL: prefix + "TYPE " + col.Type, Breaking: true})
 	}
 	if col.Generated == 0 && old.Default != col.Default {
 		sql := prefix + "DROP DEFAULT"
 		if col.Default != "" {
 			sql = prefix + "SET DEFAULT " + col.Default
 		}
-		changes = append(changes, Change{Table: table, SQL: sql})
+		changes = append(changes, Change{Object: table, SQL: sql})
 	}
 	// An identity column is NOT NULL by definition, and both sides have the
 	// same identity.
@@ -314,7 +334,7 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 		if col.NotNull {
 			sql = prefix + "SET NOT NULL"
 		}
-		changes = append(changes, Change{Table: table, SQL: sql})
+		changes = append(changes, Change{Object: table, SQL: sql})
 	}
 	return changes, nil
 }
