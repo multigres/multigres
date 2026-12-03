@@ -94,6 +94,24 @@ func pgDSN(port int, role, db string) string {
 	return fmt.Sprintf("host=127.0.0.1 port=%d user=%s dbname=%s sslmode=disable", port, role, db)
 }
 
+// The query aggregates with no GROUP BY, so an absent subscription comes back
+// as one zero-valued, not-caught-up row rather than an error. Callers rely on
+// that to avoid special-casing a subscription that hasn't attached yet.
+func TestSourceSubscriptionStatus_RealPostgres(t *testing.T) {
+	port := startTestPostgres(t)
+	ctx := context.Background()
+
+	src, err := newSource(ctx, infoOf(pgDSN(port, "postgres", "postgres")))
+	require.NoError(t, err)
+	t.Cleanup(src.close)
+
+	st, err := src.SubscriptionStatus("no_such_subscription")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), st.TotalRelations)
+	require.Equal(t, int64(0), st.ReadyRelations)
+	require.False(t, st.CaughtUp)
+}
+
 // TestSourceFencing_RealPostgres drives the source's quiesce primitives against
 // a real server, since their effect (who can connect, what survives a
 // terminate) only exists in PostgreSQL itself.

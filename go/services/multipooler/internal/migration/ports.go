@@ -27,7 +27,7 @@ import "context"
 
 // migrationStore is the subset of *Store the Coordinator uses.
 type migrationStore interface {
-	EnsureSchema(ctx context.Context) error
+	EnsureSchemaForTenure(ctx context.Context) error
 	Insert(ctx context.Context, m *Migration) error
 	Update(ctx context.Context, m *Migration) error
 	Delete(ctx context.Context, id int64) error
@@ -101,6 +101,7 @@ type migrationSource interface {
 	WALPositions() (*WALPositions, error)
 	SlotProgress(slot string) (*SlotProgress, error)
 	ReplicationLag(slot string) (lagBytes uint64, lagSeconds float64, present bool, err error)
+	SubscriptionStatus(name string) (*SubscriptionStatus, error)
 	SubscriptionExists(name string) (bool, error)
 	PublicationExists(name string) (bool, error)
 	WaitSlotConfirmed(slot, targetLSN string) error

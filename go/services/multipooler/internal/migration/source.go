@@ -594,52 +594,6 @@ func (s *source) DropPublication(name string) error {
 	return nil
 }
 
-// CreateSubscription creates a subscription on the source (EXPORT direction:
-// the source is the subscriber, replicating from the target). Requires a
-// superuser DSN. slotName is non-empty for the IMPORT->EXPORT reverse
-// subscription, which attaches (create_slot=false) to a slot pre-created on
-// the target during the switch, so no target write is missed between serving
-// turning on and this subscription attaching.
-func (s *source) CreateSubscription(name, conninfo, publication string, copyData bool, slotName string) error {
-	if _, err := s.conn.Exec(s.ctx, createSubscriptionSQL(name, conninfo, publication, copyData, slotName)); err != nil {
-		return fmt.Errorf("create subscription on source: %w", err)
-	}
-	return nil
-}
-
-// DropSubscription drops the reverse subscription on the source. Idempotent.
-//
-// It detaches the slot before dropping so DROP SUBSCRIPTION never dials the
-// publisher. The reverse subscription's publisher is the target, reached over
-// the gateway's replication tunnel, which is gated the moment a
-// switch/teardown flips the shard toward IMPORT. A plain DROP SUBSCRIPTION
-// would then try to drop the remote slot over that gated tunnel and fail with
-// "database is temporarily unavailable" (SQLSTATE 08006), leaving the
-// migration FAILED. The coordinator drops the target-side reverse slot
-// itself, so detaching here does not orphan it. ALTER SUBSCRIPTION has no IF
-// EXISTS, so guard on existence to stay idempotent; DISABLE first because the
-// slot can only be detached while the subscription is disabled.
-func (s *source) DropSubscription(name string) error {
-	q := ast.QuoteIdentifier(name)
-	var exists bool
-	if err := s.conn.QueryRow(s.ctx,
-		"SELECT EXISTS (SELECT 1 FROM pg_subscription WHERE subname = $1)", name).Scan(&exists); err != nil {
-		return fmt.Errorf("check subscription on source: %w", err)
-	}
-	if exists {
-		if _, err := s.conn.Exec(s.ctx, "ALTER SUBSCRIPTION "+q+" DISABLE"); err != nil {
-			return fmt.Errorf("disable subscription on source: %w", err)
-		}
-		if _, err := s.conn.Exec(s.ctx, "ALTER SUBSCRIPTION "+q+" SET (slot_name = NONE)"); err != nil {
-			return fmt.Errorf("detach slot from subscription on source: %w", err)
-		}
-	}
-	if _, err := s.conn.Exec(s.ctx, "DROP SUBSCRIPTION IF EXISTS "+q); err != nil {
-		return fmt.Errorf("drop subscription on source: %w", err)
-	}
-	return nil
-}
-
 // SetReadOnly quiesces (or un-quiesces) the source by flipping
 // default_transaction_read_only cluster-wide and reloading, so the barrier is in
 // effect for every session — including ones opened after this call returns, not
@@ -1158,16 +1112,6 @@ func (s *source) ReplicationLag(slot string) (lagBytes uint64, lagSeconds float6
 		return 0, 0, false, fmt.Errorf("read source replication lag for slot %q: %w", slot, err)
 	}
 	return uint64(b), secs, true, nil
-}
-
-// SubscriptionExists reports whether a subscription with the given name exists on
-// the source. Used to make the direction switch idempotent on resume.
-func (s *source) SubscriptionExists(name string) (bool, error) {
-	var n int64
-	if err := s.conn.QueryRow(s.ctx, "SELECT count(*) FROM pg_subscription WHERE subname = $1", name).Scan(&n); err != nil {
-		return false, fmt.Errorf("check source subscription: %w", err)
-	}
-	return n > 0, nil
 }
 
 // PublicationExists reports whether a publication with the given name exists on

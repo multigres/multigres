@@ -32,7 +32,8 @@ import (
 // and blocks until it the process gets a signal.
 //
 // The gRPC servers are created before the run hooks, so services can register
-// on any of them, and served after.
+// on any of them, and served after. The serving hooks (OnServing) run last,
+// once they serve.
 func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer) error {
 	sv.PopulateListeningURL(int32(port))
 
@@ -44,6 +45,9 @@ func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer)
 	if err != nil {
 		return fmt.Errorf("failed to listen on HTTP port %d: %w", port, err)
 	}
+
+	// Close the HTTP listener on every early return; the normal shutdown below closes it first.
+	defer func() { _ = l.Close() }()
 
 	// If port was 0, log the actual allocated port
 	if port == 0 {
@@ -97,7 +101,12 @@ func (sv *ServEnv) Run(bindAddress string, port int, grpcServers ...*GrpcServer)
 		}
 	}
 
+	// Catch SIGTERM before the serving hooks make the process reachable: a signal
+	// while they run is held in exitChan and handled below, with lameduck and
+	// OnClose, instead of killing the process.
 	signal.Notify(sv.exitChan, syscall.SIGTERM, syscall.SIGINT)
+	sv.FireServingHooks()
+
 	slog.Info("service successfully started", "port", port)
 	// Wait for signal
 	<-sv.exitChan

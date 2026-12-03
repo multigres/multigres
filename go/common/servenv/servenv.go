@@ -97,6 +97,7 @@ type ServEnv struct {
 	onTermSyncHooks event.Hooks
 	onRunHooks      event.Hooks
 	onRunEHooks     event.ErrorHooks
+	onServingHooks  event.Hooks
 
 	// State
 	mu           sync.Mutex
@@ -410,9 +411,25 @@ func (se *ServEnv) OnRun(f func()) {
 }
 
 // OnRunE registers an error-returning function to be run right at the beginning of Run.
-// If the function returns an error, it will be collected and returned by FireRunHooks.
+// If the function returns an error, it will be returned by FireRunHooks.
 func (se *ServEnv) OnRunE(f func() error) {
 	se.onRunEHooks.Add(f)
+}
+
+// OnServing registers f to be run once the gRPC servers serve, which Run does
+// after the OnRun hooks: the listeners are bound, and the services registered
+// from OnRun answer, only from then on. It is for what makes the process
+// reachable to others, such as registering it in a topology, which has to
+// wait for it. f does not run if a server fails to serve. There is no
+// error-returning variant: once a hook has made the process reachable, Run
+// has no way to fail that does not leave it looking alive.
+func (se *ServEnv) OnServing(f func()) {
+	se.onServingHooks.Add(f)
+}
+
+// FireServingHooks fires the hooks registered by OnServing.
+func (se *ServEnv) FireServingHooks() {
+	se.onServingHooks.Fire()
 }
 
 // LameduckPeriod is --lameduck-period: how long the process keeps serving
@@ -435,7 +452,7 @@ func (sv *ServEnv) OnClose(f func()) {
 }
 
 // FireRunHooks fires the hooks registered by OnRun and OnRunE.
-// Returns an error if any OnRunE hooks fail (combined with errors.Join).
+// Returns the first error from the OnRunE hooks, which fire fail-fast.
 func (se *ServEnv) FireRunHooks() error {
 	se.onRunHooks.Fire()
 	return se.onRunEHooks.Fire()

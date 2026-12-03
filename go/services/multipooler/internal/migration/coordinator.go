@@ -105,7 +105,7 @@ func (c *Coordinator) ForgetCachedMigrations() {
 // EnsureSchema creates the migration table if absent (covers shards bootstrapped
 // before the table existed). Safe to call on every coordinator start.
 func (c *Coordinator) EnsureSchema(ctx context.Context) error {
-	return c.store.EnsureSchema(ctx)
+	return c.store.EnsureSchemaForTenure(ctx)
 }
 
 // resolveSourceConn returns m's current source connection, validated: a fresh (uncached) lookup
@@ -1112,6 +1112,11 @@ func (c *Coordinator) captureQuiesceState(ctx context.Context, m *Migration, src
 // flag with the completed switch. Until then, and after a failed restore, the
 // flag stays set, so a retry of the same cutover keeps its snapshot.
 func (c *Coordinator) restoreSourceConnect(ctx context.Context, m *Migration, src migrationSource) {
+	// Legacy EXPORT rows may have a default PublicHadConnect value without
+	// ever having captured an ACL snapshot. Only restore a recorded quiesce.
+	if !m.QuiesceApplied {
+		return
+	}
 	err := src.GrantConnect(m.quiesceRolesToRestoreConnect(), m.PublicHadConnect, m.QuiesceRoleConnLimits)
 	if err == nil {
 		m.QuiesceApplied = false
@@ -1331,6 +1336,27 @@ func (c *Coordinator) checkExportPreconditions(ctx context.Context, m *Migration
 	return nil
 }
 
+// checkReverseLinkCaughtUp blocks a switch back to IMPORT while the reverse
+// link's initial copy is unfinished. The EXPORT drain barrier only waits for
+// the slot to confirm past a captured LSN, which advances independently of the
+// tablesync workers, so a confirmed slot alone would hand writes back to a
+// source whose copy is incomplete.
+func (c *Coordinator) checkReverseLinkCaughtUp(ctx context.Context, m *Migration) error {
+	src, err := c.openSource(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer src.close()
+	status, err := src.SubscriptionStatus(m.SubscriptionName())
+	if err != nil {
+		return err
+	}
+	if !status.CaughtUp {
+		return fmt.Errorf("%w: reverse export link's initial copy has not finished for migration %d", ErrNotReady, m.ID)
+	}
+	return nil
+}
+
 // SetMigrationDirection sets the migration's active direction declaratively.
 // For a migration that has not yet started (still short of COPYING),
 // target=IMPORT runs the initial setup pipeline (validate, schema copy,
@@ -1466,6 +1492,11 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 	}
 	if !isStreaming(m.Phase) {
 		return nil, fmt.Errorf("migration %d must be caught up (IMPORTING/EXPORTING) to switch direction; current phase %s", m.ID, m.Phase)
+	}
+	if target == DirectionImport {
+		if err := c.checkReverseLinkCaughtUp(ctx, m); err != nil {
+			return nil, err
+		}
 	}
 
 	// Commit the switch intent to the row before touching either database. A crash
@@ -1606,6 +1637,20 @@ const (
 	reverseExportRetryInterval = time.Second
 )
 
+// reverseLinkReseedMarker is the ReverseLinkError value ReseedReverseLink
+// persists before recreating the slot. It is matched exactly rather than by
+// non-emptiness: the field's other values mark a slot that never moved, which
+// resumes without a copy.
+const reverseLinkReseedMarker = "reseed in progress"
+
+// The reasons markReverseLinkDegraded records. Named so they can be matched
+// exactly; which one is stored says whether a subscription existed at the
+// time.
+const (
+	reverseLinkSlotUnusableReason   = "reverse export slot is missing or unusable"
+	reverseLinkSubWithBadSlotReason = "reverse export subscription exists but its slot is missing or unusable"
+)
+
 // retryReverseExportLink establishes the EXPORT reverse subscription, retrying
 // the gateway's transient not-yet-serving signal for a bounded window. Any other
 // error, a cancelled context, or the deadline returns immediately.
@@ -1632,7 +1677,8 @@ func (c *Coordinator) retryReverseExportLink(ctx context.Context, m *Migration) 
 // present, and detects (but does not repair) a degraded link if the slot it
 // depends on has become unusable. Idempotent, so both applySwitch and
 // reconcileLocked (crash recovery, when a migration is found already EXPORTING
-// but the link is missing or degraded) call it.
+// but the link is missing or degraded) call it. An attached subscription is
+// not yet a healthy link, so it also re-checks the source's copy progress.
 //
 // The target-side slot is not catalog/WAL state like pg_subscription — a
 // freshly-created failover slot is PostgreSQL-internally RS_TEMPORARY until it
@@ -1674,21 +1720,30 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 	}
 
 	if subExists && slotReady {
-		return nil // healthy
+		return c.refreshReverseLinkMarker(ctx, src, m, sub)
 	}
 
 	if !slotReady {
 		return c.markReverseLinkDegraded(ctx, m, subExists)
 	}
 
-	// Slot is ready but the subscription doesn't exist yet: the original path —
-	// a still-valid slot the subscription hasn't attached to (crash before
-	// attach, or first attach after switch). The barrier already made the two
-	// sides identical at the slot's LSN, so no copy is needed.
+	// Slot ready, subscription absent. Either the barrier already aligned both
+	// sides at the slot's LSN and the subscription just resumes, or a reseed
+	// moved the slot to a fresh position whose copy must be redone. Only the
+	// reseed marker separates the two; a degraded-slot reason means the slot
+	// never moved, and copying there would duplicate-key against the source.
+
+	// Defensive, unreachable today: this reason is only recorded while the
+	// subscription exists, and the code that drops it marks a reseed first. So
+	// arriving here means a teardown recorded no intent, leaving copy_data
+	// underivable — the lost subscription may have consumed from the slot.
+	if m.ReverseLinkError == reverseLinkSubWithBadSlotReason {
+		return fmt.Errorf("reverse export subscription %q disappeared with no reseed recorded (%q): refusing to resubscribe", sub, m.ReverseLinkError)
+	}
 	if err := unquiesceForReverseSubscription(src); err != nil {
 		return err
 	}
-	return src.CreateSubscription(sub, conninfo, pub, false, sub)
+	return src.CreateSubscription(sub, conninfo, pub, m.ReverseLinkError == reverseLinkReseedMarker, sub)
 }
 
 // markReverseLinkDegraded records that the EXPORT reverse link is unusable and
@@ -1699,9 +1754,16 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 // re-persist the same row on every tick — it still returns an error every
 // time, though, so the caller keeps logging until ReseedReverseLink repairs it.
 func (c *Coordinator) markReverseLinkDegraded(ctx context.Context, m *Migration, subExists bool) error {
-	reason := "reverse export slot is missing or unusable"
+	// An in-flight reseed outranks any degradation reason. Its slot was
+	// recreated at a fresh position and still owes a full copy, so recording
+	// why the slot is unusable would lose that and let a later tick resume
+	// without one. The error still goes back, so the caller keeps retrying.
+	if m.ReverseLinkError == reverseLinkReseedMarker {
+		return fmt.Errorf("%s: %s", reverseLinkSlotUnusableReason, reverseLinkReseedMarker)
+	}
+	reason := reverseLinkSlotUnusableReason
 	if subExists {
-		reason = "reverse export subscription exists but its slot is missing or unusable"
+		reason = reverseLinkSubWithBadSlotReason
 	}
 	if m.ReverseLinkError != reason {
 		m.ReverseLinkError = reason
@@ -1720,9 +1782,13 @@ func (c *Coordinator) markReverseLinkDegraded(ctx context.Context, m *Migration,
 // — there is no safe way to resume from a dropped slot, so a fresh full copy
 // is the only correctness-preserving recovery.
 //
+// CREATE SUBSCRIPTION returning says nothing about the copy that follows it,
+// which runs asynchronously and can still fail, so this does not clear the
+// degraded marker. refreshReverseLinkMarker does, once the source confirms.
+//
 // Idempotent: if the link is already healthy by the time this runs (someone
 // else already fixed it, or the detection was transient), it is a no-op
-// beyond clearing a stale degraded marker.
+// beyond re-checking (and possibly clearing) the degraded marker.
 //
 // Exposed as an operator-only RPC through grpcmigrationservice, multiadmin,
 // and the CLI (reseed-reverse-link), mirroring the other ref-addressed
@@ -1759,7 +1825,20 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 	}
 
 	if subExists && slotReady {
-		return c.clearReverseLinkDegraded(ctx, m)
+		return c.finalizeReverseLinkStatus(ctx, src, m, sub, false)
+	}
+
+	// Persist the marker before mutating anything: from here on a ready slot
+	// with no subscription means a fresh position needing a full copy, not the
+	// barrier's alignment, and that must hold even if this RPC crashes or is
+	// retried. It overwrites any existing reason, which would otherwise be
+	// indistinguishable from a never-reseeded slot. Nothing has changed yet,
+	// so failing here is safely retryable.
+	if m.ReverseLinkError != reverseLinkReseedMarker {
+		m.ReverseLinkError = reverseLinkReseedMarker
+		if err := c.store.Update(ctx, m); err != nil {
+			return nil, fmt.Errorf("persist reverse link reseed marker: %w", err)
+		}
 	}
 
 	if subExists {
@@ -1796,21 +1875,45 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 		return nil, err
 	}
 	c.journal(ctx, m, JournalEventReseed, "operator-triggered reseed of the reverse export link")
-	return c.clearReverseLinkDegraded(ctx, m)
+	return c.finalizeReverseLinkStatus(ctx, src, m, sub, true)
 }
 
-// clearReverseLinkDegraded resets the persisted degraded marker once the
-// reverse link is confirmed healthy, and returns a fresh projection. No-op
-// (beyond the projection) if the marker was already clear.
-func (c *Coordinator) clearReverseLinkDegraded(ctx context.Context, m *Migration) (*Projection, error) {
-	if m.ReverseLinkError != "" {
-		m.ReverseLinkError = ""
-		if err := c.store.Update(ctx, m); err != nil {
-			return nil, fmt.Errorf("clear reverse link degraded state: %w", err)
+// finalizeReverseLinkStatus re-checks copy readiness and builds the
+// projection. Set repairJustCompleted when the destructive sequence has
+// already committed and been journaled: the repair does not depend on this
+// trailing check, so a transient failure is logged and left to a later tick
+// rather than failing the RPC.
+func (c *Coordinator) finalizeReverseLinkStatus(ctx context.Context, src migrationSource, m *Migration, sub string, repairJustCompleted bool) (*Projection, error) {
+	if err := c.refreshReverseLinkMarker(ctx, src, m, sub); err != nil {
+		if !repairJustCompleted {
+			return nil, err
 		}
+		c.logger.WarnContext(ctx, "refresh reverse link marker after reseed", "migration", m.ID, "error", err)
 	}
 	status, _ := c.liveStatus(ctx, m)
 	return c.project(ctx, m, status), nil
+}
+
+// refreshReverseLinkMarker clears the persisted degraded marker once the
+// source reports every relation copied. Call only with the subscription and
+// slot both confirmed present — neither of those says the initial copy has
+// finished. A copy still running is left for a later call.
+func (c *Coordinator) refreshReverseLinkMarker(ctx context.Context, src migrationSource, m *Migration, sub string) error {
+	if m.ReverseLinkError == "" {
+		return nil
+	}
+	status, err := src.SubscriptionStatus(sub)
+	if err != nil {
+		return err
+	}
+	if !status.CaughtUp {
+		return nil
+	}
+	m.ReverseLinkError = ""
+	if err := c.store.Update(ctx, m); err != nil {
+		return fmt.Errorf("clear reverse link degraded state: %w", err)
+	}
+	return nil
 }
 
 // unquiesceForReverseSubscription lifts the cluster-wide read-only barrier
@@ -2034,12 +2137,8 @@ func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction)
 			// succeeded but before a later step such as SetReadOnly fails and marks the
 			// migration FAILED. Without this, the app roles and PUBLIC would stay
 			// locked out, since the EXPORT-direction restore below only runs once
-			// ACTIVATE fully succeeds. QuiesceApplied is the only reliable proof a
-			// revoke was attempted, since QuiesceRoleConnLimits stays empty whenever
-			// QuiesceRoles is empty even though PUBLIC was still revoked.
-			if m.QuiesceApplied {
-				c.restoreSourceConnect(ctx, m, src)
-			}
+			// ACTIVATE fully succeeds. The helper only restores a recorded quiesce.
+			c.restoreSourceConnect(ctx, m, src)
 			logErr("drop source publication", src.DropPublication(m.PublicationName()))
 		}
 		return
