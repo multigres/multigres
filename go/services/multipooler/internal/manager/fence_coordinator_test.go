@@ -50,6 +50,11 @@ type fakeFenceStore struct {
 	writes []fakeFenceWrite
 	// reads counts readFenceProgress calls.
 	reads int
+	// commitErrs fail the next commitFences calls, one each, writing nothing.
+	commitErrs []error
+	// afterCommit, if set, runs with the call's context after a commit that
+	// wrote FENCED, before commitFences returns.
+	afterCommit func(ctx context.Context)
 }
 
 // fakeFenceWrite is one write of the fake store: what it did, the routing
@@ -98,11 +103,17 @@ func (s *fakeFenceStore) readFenceProgress(_ context.Context, operationID string
 	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.acks), nil
 }
 
-func (s *fakeFenceStore) commitFences(_ context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
+func (s *fakeFenceStore) commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if len(s.commitErrs) > 0 {
+		err := s.commitErrs[0]
+		s.commitErrs = s.commitErrs[1:]
+		s.mu.Unlock()
+		return catalogVersions{}, nil, err
+	}
 	ids, missing, err := planFenceCommit(snapshotOf(s.cat), operationID, fences, s.acks)
 	if err != nil || len(ids) == 0 {
+		defer s.mu.Unlock()
 		return catalogVersions{routingVersion: s.cat.routingVersion}, missing, err
 	}
 	next := s.cat.routingVersion + 1
@@ -114,24 +125,28 @@ func (s *fakeFenceStore) commitFences(_ context.Context, operationID string, fen
 	}
 	s.cat.routingVersion = next
 	s.writes = append(s.writes, fakeFenceWrite{kind: "commit", version: next, fences: changed})
+	afterCommit := s.afterCommit
+	s.mu.Unlock()
+	if afterCommit != nil {
+		afterCommit(ctx)
+	}
 	return catalogVersions{routingVersion: next}, nil, nil
 }
 
-func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, inserted []int64) (catalogVersions, []*shardingcatalog.Shard, error) {
+func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, awaited []catalogFence, inserted []int64) (catalogVersions, abandonedFences, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	abandoned := planFenceAbandon(snapshotOf(s.cat), operationID, inserted)
-	if len(abandoned) == 0 {
-		return catalogVersions{routingVersion: s.cat.routingVersion}, nil, nil
+	deleted, kept := planFenceAbandon(snapshotOf(s.cat), operationID, awaited, inserted)
+	abandoned := abandonedFences{deleted: deleted, kept: kept}
+	if len(deleted) == 0 {
+		return catalogVersions{routingVersion: s.cat.routingVersion}, abandoned, nil
 	}
 	var ids []int64
-	var shards []*shardingcatalog.Shard
-	for _, f := range abandoned {
+	for _, f := range deleted {
 		ids = append(ids, f.ID())
-		shards = append(shards, f.Shards()...)
 	}
 	s.deleteLocked("abandon", ids...)
-	return catalogVersions{routingVersion: s.cat.routingVersion}, shards, nil
+	return catalogVersions{routingVersion: s.cat.routingVersion}, abandoned, nil
 }
 
 // catFence returns the fence row of cat with id, or nil.
@@ -479,15 +494,28 @@ func TestPlanFenceCommit(t *testing.T) {
 }
 
 func TestPlanFenceAbandon(t *testing.T) {
-	cat := unfencedCatalog(
+	awaited := []catalogFence{
+		fenceRow(6, importOp, tgOrders, shardO0080, fenceStateFencing),
 		fenceRow(7, importOp, tgOrders, 0, fenceStateFencing),
-		fenceRow(8, importOp, tgSrc, 0, fenceStateFenced),
+		fenceRow(8, importOp, tgSrc, 0, fenceStateFencing),
 		fenceRow(9, otherOp, tgCommerce, 0, fenceStateFencing),
+		fenceRow(10, importOp, tgDefault, 0, fenceStateFencing),
+	}
+	cat := unfencedCatalog(
+		awaited[1],
+		fenceRow(8, importOp, tgSrc, 0, fenceStateFenced),
+		awaited[3],
+		awaited[4],
 	)
-	// 6 is gone, 8 was committed by another call, 9 is not the operation's.
-	abandoned := planFenceAbandon(snapshotOf(cat), importOp, []int64{6, 7, 8, 9})
-	require.Len(t, abandoned, 1)
-	assert.Equal(t, int64(7), abandoned[0].ID())
+	// The call inserted 6 to 9: 6 is gone, 8 was committed by another call,
+	// 9 is not the operation's, so only 7 is deleted. It did not insert 10,
+	// which the operation held before it: kept.
+	deleted, kept := planFenceAbandon(snapshotOf(cat), importOp, awaited, []int64{6, 7, 8, 9})
+	require.Len(t, deleted, 1)
+	assert.Equal(t, int64(7), deleted[0].ID())
+	require.Len(t, kept, 1)
+	assert.Equal(t, int64(10), kept[0].ID())
+	assert.Equal(t, `tablegroup "orders"`, describeFences(deleted))
 }
 
 func TestFenceScopes_FencedOnlyOnceEveryShardAcked(t *testing.T) {
@@ -651,6 +679,9 @@ func TestFenceScopes_Deadline(t *testing.T) {
 	o := await(t, env.start(t.Context(), c, 10*time.Millisecond))
 	requireRoutingCode(t, o.err, mtrpcpb.Code_DEADLINE_EXCEEDED, "shards [orders/80-inf] did not acknowledge the fences of operation "+importOp)
 	assert.NotContains(t, o.err.Error(), "orders/0-inf")
+	assert.Contains(t, o.err.Error(), `the fences this call raised on tablegroup "orders" were lifted`)
+	assert.Contains(t, o.err.Error(), `the fences on shard "0-80" of tablegroup "commerce", raised by an earlier call, stay FENCING`,
+		"the error names what the cleanup left")
 
 	assert.Equal(t, []string{"raise", "abandon"}, env.store.writeKinds())
 	assert.Nil(t, env.store.fence(whole(tgOrders)), "the fence the call inserted is deleted")
@@ -760,6 +791,69 @@ func TestFenceScopes_UnfenceDuringWait(t *testing.T) {
 	o := await(t, out)
 	requireRoutingCode(t, o.err, mtrpcpb.Code_FAILED_PRECONDITION, `on tablegroup "orders" was lifted while FenceScopes waited for its acks`)
 	assert.Equal(t, []string{"raise", "unfence"}, env.store.writeKinds(), "the call wrote nothing after the unfence")
+}
+
+// A commit that lands as the wait's deadline passes is a success: the
+// fences are FENCED, and nothing is cleaned up.
+func TestFenceScopes_CommitAtTheDeadlineSucceeds(t *testing.T) {
+	env := newCoordinatorEnv(t)
+	fenceAckMargin = 50 * time.Millisecond
+	env.store.afterCommit = func(ctx context.Context) { <-ctx.Done() }
+
+	o := await(t, env.start(t.Context(), fence(importOp, "orders", ""), 10*time.Millisecond))
+	require.NoError(t, o.err)
+	assert.Equal(t, []string{"raise", "commit"}, env.store.writeKinds())
+	assert.Equal(t, fenceStateFenced, env.store.fence(whole(tgOrders)).state)
+}
+
+func TestFenceScopes_CommitErrors(t *testing.T) {
+	t.Run("a transient commit error is tried again", func(t *testing.T) {
+		env := newCoordinatorEnv(t)
+		env.store.commitErrs = []error{
+			mterrors.New(mtrpcpb.Code_UNKNOWN, "connection reset"),
+			mterrors.New(mtrpcpb.Code_DEADLINE_EXCEEDED, "catalog_state lock wait timed out"),
+		}
+		o := env.run(t, fence(importOp, "orders", ""))
+		require.NoError(t, o.err)
+		assert.Equal(t, []string{"raise", "commit"}, env.store.writeKinds())
+	})
+	t.Run("an invalid catalog fails at once and cleans up", func(t *testing.T) {
+		env := newCoordinatorEnv(t)
+		env.store.commitErrs = []error{mterrors.New(mtrpcpb.Code_INTERNAL, "the catalog holds an invalid routing snapshot")}
+		o := env.run(t, fence(importOp, "orders", ""))
+		requireRoutingCode(t, o.err, mtrpcpb.Code_INTERNAL, `the fences this call raised on tablegroup "orders" were lifted`)
+		assert.Equal(t, []string{"raise", "abandon"}, env.store.writeKinds())
+		assert.Nil(t, env.store.fence(whole(tgOrders)))
+	})
+	t.Run("losing the catalog primary leaves the fences FENCING", func(t *testing.T) {
+		env := newCoordinatorEnv(t)
+		env.store.commitErrs = []error{mterrors.New(mtrpcpb.Code_UNAVAILABLE, "not the catalog primary")}
+		o := env.run(t, fence(importOp, "orders", ""))
+		requireRoutingCode(t, o.err, mtrpcpb.Code_UNAVAILABLE, "stay FENCING until a retry or an unfence")
+		assert.Equal(t, []string{"raise"}, env.store.writeKinds(), "no cleanup can be written")
+		assert.Equal(t, fenceStateFencing, env.store.fence(whole(tgOrders)).state)
+	})
+}
+
+// When one of several scopes is lifted during the wait, the call fails and
+// lifts the other fences it raised.
+func TestFenceScopes_OneOfSeveralScopesLifted(t *testing.T) {
+	env := newCoordinatorEnv(t)
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+		if pooler != "orders-80-inf" {
+			env.store.ackShard(env.shardOf[pooler])
+		}
+		return nil
+	})
+	out := env.start(t.Context(), fences(importOp, fenceSpec("orders", ""), fenceSpec("srctg", "")), time.Second)
+	require.Eventually(t, func() bool { return len(env.client.callsTo()) > 0 }, 5*time.Second, time.Millisecond)
+	env.store.unfence(env.store.fence(whole(tgSrc)).fenceID)
+
+	o := await(t, out)
+	requireRoutingCode(t, o.err, mtrpcpb.Code_FAILED_PRECONDITION, `on tablegroup "srctg" was lifted while FenceScopes waited for its acks`)
+	assert.Contains(t, o.err.Error(), `the fences this call raised on tablegroup "orders" were lifted`)
+	assert.Equal(t, []string{"raise", "unfence", "abandon"}, env.store.writeKinds())
+	assert.Nil(t, env.store.fence(whole(tgOrders)), "the other fence the call raised is lifted too")
 }
 
 func TestFenceScopes_ShardSetReadAtCheckTime(t *testing.T) {
