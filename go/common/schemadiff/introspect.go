@@ -42,6 +42,11 @@ type Querier interface {
 // selectSchemaSQL reads everything Introspect models about the schema named
 // $1 in one statement, so that every row comes from the same snapshot: under
 // READ COMMITTED, separate statements could each see a different catalog.
+// The snapshot covers which objects and attributes the rows list, not their
+// rendered text: format_type and the pg_get_*def functions read the catalog
+// through the system caches, which see the latest committed catalog. DDL on
+// the schema committed while the statement runs can therefore show in a
+// definition; Introspect assumes no such DDL.
 // Each row is (kind, table, ordinal, name, v1..v6), all text:
 //
 //   - kind 0, a table: v1 is relkind.
