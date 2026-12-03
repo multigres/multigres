@@ -101,20 +101,13 @@ func (l repoListing) names(entryType string) []string {
 // repoList runs `pgbackrest repo-ls` on one repository directory. A directory
 // that does not exist lists as empty.
 func (e *Engine) repoList(ctx context.Context, path string) (repoListing, error) {
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return nil, mterrors.Wrap(err, "pgbackrest config not found")
-	}
-
 	queryCtx, cancel := context.WithTimeout(ctx, commonbackup.InfoTimeout)
 	defer cancel()
-	cmd := e.pgbackrestIOTimeoutCmd(queryCtx,
-		"--stanza="+stanzaName,
-		"--config="+configPath,
+	cmd := e.command(queryCtx,
 		"--output=json",
 		"--log-level-console=off",
 		"repo-ls", path)
-	output, err := safeCombinedOutput(cmd)
+	output, err := e.output(cmd)
 	if err != nil {
 		return nil, mterrors.New(mtrpcpb.Code_INTERNAL,
 			fmt.Sprintf("pgbackrest repo-ls %s failed: %v\nOutput: %s", path, err, output))

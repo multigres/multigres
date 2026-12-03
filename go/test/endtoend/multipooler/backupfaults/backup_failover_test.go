@@ -16,7 +16,9 @@ package backupfaults
 
 import (
 	"context"
+	"database/sql"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,4 +181,50 @@ func TestBackup_FailsDuringPrimaryFailover(t *testing.T) {
 	t.Log("Waiting for a new primary to be elected...")
 	newPrimaryName := shardsetup.WaitForNewPrimary(t, setup, originalPrimaryName, 60*time.Second)
 	t.Logf("New primary elected: %s", newPrimaryName)
+	// Check the actual SQL roles and live WAL receiver, not just topology.
+	type node struct {
+		name string
+		db   *sql.DB
+	}
+	var nodes []node
+	var primaryPort int
+	for name, inst := range setup.Multipoolers {
+		pg := inst.Pgctld
+		db, err := sql.Open("postgres", shardsetup.GetPostgresDSN(filepath.Join(pg.PoolerDir, "pg_sockets"), pg.PgPort, "sslmode=disable", "connect_timeout=2"))
+		require.NoError(t, err)
+		defer db.Close()
+		nodes = append(nodes, node{name, db})
+		if name == newPrimaryName {
+			primaryPort = pg.PgPort
+		}
+	}
+	require.Positive(t, primaryPort)
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		for _, n := range nodes {
+			var standby, streaming bool
+			err := n.db.QueryRowContext(ctx, `SELECT pg_is_in_recovery(), EXISTS (
+				SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming' AND sender_port = $1
+			)`, primaryPort).Scan(&standby, &streaming)
+			switch n.name {
+			case newPrimaryName:
+				if err != nil || standby {
+					return false
+				}
+			case originalPrimaryName:
+				// The killed postmaster may still be down, but must not
+				// accept queries as another primary.
+				if err == nil && !standby {
+					return false
+				}
+			default:
+				if err != nil || !standby || !streaming {
+					return false
+				}
+			}
+		}
+		return true
+	}, time.Minute, time.Second, "exactly one SQL primary and a surviving standby streaming from it")
+	t.Log("Exactly one SQL primary; surviving standby streaming from its PostgreSQL port")
 }

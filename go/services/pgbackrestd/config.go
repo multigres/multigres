@@ -52,9 +52,12 @@ const (
 
 // Config contains only trusted launcher settings. RPCs cannot replace them.
 type Config struct {
+	// PgBackRestBinary is an absolute startup input for local installations.
+	PgBackRestBinary                            string
 	WALSocket, ControlSocket, StateDir          string
 	PGData, PGSocketDir, PGUser, PGPasswordFile string
 	PGPort, ServerPort                          int
+	WALSegmentSizeBytes                         uint32
 	// PeerPGDataByPort is a local launcher's override for peers on the same host.
 	// When present, a peer port must be listed. Pods use the shared PGDATA layout.
 	PeerPGDataByPort                            map[int]string
@@ -145,7 +148,14 @@ func (c Config) validateS3TLS() error {
 	return nil
 }
 
+func validWALSegmentSize(n uint32) bool {
+	return n >= 1<<20 && n <= 1<<30 && n&(n-1) == 0
+}
+
 func (c Config) validateLocal() error {
+	if !validWALSegmentSize(c.WALSegmentSizeBytes) {
+		return errors.New("--wal-segment-size-bytes must be a power of two between 1MiB and 1GiB")
+	}
 	for _, p := range []struct{ flag, value string }{
 		{"state-dir", c.StateDir},
 		{"wal-socket", c.WALSocket},
@@ -254,8 +264,11 @@ func (c Config) checkConfigure(req *pb.ConfigureRequest) error {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("backup location fingerprint mismatch"))
 	}
 	n := req.GetWalSegmentSizeBytes()
-	if n < 1<<20 || n > 1<<30 || n&(n-1) != 0 {
+	if !validWALSegmentSize(n) {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("WAL segment size must be a power of two between 1MiB and 1GiB"))
+	}
+	if n != c.WALSegmentSizeBytes {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("WAL segment size differs from the trusted launcher value"))
 	}
 	return nil
 }

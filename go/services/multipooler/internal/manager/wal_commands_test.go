@@ -32,10 +32,28 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/multigres/multigres/go/common/backup"
-	"github.com/multigres/multigres/go/common/parser/ast"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
+	"github.com/multigres/multigres/go/tools/executil"
 )
+
+func TestPostmasterWALProbeWithInstalledWrappers(t *testing.T) {
+	bin := t.TempDir()
+	build := executil.Command(t.Context(), "go", "build", "-o", filepath.Join(bin, "pgctld"), "./go/cmd/pgctld")
+	root := "../../../../.."
+	build.SetDir(root)
+	out, err := build.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	install := executil.Command(t.Context(), "./tools/install-wal-commands.sh", bin)
+	install.SetDir(root)
+	out, err = install.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	pooler := filepath.Join(t.TempDir(), "pooler root")
+	t.Setenv(backup.WALBinDirEnv, bin)
+	t.Setenv(backup.WALPoolerDirEnv, pooler)
+	out, err = executil.Command(t.Context(), "/bin/sh", "-c", postmasterWALProbeCommand(pooler)).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+}
 
 func TestStartMigratesLegacyWALCommands(t *testing.T) {
 	dir := t.TempDir()
@@ -182,56 +200,6 @@ func TestStartDoesNotMigrateAmbiguousOrRunningPostgres(t *testing.T) {
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)
 			require.Equal(t, content, string(got))
-		})
-	}
-}
-
-type rolloutBootstrapPgctld struct {
-	*stepRecordingPgctldClient
-	version uint32
-}
-
-func (p *rolloutBootstrapPgctld) Status(context.Context, *pgctldpb.StatusRequest, ...grpc.CallOption) (*pgctldpb.StatusResponse, error) {
-	return &pgctldpb.StatusResponse{WalWrapperVersion: p.version}, nil
-}
-
-func TestLegacyWALCommandRollout(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		enabled bool
-		version uint32
-	}{{"enabled but unavailable", true, 0}, {"disabled but available", false, 1}} {
-		t.Run(tc.name, func(t *testing.T) {
-			captured := filepath.Join(t.TempDir(), "captured")
-			t.Setenv("CAPTURE", captured)
-			h := newBootstrapStepHarness(t, func(conf, _ string) string { return fmt.Sprintf("#!/bin/sh\ncp %q \"$CAPTURE\"\n", conf) })
-			h.pm.config.WALCommandWrappers = tc.enabled
-			h.pm.pgctldClient = &rolloutBootstrapPgctld{h.pgctld, tc.version}
-			require.ErrorContains(t, h.run(t), "failed to start PostgreSQL")
-			data, err := os.ReadFile(captured)
-			require.NoError(t, err)
-			archive, _ := backup.LegacyWALCommands(backup.ClientConfigPath(h.poolerDir), h.poolerDir)
-			require.Contains(t, string(data), "archive_command = '"+archive+"'")
-			pm, pgdata := newMockPgbackrestRestoreManager(t, `printf '%s\n' "$@" > "$CAPTURE"; exit 1`)
-			pm.config = &Config{WALCommandWrappers: tc.enabled}
-			pm.pgctldClient = &mockPgctldClient{statusResponse: &pgctldpb.StatusResponse{WalWrapperVersion: tc.version}}
-			withLock(t, pm, func(ctx context.Context) {
-				require.ErrorContains(t, pm.restoreFromBackupLocked(ctx, "backup"), "pgbackrest restore failed")
-				data, err := os.ReadFile(captured)
-				require.NoError(t, err)
-				dir := pm.record.PoolerDir()
-				_, restore := backup.LegacyWALCommands(filepath.Join(filepath.Dir(dir), "pgbackrest.conf"), dir)
-				require.Contains(t, string(data), "--recovery-option=restore_command="+strings.ReplaceAll(restore, "'", "''")+"\n")
-				require.NoError(t, os.MkdirAll(pgdata, 0o700))
-				conf := filepath.Join(pgdata, "postgresql.auto.conf")
-				require.NoError(t, os.WriteFile(conf, nil, 0o600))
-				require.Equal(t, []string{"--restore-target-wal"}, pm.prepareRewindRestoreSource(ctx))
-				data, err = os.ReadFile(conf)
-				require.NoError(t, err)
-				quoted, err := ast.QuoteConfValue(restore)
-				require.NoError(t, err)
-				require.Contains(t, string(data), quoted)
-			})
 		})
 	}
 }

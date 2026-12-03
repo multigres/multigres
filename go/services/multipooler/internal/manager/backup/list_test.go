@@ -30,10 +30,9 @@ func TestListBackups(t *testing.T) {
 		{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1","multipooler_id":"mp1","pooler_type":"PRIMARY"}},
 		{"label":"20250104-110000F","type":"incr","annotation":{"table_group":"tg1","shard":"9","job_id":"j2"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -52,10 +51,9 @@ func TestListBackups_LSNAndPgVersion(t *testing.T) {
 		 "lsn":{"start":"0/21000028","stop":"0/21000100"},
 		 "annotation":{"table_group":"tg1","shard":"0","job_id":"j1","pg_version":"16.2"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -72,10 +70,9 @@ func TestListBackups_SkipsMismatchedTableGroup(t *testing.T) {
 		{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}},
 		{"label":"20250104-110000F","type":"full","annotation":{"table_group":"other","shard":"0","job_id":"j2"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -88,10 +85,9 @@ func TestListBackups_ParsesTimestamps(t *testing.T) {
 	json := `[{"backup":[
 		{"label":"20250104-100000F","type":"full","timestamp":{"start":1735984800,"stop":1735984860},"annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -107,10 +103,9 @@ func TestListBackups_UnsetTimestamps(t *testing.T) {
 	json := `[{"backup":[
 		{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -124,10 +119,9 @@ func TestList_AppliesLimit(t *testing.T) {
 		{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}},
 		{"label":"20250104-110000F","type":"incr","annotation":{"table_group":"tg1","shard":"0","job_id":"j2"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	all, err := e.List(t.Context(), 0)
 	require.NoError(t, err)
@@ -151,10 +145,9 @@ func TestListBackups_SortsByStartTimestampDescending(t *testing.T) {
 		{"label":"backup-old","type":"full","timestamp":{"start":1000,"stop":1010},"annotation":{"table_group":"tg1","shard":"0","job_id":"j2"}},
 		{"label":"backup-new","type":"incr","timestamp":{"start":3000,"stop":3010},"annotation":{"table_group":"tg1","shard":"0","job_id":"j3"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	all, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -182,10 +175,9 @@ func TestListBackups_FallsBackToBackupIdWhenTimestampMissing(t *testing.T) {
 		{"label":"20250104-100000F","type":"full","annotation":{"table_group":"tg1","shard":"0","job_id":"j1"}},
 		{"label":"20250104-110000F","type":"incr","annotation":{"table_group":"tg1","shard":"0","job_id":"j2"}}
 	]}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	all, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -196,10 +188,9 @@ func TestListBackups_FallsBackToBackupIdWhenTimestampMissing(t *testing.T) {
 }
 
 func TestListBackups_EmptyWhenStanzaMissing(t *testing.T) {
-	stubPgbackrest(t, "#!/bin/bash\necho \"ERROR: [055]: unable to load info file: stanza 'multigres' does not exist\" >&2\nexit 1\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(repositoryInfoJSON(pgBackRestRepoStatusMissingStanzaPath))
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -216,10 +207,9 @@ func TestListBackups_ErrorOnUnreadableRepoStatus(t *testing.T) {
 	json := `[{"archive":[],"backup":[],"cipher":"aes-256-cbc","db":[],"name":"multigres",` +
 		`"repo":[{"cipher":"aes-256-cbc","key":1,"status":{"code":99,"message":"[FormatError] unable to load info file: repo is unreadable"}}],` +
 		`"status":{"code":99,"lock":{"backup":{"held":false},"restore":{"held":false}},"message":"other"}}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	_, err := e.ListBackups(t.Context())
 	require.Error(t, err, "a repo status error must not be silently treated as an empty backup list")
@@ -234,10 +224,9 @@ func TestListBackups_MissingStanzaDataIsBenign(t *testing.T) {
 	json := `[{"archive":[],"backup":[],"cipher":"aes-256-cbc","db":[],"name":"multigres",` +
 		`"repo":[{"cipher":"aes-256-cbc","key":1,"status":{"code":3,"message":"missing stanza data"}}],` +
 		`"status":{"code":3,"lock":{"backup":{"held":false},"restore":{"held":false}},"message":"missing stanza data"}}]`
-	stubPgbackrest(t, pgbackrestInfoStub(json))
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply(json)
 
 	backups, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
@@ -245,27 +234,25 @@ func TestListBackups_MissingStanzaDataIsBenign(t *testing.T) {
 }
 
 func TestListBackups_ErrorOnMalformedJSON(t *testing.T) {
-	stubPgbackrest(t, "#!/bin/bash\nif [[ \"$*\" == *info* ]]; then echo \"garbage not json\"; exit 0; fi\nexit 0\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = infoReply("not json")
 
 	_, err := e.ListBackups(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to parse pgbackrest info JSON")
 }
 
-func TestListBackups_ErrorWhenConfigPathMissing(t *testing.T) {
+func TestListBackups_ErrorWhenControlClientMissing(t *testing.T) {
 	e, _ := newTestEngine(t, t.TempDir(), "tg1", "0", "/tmp/backups")
 	_, err := e.ListBackups(t.Context())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pgbackrest config not found")
+	assert.Contains(t, err.Error(), "pgbackrestd control client is not configured")
 }
 
 func TestListBackups_ErrorWhenBackupConfigMissing(t *testing.T) {
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "") // no backup location → no repo config
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
 	_, err := e.ListBackups(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "backup config not loaded")

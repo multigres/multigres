@@ -86,6 +86,8 @@ spec:
         app: multipooler
         cell: zone1
     spec:
+      securityContext:
+        fsGroup: 999
       initContainers:
         # hostPath volumes ignore fsGroup, so a fresh /data subdir can be created
         # with the wrong owner (root or the image's nonroot uid). pgctld's postgres
@@ -121,6 +123,7 @@ spec:
               cp /certs-secret/ca.crt /certs/ca.crt
               cp /certs-secret/tls.crt /certs/pgbackrest.crt
               cp /certs-secret/tls.key /certs/pgbackrest.key
+              chown 999:999 /certs/* /backups
               chmod 600 /certs/*.key
               chmod 644 /certs/*.crt
           volumeMounts:
@@ -128,6 +131,76 @@ spec:
               mountPath: /certs-secret
             - name: certs
               mountPath: /certs
+            - name: backup-data
+              mountPath: /backups
+        - name: pgbackrest
+          image: docker.io/multigres/multigres:latest
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+          command: ["/multigres/bin/pgbackrestd"]
+          args:
+            - serve
+            - --data-volume=/data
+            - --pgdata=/data/pg_data
+            - --pg-socket-dir=/data/pg_sockets
+            - --pg-user=postgres
+            - --pg-password-file=/var/run/secrets/multigres/password
+            - --wal-segment-size-bytes=16777216 # pgctld uses the initdb default (16 MiB).
+            - --location-type=filesystem
+            - --fs-repo-path=/backups
+            - --table-group=default
+            - --shard=0-inf
+            - --tls-cert-dir=/certs
+          ports:
+            - containerPort: 8432
+              name: pgbackrest
+          startupProbe:
+            exec:
+              command: ["/multigres/bin/pgbackrestd", "health"]
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_SERVICE_NAME
+              value: pgbackrestd
+          envFrom:
+            - configMapRef:
+                name: otel-config
+          volumeMounts:
+            - name: host-data
+              mountPath: /data
+              subPathExpr: $(POD_NAME)
+            - name: pg-sockets
+              mountPath: /data/pg_sockets
+            - name: pgbackrest-wal
+              mountPath: /run/pgbackrest-wal
+            - name: pgbackrest-control
+              mountPath: /run/pgbackrest-control
+            - name: pgbackrest-state
+              mountPath: /var/lib/pgbackrestd
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: backup-data
+              mountPath: /backups
+            - name: sampling-config
+              mountPath: /etc/otel
+              readOnly: true
+            - name: postgres-password
+              mountPath: /var/run/secrets/multigres
+              readOnly: true
       containers:
         - name: multipooler
           image: docker.io/multigres/multigres:latest
@@ -153,9 +226,7 @@ spec:
             - --shard=0-inf
             - --service-id=$(POD_INDEX)
             - --pgctld-addr=localhost:16200
-            # --pooler-dir, --pg-port, --pgbackrest-port, and the pgbackrest
-            # cert paths are adopted from pgctld's Status RPC; --socket-file
-            # is derived from the adopted pooler-dir and pg-port.
+            - --pgbackrest-control-socket=/run/pgbackrest-control/control.sock
             # The gRPC unix socket must live on the pg-sockets emptyDir, not the
             # /data hostPath: on macOS/Docker Desktop /data is a virtiofs mount
             # that rejects unix-socket bind ("operation not supported").
@@ -213,11 +284,8 @@ spec:
             # pgctld/multipooler gRPC servers can create their sockets.
             - name: pg-sockets
               mountPath: /data/pg_sockets
-            # certs and backup-data must be common for all pods.
-            - name: certs
-              mountPath: /certs
-            - name: backup-data
-              mountPath: /backups
+            - name: pgbackrest-control
+              mountPath: /run/pgbackrest-control
             - name: sampling-config
               mountPath: /etc/otel
               readOnly: true
@@ -264,16 +332,12 @@ spec:
             # ("operation not supported").
             - --grpc-socket-file=/data/pg_sockets/pgctld.sock
             - --pg-hba-template=/etc/pgctld/pg_hba_template.conf
-            - --pgbackrest-port=8432
-            - --pgbackrest-cert-dir=/certs
             - --pprof-http=true
           ports:
             - containerPort: 16200
               name: pgctldgrpc # This can't be grpc because multipooler has a grpc port.
             - containerPort: 5432
               name: postgres
-            - containerPort: 8432
-              name: pgbackrest
           volumeMounts:
             - name: host-data
               mountPath: /data
@@ -282,10 +346,8 @@ spec:
             # (see the multipooler container above for why).
             - name: pg-sockets
               mountPath: /data/pg_sockets
-            - name: certs
-              mountPath: /certs
-            - name: backup-data
-              mountPath: /backups
+            - name: pgbackrest-wal
+              mountPath: /run/pgbackrest-wal
             - name: pg-hba-template
               mountPath: /etc/pgctld
               readOnly: true
@@ -318,13 +380,18 @@ spec:
         # unix socket off the macOS-backed hostPath so socket creation works.
         - name: pg-sockets
           emptyDir: {}
+        - name: pgbackrest-wal
+          emptyDir: {}
+        - name: pgbackrest-control
+          emptyDir: {}
+        - name: pgbackrest-state
+          emptyDir:
+            sizeLimit: 544Mi
         - name: certs-secret
           secret:
             secretName: pgbackrest-tls
         - name: certs
-          hostPath:
-            path: /data/certs
-            type: DirectoryOrCreate
+          emptyDir: {}
         - name: backup-data
           hostPath:
             path: /data/backups

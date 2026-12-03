@@ -36,7 +36,8 @@ import (
 
 func testConfig(t *testing.T) Config {
 	return Config{
-		WALSocket: "/run/pgbackrest-wal/wal.sock", ControlSocket: "/run/pgbackrest-control/control.sock",
+		WALSegmentSizeBytes: 16 << 20,
+		WALSocket:           "/run/pgbackrest-wal/wal.sock", ControlSocket: "/run/pgbackrest-control/control.sock",
 		StateDir: t.TempDir(), PGData: "/data/pg_data", PGUser: "postgres", PGPort: 5432, PGSocketDir: "/data/sockets", TLSCertDir: "/certs",
 		LocationType: LocationFilesystem, FSRepoPath: "/backups", TableGroup: "app", TableGroupID: 99, Shard: "0-80",
 	}
@@ -58,6 +59,8 @@ func TestCheckConfigure(t *testing.T) {
 		require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(cfg.checkConfigure(req)))
 	}
 	req.WalSegmentSizeBytes = 1 << 30
+	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(cfg.checkConfigure(req)))
+	cfg.WALSegmentSizeBytes = req.WalSegmentSizeBytes
 	require.NoError(t, cfg.checkConfigure(req))
 	req.LocationFingerprint = ""
 	require.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(cfg.checkConfigure(req)))

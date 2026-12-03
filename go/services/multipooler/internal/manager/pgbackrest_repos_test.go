@@ -22,11 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
-
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 )
 
 func TestInsertInitialPgBackRestRepo(t *testing.T) {
@@ -53,6 +50,8 @@ func TestInsertInitialPgBackRestRepo(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pm, mockQueryService := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+			pm.pgctldClient = &diskStatusPgctldClient{}
+			attachTestSidecar(t, pm, t.TempDir(), testInfoRun(`[]`))
 			tt.setupMock(mockQueryService)
 
 			err := pm.insertInitialPgBackRestRepo(context.Background())
@@ -65,14 +64,4 @@ func TestInsertInitialPgBackRestRepo(t *testing.T) {
 			assert.NoError(t, mockQueryService.ExpectationsWereMet())
 		})
 	}
-}
-
-func TestRequireInitialRepoEncryptionError(t *testing.T) {
-	required := &clustermetadatapb.BackupLocation{RequireInitialRepoEncryption: true}
-	optional := &clustermetadatapb.BackupLocation{}
-
-	assert.NoError(t, requireInitialRepoEncryptionError(optional, nil))
-	assert.NoError(t, requireInitialRepoEncryptionError(required, backup.CipherKeys{1: "pass"}))
-	assert.ErrorContains(t, requireInitialRepoEncryptionError(required, nil), "no cipher key for generation 1")
-	assert.ErrorContains(t, requireInitialRepoEncryptionError(required, backup.CipherKeys{1: ""}), "declared unencrypted")
 }

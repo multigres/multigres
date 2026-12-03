@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
@@ -67,6 +68,11 @@ import (
 // boundary so callers propagate the typed value rather than a bool. On error
 // returns pgmode.Unknown so a failed probe never reads as a writable primary.
 func (pm *MultipoolerManager) postgresMode(ctx context.Context) (pgmode.Mode, error) {
+	if pm.sidecar != nil {
+		if err := backup.RequireSidecarPostmaster(postgresDataDir()); err != nil {
+			return pgmode.Unknown, err
+		}
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	result, err := pm.adminQuery(queryCtx, "SELECT pg_is_in_recovery()")

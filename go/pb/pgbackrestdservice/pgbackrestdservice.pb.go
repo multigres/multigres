@@ -312,6 +312,8 @@ type StatusResponse struct {
 	LastRestoreOutcome   RestoreOutcome `protobuf:"varint,30,opt,name=last_restore_outcome,json=lastRestoreOutcome,proto3,enum=pgbackrestdservice.RestoreOutcome" json:"last_restore_outcome,omitempty"`
 	// Current local configuration failures, without secret values.
 	ConfigurationErrors []string `protobuf:"bytes,31,rep,name=configuration_errors,json=configurationErrors,proto3" json:"configuration_errors,omitempty"`
+	// Trusted launch value used for the first Configure.
+	WalSegmentSizeBytes uint32 `protobuf:"varint,32,opt,name=wal_segment_size_bytes,json=walSegmentSizeBytes,proto3" json:"wal_segment_size_bytes,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -435,6 +437,13 @@ func (x *StatusResponse) GetConfigurationErrors() []string {
 		return x.ConfigurationErrors
 	}
 	return nil
+}
+
+func (x *StatusResponse) GetWalSegmentSizeBytes() uint32 {
+	if x != nil {
+		return x.WalSegmentSizeBytes
+	}
+	return 0
 }
 
 type RunRequest struct {
@@ -711,7 +720,7 @@ const file_pgbackrestdservice_proto_rawDesc = "" +
 	"\x14location_fingerprint\x18\x04 \x01(\tR\x13locationFingerprintJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"5\n" +
 	"\x11ConfigureResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\bacceptedJ\x04\b\x02\x10\x03\"\x15\n" +
-	"\rStatusRequestJ\x04\b\x01\x10\x02\"\xa2\x05\n" +
+	"\rStatusRequestJ\x04\b\x01\x10\x02\"\xd7\x05\n" +
 	"\x0eStatusResponse\x12\x1e\n" +
 	"\n" +
 	"configured\x18\x01 \x01(\bR\n" +
@@ -728,7 +737,8 @@ const file_pgbackrestdservice_proto_rawDesc = "" +
 	"\x12running_restore_id\x18\x1c \x01(\tR\x10runningRestoreId\x125\n" +
 	"\x17last_settled_restore_id\x18\x1d \x01(\tR\x14lastSettledRestoreId\x12T\n" +
 	"\x14last_restore_outcome\x18\x1e \x01(\x0e2\".pgbackrestdservice.RestoreOutcomeR\x12lastRestoreOutcome\x121\n" +
-	"\x14configuration_errors\x18\x1f \x03(\tR\x13configurationErrorsJ\x04\b\x02\x10\x05J\x04\b\t\x10\x0eJ\x04\b\x0f\x10\x19\"\xc0\x01\n" +
+	"\x14configuration_errors\x18\x1f \x03(\tR\x13configurationErrors\x123\n" +
+	"\x16wal_segment_size_bytes\x18  \x01(\rR\x13walSegmentSizeBytesJ\x04\b\x02\x10\x05J\x04\b\t\x10\x0eJ\x04\b\x0f\x10\x19\"\xc0\x01\n" +
 	"\n" +
 	"RunRequest\x125\n" +
 	"\acommand\x18\x01 \x01(\x0e2\x1b.pgbackrestdservice.CommandR\acommand\x12\x12\n" +

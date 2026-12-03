@@ -19,14 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/multigres/multigres/go/common/backup"
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
-	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/eventlog"
 	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -142,10 +140,11 @@ type MultipoolerManager struct {
 	// and broadcasts to all receivers) rather than sending to it.
 	readyChan chan struct{}
 
-	// pgpassPath is the path to the libpq password file written at startup.
-	// Passed via PGPASSFILE to pgbackrest commands so the password is not
-	// exposed in the process environment.
-	pgpassPath string
+	// pgpassPath is the replication passfile referenced by primary_conninfo.
+	pgpassPath        string
+	sidecar           *sidecarClient
+	backupFingerprint string
+	backupEncrypted   bool
 
 	// pgMonitorRetryInterval is the interval between auto-restore retry attempts.
 	// Defaults to 1 second. Can be set to a shorter duration for testing.
@@ -200,7 +199,8 @@ type MultipoolerManager struct {
 	leaderReachableFn func(host string, port int32) bool
 
 	// pgMonitorLastLoggedReason tracks the last logged reason in the monitor to avoid duplicate logs.
-	pgMonitorLastLoggedReason string
+	pgMonitorLastLoggedReason   string
+	pgMonitorSidecarUnavailable atomic.Bool
 
 	// Unrecoverable-postgres (FATAL-loop) classifier state. All fields are touched
 	// only from the single-goroutine monitor iteration (monitorPostgresIteration
@@ -548,12 +548,19 @@ func newMultipoolerManager(logger *slog.Logger, multipooler *clustermetadatapb.M
 	}
 
 	// Construct the pgBackRest engine. It owns all pgBackRest interaction and its
-	// own metrics. The pgbackrest.conf path, pgpass file, and repo config are
-	// supplied later (SetConfigPath / SetPgpassPath / SetBackupConfig) once
-	// topology and the backup location have loaded.
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{
+	// own metrics. Repository config is supplied after topology loads.
+	var sidecarRun backupengine.SidecarRunFunc
+	if config.BackupControlSocket != "" {
+		pm.sidecar, err = newSidecarClient(config.BackupControlSocket)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		sidecarRun = pm.sidecar.run
+	}
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{
+		Sidecar:       sidecarRun,
 		WALReadiness:  pm.walCommandReadiness,
-		PgpassPath:    pm.pgpassPath,
 		PgDataDir:     postgresDataDir(),
 		NoBackupLease: config.StaticLeader,
 	})
@@ -1323,98 +1330,25 @@ func (pm *MultipoolerManager) loadShardConfigFromGlobalTopo() {
 			return
 		}
 
-		// Validate the initial repo's cipher before the conf is written: the
-		// cipher is fixed at stanza-create time, so it must be in the very
-		// first rendered conf or the repo is permanently unencrypted. When
-		// encryption is required and no usable key is present, refuse to
-		// serve — never fall back to an unencrypted repo.
-		if _, cipherDeclared := pm.config.BackupCipherKeys[backup.InitialRepoGeneration]; len(pm.config.BackupCipherKeys) > 0 && !cipherDeclared {
-			pm.setStateError(fmt.Errorf("backup cipher key file declares no key for generation %d (the initial repository)", backup.InitialRepoGeneration))
-			return
-		}
-		if err := requireInitialRepoEncryptionError(db.BackupLocation, pm.config.BackupCipherKeys); err != nil {
-			pm.setStateError(err)
-			return
-		}
-		// Repo rotation does not exist yet: the only generation a repository
-		// can have is the initial one, so an authoritative pointer naming any
-		// other generation is invalid configuration, not a hint to honor.
 		if gen := backupConfig.AuthoritativeGeneration(); gen != backup.InitialRepoGeneration {
-			pm.setStateError(fmt.Errorf("authoritative_generation %d is not supported: only the initial generation %d exists", gen, backup.InitialRepoGeneration))
+			pm.setStateError(fmt.Errorf("authoritative_generation %d is not supported", gen))
 			return
 		}
-
-		// Generate pgbackrest client config now that we have backup location.
-		// pgctld already validates the pgbackrest version at startup; we don't
-		// need to repeat the check here, since pgctld and multipooler are
-		// co-located and share the same pgbackrest binary.
-		pgPort := int(pm.record.Port("postgres"))
-		socketDir := constants.PostgresSocketDir(pm.record.PoolerDir())
-		pg1User := constants.DefaultPostgresUser
-		pg1Password := os.Getenv(constants.PgPasswordEnvVar)
-		if pm.connPoolMgr != nil {
-			pg1User = pm.connPoolMgr.PgUser()
-			// PgPassword() returns the password resolved at startup (file →
-			// env) and an ok flag. !ok means ResolvePgPassword never ran
-			// successfully — surface that via setStateError so the manager
-			// goroutine bails out cleanly instead of writing an empty pgpass
-			// file that fails auth later.
-			pw, ok := pm.connPoolMgr.PgPassword()
-			if !ok {
-				pm.setStateError(errors.New("pgbackrest pgpass: postgres password not resolved (ResolvePgPassword must run before pgbackrest setup)"))
-				return
-			}
-			pg1Password = pw
-		}
-		// The conf is rendered from the repository set. There is no database
-		// to read multigres.pgbackrest_repos from yet (the conf must exist
-		// before postgres does), so this renders the conventional
-		// generation-1 row — the same value the bootstrap seeds into the
-		// table. Repo lifecycle operations re-render from the table itself.
-		configPath, err := backup.WriteClientConfig(backup.ClientConfigOpts{
-			PoolerDir:     pm.record.PoolerDir(),
-			Pg1Port:       pgPort,
-			Pg1SocketPath: socketDir,
-			Pg1Path:       postgresDataDir(),
-			Pg1User:       pg1User,
-		}, backupConfig,
-			[]backup.PgBackRestRepo{backup.InitialPgBackRestRepo(pm.config.BackupCipherKeys)},
-			pm.config.BackupCipherKeys)
-		if err != nil {
-			pm.setStateError(fmt.Errorf("failed to generate pgbackrest client config: %w", err))
-			return
-		}
-		pm.logger.Info("generated pgbackrest client config", "path", configPath)
-
-		// Write a pgpass file so pgbackrest can authenticate against PostgreSQL
-		// without exposing the password via PGPASSWORD in the process
-		// environment. The pgbackrest/ directory is guaranteed to exist after
-		// WriteClientConfig. A pgpass file is required for pgbackrest to work
-		// with password authentication, and we cannot use a ephemeral file in a
-		// temp directory because pgbackrest needs to be able to read it after
-		// we exec (and the temp file would be cleaned up when closed).
-		pgpassPath, err := backup.WritePgpassFile(pm.record.PoolerDir(), pg1User, pg1Password)
+		pgpass, err := pm.writeReplicationPassfile()
 		if err != nil {
 			pm.setStateError(err)
 			return
 		}
-
 		if fromTopo {
 			pm.saveDatabaseCache(db)
 		}
-
+		pm.backup.SetBackupConfig(backupConfig)
 		pm.mu.Lock()
-		pm.pgpassPath = pgpassPath
+		pm.pgpassPath = pgpass
+		pm.backupFingerprint = backupConfig.LocationFingerprint().Hash()
+		pm.backupEncrypted = db.GetBackupLocation().GetRequireInitialRepoEncryption()
 		pm.topoLoaded = true
 		pm.mu.Unlock()
-
-		// Feed the resolved config to the backup engine.
-		pm.backup.SetBackupConfig(backupConfig)
-		pm.backup.SetConfigPath(configPath)
-		pm.backup.SetPgpassPath(pgpassPath)
-
-		// Note: restoring from backup (for replicas) happens in a separate goroutine
-
 		pm.checkAndSetReady()
 		return
 	}
@@ -1494,6 +1428,9 @@ func (pm *MultipoolerManager) restartPostgresAsStandby(ctx context.Context, stat
 		AsStandby: true, // Create standby.signal before restart
 	}
 
+	if err := pm.prepareSidecarStart(ctx); err != nil {
+		return err
+	}
 	resp, err := pm.pgctldClient.Restart(ctx, req)
 	if err != nil {
 		return mterrors.Wrap(err, "failed to restart as standby")
