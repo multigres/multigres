@@ -625,6 +625,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 
 	// Start all processes (pgctld, multipooler, pgbackrest) for all nodes
 	// Use setup.ctx for process lifetime, passed ctx only for tracing
+	setup.prepareUpgrade(t, !config.SkipInitialization && !config.DeferMultipoolerStart)
 	startMultipoolerInstances(setup.runningCtx, t, multipoolerInstances, config.DeferMultipoolerStart)
 
 	// Create multiorch instances (if any requested by the test)
@@ -1131,6 +1132,7 @@ func initializeWithMultiorch(ctx context.Context, t *testing.T, setup *ShardSetu
 		setup.DumpServiceLogs()
 		t.Fatalf("failed to bootstrap shard: %v", err)
 	}
+	primaryName = setup.finishUpgrade(ctx, t, moName, primaryName)
 	setup.PrimaryName = primaryName
 	span.SetAttributes(attribute.String("primary.name", primaryName))
 	t.Logf("Primary elected: %s", primaryName)
@@ -1412,6 +1414,12 @@ func startMultipoolerInstances(ctx context.Context, t *testing.T, instances []*M
 			instSpan.SetStatus(codes.Error, "multipooler start failed")
 			instSpan.End()
 			t.Fatalf("failed to start multipooler for %s: %v", inst.Name, err)
+		}
+
+		if isBaselinePooler(multipooler) {
+			t.Logf("Multipooler %s (baseline binary) started; readiness follows bootstrap", inst.Name)
+			instSpan.End()
+			continue
 		}
 
 		// Wait for multipooler to be ready, recording how long it took.

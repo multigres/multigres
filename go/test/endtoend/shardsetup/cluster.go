@@ -58,7 +58,12 @@ type ShardSetup struct {
 	// Context for all processes started by this ShardSetup.
 	// Cancelled when Cleanup() is called to gracefully terminate all processes.
 	runningCtx context.Context
-	cancel     context.CancelFunc
+
+	// upgradePending is set while the shard still runs baseline pgctld and
+	// multipooler binaries that upgrade mode (BaselineBinDirEnv) has yet to
+	// replace.
+	upgradePending bool
+	cancel         context.CancelFunc
 
 	// MultipoolerInstances indexed by name (e.g., "pooler-1", "pooler-2", "pooler-3")
 	Multipoolers map[string]*MultipoolerInstance
