@@ -62,41 +62,54 @@ func objects(s *Schema) map[Use]*object {
 	return objs
 }
 
-// retypedTables returns the tables of from that Diff drops, or of which it
-// drops a column or changes a column's type: the changes PostgreSQL refuses
-// while a view or function uses the table.
-func retypedTables(from, to *Schema, opts Options) map[string]bool {
-	retyped := map[string]bool{}
+// changedColumns returns, by table of from, the columns Diff drops or whose
+// type it changes: the changes PostgreSQL refuses while a view or function
+// uses the column. A table Diff drops has all its columns and "", which
+// stands for a use of the table as a whole.
+func changedColumns(from, to *Schema, opts Options) map[string]map[string]bool {
+	changed := map[string]map[string]bool{}
 	for name, have := range from.Tables {
 		want, ok := to.Tables[name]
-		if !ok {
-			retyped[name] = !opts.KeepExtra
+		if !ok && opts.KeepExtra {
 			continue
 		}
+		cols := map[string]bool{}
+		if !ok {
+			cols[""] = true
+		}
 		for _, col := range have.Columns {
-			if c := want.column(col.Name); c == nil || c.Type != col.Type {
-				retyped[name] = true
+			if !ok {
+				cols[col.Name] = true
+			} else if c := want.column(col.Name); c == nil || c.Type != col.Type {
+				cols[col.Name] = true
 			}
 		}
+		if len(cols) > 0 {
+			changed[name] = cols
+		}
 	}
-	return retyped
+	return changed
 }
 
 // diffViewsAndFunctions returns the statements that drop and those that
 // create the views and functions of a diff. A view or function is dropped
 // when to does not have it (unless opts.KeepExtra) or defines it otherwise,
 // and created when from does not have it or defines it otherwise. One that is
-// unchanged is still dropped and created again when it uses a table whose
-// columns Diff drops or retypes (retypedTables), or a view or function Diff
-// drops: PostgreSQL refuses those changes while it exists. A function whose
-// only change is whether PUBLIC may execute it gets a GRANT or REVOKE.
+// unchanged is still dropped and created again when it uses a column Diff
+// drops or retypes, a table Diff drops (changedColumns), or a view or
+// function Diff drops: PostgreSQL refuses those changes while it exists. A
+// function whose only change is whether PUBLIC may execute it gets a GRANT or
+// REVOKE.
 //
 // Drops come dependents first and creates dependencies first, each otherwise
 // in kind and name order. With opts.KeepExtra, a view or function only from
-// has that would have to be dropped fails the diff.
+// has that would have to be dropped fails the diff. So does a function a
+// table's default, constraint, index or trigger calls that would have to be
+// dropped (PostgreSQL refuses) or created (functions come after every table
+// change, too late for the table).
 func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Change, err error) {
 	have, want := objects(from), objects(to)
-	retyped := retypedTables(from, to, opts)
+	columns := changedColumns(from, to, opts)
 
 	dropped := map[Use]bool{}
 	for u, o := range have {
@@ -113,11 +126,11 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 				continue
 			}
 			for _, used := range have[u].uses() {
-				if (used.Kind == UseTable && retyped[used.Name]) || (used.Kind != UseTable && dropped[used]) {
+				if (used.Kind == UseTable && columns[used.Name][used.Column]) || (used.Kind != UseTable && dropped[used]) {
 					if _, ok := want[u]; !ok {
 						return nil, nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-							"%s %s, which the target schema does not have, uses %s, which changes",
-							kindName(u.Kind), u.Name, used.Name)
+							"%s %s, which the target schema does not have, uses %s",
+							kindName(u.Kind), u.Name, describeChange(used, columns))
 					}
 					dropped[u] = true
 					changed = true
@@ -134,13 +147,23 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 		}
 	}
 
+	if err := checkTableUses(from, dropped, "drops"); err != nil {
+		return nil, nil, err
+	}
+	if err := checkTableUses(to, created, "creates"); err != nil {
+		return nil, nil, err
+	}
+
 	dropOrder, err := order(have, dropped, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, u := range dropOrder {
-		_, kept := want[u]
-		drops = append(drops, Change{Object: u.Name, SQL: dropSQL(have[u]), Breaking: !kept})
+		// A view or function that to does not have, or defines otherwise, may
+		// break its readers: a view can lose a column, a function change its
+		// result. One rebuilt unchanged cannot.
+		w, kept := want[u]
+		drops = append(drops, Change{Object: u.Name, SQL: dropSQL(have[u]), Breaking: !kept || !have[u].equal(w)})
 	}
 	createOrder, err := order(want, created, false)
 	if err != nil {
@@ -214,9 +237,39 @@ func compareUses(a, b Use) int {
 	return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name))
 }
 
-// kindName returns how an error names a view or function of kind k.
+// checkTableUses fails when a table of s calls a function in set, which
+// Diff drops or creates (verb).
+func checkTableUses(s *Schema, set map[Use]bool, verb string) error {
+	for _, name := range slices.Sorted(maps.Keys(s.Tables)) {
+		for _, used := range s.Tables[name].Uses {
+			if set[used] {
+				return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+					"table %s calls function %s in a default, constraint, index or trigger, and the diff %s that function, which schemadiff does not support",
+					name, used.Name, verb)
+			}
+		}
+	}
+	return nil
+}
+
+// describeChange returns how an error names used and what Diff does to it.
+func describeChange(used Use, changed map[string]map[string]bool) string {
+	switch {
+	case used.Kind != UseTable:
+		return kindName(used.Kind) + " " + used.Name + ", which the diff drops"
+	case changed[used.Name][""]:
+		return "table " + used.Name + ", which the diff drops"
+	default:
+		return "column " + used.Name + "." + used.Column + ", which the diff drops or retypes"
+	}
+}
+
+// kindName returns how an error names an object of kind k.
 func kindName(k UseKind) string {
-	if k == UseView {
+	switch k {
+	case UseTable:
+		return "table"
+	case UseView:
 		return "view"
 	}
 	return "function"

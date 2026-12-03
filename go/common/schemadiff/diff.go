@@ -33,8 +33,8 @@ type Change struct {
 	// SQL is the statement, with names unqualified (see the package comment).
 	SQL string
 	// Breaking reports a statement that drops a table, a column, or a view or
-	// function to does not have, or changes a column's type: one that can lose
-	// data, or break a reader of the old shape.
+	// function to does not have or defines otherwise, or changes a column's
+	// type: one that can lose data, or break a reader of the old shape.
 	Breaking bool
 }
 
