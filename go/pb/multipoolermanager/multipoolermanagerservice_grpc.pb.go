@@ -201,7 +201,10 @@ type MultipoolerManagerClient interface {
 	// RefreshFences makes this pooler read the admission fences from its
 	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
 	// its own catalog) and apply the ones on its scope: its whole tablegroup,
-	// or its shard. Served by every pooler, managed or unmanaged.
+	// or its shard. Served by every pooler, managed or unmanaged. A routing
+	// primary reads only once its PRIMARY record, under its current consensus
+	// rule, is in the topology; until then the call waits, and fails with
+	// UNAVAILABLE if its deadline comes first, applying nothing.
 	//
 	// A primary pooler that the read finds fenced refuses new application
 	// work with MTF02, keeps serving existing reserved connections and drains:
@@ -736,7 +739,10 @@ type MultipoolerManagerServer interface {
 	// RefreshFences makes this pooler read the admission fences from its
 	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
 	// its own catalog) and apply the ones on its scope: its whole tablegroup,
-	// or its shard. Served by every pooler, managed or unmanaged.
+	// or its shard. Served by every pooler, managed or unmanaged. A routing
+	// primary reads only once its PRIMARY record, under its current consensus
+	// rule, is in the topology; until then the call waits, and fails with
+	// UNAVAILABLE if its deadline comes first, applying nothing.
 	//
 	// A primary pooler that the read finds fenced refuses new application
 	// work with MTF02, keeps serving existing reserved connections and drains:

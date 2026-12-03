@@ -236,8 +236,16 @@ A pooler reads the fences from its database's catalog primary
   the gateway retries with backoff. It reads only once it is registered in the
   topology, so an operation that lists the
   scope's poolers after recording a fence either lists the new pooler or the
-  new pooler reads the fence. A failed read is retried in the background with
-  backoff; nothing but application work on that primary waits for it. A
+  new pooler reads the fence. A routing primary also reads only once its
+  PRIMARY record, under its current consensus rule, is in the topology. A
+  promotion resets the gate before that record is published, so without this
+  a new primary could read the catalog before a fence is raised and open
+  while the operation still finds the deposed primary and takes its ack. With
+  it, a new primary that read before the fence is the one the operation finds
+  after it. Until its record is published, the new primary refuses
+  application work; if the topology can't be written, that lasts until it
+  can. A failed read is retried in the background with backoff; nothing but
+  application work on that primary waits for it. A
   catalog primary on which the catalog was never created has no fences, since
   every fence lives in the catalog.
 - every 30 seconds while it is fenced, so an unfence it was not refreshed for
@@ -376,7 +384,8 @@ consensus rule (`coordinator_term`, `leader_subterm`), so after a failover the
 row names the new primary even if the old one's ack arrives late.
 
 One ack per shard is enough: every later primary starts with its gate unread
-and refuses work until it reads the fence. Deleting a fence deletes its acks,
+and refuses work until it reads the fence, which it does only once its PRIMARY
+record is in the topology. Deleting a fence deletes its acks,
 so a missing ack means no guarantee. Acks aren't in the routing snapshot and
 don't advance `routing_version`. `FenceScopes` reads them to decide when a
 fence is `FENCED`.
