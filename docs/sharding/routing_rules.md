@@ -119,30 +119,42 @@ fence was raised; a shard fence needs one from its shard in those states. A
 completes only once each of its `preparing` shards has one. A `retired`
 shard needs none: nothing routes to it, and its poolers may be gone.
 
-**Deadline.** The wait is bounded by `drain_timeout` plus 30 seconds, for the
-snapshot reads, refreshes and acks around the drains, and by the caller's
-deadline. `drain_timeout` follows `RefreshFences`: at most 10 minutes, and
-unset uses the catalog primary's drain grace period, or 30 seconds, which is
-then sent to every pooler. If a shard has not acknowledged in time, one write
-deletes the fences this call inserted that are still `FENCING`, with their
-acks; fences the operation held before the call stay. The primaries of the
-deleted fences are refreshed, as after an unfence. The call answers
-`DEADLINE_EXCEEDED`, naming the shards that did not acknowledge. When the
-caller's own deadline or cancellation ends the wait, the same cleanup runs on
-a detached context and the call answers with the caller's error: a `FENCING`
-fence keeps its scope closed to applications, and a caller that gave up may
-never retry.
+**Deadline and failures.** The wait is bounded by `drain_timeout` plus 30
+seconds, for the snapshot reads, refreshes and acks around the drains, and by
+the caller's deadline. `drain_timeout` follows `RefreshFences`: at most 10
+minutes, and unset uses the catalog primary's drain grace period, or 30
+seconds, which is then sent to every pooler. A commit that fails is tried
+again while the wait lasts, and a commit that lands is a success even if the
+deadline passes just after it. The call fails:
+
+- with `DEADLINE_EXCEEDED`, naming the shards that did not acknowledge, or
+  with the caller's own error if its deadline or cancellation came first;
+- with `FAILED_PRECONDITION` if the operation lifts one of the call's fences
+  while it waits: the catalog changed under the caller, as with a stale
+  expected version;
+- with `INTERNAL` if the catalog does not validate.
+
+Whenever it fails after the raise, one write deletes the fences this call
+inserted that are still `FENCING`, with their acks, and their primaries are
+refreshed, as after an unfence. Fences the operation held before the call
+stay. The error names the fences deleted and the fences that stay `FENCING`.
+The cleanup runs on a detached context even when the caller gave up: a
+`FENCING` fence keeps its scope closed to applications. Fences also stay
+`FENCING` when the catalog primary changes mid-call (`UNAVAILABLE`) or the
+cleanup itself fails, which the error says. A caller that won't retry a
+failed `FenceScopes` must `UnfenceScopes` its scopes.
 
 **Retries.** Nothing is kept in memory between calls. A call whose every scope
 the operation holds `FENCED` writes nothing and returns the current version,
 whatever expected version it passed. One whose scopes are all held, some still
-`FENCING` (an earlier call failed before its cleanup or its commit), resumes at
-step 2 with the acks already recorded, whatever its expected version. A
-second call by the same operation that arrives while the first waits is such a
-retry: whichever commits first makes the fences `FENCED`, and the other then
-succeeds without writing. If the operation lifts a fence while the call waits,
-the call answers `FAILED_PRECONDITION` and writes nothing: the catalog changed
-under the caller, as with a stale expected version.
+`FENCING` (an earlier call lost the catalog primary or its cleanup failed),
+resumes at step 2 with the acks already recorded, whatever its expected
+version. A retry after a cleanup inserts the fences again, so it is checked
+against `expected_routing_version`: read the routing version again first,
+since the raise and the cleanup have both advanced it. A second call by the
+same operation that arrives while the first waits is a retry of the first
+kind: whichever commits first makes the fences `FENCED`, and the other then
+succeeds without writing.
 
 A fence row is never reused: a raise only inserts, and a scope another
 operation holds is refused, so the acks recorded for one fence never count

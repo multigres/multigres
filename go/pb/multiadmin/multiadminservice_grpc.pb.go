@@ -294,8 +294,12 @@ type MultiadminServiceClient interface {
 	DeleteRoutingRules(ctx context.Context, in *multipoolermanagerdata.DeleteRoutingRulesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DeleteRoutingRulesResponse, error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
-	// acknowledged. Scopes already fenced are skipped, so a retry succeeds or
-	// resumes. The call can take up to drain_timeout plus 30 seconds, and
+	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
+	// the fences it raised itself, so a retry needs a freshly read routing
+	// version. Fences it found FENCING from an earlier call stay, and so do
+	// all of its fences if the catalog primary changed or the cleanup failed:
+	// the error names them, and a caller that won't retry must unfence them.
+	// The call can take up to drain_timeout plus 30 seconds, and
 	// multiadmin adds no deadline of its own: set the request's deadline above
 	// that. See the multipooler manager's FenceScopes for the full contract.
 	FenceScopes(ctx context.Context, in *multipoolermanagerdata.FenceScopesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.FenceScopesResponse, error)
@@ -884,8 +888,12 @@ type MultiadminServiceServer interface {
 	DeleteRoutingRules(context.Context, *multipoolermanagerdata.DeleteRoutingRulesRequest) (*multipoolermanagerdata.DeleteRoutingRulesResponse, error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
-	// acknowledged. Scopes already fenced are skipped, so a retry succeeds or
-	// resumes. The call can take up to drain_timeout plus 30 seconds, and
+	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
+	// the fences it raised itself, so a retry needs a freshly read routing
+	// version. Fences it found FENCING from an earlier call stay, and so do
+	// all of its fences if the catalog primary changed or the cleanup failed:
+	// the error names them, and a caller that won't retry must unfence them.
+	// The call can take up to drain_timeout plus 30 seconds, and
 	// multiadmin adds no deadline of its own: set the request's deadline above
 	// that. See the multipooler manager's FenceScopes for the full contract.
 	FenceScopes(context.Context, *multipoolermanagerdata.FenceScopesRequest) (*multipoolermanagerdata.FenceScopesResponse, error)

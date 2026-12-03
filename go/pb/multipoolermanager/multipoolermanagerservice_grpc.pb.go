@@ -156,20 +156,31 @@ type MultipoolerManagerClient interface {
 	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
 	// scope is already FENCED returns the current version and writes nothing,
 	// whatever its expected_routing_version; one whose scopes are all held,
-	// some still FENCING, resumes at step 2, so a retry of a call that did not
-	// finish completes it from the acks already recorded. A fence the operation
-	// lifts (UnfenceScopes) while the call waits fails it with
-	// FAILED_PRECONDITION, writing nothing.
+	// some still FENCING, resumes at step 2 from the acks already recorded,
+	// whatever its expected_routing_version. A commit that fails is tried again
+	// while the wait lasts. A commit that lands is a success, even if the
+	// wait's deadline passes just after it.
 	//
 	// The wait is bounded by drain_timeout plus 30 seconds, for the snapshot
 	// reads, refreshes and acks around the drains, and by the caller's
-	// deadline. If a shard has not acknowledged by then, one catalog write
-	// deletes the fences this call inserted (not those the operation held
-	// before it), their primaries are refreshed as after an unfence, and the
-	// call returns DEADLINE_EXCEEDED naming the shards that did not
-	// acknowledge; a call whose own deadline ended returns its
-	// context's error after the same cleanup. A caller should set its deadline
-	// above drain_timeout plus 30 seconds.
+	// deadline. A caller should set its deadline above drain_timeout plus 30
+	// seconds. If a shard has not acknowledged by then, the call returns
+	// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or its own
+	// context's error if that ended first. It also ends early, with
+	// FAILED_PRECONDITION, if the operation lifts one of the call's fences
+	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
+	// not validate.
+	//
+	// Whenever the call fails after step 1, one catalog write deletes the
+	// fences the call inserted that are still FENCING, and their primaries are
+	// refreshed as after an unfence. Fences the operation held FENCING before
+	// the call are not deleted. The error names the fences it deleted and those
+	// that stay FENCING. Fences also stay FENCING if this pooler stops being
+	// the catalog primary (UNAVAILABLE) or the deletion fails, which the error
+	// says. A caller that does not retry a failed FenceScopes must call
+	// UnfenceScopes on its scopes, so none stays closed. A retry after a
+	// deletion inserts the fences again, so it must carry a routing version
+	// read after the failure: the raise and the deletion have both advanced it.
 	FenceScopes(ctx context.Context, in *multipoolermanagerdata.FenceScopesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.FenceScopesResponse, error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
 	// it deletes them in one catalog write, at one new routing version, with
@@ -678,20 +689,31 @@ type MultipoolerManagerServer interface {
 	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
 	// scope is already FENCED returns the current version and writes nothing,
 	// whatever its expected_routing_version; one whose scopes are all held,
-	// some still FENCING, resumes at step 2, so a retry of a call that did not
-	// finish completes it from the acks already recorded. A fence the operation
-	// lifts (UnfenceScopes) while the call waits fails it with
-	// FAILED_PRECONDITION, writing nothing.
+	// some still FENCING, resumes at step 2 from the acks already recorded,
+	// whatever its expected_routing_version. A commit that fails is tried again
+	// while the wait lasts. A commit that lands is a success, even if the
+	// wait's deadline passes just after it.
 	//
 	// The wait is bounded by drain_timeout plus 30 seconds, for the snapshot
 	// reads, refreshes and acks around the drains, and by the caller's
-	// deadline. If a shard has not acknowledged by then, one catalog write
-	// deletes the fences this call inserted (not those the operation held
-	// before it), their primaries are refreshed as after an unfence, and the
-	// call returns DEADLINE_EXCEEDED naming the shards that did not
-	// acknowledge; a call whose own deadline ended returns its
-	// context's error after the same cleanup. A caller should set its deadline
-	// above drain_timeout plus 30 seconds.
+	// deadline. A caller should set its deadline above drain_timeout plus 30
+	// seconds. If a shard has not acknowledged by then, the call returns
+	// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or its own
+	// context's error if that ended first. It also ends early, with
+	// FAILED_PRECONDITION, if the operation lifts one of the call's fences
+	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
+	// not validate.
+	//
+	// Whenever the call fails after step 1, one catalog write deletes the
+	// fences the call inserted that are still FENCING, and their primaries are
+	// refreshed as after an unfence. Fences the operation held FENCING before
+	// the call are not deleted. The error names the fences it deleted and those
+	// that stay FENCING. Fences also stay FENCING if this pooler stops being
+	// the catalog primary (UNAVAILABLE) or the deletion fails, which the error
+	// says. A caller that does not retry a failed FenceScopes must call
+	// UnfenceScopes on its scopes, so none stays closed. A retry after a
+	// deletion inserts the fences again, so it must carry a routing version
+	// read after the failure: the raise and the deletion have both advanced it.
 	FenceScopes(context.Context, *multipoolermanagerdata.FenceScopesRequest) (*multipoolermanagerdata.FenceScopesResponse, error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
 	// it deletes them in one catalog write, at one new routing version, with
