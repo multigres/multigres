@@ -134,22 +134,29 @@ deadline passes just after it. The call fails:
   expected version;
 - with `INTERNAL` if the catalog does not validate.
 
-Whenever it fails after the raise, one write deletes the fences this call
-inserted that are still `FENCING`, with their acks, and their primaries are
-refreshed, as after an unfence. Fences the operation held before the call
-stay. The error names the fences deleted and the fences that stay `FENCING`.
-The cleanup runs on a detached context even when the caller gave up: a
-`FENCING` fence keeps its scope closed to applications. Fences also stay
-`FENCING` when the catalog primary changes mid-call (`UNAVAILABLE`) or the
-cleanup itself fails, which the error says. A caller that won't retry a
-failed `FenceScopes` must `UnfenceScopes` its scopes.
+Whenever it fails after the raise, one write deletes every fence of the call
+that is still `FENCING`, those it inserted and those it resumed from an
+earlier call, with their acks, and their primaries are refreshed, as after an
+unfence. Nobody relies on a `FENCING` fence: only `FENCED` is ever reported as
+fenced. A fence another call of the operation committed meanwhile is `FENCED`
+and stays. The cleanup runs on a detached context even when the caller gave
+up: a `FENCING` fence keeps its scope closed to applications. So a failed call
+leaves none of its scopes `FENCING`, except when the catalog primary changes
+mid-call (`UNAVAILABLE`) or the cleanup itself fails, which the error says.
+
+Whatever the failure, the caller has the same two choices, and both are safe:
+retry `FenceScopes`, which resumes fences left `FENCING` or raises them again,
+or call `UnfenceScopes`, which lifts whatever the operation still holds on
+those scopes and does nothing if there is nothing. The caller doesn't need to
+tell the failures apart; the catalog snapshot shows the fences and their
+states if it wants to know.
 
 **Retries.** Nothing is kept in memory between calls. A call whose every scope
 the operation holds `FENCED` writes nothing and returns the current version,
 whatever expected version it passed. One whose scopes are all held, some still
 `FENCING` (an earlier call lost the catalog primary or its cleanup failed),
 resumes at step 2 with the acks already recorded, whatever its expected
-version. A retry after a cleanup inserts the fences again, so it is checked
+version. A retry after a cleanup raises the fences again, so it is checked
 against `expected_routing_version`: read the routing version again first,
 since the raise and the cleanup have both advanced it. A second call by the
 same operation that arrives while the first waits is a retry of the first

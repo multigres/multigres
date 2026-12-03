@@ -295,10 +295,10 @@ type MultiadminServiceClient interface {
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
-	// the fences it raised itself, so a retry needs a freshly read routing
-	// version. Fences it found FENCING from an earlier call stay, and so do
-	// all of its fences if the catalog primary changed or the cleanup failed:
-	// the error names them, and a caller that won't retry must unfence them.
+	// every fence of its scopes still FENCING, unless the catalog primary
+	// changed or that cleanup failed, which the error says. After any failure,
+	// retry the call, with a freshly read routing version, or unfence: both
+	// are safe in every case.
 	// The call can take up to drain_timeout plus 30 seconds, and
 	// multiadmin adds no deadline of its own: set the request's deadline above
 	// that. See the multipooler manager's FenceScopes for the full contract.
@@ -889,10 +889,10 @@ type MultiadminServiceServer interface {
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
-	// the fences it raised itself, so a retry needs a freshly read routing
-	// version. Fences it found FENCING from an earlier call stay, and so do
-	// all of its fences if the catalog primary changed or the cleanup failed:
-	// the error names them, and a caller that won't retry must unfence them.
+	// every fence of its scopes still FENCING, unless the catalog primary
+	// changed or that cleanup failed, which the error says. After any failure,
+	// retry the call, with a freshly read routing version, or unfence: both
+	// are safe in every case.
 	// The call can take up to drain_timeout plus 30 seconds, and
 	// multiadmin adds no deadline of its own: set the request's deadline above
 	// that. See the multipooler manager's FenceScopes for the full contract.

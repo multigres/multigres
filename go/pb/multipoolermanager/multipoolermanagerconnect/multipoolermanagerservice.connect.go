@@ -235,16 +235,18 @@ type MultipoolerManagerClient interface {
 	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
 	// not validate.
 	//
-	// Whenever the call fails after step 1, one catalog write deletes the
-	// fences the call inserted that are still FENCING, and their primaries are
-	// refreshed as after an unfence. Fences the operation held FENCING before
-	// the call are not deleted. The error names the fences it deleted and those
-	// that stay FENCING. Fences also stay FENCING if this pooler stops being
-	// the catalog primary (UNAVAILABLE) or the deletion fails, which the error
-	// says. A caller that does not retry a failed FenceScopes must call
-	// UnfenceScopes on its scopes, so none stays closed. A retry after a
-	// deletion inserts the fences again, so it must carry a routing version
-	// read after the failure: the raise and the deletion have both advanced it.
+	// Whenever the call fails after step 1, one catalog write deletes every
+	// fence of the call that is still FENCING, those it inserted and those it
+	// resumed, and their primaries are refreshed as after an unfence; a fence
+	// another call of the operation committed meanwhile is FENCED and stays.
+	// So a failed call leaves none of its scopes FENCING, except when this
+	// pooler stops being the catalog primary (UNAVAILABLE) or the deletion
+	// fails, which the error says. Whatever the failure, the caller then
+	// retries or calls UnfenceScopes, and both are safe: a retry resumes the
+	// fences left FENCING, or raises them again, and an unfence lifts whatever
+	// the operation still holds. A retry that raises again must carry a
+	// routing version read after the failure: the raise and the deletion have
+	// both advanced it.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
 	// it deletes them in one catalog write, at one new routing version, with
@@ -827,16 +829,18 @@ type MultipoolerManagerHandler interface {
 	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
 	// not validate.
 	//
-	// Whenever the call fails after step 1, one catalog write deletes the
-	// fences the call inserted that are still FENCING, and their primaries are
-	// refreshed as after an unfence. Fences the operation held FENCING before
-	// the call are not deleted. The error names the fences it deleted and those
-	// that stay FENCING. Fences also stay FENCING if this pooler stops being
-	// the catalog primary (UNAVAILABLE) or the deletion fails, which the error
-	// says. A caller that does not retry a failed FenceScopes must call
-	// UnfenceScopes on its scopes, so none stays closed. A retry after a
-	// deletion inserts the fences again, so it must carry a routing version
-	// read after the failure: the raise and the deletion have both advanced it.
+	// Whenever the call fails after step 1, one catalog write deletes every
+	// fence of the call that is still FENCING, those it inserted and those it
+	// resumed, and their primaries are refreshed as after an unfence; a fence
+	// another call of the operation committed meanwhile is FENCED and stays.
+	// So a failed call leaves none of its scopes FENCING, except when this
+	// pooler stops being the catalog primary (UNAVAILABLE) or the deletion
+	// fails, which the error says. Whatever the failure, the caller then
+	// retries or calls UnfenceScopes, and both are safe: a retry resumes the
+	// fences left FENCING, or raises them again, and an unfence lifts whatever
+	// the operation still holds. A retry that raises again must carry a
+	// routing version read after the failure: the raise and the deletion have
+	// both advanced it.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
 	// it deletes them in one catalog write, at one new routing version, with
