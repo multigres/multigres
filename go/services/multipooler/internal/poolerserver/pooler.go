@@ -345,6 +345,14 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 // transactions finish (drainReserved), then stops them too so the cutover
 // happens with zero in-flight work (drainRegular).
 //
+// On a primary, a fence that is draining or closed refuses before this
+// matrix: what the gate refuses is MTF02 whatever the serving status, so the
+// gateway waits for the fence to lift and plans again, which may route the
+// request elsewhere, rather than buffer for a new primary of a shard that no
+// failover will serve sooner. That matters for an unmanaged pooler whose
+// external database is down: it stays the routing primary but does not serve.
+// An unread gate claims no fence, so the matrix decides first.
+//
 // A request the matrix admits is then checked against the fence gate
 // (checkFenceLocked), which applies only while the routing role is PRIMARY:
 //
@@ -366,11 +374,17 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 func (s *QueryPoolerServer) StartRequest(target *query.Target, kind RequestKind) (Admission, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkDrainLocked(target, kind); err != nil {
+	if err := s.checkTargetLocked(target, kind == RequestExistingReserved); err != nil {
 		return Admission{}, err
 	}
 	if kind == RequestExistingReserved {
 		return Admission{}, nil
+	}
+	if err := s.checkRaisedFenceLocked(kind); err != nil {
+		return Admission{}, err
+	}
+	if err := s.checkDrainPhaseLocked(kind); err != nil {
+		return Admission{}, err
 	}
 	if err := s.checkFenceLocked(kind); err != nil {
 		return Admission{}, err
@@ -417,7 +431,12 @@ func (s *QueryPoolerServer) checkDrainLocked(target *query.Target, kind RequestK
 	if existingReserved {
 		return nil
 	}
+	return s.checkDrainPhaseLocked(kind)
+}
 
+// checkDrainPhaseLocked is the not-serving drain matrix of StartRequest for a
+// new request. Caller must hold s.mu.
+func (s *QueryPoolerServer) checkDrainPhaseLocked(kind RequestKind) error {
 	switch s.drainPhase {
 	case drainNone:
 		// Not draining: admit while serving, reject once not-serving.
