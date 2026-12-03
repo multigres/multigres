@@ -91,10 +91,12 @@ import (
 // gave up may never retry, so leaving it would be an outage only an unfence
 // ends.
 //
-// The cleanup cannot run if this pooler is no longer the catalog primary
-// (UNAVAILABLE), and can itself fail. Then the fences stay FENCING, the error
-// says so, and a retry (against the new catalog primary) resumes them from
-// their acks, or an unfence lifts them.
+// The cleanup cannot run if this pooler observes it is no longer the catalog
+// primary (UNAVAILABLE), and can itself fail. Then the fences stay FENCING,
+// the error says so, and a retry (against the new catalog primary) resumes
+// them from their acks, or an unfence lifts them. A primary check that only
+// fails to complete (a slow or broken pg_is_in_recovery query) is not a role
+// change: the wait tries it again, as any other transient failure.
 //
 // A commit that lands is a success, even if the wait's deadline passes just
 // after it: the fences are FENCED, and reporting a failure would invite a
@@ -310,7 +312,7 @@ func (pm *MultipoolerManager) fenceScopes(ctx context.Context, store fenceStore,
 	if err == nil {
 		return versions, nil
 	}
-	if mterrors.Code(err) == mtrpcpb.Code_UNAVAILABLE {
+	if isRoleMismatch(err) {
 		// Not the catalog primary any more: no cleanup can be written here. A
 		// retry against the new catalog primary resumes the FENCING fences.
 		return catalogVersions{}, mterrors.Wrapf(err, "the fences of operation %s stay FENCING until a retry or an unfence", operationID)
@@ -454,13 +456,19 @@ func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceSto
 }
 
 // fenceWaitFinal reports whether err, from a read or the commit of the acks,
-// ends the wait rather than being tried again: this pooler is no longer the
-// catalog primary (UNAVAILABLE), the catalog does not validate (INTERNAL), or
-// a fence of the call was lifted (FAILED_PRECONDITION). Waiting fixes none of
-// them.
+// ends the wait rather than being tried again: this pooler observed it is no
+// longer the catalog primary (a roleMismatchError: postgres in standby, or a
+// routing role other than PRIMARY), the catalog does not validate (INTERNAL),
+// or a fence of the call was lifted (FAILED_PRECONDITION). Waiting fixes none
+// of them. A primary check that could not complete, such as a timed-out
+// pg_is_in_recovery query, is not a role change: it is tried again, like any
+// other failure, until the wait ends.
 func fenceWaitFinal(err error) bool {
+	if isRoleMismatch(err) {
+		return true
+	}
 	switch mterrors.Code(err) {
-	case mtrpcpb.Code_UNAVAILABLE, mtrpcpb.Code_INTERNAL, mtrpcpb.Code_FAILED_PRECONDITION:
+	case mtrpcpb.Code_INTERNAL, mtrpcpb.Code_FAILED_PRECONDITION:
 		return true
 	}
 	return false
@@ -535,10 +543,16 @@ func (s catalogFenceStore) raiseFences(ctx context.Context, change fenceChange) 
 // readFenceProgress reads the catalog and the acks in one read-only
 // snapshot, after checking that this pooler is still the catalog
 // primary: a demoted one would wait on a catalog no pooler acknowledges to.
+// Only an observed role change fails with UNAVAILABLE and ends the wait; a
+// check that could not complete returns its own error, which the wait tries
+// again.
 func (s catalogFenceStore) readFenceProgress(ctx context.Context, operationID string, fences []catalogFence) (fenceProgress, error) {
 	pm := s.pm
 	if _, err := pm.catalogPrimaryRule(ctx); err != nil {
-		return fenceProgress{}, mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
+		if isRoleMismatch(err) {
+			return fenceProgress{}, mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
+		}
+		return fenceProgress{}, mterrors.Wrap(err, "failed to check that this pooler is still the catalog primary")
 	}
 	qs, err := pm.catalogQueryService()
 	if err != nil {

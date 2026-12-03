@@ -50,7 +50,9 @@ type fakeFenceStore struct {
 	writes []fakeFenceWrite
 	// reads counts readFenceProgress calls.
 	reads int
-	// commitErrs fail the next commitFences calls, one each, writing nothing.
+	// readErrs and commitErrs fail the next readFenceProgress and
+	// commitFences calls, one each, writing nothing.
+	readErrs   []error
 	commitErrs []error
 	// afterCommit, if set, runs with the call's context after a commit that
 	// wrote FENCED, before commitFences returns.
@@ -99,6 +101,11 @@ func (s *fakeFenceStore) readFenceProgress(_ context.Context, operationID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
+	if len(s.readErrs) > 0 {
+		err := s.readErrs[0]
+		s.readErrs = s.readErrs[1:]
+		return fenceProgress{}, err
+	}
 	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.acks), nil
 }
 
@@ -883,12 +890,53 @@ func TestFenceScopes_CommitErrors(t *testing.T) {
 	})
 	t.Run("losing the catalog primary leaves the fences FENCING", func(t *testing.T) {
 		env := newCoordinatorEnv(t)
-		env.store.commitErrs = []error{mterrors.New(mtrpcpb.Code_UNAVAILABLE, "not the catalog primary")}
+		env.store.commitErrs = []error{lostCatalogPrimary()}
 		o := env.run(t, fence(importOp, "orders", ""))
 		requireRoutingCode(t, o.err, mtrpcpb.Code_UNAVAILABLE, "stay FENCING until a retry or an unfence")
 		assert.Equal(t, []string{"raise"}, env.store.writeKinds(), "no cleanup can be written")
 		assert.Equal(t, fenceStateFencing, env.store.fence(whole(tgOrders)).state)
 	})
+	t.Run("a primary check that could not complete is tried again", func(t *testing.T) {
+		env := newCoordinatorEnv(t)
+		env.store.commitErrs = []error{guardrailTimeout()}
+		o := env.run(t, fence(importOp, "orders", ""))
+		require.NoError(t, o.err)
+		assert.Equal(t, []string{"raise", "commit"}, env.store.writeKinds())
+	})
+}
+
+// The primary check of the ack read: only an observed role change ends the
+// wait, without a cleanup; a check that could not complete is tried again.
+func TestFenceScopes_ReadPrimaryCheck(t *testing.T) {
+	t.Run("a check that could not complete is tried again", func(t *testing.T) {
+		env := newCoordinatorEnv(t)
+		env.store.readErrs = []error{guardrailTimeout(), guardrailTimeout()}
+		o := env.run(t, fence(importOp, "orders", ""))
+		require.NoError(t, o.err)
+		assert.Equal(t, []string{"raise", "commit"}, env.store.writeKinds())
+	})
+	t.Run("a role change ends the wait and leaves the fences FENCING", func(t *testing.T) {
+		env := newCoordinatorEnv(t)
+		env.store.readErrs = []error{lostCatalogPrimary()}
+		o := env.run(t, fence(importOp, "orders", ""))
+		requireRoutingCode(t, o.err, mtrpcpb.Code_UNAVAILABLE, "stay FENCING until a retry or an unfence")
+		assert.Equal(t, []string{"raise"}, env.store.writeKinds(), "no cleanup can be written")
+		assert.Equal(t, fenceStateFencing, env.store.fence(whole(tgOrders)).state)
+	})
+}
+
+// lostCatalogPrimary is the error the catalog's primary check returns once
+// this pooler observes it is no longer the catalog primary, as writeCatalog
+// and readFenceProgress code it.
+func lostCatalogPrimary() error {
+	return mterrors.WithCode(&roleMismatchError{message: "the PostgreSQL instance is in standby mode"}, mtrpcpb.Code_UNAVAILABLE)
+}
+
+// guardrailTimeout is the error of a primary check whose pg_is_in_recovery
+// query timed out: no role was observed. writeCatalog codes it UNAVAILABLE
+// all the same.
+func guardrailTimeout() error {
+	return mterrors.WithCode(mterrors.Wrap(context.DeadlineExceeded, "failed to check recovery status"), mtrpcpb.Code_UNAVAILABLE)
 }
 
 // When one of several scopes is lifted during the wait, the call fails and
