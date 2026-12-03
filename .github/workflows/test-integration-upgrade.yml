@@ -61,6 +61,12 @@ jobs:
           set -euo pipefail
           mkdir -p baseline-bin
           go build -o baseline-bin/ ./go/cmd/pgctld ./go/cmd/multipooler
+          # pgctld verifies the WAL command wrappers installed beside it, as
+          # make build installs them. A baseline that predates the script has
+          # no wrappers to install.
+          if [ -x tools/install-wal-commands.sh ]; then
+            ./tools/install-wal-commands.sh baseline-bin
+          fi
           ls -l baseline-bin
 
       - name: Upload baseline binaries
