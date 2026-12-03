@@ -24,7 +24,8 @@
 #   SKIP_PACKAGES   regex; packages matching it are dropped after `go list`
 #   SHARD           "i/n": keep every n-th top-level test by sorted name
 #
-# Shard i/n takes every n-th top-level test by sorted name. Tests are
+# Shard i/n takes every n-th top-level test, example or fuzz target by sorted
+# name, so the -run regex leaves none of them out. Tests are
 # independent (each gets its own cluster, or shares one per package), so any
 # split is valid; round-robin keeps the shards within a couple of minutes of
 # each other. Read the result with
@@ -45,7 +46,7 @@ regex=""
 if [ -n "${SHARD:-}" ]; then
   i=${SHARD%/*}
   n=${SHARD#*/}
-  tests=$(go test -list '.*' "${packages[@]}" | grep '^Test' | sort |
+  tests=$(go test -list '.*' "${packages[@]}" | grep -E '^(Test|Example|Fuzz)' | sort |
     awk -v i="$i" -v n="$n" 'NR % n == i % n' | paste -sd'|' -)
   regex="^(${tests})$"
   echo "shard $SHARD runs: ${tests//|/ }" >&2

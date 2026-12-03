@@ -60,3 +60,7 @@ ignore:
   # live cluster (demo/k8s/run-appclient.sh), never invoked by any Go test, so
   # every line would otherwise show as missing patch coverage.
   - "demo/appclient/**"
+  # Upgrade-mode helpers for the e2e harness: they only run when
+  # MULTIGRES_E2E_BASELINE_BINDIR is set, which the dedicated
+  # test-integration-upgrade workflow does, never the coverage-collecting CI.
+  - "go/test/endtoend/shardsetup/upgrade.go"
