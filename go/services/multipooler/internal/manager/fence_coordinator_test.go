@@ -727,6 +727,52 @@ func TestFenceScopes_CancelledCallerStillCleansUp(t *testing.T) {
 	assert.Nil(t, env.store.fence(whole(tgOrders)))
 }
 
+// A call that mixes a scope the operation already holds FENCED with a new
+// one, as a migration cutover does when it has kept one side FENCED: only the
+// new scope is raised, refreshed and committed, and the FENCED one is never
+// touched, not even by the cleanup of a call that fails.
+func TestFenceScopes_HeldFencedScopeWithANewOne(t *testing.T) {
+	held := fenceRow(7, importOp, tgOrders, 0, fenceStateFenced)
+	call := fences(importOp, fenceSpec("orders", ""), fenceSpec("srctg", ""))
+
+	t.Run("only the new scope is raised and committed", func(t *testing.T) {
+		env := newCoordinatorEnv(t, held)
+		o := env.run(t, call)
+		require.NoError(t, o.err)
+
+		require.Len(t, env.store.writes, 2)
+		raise, commit := env.store.writes[0], env.store.writes[1]
+		assert.Equal(t, "raise", raise.kind)
+		require.Len(t, raise.fences, 1)
+		assert.Equal(t, whole(tgSrc), raise.fences[0].scope, "only srctg is raised")
+		assert.Equal(t, "commit", commit.kind)
+		require.Len(t, commit.fences, 1)
+		assert.Equal(t, whole(tgSrc), commit.fences[0].scope, "only srctg is committed")
+		assert.Equal(t, []string{"srctg-0-inf"}, env.client.callsTo(), "only srctg's shards are refreshed")
+
+		got := env.store.fence(whole(tgOrders))
+		require.NotNil(t, got)
+		assert.Equal(t, held, *got, "the orders fence keeps its id, state and version")
+	})
+	t.Run("a cleanup lifts only the new scope", func(t *testing.T) {
+		env := newCoordinatorEnv(t, held)
+		fenceAckMargin = 50 * time.Millisecond
+		env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+
+		o := await(t, env.start(t.Context(), call, 10*time.Millisecond))
+		requireRoutingCode(t, o.err, mtrpcpb.Code_DEADLINE_EXCEEDED, "shards [srctg/0-inf] did not acknowledge")
+
+		require.Equal(t, []string{"raise", "abandon"}, env.store.writeKinds())
+		abandon := env.store.writes[1]
+		require.Len(t, abandon.fences, 1)
+		assert.Equal(t, whole(tgSrc), abandon.fences[0].scope, "the cleanup deletes only the srctg fence")
+		assert.Nil(t, env.store.fence(whole(tgSrc)))
+		got := env.store.fence(whole(tgOrders))
+		require.NotNil(t, got)
+		assert.Equal(t, held, *got, "orders stays FENCED, untouched")
+	})
+}
+
 func TestFenceScopes_Retries(t *testing.T) {
 	t.Run("FENCING fences resume from the acks already written", func(t *testing.T) {
 		env := newCoordinatorEnv(t, fenceRow(7, importOp, tgOrders, 0, fenceStateFencing))
