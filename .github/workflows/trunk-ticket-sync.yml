@@ -26,6 +26,10 @@ jobs:
   sync:
     name: Dedupe, enrich, and close flaky-test tickets
     runs-on: ubuntu-24.04
+    # actions/checkout needs this on a private repository. A public
+    # repository does not need it, so it changes nothing there.
+    permissions:
+      contents: read
     environment:
       name: ci
       deployment: false
