@@ -172,9 +172,8 @@ func walExecutableInfo(path string) (info os.FileInfo, unknown bool) {
 	if err != nil {
 		return nil, !os.IsNotExist(err) && !os.IsPermission(err)
 	}
-	// Do not approve symlinks or hard links that may share the mutable
-	// pgctld binary. The installer puts independent copies beside pgctld.
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || fi.Sys().(*syscall.Stat_t).Nlink != 1 {
+	// Do not approve symlinks that may share the mutable pgctld binary.
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
 		return nil, false
 	}
 	return fi, false
