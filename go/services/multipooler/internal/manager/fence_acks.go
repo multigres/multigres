@@ -29,7 +29,8 @@ import (
 // An ack (multigres.admission_fence_ack) records that a shard's primary was
 // drained for a fence (fence_refresh.go): one row per fence and shard. One ack
 // per shard is enough, since every later primary of the shard starts with its
-// gate unread and refuses work until it reads the fence. Deleting a fence
+// gate unread and refuses work until it reads the fence, which it does only
+// once its PRIMARY record is in the topology (fence_refresh.go). Deleting a fence
 // deletes its acks (ON DELETE CASCADE), so a missing ack means no guarantee.
 // Acks are not in the routing snapshot: recording one takes no catalog_state
 // lock and advances no version. FenceScopes reads them, to move a fence to

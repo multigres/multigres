@@ -287,6 +287,44 @@ func TestPoolerRecord_PublishIfNeeded_RetriesAfterFailure(t *testing.T) {
 	assert.Equal(t, int32(1), ts.calls.Load())
 }
 
+// PublishedRoutingState reports the routing state last written to the
+// topology, and wakes its waiters only when a write succeeds.
+func TestPoolerRecord_PublishedRoutingState(t *testing.T) {
+	ts := &fakeTopoStore{}
+	mp := newTestPoolerProto(clustermetadatapb.PoolerType_PRIMARY, clustermetadatapb.PoolerServingStatus_SERVING)
+	mp.RoutingState.Rule = &clustermetadatapb.RuleNumber{CoordinatorTerm: 3}
+	r := mustNewPoolerRecord(t, ts, mp)
+
+	state, changed := r.PublishedRoutingState()
+	assert.Nil(t, state, "nothing is published yet")
+
+	ts.setError(errors.New("etcd unavailable"))
+	r.publishIfNeeded(t.Context())
+	select {
+	case <-changed:
+		t.Fatal("a failed write woke the waiters")
+	default:
+	}
+	state, _ = r.PublishedRoutingState()
+	assert.Nil(t, state, "a failed write publishes nothing")
+
+	ts.clearError()
+	r.publishIfNeeded(t.Context())
+	select {
+	case <-changed:
+	default:
+		t.Fatal("a write that succeeded did not wake the waiters")
+	}
+	state, next := r.PublishedRoutingState()
+	assert.Equal(t, clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, state.GetRole())
+	assert.Equal(t, int64(3), state.GetRule().GetCoordinatorTerm(), "the PRIMARY rule is published as is")
+	select {
+	case <-next:
+		t.Fatal("the channel after a write is a new one")
+	default:
+	}
+}
+
 // --- Mutate behaviour ---
 
 func TestPoolerRecord_Mutate_UpdatesDesiredAndSchedulesPublish(t *testing.T) {

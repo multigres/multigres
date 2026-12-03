@@ -41,15 +41,25 @@ import (
 //   - on RefreshFences, which the operation that fences a scope calls on every
 //     pooler of it;
 //   - when the gate is unread: once the pooler is registered in the topology
-//     after it starts, and each time it becomes primary. Until then it refuses
-//     new work with MTF02, which the gateway retries with backoff;
+//     after it starts, and each time it becomes primary, once that is
+//     published. Until then it refuses new work with MTF02, which the gateway
+//     retries with backoff;
 //   - every fenceRecheckInterval while it is fenced, so that an unfence it was
 //     not refreshed for is eventually applied. An unfenced pooler does not poll.
 //
-// A pooler reads only once it is registered in the topology. The coordinator
-// that fences a scope lists the scope's poolers after it has recorded the
-// fence, so a new pooler is either listed, and refreshed, or reads a catalog
-// that already holds the fence.
+// A pooler reads only once it is registered in the topology, and a routing
+// primary only once its PRIMARY record, under its current consensus rule, is
+// in the topology (awaitPrimaryPublished). The coordinator that fences a scope
+// lists the scope's poolers after it has recorded the fence, so a new pooler
+// is either listed, and refreshed, or reads a catalog that already holds the
+// fence. The second condition matters after a promotion, which resets the gate
+// before the new PRIMARY record is published: a new primary B that read the
+// catalog before the fence, with its record not yet published, could open its
+// gate while the coordinator still finds the old primary A, which may not know
+// it was deposed, and takes A's ack for the shard. Reading only once B's
+// record, under a newer rule than A's, is published means that a B that read
+// before the fence is the primary the coordinator finds after it; until then
+// B's gate stays unread and refuses work.
 //
 // The gate applies a read only if its snapshot is not older, by consensus rule
 // and then routing version, than the newest one it has applied (poolerserver
@@ -134,7 +144,13 @@ func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoole
 // snapshot already applied fails with UNAVAILABLE.
 func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersion int64, drainTimeout time.Duration) (int64, bool, error) {
 	for {
+		// The epoch is taken before the wait: a promotion after it resets the
+		// gate, and the read taken in the older epoch is refused and read
+		// again, after waiting for the new rule's record.
 		epoch := pm.qsc.FenceEpoch()
+		if err := pm.awaitPrimaryPublished(ctx); err != nil {
+			return 0, false, err
+		}
 		read, err := pm.readFences(ctx)
 		if err != nil {
 			return 0, false, err
@@ -156,6 +172,36 @@ func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersi
 			}
 		}
 		return read.pos.RoutingVersion, read.fenced, nil
+	}
+}
+
+// awaitPrimaryPublished returns once this pooler may read its fences: at once
+// when it is not routing primary, and otherwise once the topology holds its
+// PRIMARY record under its current consensus rule, or a newer one (see the
+// file comment). It checks again after each successful topology write. It
+// fails with UNAVAILABLE if ctx ends first: the record has not been published,
+// so the gate is left as it is, unread on a new primary.
+func (pm *MultipoolerManager) awaitPrimaryPublished(ctx context.Context) error {
+	if pm.stateManager == nil {
+		return nil // no routing role to wait on, as in ackFences
+	}
+	for {
+		current := pm.stateManager.RoutingState()
+		if current.GetRole() != clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY {
+			return nil
+		}
+		published, changed := pm.record.PublishedRoutingState()
+		if published.GetRole() == clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY &&
+			commonconsensus.CompareRuleNumbers(published.GetRule(), current.GetRule()) >= 0 {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return mterrors.WithCode(mterrors.Wrapf(ctx.Err(),
+				"this pooler's PRIMARY record under rule %s is not in the topology yet, so it does not read its fences",
+				commonconsensus.FormatRuleNumber(current.GetRule())), mtrpcpb.Code_UNAVAILABLE)
+		}
 	}
 }
 

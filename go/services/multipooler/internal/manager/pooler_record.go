@@ -113,6 +113,11 @@ type poolerRecord struct {
 	desired       atomic.Pointer[clustermetadatapb.Multipooler]
 	lastPublished atomic.Pointer[clustermetadatapb.Multipooler]
 
+	// published is closed, and replaced, each time lastPublished is stored
+	// (see setPublished and PublishedRoutingState). Guarded by publishedMu.
+	publishedMu sync.Mutex
+	published   chan struct{}
+
 	// wakeup is a size-1 buffered channel. A non-blocking send schedules a
 	// publish without accumulating multiple pending signals.
 	wakeup chan struct{}
@@ -162,6 +167,7 @@ func newPoolerRecord(logger *slog.Logger, topoClient poolerTopoStore, initial *c
 		topoClient: topoClient,
 		wakeup:     make(chan struct{}, 1),
 		registered: make(chan struct{}),
+		published:  make(chan struct{}),
 		writeSem:   semaphore.NewWeighted(1),
 	}
 	r.desired.Store(proto.Clone(initial).(*clustermetadatapb.Multipooler))
@@ -369,7 +375,7 @@ func (r *poolerRecord) Register(parent context.Context, alarm func(string)) {
 			if err := r.topoClient.RegisterMultipooler(ctx, pub, true /* allowUpdate */); err != nil {
 				return err
 			}
-			r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
+			r.setPublished(pub)
 			r.registeredOnce.Do(func() { close(r.registered) })
 			return nil
 		}
@@ -383,6 +389,28 @@ func (r *poolerRecord) Register(parent context.Context, alarm func(string)) {
 // poolers of its scope either lists this one or this one reads the fence (see
 // runFenceReads).
 func (r *poolerRecord) Registered() <-chan struct{} { return r.registered }
+
+// setPublished records pub as the state last written to the topology, and
+// wakes every PublishedRoutingState waiter.
+func (r *poolerRecord) setPublished(pub *clustermetadatapb.Multipooler) {
+	r.publishedMu.Lock()
+	defer r.publishedMu.Unlock()
+	r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
+	close(r.published)
+	r.published = make(chan struct{})
+}
+
+// PublishedRoutingState returns the routing state last written to the
+// topology, nil before the first write, and a channel closed the next time a
+// write succeeds. Once it returns a PRIMARY state under a rule, every reader of
+// the topology after that sees this pooler as routing primary under that rule,
+// or a later state. A pooler reads its fences only once its PRIMARY state is
+// published (see awaitPrimaryPublished).
+func (r *poolerRecord) PublishedRoutingState() (*clustermetadatapb.RoutingState, <-chan struct{}) {
+	r.publishedMu.Lock()
+	defer r.publishedMu.Unlock()
+	return r.lastPublished.Load().GetRoutingState(), r.published
+}
 
 // Unregister stops the publisher, applies an optional final mutation,
 // performs one synchronous publish if the result diverges from the last
@@ -451,7 +479,7 @@ func (r *poolerRecord) publishFinal(ctx context.Context) {
 			"serving_status", pub.ServingStatus.String())
 		return
 	}
-	r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
+	r.setPublished(pub)
 }
 
 // runPublisher is the background loop. It exits when ctx is cancelled.
@@ -510,7 +538,7 @@ func (r *poolerRecord) publishIfNeeded(ctx context.Context) {
 		return
 	}
 
-	r.lastPublished.Store(proto.Clone(pub).(*clustermetadatapb.Multipooler))
+	r.setPublished(pub)
 
 	r.logger.InfoContext(ctx, "published multipooler state to topology",
 		"routing_role", pub.GetRoutingState().GetRole().String(),

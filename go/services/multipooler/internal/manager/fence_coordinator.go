@@ -64,7 +64,10 @@ import (
 // gives a fence row to another operation (planFenceChange), so acks recorded
 // for an earlier fence never count for a later one. A shard needs one ack:
 // every later primary of the shard starts with its gate unread and refuses
-// work until it reads the fence, and then acknowledges it itself. That is
+// work until it reads the fence, and then acknowledges it itself. It reads
+// only once its PRIMARY record is in the topology (fence_refresh.go), so a
+// primary that read the catalog before the fence was raised is the one
+// FindRoutingPrimary finds after it, never a deposed one in its place. That is
 // also why a pooler that starts or is promoted during the wait comes up
 // fenced: it reads the FENCING fence before it admits anything. The shards
 // that need an ack are read each time the acks are checked, not when the

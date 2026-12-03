@@ -40,6 +40,7 @@ import (
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
+	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 	"github.com/multigres/multigres/go/services/multipooler/internal/poolerserver"
 	"github.com/multigres/multigres/go/services/multipooler/internal/servingstate"
 )
@@ -118,7 +119,18 @@ func newFenceTestEnv(t *testing.T, tableGroupID int64) *fenceTestEnv {
 	env.catalog = topoclient.ComponentIDString(&clustermetadatapb.ID{
 		Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell2", Name: constants.DefaultTableGroup + "-" + constants.DefaultShard,
 	})
+	env.publishRecord()
 	return env
+}
+
+// publishRecord marks the record as written to the topology with the
+// manager's current routing state, as the topology publisher does once it
+// has written a transition: a routing primary reads its fences only after
+// that (awaitPrimaryPublished).
+func (env *tableGroupTestEnv) publishRecord() {
+	mp := env.pm.record.Snapshot()
+	mp.RoutingState = env.pm.stateManager.RoutingState()
+	env.pm.record.setPublished(routingStateForPublish(mp))
 }
 
 func (env *fenceTestEnv) setRole(t *testing.T, role servingstate.RoutingRole) {
@@ -347,6 +359,7 @@ func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 		}))
 		env.pm.qsc = catalogGateController{QueryPoolerServer: qsc, qs: env.qs}
 		env.pm.fenceGateEnabled = true
+		env.publishRecord()
 		return env, qsc
 	}
 
@@ -410,6 +423,89 @@ func (env *fenceTestEnv) startReads(t *testing.T) {
 
 // A primary rejects work until its fences are read; the reader keeps
 // retrying an unreachable catalog primary and opens the gate once it reads.
+// A routing primary reads its fences only once its PRIMARY record, under its
+// current consensus rule, is in the topology: a new primary that read before
+// a fence was raised, with its record not yet published, could otherwise open
+// while the coordinator still finds, and takes the ack of, the old primary.
+func TestRefreshFences_WaitsForThePrimaryRecord(t *testing.T) {
+	// unpublished is a primary whose record (term 1) is not in the topology.
+	unpublished := func(t *testing.T) *fenceTestEnv {
+		env := newFenceTestEnv(t, fenceTestCommerceID)
+		env.pm.record = newRecordFromProto(&clustermetadatapb.Multipooler{
+			ShardRef:     &clustermetadatapb.ShardRef{Database: testTableGroupDB, TableGroup: "commerce", Shard: "0-80"},
+			TablegroupId: fenceTestCommerceID,
+		})
+		env.serve(fenceTestSnapshot(7))
+		return env
+	}
+	snapshotReads := func(env *fenceTestEnv) int {
+		n := 0
+		for _, call := range env.client.GetCallLog() {
+			if strings.HasPrefix(call, "GetRoutingSnapshot(") {
+				n++
+			}
+		}
+		return n
+	}
+	refreshWithin := func(t *testing.T, env *fenceTestEnv, d time.Duration) error {
+		ctx, cancel := context.WithTimeout(t.Context(), d)
+		defer cancel()
+		_, err := env.pm.RefreshFences(ctx, &multipoolermanagerdatapb.RefreshFencesRequest{})
+		return err
+	}
+
+	t.Run("nothing is read before the record is published", func(t *testing.T) {
+		env := unpublished(t)
+		err := refreshWithin(t, env, 50*time.Millisecond)
+		require.Error(t, err)
+		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "error: %v", err)
+		assert.Contains(t, err.Error(), "is not in the topology yet")
+		assert.Zero(t, snapshotReads(env), "the catalog is not read")
+		env.requireFenced(t) // the gate stays unread, refusing new work
+	})
+	t.Run("the read goes ahead once the record is published", func(t *testing.T) {
+		env := unpublished(t)
+		done := make(chan error, 1)
+		go func() {
+			_, err := env.pm.RefreshFences(context.Background(), &multipoolermanagerdatapb.RefreshFencesRequest{})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("RefreshFences returned before the record was published: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		assert.Zero(t, snapshotReads(env))
+
+		env.publishRecord()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("RefreshFences did not return once the record was published")
+		}
+		assert.Equal(t, 1, snapshotReads(env))
+		env.requireAdmits(t) // no fence: the gate opened
+	})
+	t.Run("a record under an older rule is not enough", func(t *testing.T) {
+		env := unpublished(t)
+		mp := env.pm.record.Snapshot()
+		mp.RoutingState = &clustermetadatapb.RoutingState{
+			Role: clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, Rule: &clustermetadatapb.RuleNumber{CoordinatorTerm: 0},
+		}
+		env.pm.record.setPublished(routingStateForPublish(mp))
+		err := refreshWithin(t, env, 50*time.Millisecond)
+		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "error: %v", err)
+		assert.Zero(t, snapshotReads(env))
+	})
+	t.Run("a replica does not wait", func(t *testing.T) {
+		env := unpublished(t)
+		env.pm.stateManager.pgMode = pgmode.InRecovery
+		require.NoError(t, refreshWithin(t, env, 5*time.Second))
+		assert.Equal(t, 1, snapshotReads(env))
+	})
+}
+
 func TestFenceReads_FailClosedOnStart(t *testing.T) {
 	savedThreshold := fenceUnreadErrorAfter
 	fenceUnreadErrorAfter = 100 * time.Millisecond
@@ -580,6 +676,7 @@ func TestRefreshFences_AcksOnlyWhenDrainedAsPrimary(t *testing.T) {
 			ShardRef:     &clustermetadatapb.ShardRef{Database: testTableGroupDB, TableGroup: "commerce", Shard: "0-40"},
 			TablegroupId: fenceTestCommerceID,
 		})
+		env.publishRecord()
 		env.serve(fenced)
 		resp, err := env.refresh(t, 0)
 		require.NoError(t, err)
