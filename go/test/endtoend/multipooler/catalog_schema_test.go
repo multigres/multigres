@@ -47,9 +47,10 @@ var catalogFormat1Columns = map[string][]string{
 		"operation_id", "kind", "state", "request", "initiating_role", "cancel_requested",
 		"last_error", "created_at", "updated_at",
 	},
-	"connections":        {"connection_id", "name", "dsn", "owner_role", "created_at", "conninfo"},
-	"admission_fence":    {"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version"},
-	"foreign_tablegroup": {"tablegroup_id", "connection_id"},
+	"connections":                 {"connection_id", "name", "dsn", "owner_role", "created_at", "conninfo"},
+	"admission_fence":             {"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version"},
+	"foreign_tablegroup":          {"tablegroup_id", "connection_id"},
+	"foreign_tablegroup_selector": {"selector_id", "tablegroup_id", "kind", "schema_name", "table_name"},
 }
 
 // legacyCatalogSQL replaces the format 1 catalog with the pre-versioning
@@ -58,7 +59,7 @@ const legacyCatalogSQL = `BEGIN;
 DROP VIEW IF EXISTS multigres.stat_migration, multigres.operations;
 DROP FUNCTION IF EXISTS multigres.cancel_operation(uuid);
 ALTER TABLE multigres.migration DROP CONSTRAINT IF EXISTS migration_connections_fkey;
-DROP TABLE multigres.shard_primary, multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
+DROP TABLE multigres.shard_primary, multigres.foreign_tablegroup_selector, multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
 	multigres.tablegroup_table, multigres.shard, multigres.tablegroup, multigres.operation,
 	multigres.connections, multigres.catalog_state;
 CREATE TABLE multigres.tablegroup (
@@ -417,27 +418,30 @@ func TestCatalogSchema_UpgradeFromLegacy(t *testing.T) {
 	}, 30*time.Second, 200*time.Millisecond, "standby catalog should match the upgraded primary's")
 	requireCurrentCatalog(t, standbyDB)
 
-	// A catalog table missing from an existing catalog, last ensured by an
-	// older binary (no hash), is recreated on the next open, with no format
-	// change. foreign_tablegroup has no dependents.
-	_, err = primaryDB.Exec(`DROP TABLE multigres.foreign_tablegroup`)
+	// Catalog tables missing from an existing catalog, last ensured by an
+	// older binary (no hash), are recreated on the next open, with no format
+	// change. foreign_tablegroup's only dependent is
+	// foreign_tablegroup_selector, which goes with it.
+	_, err = primaryDB.Exec(`DROP TABLE multigres.foreign_tablegroup_selector, multigres.foreign_tablegroup`)
 	require.NoError(t, err)
 	forgetCatalogDefinition(t, primaryDB)
 	restartMultipooler(t, primary)
 	require.Eventually(t, func() bool {
 		var exists bool
-		err := primaryDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL`).Scan(&exists)
+		err := primaryDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL
+			AND to_regclass('multigres.foreign_tablegroup_selector') IS NOT NULL`).Scan(&exists)
 		return err == nil && exists
-	}, 30*time.Second, 200*time.Millisecond, "open should recreate the missing foreign_tablegroup table")
+	}, 30*time.Second, 200*time.Millisecond, "open should recreate the missing foreign_tablegroup and foreign_tablegroup_selector tables")
 	waitForCatalogDefinition(t, primaryDB, "the ensure should record its definition hash again")
 	assert.Equal(t, currentCatalogFormat, catalogFormatVersion(t, primaryDB), "recreating a table must not change the format")
 	assert.Equal(t, upgraded, catalogSnapshot(t, primaryDB), "recreating a table must not touch the seeded rows")
 	requireCurrentCatalog(t, primaryDB)
 	require.Eventually(t, func() bool {
 		var exists bool
-		err := standbyDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL`).Scan(&exists)
+		err := standbyDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL
+			AND to_regclass('multigres.foreign_tablegroup_selector') IS NOT NULL`).Scan(&exists)
 		return err == nil && exists
-	}, 30*time.Second, 200*time.Millisecond, "the recreated table should replicate to the standby")
+	}, 30*time.Second, 200*time.Millisecond, "the recreated tables should replicate to the standby")
 	requireCurrentCatalog(t, standbyDB)
 }
 

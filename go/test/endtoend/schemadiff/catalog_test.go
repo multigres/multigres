@@ -485,6 +485,17 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 	return changes
 }
 
+// addSelectorSQL is what converging pr1777 or pr1807 to the declaration
+// applies: foreign_tablegroup_selector, which the declaration added after
+// them, and its constraints.
+var addSelectorSQL = []string{
+	"CREATE TABLE foreign_tablegroup_selector (\n\tselector_id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,\n\ttablegroup_id bigint NOT NULL,\n\tkind text NOT NULL,\n\tschema_name text,\n\ttable_name text\n)",
+	"ALTER TABLE foreign_tablegroup_selector ADD CONSTRAINT foreign_tablegroup_selector_pkey PRIMARY KEY (selector_id)",
+	"ALTER TABLE foreign_tablegroup_selector ADD CONSTRAINT foreign_tablegroup_selector_table_in_schema CHECK (table_name IS NULL OR schema_name IS NOT NULL)",
+	"ALTER TABLE foreign_tablegroup_selector ADD CONSTRAINT foreign_tablegroup_selector_unique UNIQUE NULLS NOT DISTINCT (tablegroup_id, kind, schema_name, table_name)",
+	"ALTER TABLE foreign_tablegroup_selector ADD CONSTRAINT foreign_tablegroup_selector_tablegroup_id_fkey FOREIGN KEY (tablegroup_id) REFERENCES foreign_tablegroup(tablegroup_id) ON DELETE CASCADE",
+}
+
 // TestCatalogDeclaration_ConvergesEveryCatalog converges a seeded catalog of
 // every snapshot to the declaration, as the ensure does: the convergence must
 // apply over the seed rows, keep them, and leave a catalog that diffs to
@@ -492,10 +503,12 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 // to do. Legacy first runs format 1, which a diff cannot do for it
 // (TestCatalogHistory_LegacyNeedsAMigration), and loses its seed rows with
 // the tables format 1 drops; every snapshot runs format 3, as the ensure does
-// before the convergence. pr1777 then, and pr1807, the last shape
-// catalogTables created, and current already have everything, so switching
-// the ensure from catalogTables to the convergence changes nothing on an
-// up-to-date catalog. A snapshot that has routing_rule keeps it: the
+// before the convergence. On pr1777, and on pr1807, the last shape
+// catalogTables created, the convergence only adds
+// foreign_tablegroup_selector, which came after the declaration replaced
+// catalogTables, so switching the ensure from catalogTables to the
+// convergence changes nothing else on an up-to-date catalog. Current already
+// has everything. A snapshot that has routing_rule keeps it: the
 // declaration no longer has it, and no migration drops it, since binaries
 // from before routing rules were removed read it.
 func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
@@ -513,7 +526,10 @@ func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 			stmts = append(stmts, catalogFormat3SQL)
 			c := s.createDB(t, ctx, "have", stmts...)
 			applied := convergeCatalog(t, ctx, c)
-			if snap.name == "pr1777" || snap.name == "pr1807" || snap.name == "current" {
+			switch snap.name {
+			case "pr1777", "pr1807":
+				assert.Equal(t, addSelectorSQL, changeSQL(applied))
+			case "current":
 				assert.Empty(t, changeSQL(applied))
 			}
 			if snap.name != "legacy" {

@@ -323,6 +323,16 @@ service MultipoolerManager {
   rpc DropForeignTableGroup(multipoolermanagerdata.DropForeignTableGroupRequest)
       returns (multipoolermanagerdata.DropForeignTableGroupResponse);
 
+  // AlterForeignTableGroupTables changes a foreign tablegroup's members: ADD
+  // resolves the tables of the named schemas over the tablegroup's connection,
+  // registers them in multigres.tablegroup_table and stores the schemas in
+  // multigres.foreign_tablegroup_selector; DROP deletes both. ADD skips the
+  // schemas the tablegroup already selects and adds each new schema whole or
+  // not at all. Both are refused while an unfinished operation uses the
+  // tablegroup. Neither touches the external database's tables.
+  rpc AlterForeignTableGroupTables(multipoolermanagerdata.AlterForeignTableGroupTablesRequest)
+      returns (multipoolermanagerdata.AlterForeignTableGroupTablesResponse);
+
   // ListTableGroups returns every non-default tablegroup with its shard
   // layout: creating and active ones for the provisioner to provision,
   // dropping ones for it to remove. See ListTableGroupsResponse for why a

@@ -40,6 +40,7 @@ const (
 	PgSSAuthFailed                = "28P01" // invalid_password
 	PgSSInvalidAuthSpec           = "28000" // invalid_authorization_specification
 	PgSSInvalidCursorName         = "34000" // invalid_cursor_name
+	PgSSInvalidSchemaName         = "3F000" // invalid_schema_name
 	PgSSDuplicatePreparedStmt     = "42P05" // duplicate_prepared_statement
 	PgSSInsufficientPrivilege     = "42501" // insufficient_privilege
 	PgSSSyntaxError               = "42601" // syntax_error
@@ -55,6 +56,7 @@ const (
 
 	PgSSDuplicateObject              = "42710" // duplicate_object
 	PgSSObjectNotInPrerequisiteState = "55000" // object_not_in_prerequisite_state
+	PgSSProgramLimitExceeded         = "54000" // program_limit_exceeded
 	PgSSOperatorIntervention         = "57000" // operator_intervention
 	PgSSSystemError                  = "58000" // system_error
 )

@@ -117,6 +117,9 @@ const (
 	// MultipoolerManagerDropForeignTableGroupProcedure is the fully-qualified name of the
 	// MultipoolerManager's DropForeignTableGroup RPC.
 	MultipoolerManagerDropForeignTableGroupProcedure = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
+	// MultipoolerManagerAlterForeignTableGroupTablesProcedure is the fully-qualified name of the
+	// MultipoolerManager's AlterForeignTableGroupTables RPC.
+	MultipoolerManagerAlterForeignTableGroupTablesProcedure = "/multipoolermanager.MultipoolerManager/AlterForeignTableGroupTables"
 	// MultipoolerManagerListTableGroupsProcedure is the fully-qualified name of the
 	// MultipoolerManager's ListTableGroups RPC.
 	MultipoolerManagerListTableGroupsProcedure = "/multipoolermanager.MultipoolerManager/ListTableGroups"
@@ -356,6 +359,14 @@ type MultipoolerManagerClient interface {
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error)
+	// AlterForeignTableGroupTables changes a foreign tablegroup's members: ADD
+	// resolves the tables of the named schemas over the tablegroup's connection,
+	// registers them in multigres.tablegroup_table and stores the schemas in
+	// multigres.foreign_tablegroup_selector; DROP deletes both. ADD skips the
+	// schemas the tablegroup already selects and adds each new schema whole or
+	// not at all. Both are refused while an unfinished operation uses the
+	// tablegroup. Neither touches the external database's tables.
+	AlterForeignTableGroupTables(context.Context, *connect.Request[multipoolermanagerdata.AlterForeignTableGroupTablesRequest]) (*connect.Response[multipoolermanagerdata.AlterForeignTableGroupTablesResponse], error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -552,6 +563,12 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerManagerMethods.ByName("DropForeignTableGroup")),
 			connect.WithClientOptions(opts...),
 		),
+		alterForeignTableGroupTables: connect.NewClient[multipoolermanagerdata.AlterForeignTableGroupTablesRequest, multipoolermanagerdata.AlterForeignTableGroupTablesResponse](
+			httpClient,
+			baseURL+MultipoolerManagerAlterForeignTableGroupTablesProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("AlterForeignTableGroupTables")),
+			connect.WithClientOptions(opts...),
+		),
 		listTableGroups: connect.NewClient[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse](
 			httpClient,
 			baseURL+MultipoolerManagerListTableGroupsProcedure,
@@ -581,33 +598,34 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 
 // multipoolerManagerClient implements MultipoolerManagerClient.
 type multipoolerManagerClient struct {
-	waitForLSN                 *connect.Client[multipoolermanagerdata.WaitForLSNRequest, multipoolermanagerdata.WaitForLSNResponse]
-	startReplication           *connect.Client[multipoolermanagerdata.StartReplicationRequest, multipoolermanagerdata.StartReplicationResponse]
-	stopReplication            *connect.Client[multipoolermanagerdata.StopReplicationRequest, multipoolermanagerdata.StopReplicationResponse]
-	status                     *connect.Client[multipoolermanagerdata.StatusRequest, multipoolermanagerdata.StatusResponse]
-	backup                     *connect.Client[multipoolermanagerdata.BackupRequest, multipoolermanagerdata.BackupResponse]
-	getBackups                 *connect.Client[multipoolermanagerdata.GetBackupsRequest, multipoolermanagerdata.GetBackupsResponse]
-	getBackupByJobId           *connect.Client[multipoolermanagerdata.GetBackupByJobIdRequest, multipoolermanagerdata.GetBackupByJobIdResponse]
-	expireBackups              *connect.Client[multipoolermanagerdata.ExpireBackupsRequest, multipoolermanagerdata.ExpireBackupsResponse]
-	verifyBackups              *connect.Client[multipoolermanagerdata.VerifyBackupsRequest, multipoolermanagerdata.VerifyBackupsResponse]
-	resignLeadership           *connect.Client[multipoolermanagerdata.ResignLeadershipRequest, multipoolermanagerdata.ResignLeadershipResponse]
-	setPostgresRestartsEnabled *connect.Client[multipoolermanagerdata.SetPostgresRestartsEnabledRequest, multipoolermanagerdata.SetPostgresRestartsEnabledResponse]
-	reconcileFollowers         *connect.Client[multipoolermanagerdata.ReconcileFollowersRequest, multipoolermanagerdata.ReconcileFollowersResponse]
-	fenceScopes                *connect.Client[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse]
-	unfenceScopes              *connect.Client[multipoolermanagerdata.UnfenceScopesRequest, multipoolermanagerdata.UnfenceScopesResponse]
-	refreshCatalog             *connect.Client[multipoolermanagerdata.RefreshCatalogRequest, multipoolermanagerdata.RefreshCatalogResponse]
-	ackFences                  *connect.Client[multipoolermanagerdata.AckFencesRequest, multipoolermanagerdata.AckFencesResponse]
-	registerShardPrimary       *connect.Client[multipoolermanagerdata.RegisterShardPrimaryRequest, multipoolermanagerdata.RegisterShardPrimaryResponse]
-	reloadConfig               *connect.Client[multipoolermanagerdata.ReloadConfigRequest, multipoolermanagerdata.ReloadConfigResponse]
-	createTableGroup           *connect.Client[multipoolermanagerdata.CreateTableGroupRequest, multipoolermanagerdata.CreateTableGroupResponse]
-	createForeignTableGroup    *connect.Client[multipoolermanagerdata.CreateForeignTableGroupRequest, multipoolermanagerdata.CreateForeignTableGroupResponse]
-	getOperation               *connect.Client[multipoolermanagerdata.GetOperationRequest, multipoolermanagerdata.GetOperationResponse]
-	dropTableGroup             *connect.Client[multipoolermanagerdata.DropTableGroupRequest, multipoolermanagerdata.DropTableGroupResponse]
-	dropForeignTableGroup      *connect.Client[multipoolermanagerdata.DropForeignTableGroupRequest, multipoolermanagerdata.DropForeignTableGroupResponse]
-	listTableGroups            *connect.Client[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse]
-	getShardingCatalog         *connect.Client[multipoolermanagerdata.GetShardingCatalogRequest, multipoolermanagerdata.GetShardingCatalogResponse]
-	getSchemaCatalog           *connect.Client[multipoolermanagerdata.GetSchemaCatalogRequest, multipoolermanagerdata.GetSchemaCatalogResponse]
-	managerHealthStream        *connect.Client[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]
+	waitForLSN                   *connect.Client[multipoolermanagerdata.WaitForLSNRequest, multipoolermanagerdata.WaitForLSNResponse]
+	startReplication             *connect.Client[multipoolermanagerdata.StartReplicationRequest, multipoolermanagerdata.StartReplicationResponse]
+	stopReplication              *connect.Client[multipoolermanagerdata.StopReplicationRequest, multipoolermanagerdata.StopReplicationResponse]
+	status                       *connect.Client[multipoolermanagerdata.StatusRequest, multipoolermanagerdata.StatusResponse]
+	backup                       *connect.Client[multipoolermanagerdata.BackupRequest, multipoolermanagerdata.BackupResponse]
+	getBackups                   *connect.Client[multipoolermanagerdata.GetBackupsRequest, multipoolermanagerdata.GetBackupsResponse]
+	getBackupByJobId             *connect.Client[multipoolermanagerdata.GetBackupByJobIdRequest, multipoolermanagerdata.GetBackupByJobIdResponse]
+	expireBackups                *connect.Client[multipoolermanagerdata.ExpireBackupsRequest, multipoolermanagerdata.ExpireBackupsResponse]
+	verifyBackups                *connect.Client[multipoolermanagerdata.VerifyBackupsRequest, multipoolermanagerdata.VerifyBackupsResponse]
+	resignLeadership             *connect.Client[multipoolermanagerdata.ResignLeadershipRequest, multipoolermanagerdata.ResignLeadershipResponse]
+	setPostgresRestartsEnabled   *connect.Client[multipoolermanagerdata.SetPostgresRestartsEnabledRequest, multipoolermanagerdata.SetPostgresRestartsEnabledResponse]
+	reconcileFollowers           *connect.Client[multipoolermanagerdata.ReconcileFollowersRequest, multipoolermanagerdata.ReconcileFollowersResponse]
+	fenceScopes                  *connect.Client[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse]
+	unfenceScopes                *connect.Client[multipoolermanagerdata.UnfenceScopesRequest, multipoolermanagerdata.UnfenceScopesResponse]
+	refreshCatalog               *connect.Client[multipoolermanagerdata.RefreshCatalogRequest, multipoolermanagerdata.RefreshCatalogResponse]
+	ackFences                    *connect.Client[multipoolermanagerdata.AckFencesRequest, multipoolermanagerdata.AckFencesResponse]
+	registerShardPrimary         *connect.Client[multipoolermanagerdata.RegisterShardPrimaryRequest, multipoolermanagerdata.RegisterShardPrimaryResponse]
+	reloadConfig                 *connect.Client[multipoolermanagerdata.ReloadConfigRequest, multipoolermanagerdata.ReloadConfigResponse]
+	createTableGroup             *connect.Client[multipoolermanagerdata.CreateTableGroupRequest, multipoolermanagerdata.CreateTableGroupResponse]
+	createForeignTableGroup      *connect.Client[multipoolermanagerdata.CreateForeignTableGroupRequest, multipoolermanagerdata.CreateForeignTableGroupResponse]
+	getOperation                 *connect.Client[multipoolermanagerdata.GetOperationRequest, multipoolermanagerdata.GetOperationResponse]
+	dropTableGroup               *connect.Client[multipoolermanagerdata.DropTableGroupRequest, multipoolermanagerdata.DropTableGroupResponse]
+	dropForeignTableGroup        *connect.Client[multipoolermanagerdata.DropForeignTableGroupRequest, multipoolermanagerdata.DropForeignTableGroupResponse]
+	alterForeignTableGroupTables *connect.Client[multipoolermanagerdata.AlterForeignTableGroupTablesRequest, multipoolermanagerdata.AlterForeignTableGroupTablesResponse]
+	listTableGroups              *connect.Client[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse]
+	getShardingCatalog           *connect.Client[multipoolermanagerdata.GetShardingCatalogRequest, multipoolermanagerdata.GetShardingCatalogResponse]
+	getSchemaCatalog             *connect.Client[multipoolermanagerdata.GetSchemaCatalogRequest, multipoolermanagerdata.GetSchemaCatalogResponse]
+	managerHealthStream          *connect.Client[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]
 }
 
 // WaitForLSN calls multipoolermanager.MultipoolerManager.WaitForLSN.
@@ -724,6 +742,12 @@ func (c *multipoolerManagerClient) DropTableGroup(ctx context.Context, req *conn
 // DropForeignTableGroup calls multipoolermanager.MultipoolerManager.DropForeignTableGroup.
 func (c *multipoolerManagerClient) DropForeignTableGroup(ctx context.Context, req *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error) {
 	return c.dropForeignTableGroup.CallUnary(ctx, req)
+}
+
+// AlterForeignTableGroupTables calls
+// multipoolermanager.MultipoolerManager.AlterForeignTableGroupTables.
+func (c *multipoolerManagerClient) AlterForeignTableGroupTables(ctx context.Context, req *connect.Request[multipoolermanagerdata.AlterForeignTableGroupTablesRequest]) (*connect.Response[multipoolermanagerdata.AlterForeignTableGroupTablesResponse], error) {
+	return c.alterForeignTableGroupTables.CallUnary(ctx, req)
 }
 
 // ListTableGroups calls multipoolermanager.MultipoolerManager.ListTableGroups.
@@ -972,6 +996,14 @@ type MultipoolerManagerHandler interface {
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error)
+	// AlterForeignTableGroupTables changes a foreign tablegroup's members: ADD
+	// resolves the tables of the named schemas over the tablegroup's connection,
+	// registers them in multigres.tablegroup_table and stores the schemas in
+	// multigres.foreign_tablegroup_selector; DROP deletes both. ADD skips the
+	// schemas the tablegroup already selects and adds each new schema whole or
+	// not at all. Both are refused while an unfinished operation uses the
+	// tablegroup. Neither touches the external database's tables.
+	AlterForeignTableGroupTables(context.Context, *connect.Request[multipoolermanagerdata.AlterForeignTableGroupTablesRequest]) (*connect.Response[multipoolermanagerdata.AlterForeignTableGroupTablesResponse], error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -1164,6 +1196,12 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		connect.WithSchema(multipoolerManagerMethods.ByName("DropForeignTableGroup")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerManagerAlterForeignTableGroupTablesHandler := connect.NewUnaryHandler(
+		MultipoolerManagerAlterForeignTableGroupTablesProcedure,
+		svc.AlterForeignTableGroupTables,
+		connect.WithSchema(multipoolerManagerMethods.ByName("AlterForeignTableGroupTables")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerManagerListTableGroupsHandler := connect.NewUnaryHandler(
 		MultipoolerManagerListTableGroupsProcedure,
 		svc.ListTableGroups,
@@ -1236,6 +1274,8 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 			multipoolerManagerDropTableGroupHandler.ServeHTTP(w, r)
 		case MultipoolerManagerDropForeignTableGroupProcedure:
 			multipoolerManagerDropForeignTableGroupHandler.ServeHTTP(w, r)
+		case MultipoolerManagerAlterForeignTableGroupTablesProcedure:
+			multipoolerManagerAlterForeignTableGroupTablesHandler.ServeHTTP(w, r)
 		case MultipoolerManagerListTableGroupsProcedure:
 			multipoolerManagerListTableGroupsHandler.ServeHTTP(w, r)
 		case MultipoolerManagerGetShardingCatalogProcedure:
@@ -1343,6 +1383,10 @@ func (UnimplementedMultipoolerManagerHandler) DropTableGroup(context.Context, *c
 
 func (UnimplementedMultipoolerManagerHandler) DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.DropForeignTableGroup is not implemented"))
+}
+
+func (UnimplementedMultipoolerManagerHandler) AlterForeignTableGroupTables(context.Context, *connect.Request[multipoolermanagerdata.AlterForeignTableGroupTablesRequest]) (*connect.Response[multipoolermanagerdata.AlterForeignTableGroupTablesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.AlterForeignTableGroupTables is not implemented"))
 }
 
 func (UnimplementedMultipoolerManagerHandler) ListTableGroups(context.Context, *connect.Request[multipoolermanagerdata.ListTableGroupsRequest]) (*connect.Response[multipoolermanagerdata.ListTableGroupsResponse], error) {
