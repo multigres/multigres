@@ -665,9 +665,16 @@ func (pm *MultipoolerManager) getPrimaryStatusInternal(ctx context.Context) (*mu
 // proposal as the quorum-commit proof, so a newly promoted leader isn't judged on the
 // previous leader's stale watermark. Best effort: it never fails the rule write, but a failure is logged
 // as a warning because the stale watermark can then trigger a needless failover.
+//
+// It first upgrades a heartbeat table that an older release created, which lacks the columns
+// this write names. A failed upgrade is logged and the write still runs: the transition to
+// serving primary repeats the upgrade and does not serve without it.
 func (pm *MultipoolerManager) writeHeartbeatForAckedProposal(ctx context.Context, lsn pgutil.LSN, startedAt time.Time) {
 	if pm.replTracker == nil {
 		return
+	}
+	if err := pm.upgradeHeartbeatTable(ctx); err != nil {
+		pm.logger.WarnContext(ctx, "failed to upgrade the heartbeat table before an acked rule proposal", "error", err)
 	}
 	if err := pm.replTracker.HeartbeatWriter().WriteProven(ctx, lsn, startedAt); err != nil {
 		pm.logger.WarnContext(ctx, "failed to write the heartbeat for an acked rule proposal", "lsn", lsn.String(), "error", err)

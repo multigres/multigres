@@ -27,6 +27,7 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/queryservice"
+	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/common/topoclient/memorytopo"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/query"
@@ -253,9 +254,19 @@ func addSidecarsInPlace(m *mock.QueryService) {
 	m.AddQueryPattern(regexp.QuoteMeta(shardref.CheckTypeSQL),
 		mock.MakeQueryResult([]string{"typtype", "relkind"}, [][]any{{"c", "c"}}))
 	m.AddQueryPattern(backendVpidCheckPattern, mock.MakeQueryResult([]string{"coalesce"}, [][]any{{true}}))
+	m.AddQueryPattern(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 	m.AddQueryPattern(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 	m.AddQueryPattern(catalogDefinitionReadPattern,
 		mock.MakeQueryResult([]string{"format_version", "definition_hash"}, [][]any{{latestCatalogFormat(), catalogDefinitionHash}}))
+}
+
+// heartbeatColumnsPattern matches upgradeHeartbeatTable's read of the table's columns.
+var heartbeatColumnsPattern = exactPattern(tableschema.ColumnNamesSQL)
+
+// heartbeatColumnsInPlace is that read finding every column, so the upgrade writes nothing.
+func heartbeatColumnsInPlace() *sqltypes.Result {
+	return mock.MakeQueryResult([]string{"attname"},
+		[][]any{{"shard_id"}, {"leader_id"}, {"ts"}, {"quorum_commit_lsn"}, {"quorum_commit_ts"}})
 }
 
 // probeGrantPattern matches grantHeartbeatToProbe's statement.
@@ -276,6 +287,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
+				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.current_rule", mock.MakeQueryResult(nil, nil))
@@ -373,6 +385,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				addMigrationTableCreate(m)
 				addBackendVpidMissing(m)
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
+				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 				addCatalogDefinitionMissing(m)
 				addCatalogLock(m)
@@ -389,6 +402,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
+				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.current_rule", mock.MakeQueryResult(nil, nil))
@@ -411,6 +425,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
+				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.current_rule", mock.MakeQueryResult(nil, nil))
@@ -558,6 +573,32 @@ func TestCreateBackendVpidTableDDL(t *testing.T) {
 	err := pm.createBackendVpidTable(context.Background())
 	assert.NoError(t, err)
 	assert.True(t, seen, "backend_vpid DDL should run")
+}
+
+// A heartbeat table that cannot be upgraded fails the ensure, which keeps the pooler from
+// serving as the primary, and stops the steps after it.
+func TestEnsureSidecarSchemas_HeartbeatUpgradeFailureBlocks(t *testing.T) {
+	pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+	m.AddQueryPatternOnceWithError(heartbeatColumnsPattern, errors.New("connection reset"))
+	addSidecarsInPlace(m)
+
+	err := pm.ensureSidecarSchemas(t.Context(), nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to upgrade the heartbeat table")
+	assert.Contains(t, err.Error(), "connection reset")
+	assert.NoError(t, m.ExpectationsWereMet())
+}
+
+// Without a query service the heartbeat upgrade fails, which fails the ensure.
+func TestUpgradeHeartbeatTableWithoutQueryService(t *testing.T) {
+	pm, _ := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+	pm.qsc = nil
+
+	err := pm.upgradeHeartbeatTable(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "internal query service unavailable")
 }
 
 // A failed probe grant must not stop the rest of the ensure. The catalog shard
