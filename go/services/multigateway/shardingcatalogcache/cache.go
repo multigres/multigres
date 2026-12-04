@@ -49,15 +49,6 @@ import (
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 )
 
-// Source gives the current sharding catalog snapshot of a database. It is what
-// the executor and planner take.
-type Source interface {
-	// Snapshot returns the database's current snapshot, or nil when none has
-	// been fetched yet. The snapshot is immutable and may be held across
-	// calls; a later call may return a newer one.
-	Snapshot(database string) *shardingcatalog.Snapshot
-}
-
 // FetchFunc asks the catalog primary of database for its snapshot. since is
 // the cached snapshot's position, nil when there is none.
 type FetchFunc func(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error)
@@ -68,19 +59,24 @@ type Position = shardingcatalog.Position
 // fetchTimeout bounds one fetch.
 const fetchTimeout = 30 * time.Second
 
-// Cache holds a snapshot per database. It implements Source.
+// InstallFunc is given each snapshot the cache installs, after Installed
+// returns it. It is called on the database's fetch loop, so the snapshots of
+// a database arrive in install order, and the loop fetches nothing more until
+// it returns.
+type InstallFunc func(database string, snapshot *shardingcatalog.Snapshot)
+
+// Cache holds a snapshot per database.
 type Cache struct {
 	ctx          context.Context
 	logger       *slog.Logger
 	fetch        FetchFunc
 	pollInterval time.Duration
+	onInstall    InstallFunc
 	metrics      *metrics
 
 	mu        sync.Mutex
 	databases map[string]*database
 }
-
-var _ Source = (*Cache)(nil)
 
 // installed is a snapshot and the position it was served at.
 type installed struct {
@@ -105,8 +101,9 @@ type database struct {
 }
 
 // New returns a cache that fetches with fetch and polls every pollInterval
-// (no polling when it is not positive). Loops stop when ctx ends.
-func New(ctx context.Context, logger *slog.Logger, fetch FetchFunc, pollInterval time.Duration) *Cache {
+// (no polling when it is not positive). onInstall, when not nil, is given
+// each installed snapshot. Loops stop when ctx ends.
+func New(ctx context.Context, logger *slog.Logger, fetch FetchFunc, pollInterval time.Duration, onInstall InstallFunc) *Cache {
 	m, err := newMetrics()
 	if err != nil {
 		logger.WarnContext(ctx, "failed to initialise some sharding catalog metrics", "error", err)
@@ -116,21 +113,15 @@ func New(ctx context.Context, logger *slog.Logger, fetch FetchFunc, pollInterval
 		logger:       logger,
 		fetch:        fetch,
 		pollInterval: pollInterval,
+		onInstall:    onInstall,
 		metrics:      m,
 		databases:    make(map[string]*database),
 	}
 }
 
-// Snapshot implements Source.
-func (c *Cache) Snapshot(name string) *shardingcatalog.Snapshot {
-	if cur := c.current(name); cur != nil {
-		return cur.snapshot
-	}
-	return nil
-}
-
 // Installed returns the database's current snapshot together with the
-// position it was served at, or nil when there is none.
+// position it was served at, or nil when none has been fetched yet. The
+// snapshot is immutable.
 func (c *Cache) Installed(name string) (*shardingcatalog.Snapshot, Position) {
 	if cur := c.current(name); cur != nil {
 		return cur.snapshot, cur.position
@@ -241,12 +232,17 @@ func (db *database) installsChannel() chan struct{} {
 	return db.installs
 }
 
-// notifyInstalled wakes every WaitForUnfenced waiter after an install.
-func (db *database) notifyInstalled() {
+// notifyInstalled tells everyone who follows the database's snapshots that
+// snap was installed: it wakes every WaitForUnfenced waiter, and gives snap to
+// the cache's InstallFunc.
+func (c *Cache) notifyInstalled(db *database, snap *shardingcatalog.Snapshot) {
 	db.installsMu.Lock()
-	defer db.installsMu.Unlock()
 	close(db.installs)
 	db.installs = make(chan struct{})
+	db.installsMu.Unlock()
+	if c.onInstall != nil {
+		c.onInstall(db.name, snap)
+	}
 }
 
 func (db *database) trigger() {
@@ -328,7 +324,7 @@ func (c *Cache) refresh(db *database) {
 	}
 	// The loop is the only writer, so nothing raced this install.
 	db.current.Store(&installed{position: pos, snapshot: snap})
-	db.notifyInstalled()
+	c.notifyInstalled(db, snap)
 	c.metrics.installed(ctx, db.name, snap.RoutingVersion())
 	c.logger.InfoContext(ctx, "installed sharding catalog snapshot",
 		append([]any{

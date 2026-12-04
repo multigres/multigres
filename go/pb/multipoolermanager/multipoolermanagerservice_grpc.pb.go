@@ -60,6 +60,7 @@ const (
 	MultipoolerManager_DropForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
 	MultipoolerManager_ListTableGroups_FullMethodName            = "/multipoolermanager.MultipoolerManager/ListTableGroups"
 	MultipoolerManager_GetRoutingSnapshot_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+	MultipoolerManager_GetSchemaCatalog_FullMethodName           = "/multipoolermanager.MultipoolerManager/GetSchemaCatalog"
 	MultipoolerManager_ManagerHealthStream_FullMethodName        = "/multipoolermanager.MultipoolerManager/ManagerHealthStream"
 )
 
@@ -300,6 +301,23 @@ type MultipoolerManagerClient interface {
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
 	GetRoutingSnapshot(ctx context.Context, in *multipoolermanagerdata.GetRoutingSnapshotRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error)
+	// GetSchemaCatalog returns the user schema of this pooler's database: every
+	// relation the schema token covers, with its columns, indexes and
+	// constraints, together with the schema token of the same read. Gateways
+	// keep the result cached and call it again when the health stream reports a
+	// schema_token that differs from the last one this pooler reported.
+	//
+	// The token is computed as the health stream's is, so it equals the token
+	// the stream reports once the stream has caught up with the schema, and
+	// like it is comparable only with other tokens from this pooler. Everything
+	// is identified by name, never by relation OID.
+	//
+	// Served by a managed pooler that is the elected primary of its shard: only
+	// the primary accepts DDL, so only its schema is current. Any other managed
+	// pooler answers FAILED_PRECONDITION, for the caller to find the primary and
+	// ask again. An unmanaged pooler computes no schema token and does not serve
+	// the call (UNIMPLEMENTED).
+	GetSchemaCatalog(ctx context.Context, in *multipoolermanagerdata.GetSchemaCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetSchemaCatalogResponse, error)
 	// ManagerHealthStream is a bidirectional health stream between orchestrator
 	// and pooler.
 	//
@@ -585,6 +603,16 @@ func (c *multipoolerManagerClient) GetRoutingSnapshot(ctx context.Context, in *m
 	return out, nil
 }
 
+func (c *multipoolerManagerClient) GetSchemaCatalog(ctx context.Context, in *multipoolermanagerdata.GetSchemaCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetSchemaCatalogResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.GetSchemaCatalogResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_GetSchemaCatalog_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerManagerClient) ManagerHealthStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &MultipoolerManager_ServiceDesc.Streams[0], MultipoolerManager_ManagerHealthStream_FullMethodName, cOpts...)
@@ -835,6 +863,23 @@ type MultipoolerManagerServer interface {
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
 	GetRoutingSnapshot(context.Context, *multipoolermanagerdata.GetRoutingSnapshotRequest) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error)
+	// GetSchemaCatalog returns the user schema of this pooler's database: every
+	// relation the schema token covers, with its columns, indexes and
+	// constraints, together with the schema token of the same read. Gateways
+	// keep the result cached and call it again when the health stream reports a
+	// schema_token that differs from the last one this pooler reported.
+	//
+	// The token is computed as the health stream's is, so it equals the token
+	// the stream reports once the stream has caught up with the schema, and
+	// like it is comparable only with other tokens from this pooler. Everything
+	// is identified by name, never by relation OID.
+	//
+	// Served by a managed pooler that is the elected primary of its shard: only
+	// the primary accepts DDL, so only its schema is current. Any other managed
+	// pooler answers FAILED_PRECONDITION, for the caller to find the primary and
+	// ask again. An unmanaged pooler computes no schema token and does not serve
+	// the call (UNIMPLEMENTED).
+	GetSchemaCatalog(context.Context, *multipoolermanagerdata.GetSchemaCatalogRequest) (*multipoolermanagerdata.GetSchemaCatalogResponse, error)
 	// ManagerHealthStream is a bidirectional health stream between orchestrator
 	// and pooler.
 	//
@@ -937,6 +982,9 @@ func (UnimplementedMultipoolerManagerServer) ListTableGroups(context.Context, *m
 }
 func (UnimplementedMultipoolerManagerServer) GetRoutingSnapshot(context.Context, *multipoolermanagerdata.GetRoutingSnapshotRequest) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetRoutingSnapshot not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) GetSchemaCatalog(context.Context, *multipoolermanagerdata.GetSchemaCatalogRequest) (*multipoolermanagerdata.GetSchemaCatalogResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetSchemaCatalog not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) ManagerHealthStream(grpc.BidiStreamingServer[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]) error {
 	return status.Errorf(codes.Unimplemented, "method ManagerHealthStream not implemented")
@@ -1430,6 +1478,24 @@ func _MultipoolerManager_GetRoutingSnapshot_Handler(srv interface{}, ctx context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerManager_GetSchemaCatalog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.GetSchemaCatalogRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).GetSchemaCatalog(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_GetSchemaCatalog_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).GetSchemaCatalog(ctx, req.(*multipoolermanagerdata.GetSchemaCatalogRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerManager_ManagerHealthStream_Handler(srv interface{}, stream grpc.ServerStream) error {
 	return srv.(MultipoolerManagerServer).ManagerHealthStream(&grpc.GenericServerStream[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]{ServerStream: stream})
 }
@@ -1547,6 +1613,10 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetRoutingSnapshot",
 			Handler:    _MultipoolerManager_GetRoutingSnapshot_Handler,
+		},
+		{
+			MethodName: "GetSchemaCatalog",
+			Handler:    _MultipoolerManager_GetSchemaCatalog_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

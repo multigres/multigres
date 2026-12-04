@@ -160,6 +160,20 @@ type PoolerGatewayOpts struct {
 	// consensus rule it is primary under and the sharding catalog version it
 	// carries, both unset unless primary. Optional.
 	OnCatalogShardHealth func(database string, primary bool, rule *clustermetadatapb.RuleNumber, routingVersion int64)
+	// OnSchemaTokenHealth is called on every health update from any pooler,
+	// after the load balancer has processed it, with:
+	//   - the shard the pooler serves;
+	//   - the pooler's id (topoclient.ComponentIDString). Tokens are
+	//     comparable only between updates of the same pooler;
+	//   - whether the update is a live report of the routing primary,
+	//     classified as for OnCatalogShardHealth, and the consensus rule it is
+	//     the primary under, unset unless primary;
+	//   - the schema token the pooler last reported, empty when it is not
+	//     tracking its schema. An update that reports a stream error carries
+	//     the token of the last successful report.
+	// It runs on the pooler's health stream goroutine and must not block.
+	// Optional.
+	OnSchemaTokenHealth func(shard *clustermetadatapb.ShardRef, poolerID string, primary bool, rule *clustermetadatapb.RuleNumber, token string)
 }
 
 // LocalPooler is the pooler running in the same process as the gateway: the
@@ -248,11 +262,18 @@ func NewPoolerGateway(opts PoolerGatewayOpts) *PoolerGateway {
 	})
 
 	onHealthUpdate := lb.onPoolerHealthUpdate
-	if opts.OnCatalogShardHealth != nil {
+	if opts.OnCatalogShardHealth != nil || opts.OnSchemaTokenHealth != nil {
 		onHealthUpdate = func(conn *poolerConnection) {
 			lb.onPoolerHealthUpdate(conn)
-			if database, primary, rule, version, ok := catalogShardHealth(conn); ok {
-				opts.OnCatalogShardHealth(database, primary, rule, version)
+			if opts.OnCatalogShardHealth != nil {
+				if database, primary, rule, version, ok := catalogShardHealth(conn); ok {
+					opts.OnCatalogShardHealth(database, primary, rule, version)
+				}
+			}
+			if opts.OnSchemaTokenHealth != nil {
+				if shard, poolerID, primary, rule, token := schemaTokenHealth(conn); shard != nil {
+					opts.OnSchemaTokenHealth(shard, poolerID, primary, rule, token)
+				}
 			}
 		}
 	}
@@ -312,13 +333,35 @@ func catalogShardHealth(conn *poolerConnection) (database string, primary bool, 
 	if health == nil {
 		return "", false, nil, 0, false
 	}
-	primary = health.LastError == nil &&
-		health.RoutingState.GetRole() == clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY
+	primary = isLiveRoutingPrimary(health)
 	if primary {
 		rule = health.RoutingState.GetRule()
 		version = health.RoutingVersion
 	}
 	return ref.GetDatabase(), primary, rule, version, true
+}
+
+// isLiveRoutingPrimary is the rule the health callbacks classify a primary
+// by: the last health update was a successful report, and it advertises the
+// PRIMARY routing role.
+func isLiveRoutingPrimary(health *poolerHealth) bool {
+	return health.LastError == nil &&
+		health.RoutingState.GetRole() == clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY
+}
+
+// schemaTokenHealth classifies a health update for OnSchemaTokenHealth. shard
+// is nil, and there is nothing to report, when the connection has no health
+// yet.
+func schemaTokenHealth(conn *poolerConnection) (shard *clustermetadatapb.ShardRef, poolerID string, primary bool, rule *clustermetadatapb.RuleNumber, token string) {
+	health := conn.Health()
+	if health == nil {
+		return nil, "", false, nil, ""
+	}
+	primary = isLiveRoutingPrimary(health)
+	if primary {
+		rule = health.RoutingState.GetRule()
+	}
+	return conn.PoolerInfo().GetShardRef(), string(conn.ID()), primary, rule, health.SchemaToken
 }
 
 // isSingleQuery reports whether a request is a single autocommit query — no

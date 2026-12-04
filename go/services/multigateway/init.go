@@ -51,6 +51,7 @@ import (
 	"github.com/multigres/multigres/go/services/multigateway/handler/queryregistry"
 	"github.com/multigres/multigres/go/services/multigateway/poolergateway"
 	"github.com/multigres/multigres/go/services/multigateway/scatterconn"
+	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 	"github.com/multigres/multigres/go/services/multigateway/shardingcatalogcache"
 	"github.com/multigres/multigres/go/tools/ctxutil"
 	"github.com/multigres/multigres/go/tools/viperutil"
@@ -97,6 +98,14 @@ type Multigateway struct {
 	// shardingCatalog caches each database's sharding catalog snapshot. nil
 	// with a single pooler.
 	shardingCatalog *shardingcatalogcache.Cache
+	// schemaCatalogEnabled loads and follows the user schema of every
+	// tablegroup (schemacache). Off by default: nothing reads the cache yet.
+	// nil with a single pooler, whose manager service the gateway cannot
+	// call.
+	schemaCatalogEnabled viperutil.Value[bool]
+	// schemaCatalog caches each tablegroup's user relations. nil unless
+	// schemaCatalogEnabled is set.
+	schemaCatalog *schemacache.Cache
 	// poolerGateway manages connections to poolers and owns the lifecycle
 	// of the underlying pooler cache (topology watch + per-pooler health
 	// streams + per-pooler connection riders).
@@ -366,19 +375,26 @@ func NewMultigateway(reg *viperutil.Registry, resources servenv.ProcessResources
 			Dynamic:  false,
 			EnvVars:  []string{"MT_SHARDING_CATALOG_POLL_INTERVAL"},
 		})
+		mg.schemaCatalogEnabled = viperutil.Configure(reg, "enable-schema-catalog", viperutil.Options[bool]{
+			Default:  false,
+			FlagName: "enable-schema-catalog",
+			Dynamic:  false,
+			EnvVars:  []string{"MT_ENABLE_SCHEMA_CATALOG"},
+		})
 	}
 	mg.shutdownOnPrefixLoss = func() { mg.senv.InitiateShutdown() }
 
 	return mg
 }
 
-// ShardingCatalog returns the per-database sharding catalog snapshots, or nil
-// with a single pooler. Nothing on the query path reads it yet.
-func (mg *Multigateway) ShardingCatalog() shardingcatalogcache.Source {
-	if mg.shardingCatalog == nil {
+// SchemaCatalog returns what the planner asks about user relations (their
+// schema, and where the sharding catalog places them), or nil unless
+// --enable-schema-catalog is set. Nothing on the query path reads it yet.
+func (mg *Multigateway) SchemaCatalog() schemacache.SchemaInformation {
+	if mg.schemaCatalog == nil {
 		return nil
 	}
-	return mg.shardingCatalog
+	return mg.schemaCatalog
 }
 
 // Executor returns the query executor for this multigateway.
@@ -456,6 +472,10 @@ func (mg *Multigateway) RegisterFlags(fs *pflag.FlagSet) {
 	if mg.shardingCatalogPollInterval != nil {
 		fs.Duration("sharding-catalog-poll-interval", mg.shardingCatalogPollInterval.Default(), "how often to refetch each database's sharding catalog snapshot from the catalog primary when no newer version has been reported on its health stream. 0 disables the poll.")
 		viperutil.BindFlags(fs, mg.shardingCatalogPollInterval)
+	}
+	if mg.schemaCatalogEnabled != nil {
+		fs.Bool("enable-schema-catalog", mg.schemaCatalogEnabled.Default(), "load the user schema (relations, columns, indexes, constraints) of every tablegroup from its primary pooler and reload it when the pooler's schema token changes. Default off: nothing reads the catalog yet.")
+		viperutil.BindFlags(fs, mg.schemaCatalogEnabled)
 	}
 	if mg.bufferConfig != nil {
 		mg.bufferConfig.RegisterFlags(fs)
@@ -539,6 +559,24 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 		notifMgr.OnLeaderServing(sk)
 	}
 
+	// The schema catalog cache follows the schema tokens of primaries and loads
+	// through the pooler gateway. The sharding catalog cache gives it each
+	// snapshot it installs, which tells it which shard to load a tablegroup
+	// from and where each relation is placed.
+	var onShardingSnapshot shardingcatalogcache.InstallFunc
+	var onSchemaTokenHealth func(*clustermetadatapb.ShardRef, string, bool, *clustermetadatapb.RuleNumber, string)
+	if mg.schemaCatalogEnabled != nil && mg.schemaCatalogEnabled.Get() {
+		mg.schemaCatalog = schemacache.New(mg.shutdownCtx, schemacache.Options{
+			Logger: logger,
+			Fetch: func(ctx context.Context, shard *clustermetadatapb.ShardRef) (schemacache.Fetched, error) {
+				return fetchSchemaCatalog(ctx, mg.poolerGateway, shard)
+			},
+		})
+		onSchemaTokenHealth = mg.schemaCatalog.Observe
+		onShardingSnapshot = mg.schemaCatalog.SetShardingSnapshot
+		logger.InfoContext(ctx, "schema catalog cache enabled")
+	}
+
 	// The sharding catalog cache follows the catalog primary's health stream
 	// and fetches through the pooler gateway, which exists by the time the
 	// first health update arrives.
@@ -557,13 +595,14 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 				}
 				return client.GetRoutingSnapshot(ctx, req)
 			},
-			mg.shardingCatalogPollInterval.Get())
+			mg.shardingCatalogPollInterval.Get(), onShardingSnapshot)
 		onCatalogShardHealth = mg.shardingCatalog.ObserveCatalogShard
 	}
 
 	mg.poolerGateway = poolergateway.NewPoolerGateway(poolergateway.PoolerGatewayOpts{
 		OnLeaderServing:      onLeaderServing,
 		OnCatalogShardHealth: onCatalogShardHealth,
+		OnSchemaTokenHealth:  onSchemaTokenHealth,
 		Ctx:                  mg.shutdownCtx,
 		Source:               mg.ts,
 		LocalCell:            mg.cell.Get(),
@@ -839,6 +878,9 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	mg.senv.HTTPHandleFunc(mg.statusPath, mg.handleIndex)
 	if mg.shardingCatalog != nil {
 		mg.senv.HTTPHandleFunc("/debug/sharding-catalog", servenv.RequireBearerAuth(mg.grpcServer.AuthPlugin, mg.handleShardingCatalog))
+	}
+	if mg.schemaCatalog != nil {
+		mg.senv.HTTPHandleFunc("/debug/schema-catalog", servenv.RequireBearerAuth(mg.grpcServer.AuthPlugin, mg.handleSchemaCatalog))
 	}
 
 	// The gateway is ready only when all conditions are met:

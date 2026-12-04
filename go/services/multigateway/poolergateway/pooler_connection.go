@@ -78,6 +78,12 @@ type poolerHealth struct {
 	RoutingVersion int64
 	PlanEpoch      int64
 
+	// SchemaToken is the pooler's schema token, which changes when the user
+	// schema of its database does. It is comparable only with earlier tokens
+	// from the same pooler, and empty from a pooler that is not tracking its
+	// schema (any pooler but the writable leader).
+	SchemaToken string
+
 	// LastError is the most recent error from the health stream.
 	LastError error
 
@@ -109,6 +115,7 @@ func (h *poolerHealth) simpleCopy() *poolerHealth {
 		ReplicationLagNs: h.ReplicationLagNs,
 		RoutingVersion:   h.RoutingVersion,
 		PlanEpoch:        h.PlanEpoch,
+		SchemaToken:      h.SchemaToken,
 		LastError:        h.LastError,
 		LastResponse:     h.LastResponse,
 	}
@@ -653,6 +660,7 @@ func (pc *poolerConnection) processHealthResponse(response *multipoolerservice.S
 		ReplicationLagNs: response.ReplicationLagNs,
 		RoutingVersion:   response.RoutingVersion,
 		PlanEpoch:        response.PlanEpoch,
+		SchemaToken:      response.SchemaToken,
 		LastError:        nil,
 		LastResponse:     time.Now(),
 	}

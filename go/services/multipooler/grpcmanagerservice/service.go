@@ -496,3 +496,14 @@ func (s *managerService) GetRoutingSnapshot(ctx context.Context, req *multipoole
 	}
 	return resp, nil
 }
+
+// GetSchemaCatalog returns the user schema and its schema token. An unmanaged
+// pooler does not serve it: it runs no schema tracker, so it has no token for
+// a gateway to follow.
+func (s *managerService) GetSchemaCatalog(ctx context.Context, req *multipoolermanagerdatapb.GetSchemaCatalogRequest) (*multipoolermanagerdatapb.GetSchemaCatalogResponse, error) {
+	resp, err := s.manager.GetSchemaCatalog(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
