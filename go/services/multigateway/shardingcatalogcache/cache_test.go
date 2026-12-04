@@ -15,15 +15,19 @@
 package shardingcatalogcache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
@@ -66,6 +70,8 @@ type fakePrimary struct {
 	rule    *clustermetadatapb.RuleNumber
 	err     error
 	calls   []*Position
+	// waited records each fetch's waitForFailover.
+	waited []bool
 	// gate, when set, blocks each fetch until it is closed or ctx ends.
 	gate chan struct{}
 }
@@ -83,9 +89,10 @@ func (f *fakePrimary) setRule(term int64) {
 	f.rule = rule(term)
 }
 
-func (f *fakePrimary) fetch(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (f *fakePrimary) fetch(ctx context.Context, database string, since *Position, waitForFailover bool) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, since)
+	f.waited = append(f.waited, waitForFailover)
 	gate := f.gate
 	f.mu.Unlock()
 	if gate != nil {
@@ -530,4 +537,204 @@ func TestWaitForUnfenced_OtherTargetsAreUnfenced(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), quietPeriod)
 	defer cancel()
 	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard), context.DeadlineExceeded, "the fenced shard")
+}
+
+// importSnapshot returns a snapshot at routingVersion in which the default
+// tablegroup's shard is served by the 0-inf shard of v2, a second tablegroup,
+// as during an import from a foreign tablegroup: a shard rule
+// default/0-inf -> v2/0-inf.
+// Each of fenceDefault and fenceV2 puts an admission fence on that
+// tablegroup's shard.
+func importSnapshot(routingVersion int64, fenceDefault, fenceV2 bool) *shardingcatalogpb.Snapshot {
+	const op = "00000000-0000-0000-0000-000000000001"
+	s := snapshotAt(routingVersion)
+	s.Tablegroups = append(s.Tablegroups, &shardingcatalogpb.TableGroup{TablegroupId: 2, Name: "v2", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE})
+	s.Shards = append(s.Shards, &shardingcatalogpb.Shard{
+		ShardId: 2, TablegroupId: 2, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
+	})
+	s.RoutingRules = []*shardingcatalogpb.RoutingRule{{
+		RuleId: 1, OperationId: op, Scope: shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLEGROUP,
+		FromTablegroupId: 1, ToTablegroupId: 2, ToShardId: new(int64(2)),
+	}}
+	for i, fence := range []bool{fenceDefault, fenceV2} {
+		if !fence {
+			continue
+		}
+		id := int64(i + 1)
+		s.Fences = append(s.Fences, &shardingcatalogpb.Fence{
+			FenceId: id, OperationId: op, TablegroupId: id, ShardId: new(id),
+			State: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, Version: routingVersion,
+		})
+	}
+	return s
+}
+
+// A statement planned for a shard that a rule routes elsewhere is refused by
+// the poolers of the rule's target, so the wait follows the rule: under
+// default/0-inf -> v2/0-inf a wait on default's shard holds while v2's shard
+// is fenced, and a fence on default alone, which none of that traffic
+// reaches, does not hold it.
+func TestWaitForUnfenced_FollowsTheShardRule(t *testing.T) {
+	f := &fakePrimary{catalog: importSnapshot(3, false, true)}
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	done := waitResult(t.Context(), c, testDB)
+	requireBlocked(t, done)
+
+	// The switch's fences: both sides, still held.
+	f.set(importSnapshot(4, true, true), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4)
+	requireBlocked(t, done)
+
+	// v2 unfenced: default's fence does not hold the wait while the rule
+	// sends its traffic to v2.
+	f.set(importSnapshot(5, true, false), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 5)
+	require.NoError(t, requireReturned(t, done))
+	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, testShard))
+
+	// The cutover deletes the rule: default's own fence holds the wait again,
+	// until it is lifted.
+	f.set(fencedAt(6, true), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 6)
+	waitForVersion(t, c, 6)
+	done = waitResult(t.Context(), c, testDB)
+	requireBlocked(t, done)
+	f.set(snapshotAt(7), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 7)
+	require.NoError(t, requireReturned(t, done))
+}
+
+// Await on first use starts following the database and waits for its first
+// snapshot; afterwards it returns the cached one without fetching.
+func TestCache_AwaitFetchesOnFirstUse(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(2, "commerce")}
+	c := newTestCache(t, f, noPoll)
+
+	snap, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	assert.Equal(t, int64(2), snap.RoutingVersion())
+	assert.Equal(t, []string{testDB}, c.Databases())
+
+	calls := f.callCount()
+	again, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+	assert.Same(t, snap, again)
+	assert.Equal(t, calls, f.callCount(), "a cached snapshot needs no fetch")
+}
+
+// While the cache has no snapshot, a fetch waits out a failover of the
+// catalog primary; once it has one, fetches do not.
+func TestCache_OnlyAFetchWithoutASnapshotWaitsOutAFailover(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(1)}
+	c := newTestCache(t, f, noPoll)
+	_, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+
+	f.set(snapshotAt(2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 2)
+	waitForVersion(t, c, 2)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.GreaterOrEqual(t, len(f.waited), 2)
+	assert.True(t, f.waited[0], "the first fetch waits out a failover")
+	assert.False(t, f.waited[len(f.waited)-1], "a refresh of a cached snapshot does not")
+}
+
+// A failed first fetch fails Await rather than leaving it to guess; the next
+// Await fetches again.
+func TestCache_AwaitReportsAFailedFetch(t *testing.T) {
+	f := &fakePrimary{}
+	f.set(nil, errors.New("no writable pooler"))
+	c := newTestCache(t, f, noPoll)
+
+	_, err := c.Await(t.Context(), testDB)
+	require.ErrorContains(t, err, "no writable pooler")
+
+	f.set(snapshotAt(3), nil)
+	snap, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), snap.RoutingVersion())
+}
+
+// Await gives up when its context ends before the first fetch does.
+func TestCache_AwaitHonoursItsContext(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(1), gate: make(chan struct{})}
+	defer close(f.gate)
+	c := newTestCache(t, f, noPoll)
+
+	ctx, cancel := context.WithTimeout(t.Context(), quietPeriod)
+	defer cancel()
+	_, err := c.Await(ctx, testDB)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// A catalog primary that predates snapshots means the database has no
+// catalog: Await returns nil without an error, the cache warns once, and it
+// keeps polling. A snapshot that arrives later replaces that state and runs
+// the install hooks.
+func TestCache_UnimplementedMeansNoCatalog(t *testing.T) {
+	f := &fakePrimary{}
+	f.set(nil, status.Error(codes.Unimplemented, "unknown method GetRoutingSnapshot"))
+	var logs bytes.Buffer
+	c := New(t.Context(), slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})), f.fetch, 10*time.Millisecond)
+	var installs []string
+	var mu sync.Mutex
+	c.OnInstall(func(db string) {
+		mu.Lock()
+		defer mu.Unlock()
+		installs = append(installs, db)
+	})
+
+	snap, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+	assert.Nil(t, snap)
+	waitForCalls(t, f, 3)
+	again, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+	assert.Nil(t, again)
+	assert.Equal(t, 1, strings.Count(logs.String(), "does not serve sharding catalog snapshots"), "warned once: %s", logs.String())
+
+	f.set(snapshotAt(1), nil)
+	waitForVersion(t, c, 1)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(installs) == 1
+	}, waitFor, waitTick, "a snapshot that replaces the unsupported state runs the hooks")
+}
+
+// Install hooks run when a snapshot replaces an earlier one, not for the
+// first.
+func TestCache_OnInstallRunsOnReplacement(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(1)}
+	c := newTestCache(t, f, noPoll)
+	var mu sync.Mutex
+	var installs []string
+	c.OnInstall(func(db string) {
+		mu.Lock()
+		defer mu.Unlock()
+		installs = append(installs, db)
+	})
+	installed := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), installs...)
+	}
+
+	_, err := c.Await(t.Context(), testDB)
+	require.NoError(t, err)
+	assert.Empty(t, installed(), "the first snapshot is not a change")
+
+	// Same version: nothing installed, no hook.
+	c.ObserveCatalogShard(testDB, true, nil, 1)
+	f.set(snapshotAt(2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 2)
+	waitForVersion(t, c, 2)
+	require.Eventually(t, func() bool { return len(installed()) == 1 }, waitFor, waitTick)
+	assert.Equal(t, []string{testDB}, installed())
 }

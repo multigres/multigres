@@ -9,9 +9,8 @@ there are no rules.
 
 This page describes what is implemented today: the rule table, how a rule
 change is validated, the admission fences a rule change requires, how rules
-and fences reach gateways in the catalog snapshot, and the RPCs that set and
-read them, and how primary poolers enforce fences. Gateways don't apply rules
-yet; that comes later.
+and fences reach gateways in the catalog snapshot, the RPCs that set and read
+them, how primary poolers enforce fences, and how gateways apply rules.
 
 No code creates an operation that moves data yet: the only operations the
 catalog primary records are tablegroup creations, so the `import` and reshard
@@ -340,21 +339,24 @@ then write the list as `FENCED`.
 
 When a statement is refused with `MTF02`, the gateway
 (`go/services/multigateway/executor/fence.go`) waits until its cached catalog
-snapshot no longer fences the tablegroup and shard that refused it, then plans
-and runs the statement again. The first retry runs at once; a pooler that
-refuses again hasn't caught up with the snapshot yet (it hasn't read its
-fences since it started, or hasn't been refreshed since the unfence), so each
-later retry backs off, from 10 ms doubling to 250 ms. The total wait of one
-statement is bounded by `--buffer-window`, whether or not failover buffering
-is enabled; when it runs out, the client gets the `MTF02`. A statement in a
-transaction is retried only while the session holds no reserved connection: a
-transaction's `BEGIN` is deferred to its first statement, so until a statement
-of it reaches a pooler, nothing of it has run. A statement is not retried, and
-the client gets the `MTF02` at once, when its session holds a reserved
-connection in a transaction, when it is in an extended-protocol pipeline
-before its Sync, when an earlier step of its plan already ran on a pooler, or
-when output has already reached the client. Minigres has no catalog cache and
-runs every statement once.
+snapshot no longer fences the shard that serves the tablegroup and shard that
+refused it, then plans and runs the statement again. The shard that serves a
+target is the target of a shard rule that covers it, if there is one, as when
+the gateway sends a statement: under a rule `default/0-inf → v2/0-inf` a
+statement planned for `default` waits for `v2`'s fence to lift, not
+`default`'s. The first retry runs at once; a pooler that refuses again hasn't
+caught up with the snapshot yet (it hasn't read its fences since it started, or
+hasn't been refreshed since the unfence), so each later retry backs off, from
+10 ms doubling to 250 ms. The total wait of one statement is bounded by
+`--buffer-window`, whether or not failover buffering is enabled; when it runs
+out, the client gets the `MTF02`. A statement in a transaction is retried only
+while the session holds no reserved connection: a transaction's `BEGIN` is
+deferred to its first statement, so until a statement of it reaches a pooler,
+nothing of it has run. A statement is not retried, and the client gets the
+`MTF02` at once, when its session holds a reserved connection in a transaction,
+when it is in an extended-protocol pipeline before its Sync, when an earlier
+step of its plan already ran on a pooler, or when output has already reached
+the client. Minigres has no catalog cache and runs every statement once.
 
 ### Fence acks
 
@@ -403,6 +405,95 @@ ORDER BY f.fence_id, s.shard_name;
 ```
 
 Rows with `acked = false` are the shards still missing an ack.
+
+## Traffic classes
+
+The gateway classifies a request by where it originates, never by its SQL.
+
+- **Application traffic** is everything the planner builds from client SQL,
+  including Describe, COPY, cursors, transactions, temporary tables,
+  replication connections and the LISTEN stream. It follows the database's
+  routing rules.
+- **Control traffic** always goes to the database's `default` primary and is
+  never rewritten: credential lookups, sharding catalog snapshot reads, and the
+  multiadmin and migrator RPCs. None of it goes through the gateway's query
+  routing, where rules apply.
+- **Cancel requests** are not routed; they go to the pooler holding the
+  backend.
+
+### Logins
+
+Credential lookups always read the `default` tablegroup. Poolers, managed and
+unmanaged alike, log in to their PostgreSQL with the SCRAM keys the client's
+login produced, so **every PostgreSQL of the database must hold the same role
+verifiers**. Before an import routes traffic to an external PostgreSQL, its
+roles are copied into the database **verbatim** (the same `rolpassword` SCRAM
+verifiers, and the role memberships). Running `ALTER ROLE ... PASSWORD` instead
+produces a new salt and breaks logins through the external side. A role
+changed on the external PostgreSQL during an import must be copied again.
+
+### Sessions across a rule change
+
+A session that holds a reserved backend (an open transaction, a temporary
+table, a cursor, an advisory lock) keeps using it until it is released, even if
+the rules change in between; its later statements follow the rules again.
+Fences close this gap: a rule changes only while both of its sides are fenced,
+and a fence's drain ends the reserved connections of the scope's primaries
+(see [how poolers enforce fences](#how-poolers-enforce-fences)).
+`FenceScopes` returns only once every shard in its scopes has drained.
+
+### LISTEN/NOTIFY
+
+NOTIFY is an ordinary statement and follows the rules. A session's LISTEN
+stream goes where its database's application traffic goes; when a rule change
+moves that traffic, the stream is closed and reopened on the new side with the
+session's channels. Notifications sent in between are not delivered.
+
+### Replication connections
+
+Replication connections follow the rules like other application traffic.
+Replication slots do not move with them: after a rule change, a consumer
+recreates its slot on the side that now serves the database.
+
+## Gateways
+
+Each gateway applies the rules of the sharding catalog snapshot it keeps for
+every database in its catalog cache:
+
+- The first statement of a database waits for the database's first snapshot,
+  read from its catalog primary (`GetRoutingSnapshot`) and shared by every
+  statement that arrives meanwhile. While the gateway has no snapshot, a read
+  that meets a failover of the catalog primary waits in the failover buffer, as
+  the statement itself would: a planned failover, or a pooler that refuses
+  because it is in standby mode or no longer the elected catalog primary. If
+  the read fails (no catalog primary and no failover in progress, or the
+  failover outlasts the buffer), the database's application traffic fails with
+  **57P03**, which clients retry; it never goes to the catalog's placement on a
+  guess.
+- Afterwards the gateway reads a new snapshot when the catalog primary's health
+  stream reports a position after the cached snapshot's (by consensus rule,
+  then `routing_version`), and every `--sharding-catalog-poll-interval`
+  (default 10s) as a backstop, without waiting out failovers. It installs only
+  a snapshot after the cached one, and keeps the last one when a read fails.
+- A gateway with a single pooler has no catalog cache and applies no rules.
+
+Two consequences of failing closed:
+
+- A gateway that starts, or first sees a database, while that database's
+  catalog primary is down and no failover is in progress serves none of the
+  database's application traffic, replica-port reads included, until a
+  catalog primary answers.
+- Replica-port reads follow the rules like everything else. When a rule sends
+  a database to a tablegroup without replicas (an import's unmanaged poolers),
+  they fail rather than read the `default` tablegroup's replicas, which hold
+  only a partial copy during an import.
+
+A catalog primary that predates the sharding catalog snapshot answers
+`GetRoutingSnapshot` with UNIMPLEMENTED; the gateway then routes the database
+as it is placed, logs a warning once per database, and keeps polling.
+**Upgrade every pooler of a database's `default` tablegroup before creating
+any rule**, or a gateway reaching an old catalog primary sends traffic to
+`default` despite the rule.
 
 ## API
 
