@@ -32,12 +32,12 @@ func TestInitRegistersThePoolerOnceTheGrpcServerServes(t *testing.T) {
 	ts, _ := memorytopo.NewServerAndFactory(t.Context(), "zone1")
 	t.Cleanup(func() { _ = ts.Close() })
 	mp := newTestMultipooler()
-	mp.connections = fakeSource{conn: endpointConn("src", "db.example.com", 5432, "db", "u")}
+	mp.connections = &fakeSource{conn: endpointConn("src", "db.example.com", 5432, "db", "u")}
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	mp.RegisterFlags(flags)
 	require.NoError(t, flags.Parse([]string{
-		"--backing-connection=src", "--database=db", "--cell=zone1", "--service-id=ext",
-		"--table-group=migrateTG", "--shard=0-inf",
+		"--database=db", "--cell=zone1", "--service-id=ext",
+		"--table-group=migrateTG", "--shard=0-inf", "--tablegroup-id=5",
 	}))
 	require.NoError(t, mp.Init(t.Context(), ts))
 	t.Cleanup(func() { mp.Shutdown(context.WithoutCancel(t.Context())) })
