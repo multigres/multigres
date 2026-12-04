@@ -49,7 +49,9 @@ import (
 // A pooler reads only once it is registered in the topology. The coordinator
 // that fences a scope lists the scope's poolers after it has recorded the
 // fence, so a new pooler is either listed, and refreshed, or reads a catalog
-// that already holds the fence.
+// that already holds the fence. A routing primary reads only once it is
+// registered as its shard's primary in the catalog, so that FenceScopes stops
+// counting the ack of a primary deposed before it (shard_primary.go).
 //
 // The gate applies a read only if its snapshot is not older, by consensus rule
 // and then routing version, than the newest one it has applied (poolerserver
@@ -135,6 +137,9 @@ func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoole
 func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersion int64, drainTimeout time.Duration) (int64, bool, error) {
 	for {
 		epoch := pm.qsc.FenceEpoch()
+		if err := pm.awaitShardPrimaryRegistration(ctx); err != nil {
+			return 0, false, err
+		}
 		read, err := pm.readFences(ctx)
 		if err != nil {
 			return 0, false, err

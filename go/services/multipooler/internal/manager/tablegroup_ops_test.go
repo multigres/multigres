@@ -81,6 +81,7 @@ func newTableGroupTestEnv(t *testing.T, tableGroup, shard string) *tableGroupTes
 		state:        ManagerStateReady,
 		record:       record,
 		stateManager: NewStateManager(logger, record, selfLeaderConsensusStatus),
+		shutdownCtx:  t.Context(),
 	}
 	env.pm.stateManager.pgMode = pgmode.Primary
 	return env

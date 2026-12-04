@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -353,6 +354,10 @@ func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 	t.Run("fenced", func(t *testing.T) {
 		env, qsc := newCatalogFenceEnv(t)
 		env.expectPrimary()
+		// Before it reads, it registers as its shard's primary in its own
+		// catalog, in a catalog write.
+		env.expect("FROM multigres.catalog_state FOR UPDATE", []string{"routing_version", "plan_epoch"}, [][]any{{int64(9), int64(2)}})
+		env.expect("^"+regexp.QuoteMeta(registerShardPrimarySQL)+"$", nil, nil)
 		env.expectSnapshotRead(9, 2)
 		env.expectCatalogRows() // fences the whole default tablegroup: fence 50
 		// Drained, it acknowledges the fence for its shard (0-inf, id 1) in
@@ -367,11 +372,16 @@ func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 		err = admit(qsc.StartRequest(nil, poolerserver.RequestSingleQuery))
 		assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
 		assert.Len(t, env.queriesMatching("INSERT INTO multigres.admission_fence_ack"), 1)
-		assert.Len(t, env.queriesMatching("COMMIT"), 1)
+		assert.Len(t, env.queriesMatching("INSERT INTO multigres.shard_primary "), 1, "registered before the read")
+		assert.Len(t, env.queriesMatching("COMMIT"), 2, "the registration and the ack")
 	})
 	t.Run("no catalog on this primary", func(t *testing.T) {
 		env, qsc := newCatalogFenceEnv(t)
 		env.expectPrimary()
+		// Neither the registration nor the read finds a catalog: both answer
+		// NOT_FOUND, which reads as no fences.
+		env.qs.AddQueryPatternWithError("FROM multigres.catalog_state FOR UPDATE",
+			mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.catalog_state" does not exist`, ""))
 		env.expect("^SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY$", nil, nil)
 		env.qs.AddQueryPatternWithError("^SELECT routing_version, plan_epoch FROM multigres.catalog_state$",
 			mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.catalog_state" does not exist`, ""))
@@ -417,6 +427,9 @@ func TestFenceReads_FailClosedOnStart(t *testing.T) {
 	saved := fenceReadRetryMax
 	fenceReadRetryMax = 20 * time.Millisecond
 	t.Cleanup(func() { fenceReadRetryMax = saved })
+	savedWait := shardPrimaryWaitTimeout
+	shardPrimaryWaitTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { shardPrimaryWaitTimeout = savedWait })
 
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	var logs syncBuffer
@@ -429,8 +442,11 @@ func TestFenceReads_FailClosedOnStart(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	assert.Zero(t, env.snapshotReads(), "no read before registration")
 
+	// The catalog primary is unreachable, so the pooler cannot register as
+	// its shard's primary, and the reader does not read: it retries.
 	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
-	require.Eventually(t, func() bool { return env.snapshotReads() >= 2 }, 5*time.Second, 10*time.Millisecond, "the reader retries")
+	require.Eventually(t, func() bool { return len(env.client.GetRegisterShardPrimaryRequests()) >= 2 }, 5*time.Second, 10*time.Millisecond, "the registration retries")
+	assert.Zero(t, env.snapshotReads(), "no read before the shard primary registration")
 	env.requireFenced(t)
 	require.Eventually(t, func() bool {
 		return strings.Contains(logs.String(), `level=ERROR msg="primary cannot admit traffic: admission fences remain unread" error=`)
