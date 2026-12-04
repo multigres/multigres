@@ -2737,10 +2737,16 @@ components:
           description: S3 bucket name (required)
           title: bucket
           type: string
+        caFile:
+          description: |-
+            Optional path to a PEM certificate bundle in the sidecar filesystem.
+             When unset, the sidecar uses the system trust store.
+          title: ca_file
+          type: string
         endpoint:
           description: |-
             Optional: S3-compatible endpoint URL (e.g., for s3mock testing)
-             If empty, uses standard AWS S3 endpoint
+             If empty, uses standard AWS S3 endpoint. The sidecar requires HTTPS.
           title: endpoint
           type: string
         keyPrefix:
@@ -2753,6 +2759,12 @@ components:
           description: AWS region (required, e.g., "us-east-1")
           title: region
           type: string
+        skipTlsVerify:
+          description: |-
+            Explicitly disable certificate verification for this S3 endpoint.
+             Defaults to false and cannot be combined with ca_file.
+          title: skip_tls_verify
+          type: boolean
         useEnvCredentials:
           description: |-
             If true, read AWS credentials from environment variables at runtime

@@ -876,7 +876,7 @@ export class S3Backup extends Message<S3Backup> {
 
   /**
    * Optional: S3-compatible endpoint URL (e.g., for s3mock testing)
-   * If empty, uses standard AWS S3 endpoint
+   * If empty, uses standard AWS S3 endpoint. The sidecar requires HTTPS.
    *
    * @generated from field: string endpoint = 3;
    */
@@ -902,6 +902,22 @@ export class S3Backup extends Message<S3Backup> {
    */
   useEnvCredentials = false;
 
+  /**
+   * Optional path to a PEM certificate bundle in the sidecar filesystem.
+   * When unset, the sidecar uses the system trust store.
+   *
+   * @generated from field: string ca_file = 6;
+   */
+  caFile = "";
+
+  /**
+   * Explicitly disable certificate verification for this S3 endpoint.
+   * Defaults to false and cannot be combined with ca_file.
+   *
+   * @generated from field: bool skip_tls_verify = 7;
+   */
+  skipTlsVerify = false;
+
   constructor(data?: PartialMessage<S3Backup>) {
     super();
     proto3.util.initPartial(data, this);
@@ -915,6 +931,8 @@ export class S3Backup extends Message<S3Backup> {
     { no: 3, name: "endpoint", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 4, name: "key_prefix", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 5, name: "use_env_credentials", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 6, name: "ca_file", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 7, name: "skip_tls_verify", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): S3Backup {
