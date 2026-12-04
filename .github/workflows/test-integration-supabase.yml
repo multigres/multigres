@@ -24,7 +24,7 @@ permissions: {}
 jobs:
   test-integration-supabase:
     name: Run integration tests against Supabase Postgres
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
     environment:
