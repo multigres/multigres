@@ -15,6 +15,8 @@
 package planner
 
 import (
+	"fmt"
+
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
@@ -57,10 +59,15 @@ func (p *Planner) planDropTableGroup(sql string, stmt *ast.DropStmt) (*engine.Pl
 	}
 	foreign := stmt.RemoveType == ast.OBJECT_FOREIGN_TABLEGROUP
 	statement := "DROP " + stmt.RemoveType.String()
-	if stmt.Behavior == ast.DropCascade {
-		return nil, mterrors.NewFeatureNotSupported(statement + " ... CASCADE is not supported; drop or move the tablegroup's tables first")
-	}
 	name, ok := dropTableGroupName(stmt)
+	if stmt.Behavior == ast.DropCascade {
+		rejection := mterrors.NewFeatureNotSupported(statement + " ... CASCADE is not supported; drop or move the tablegroup's tables first")
+		if foreign && ok {
+			rejection.Hint = "Run ALTER FOREIGN TABLEGROUP " + ast.QuoteIdentifier(name) +
+				" DROP ALL TABLES first; the external database's tables are not touched."
+		}
+		return nil, rejection
+	}
 	if !ok {
 		return nil, mterrors.NewFeatureNotSupported(statement + " takes exactly one tablegroup name")
 	}
@@ -85,7 +92,27 @@ func dropTableGroupName(stmt *ast.DropStmt) (string, bool) {
 	return s.SVal, true
 }
 
-func (p *Planner) tableGroupPlan(sql string, prim *engine.TableGroupDDL) *engine.Plan {
+// planAlterForeignTableGroup plans ALTER FOREIGN TABLEGROUP. Membership is
+// all or nothing for now: only ADD ALL TABLES and DROP ALL TABLES are
+// supported.
+func (p *Planner) planAlterForeignTableGroup(sql string, stmt *ast.AlterForeignTableGroupStmt) (*engine.Plan, error) {
+	if p.tableGroups == nil {
+		return nil, errTableGroupDDLDisabled()
+	}
+	drop := stmt.Action == ast.AlterForeignTableGroupDropTables
+	if !stmt.AllTables {
+		verb := "ADD"
+		if drop {
+			verb = "DROP"
+		}
+		return nil, mterrors.NewFeatureNotSupported(fmt.Sprintf(
+			"ALTER FOREIGN TABLEGROUP ... %s TABLE and TABLES IN SCHEMA are not supported; use %s ALL TABLES", verb, verb))
+	}
+	prim := engine.NewForeignTableGroupTables(p.tableGroups, sql, stmt.Name, drop)
+	return p.tableGroupPlan(sql, prim), nil
+}
+
+func (p *Planner) tableGroupPlan(sql string, prim engine.Primitive) *engine.Plan {
 	plan := engine.NewPlan(sql, prim)
 	plan.Type = planType(plan.Primitive, plan.ExecInfo)
 	return plan

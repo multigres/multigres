@@ -413,6 +413,39 @@ proto3.util.setEnumType(OperationState, "multipoolermanagerdata.OperationState",
 ]);
 
 /**
+ * ForeignTableGroupTablesAction is the change AlterForeignTableGroupTables
+ * makes to a foreign tablegroup's members.
+ *
+ * @generated from enum multipoolermanagerdata.ForeignTableGroupTablesAction
+ */
+export enum ForeignTableGroupTablesAction {
+  /**
+   * @generated from enum value: FOREIGN_TABLE_GROUP_TABLES_ACTION_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * ADD registers the external database's tables as members.
+   *
+   * @generated from enum value: FOREIGN_TABLE_GROUP_TABLES_ACTION_ADD = 1;
+   */
+  ADD = 1,
+
+  /**
+   * DROP deregisters members. The external tables are untouched.
+   *
+   * @generated from enum value: FOREIGN_TABLE_GROUP_TABLES_ACTION_DROP = 2;
+   */
+  DROP = 2,
+}
+// Retrieve enum metadata with: proto3.getEnumType(ForeignTableGroupTablesAction)
+proto3.util.setEnumType(ForeignTableGroupTablesAction, "multipoolermanagerdata.ForeignTableGroupTablesAction", [
+  { no: 0, name: "FOREIGN_TABLE_GROUP_TABLES_ACTION_UNSPECIFIED" },
+  { no: 1, name: "FOREIGN_TABLE_GROUP_TABLES_ACTION_ADD" },
+  { no: 2, name: "FOREIGN_TABLE_GROUP_TABLES_ACTION_DROP" },
+]);
+
+/**
  * Primary connection information parsed from PostgreSQL's primary_conninfo setting
  *
  * @generated from message multipoolermanagerdata.PrimaryConnInfo
@@ -3548,6 +3581,156 @@ export class DropForeignTableGroupResponse extends Message<DropForeignTableGroup
 
   static equals(a: DropForeignTableGroupResponse | PlainMessage<DropForeignTableGroupResponse> | undefined, b: DropForeignTableGroupResponse | PlainMessage<DropForeignTableGroupResponse> | undefined): boolean {
     return proto3.util.equals(DropForeignTableGroupResponse, a, b);
+  }
+}
+
+/**
+ * AlterForeignTableGroupTablesRequest changes which of the external
+ * database's tables are members of a foreign tablegroup (ALTER FOREIGN
+ * TABLEGROUP ... ADD | DROP). Only the whole set is supported: all_tables
+ * must be set, and schemas and tables must be empty.
+ *
+ * @generated from message multipoolermanagerdata.AlterForeignTableGroupTablesRequest
+ */
+export class AlterForeignTableGroupTablesRequest extends Message<AlterForeignTableGroupTablesRequest> {
+  /**
+   * name is the foreign tablegroup's name as written in SQL.
+   *
+   * @generated from field: string name = 1;
+   */
+  name = "";
+
+  /**
+   * @generated from field: multipoolermanagerdata.ForeignTableGroupTablesAction action = 2;
+   */
+  action = ForeignTableGroupTablesAction.UNSPECIFIED;
+
+  /**
+   * all_tables selects every table the connection's role owns in the
+   * schemas of its default search_path, the system schemas excepted.
+   *
+   * @generated from field: bool all_tables = 3;
+   */
+  allTables = false;
+
+  /**
+   * schemas and tables are reserved for TABLES IN SCHEMA and TABLE, which
+   * are not supported.
+   *
+   * @generated from field: repeated string schemas = 4;
+   */
+  schemas: string[] = [];
+
+  /**
+   * @generated from field: repeated string tables = 5;
+   */
+  tables: string[] = [];
+
+  /**
+   * caller_role is the PostgreSQL role the gateway's SQL client is connected
+   * as. ADD requires the tablegroup's connection to be one the role may use,
+   * as CreateForeignTableGroupRequest.caller_role does. Empty skips the check.
+   *
+   * @generated from field: string caller_role = 6;
+   */
+  callerRole = "";
+
+  constructor(data?: PartialMessage<AlterForeignTableGroupTablesRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.AlterForeignTableGroupTablesRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "action", kind: "enum", T: proto3.getEnumType(ForeignTableGroupTablesAction) },
+    { no: 3, name: "all_tables", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 4, name: "schemas", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 5, name: "tables", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 6, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AlterForeignTableGroupTablesRequest {
+    return new AlterForeignTableGroupTablesRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AlterForeignTableGroupTablesRequest {
+    return new AlterForeignTableGroupTablesRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AlterForeignTableGroupTablesRequest {
+    return new AlterForeignTableGroupTablesRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AlterForeignTableGroupTablesRequest | PlainMessage<AlterForeignTableGroupTablesRequest> | undefined, b: AlterForeignTableGroupTablesRequest | PlainMessage<AlterForeignTableGroupTablesRequest> | undefined): boolean {
+    return proto3.util.equals(AlterForeignTableGroupTablesRequest, a, b);
+  }
+}
+
+/**
+ * AlterForeignTableGroupTablesResponse reports the change.
+ *
+ * @generated from message multipoolermanagerdata.AlterForeignTableGroupTablesResponse
+ */
+export class AlterForeignTableGroupTablesResponse extends Message<AlterForeignTableGroupTablesResponse> {
+  /**
+   * added is the number of tables registered.
+   *
+   * @generated from field: int64 added = 1;
+   */
+  added = protoInt64.zero;
+
+  /**
+   * dropped is the number of members deregistered.
+   *
+   * @generated from field: int64 dropped = 2;
+   */
+  dropped = protoInt64.zero;
+
+  /**
+   * notices are messages for the client, such as tables the resolution
+   * skipped.
+   *
+   * @generated from field: repeated string notices = 3;
+   */
+  notices: string[] = [];
+
+  /**
+   * member_count is the tablegroup's number of members after the change.
+   *
+   * @generated from field: int64 member_count = 4;
+   */
+  memberCount = protoInt64.zero;
+
+  constructor(data?: PartialMessage<AlterForeignTableGroupTablesResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.AlterForeignTableGroupTablesResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "added", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "dropped", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 3, name: "notices", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 4, name: "member_count", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AlterForeignTableGroupTablesResponse {
+    return new AlterForeignTableGroupTablesResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AlterForeignTableGroupTablesResponse {
+    return new AlterForeignTableGroupTablesResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AlterForeignTableGroupTablesResponse {
+    return new AlterForeignTableGroupTablesResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AlterForeignTableGroupTablesResponse | PlainMessage<AlterForeignTableGroupTablesResponse> | undefined, b: AlterForeignTableGroupTablesResponse | PlainMessage<AlterForeignTableGroupTablesResponse> | undefined): boolean {
+    return proto3.util.equals(AlterForeignTableGroupTablesResponse, a, b);
   }
 }
 

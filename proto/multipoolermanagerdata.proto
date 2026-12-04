@@ -957,6 +957,50 @@ message DropForeignTableGroupResponse {
   bool cancelled_creation = 4;
 }
 
+// ForeignTableGroupTablesAction is the change AlterForeignTableGroupTables
+// makes to a foreign tablegroup's members.
+enum ForeignTableGroupTablesAction {
+  FOREIGN_TABLE_GROUP_TABLES_ACTION_UNSPECIFIED = 0;
+  // ADD registers the external database's tables as members.
+  FOREIGN_TABLE_GROUP_TABLES_ACTION_ADD = 1;
+  // DROP deregisters members. The external tables are untouched.
+  FOREIGN_TABLE_GROUP_TABLES_ACTION_DROP = 2;
+}
+
+// AlterForeignTableGroupTablesRequest changes which of the external
+// database's tables are members of a foreign tablegroup (ALTER FOREIGN
+// TABLEGROUP ... ADD | DROP). Only the whole set is supported: all_tables
+// must be set, and schemas and tables must be empty.
+message AlterForeignTableGroupTablesRequest {
+  // name is the foreign tablegroup's name as written in SQL.
+  string name = 1;
+  ForeignTableGroupTablesAction action = 2;
+  // all_tables selects every table the connection's role owns in the
+  // schemas of its default search_path, the system schemas excepted.
+  bool all_tables = 3;
+  // schemas and tables are reserved for TABLES IN SCHEMA and TABLE, which
+  // are not supported.
+  repeated string schemas = 4;
+  repeated string tables = 5;
+  // caller_role is the PostgreSQL role the gateway's SQL client is connected
+  // as. ADD requires the tablegroup's connection to be one the role may use,
+  // as CreateForeignTableGroupRequest.caller_role does. Empty skips the check.
+  string caller_role = 6;
+}
+
+// AlterForeignTableGroupTablesResponse reports the change.
+message AlterForeignTableGroupTablesResponse {
+  // added is the number of tables registered.
+  int64 added = 1;
+  // dropped is the number of members deregistered.
+  int64 dropped = 2;
+  // notices are messages for the client, such as tables the resolution
+  // skipped.
+  repeated string notices = 3;
+  // member_count is the tablegroup's number of members after the change.
+  int64 member_count = 4;
+}
+
 // ListTableGroupsRequest lists the tablegroups the provisioner should have
 // and the ones it should remove.
 message ListTableGroupsRequest {
