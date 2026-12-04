@@ -62,13 +62,15 @@ import (
 // An ack row for (fence, shard) means that shard was drained for that fence:
 // a pooler acknowledges only a fence it read, by fence_id, and no write ever
 // gives a fence row to another operation (planFenceChange), so acks recorded
-// for an earlier fence never count for a later one. A shard needs one ack:
-// every later primary of the shard starts with its gate unread and refuses
-// work until it reads the fence, and then acknowledges it itself. That is
-// also why a pooler that starts or is promoted during the wait comes up
-// fenced: it reads the FENCING fence before it admits anything. The shards
-// that need an ack are read each time the acks are checked, not when the
-// fence was raised (see shardNeedsFenceAck).
+// for an earlier fence never count for a later one. A shard needs one ack,
+// sent under the rule of the shard's registered primary or a newer one
+// (shard_primary.go): every later primary of the shard starts with its gate
+// unread and refuses work until it reads the fence, and then acknowledges it
+// itself, while an ack from a primary deposed before a newer one registered
+// does not count. That is also why a pooler that starts or is promoted during
+// the wait comes up fenced: it reads the FENCING fence before it admits
+// anything. The shards that need an ack are read each time the acks are
+// checked, not when the fence was raised (see shardNeedsFenceAck).
 //
 // The wait is bounded by the drain timeout plus fenceAckMargin, and by the
 // caller's context. It also ends early on a final failure: a fence of the call
@@ -181,7 +183,7 @@ type fenceProgress struct {
 // fence that is already FENCED, committed by another call of the operation,
 // owes nothing. The fences are looked up by id, so the acks of another fence
 // on the same scope never count.
-func fenceAckProgress(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks map[fenceAckKey]bool) fenceProgress {
+func fenceAckProgress(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks fenceAckState) fenceProgress {
 	var p fenceProgress
 	for _, c := range fences {
 		f, ok := snap.FenceByID(c.fenceID)
@@ -197,7 +199,7 @@ func fenceAckProgress(snap *shardingcatalog.Snapshot, operationID string, fences
 			continue
 		}
 		for _, sh := range f.Shards() {
-			if shardNeedsFenceAck(sh.State()) && !acks[fenceAckKey{fenceID: f.ID(), shardID: sh.ID()}] {
+			if shardNeedsFenceAck(sh.State()) && !acks.counts(f.ID(), sh.ID()) {
 				p.missing = append(p.missing, sh)
 			}
 		}
@@ -233,7 +235,7 @@ func shardName(sh *shardingcatalog.Shard) string {
 // written. A lifted fence fails it. The acks it checks were read under the
 // catalog_state lock, which every write that adds a shard or deletes a fence
 // takes, so a commit is exact: every shard in scope has acknowledged.
-func planFenceCommit(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks map[fenceAckKey]bool) ([]int64, []*shardingcatalog.Shard, error) {
+func planFenceCommit(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks fenceAckState) ([]int64, []*shardingcatalog.Shard, error) {
 	p := fenceAckProgress(snap, operationID, fences, acks)
 	if p.lifted != nil {
 		return nil, nil, p.lifted
@@ -601,18 +603,22 @@ func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string
 	return versions, deleted, nil
 }
 
-// loadFenceAcks reads the catalog, as a snapshot, and every ack, in the
-// caller's transaction.
-func loadFenceAcks(ctx context.Context, tx executor.InternalTx) (*shardingcatalog.Snapshot, map[fenceAckKey]bool, error) {
+// loadFenceAcks reads the catalog, as a snapshot, every ack and the rule of
+// every shard's registered primary, in the caller's transaction.
+func loadFenceAcks(ctx context.Context, tx executor.InternalTx) (*shardingcatalog.Snapshot, fenceAckState, error) {
 	snap, err := loadCatalogSnapshot(ctx, tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, fenceAckState{}, err
 	}
 	acks, err := readFenceAcks(ctx, tx)
 	if err != nil {
-		return nil, nil, err
+		return nil, fenceAckState{}, err
 	}
-	return snap, acks, nil
+	rules, err := readShardPrimaryRules(ctx, tx)
+	if err != nil {
+		return nil, fenceAckState{}, err
+	}
+	return snap, fenceAckState{acks: acks, primaryRules: rules}, nil
 }
 
 // applyFenceCommit is the catalogWriter body of step 3 (planFenceCommit),

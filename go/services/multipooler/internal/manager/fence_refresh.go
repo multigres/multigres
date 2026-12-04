@@ -40,16 +40,21 @@ import (
 //
 //   - on RefreshFences, which the operation that fences a scope calls on every
 //     pooler of it;
-//   - when the gate is unread: once the pooler is registered in the topology
-//     after it starts, and each time it becomes primary. Until then it refuses
-//     new work with MTF02, which the gateway retries with backoff;
+//   - when the gate is unread: when the pooler starts, and each time it
+//     becomes primary. Until then it refuses new work with MTF02, which the
+//     gateway retries with backoff;
 //   - every fenceRecheckInterval while it is fenced, so that an unfence it was
 //     not refreshed for is eventually applied. An unfenced pooler does not poll.
 //
-// A pooler reads only once it is registered in the topology. The coordinator
-// that fences a scope lists the scope's poolers after it has recorded the
-// fence, so a new pooler is either listed, and refreshed, or reads a catalog
-// that already holds the fence.
+// A routing primary reads only once it is registered as its shard's primary
+// in the catalog (shard_primary.go). FenceScopes commits a fence only on an
+// ack sent under the registered rule or a newer one, which only this primary
+// can send, so a fence raised after its read waits for its ack, whether or
+// not the coordinator has found it in the topology yet. A pooler with no rule
+// (an unmanaged one) is its shard's only pooler, so the only ack that can
+// count for a fence raised after its read is its own. Neither needs the
+// pooler's topology record, so a pooler reads without waiting for it; the
+// coordinator reaches it once the record lands.
 //
 // The gate applies a read only if its snapshot is not older, by consensus rule
 // and then routing version, than the newest one it has applied (poolerserver
@@ -135,6 +140,9 @@ func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoole
 func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersion int64, drainTimeout time.Duration) (int64, bool, error) {
 	for {
 		epoch := pm.qsc.FenceEpoch()
+		if err := pm.awaitShardPrimaryRegistration(ctx); err != nil {
+			return 0, false, err
+		}
 		read, err := pm.readFences(ctx)
 		if err != nil {
 			return 0, false, err
@@ -375,8 +383,8 @@ func (pm *MultipoolerManager) findCatalogPrimary(ctx context.Context) (*clusterm
 }
 
 // startFenceReads starts the background fence reader once, on the manager's
-// lifetime context. It runs from topology registration (see
-// StartTopoRegistration), which it waits for before its first read.
+// lifetime context. It runs from StartTopoRegistration, once the pooler
+// serves.
 func (pm *MultipoolerManager) startFenceReads() {
 	if !pm.fenceGateEnabled {
 		return
@@ -387,16 +395,10 @@ func (pm *MultipoolerManager) startFenceReads() {
 }
 
 // runFenceReads reads the fences whenever the gate of a primary is unread, and
-// every fenceRecheckInterval while it is fenced, until ctx ends. It waits for
-// the pooler's topology registration first. A failed read is retried with
-// backoff, logging its reason; nothing but application work on a primary waits
-// for it.
+// every fenceRecheckInterval while it is fenced, until ctx ends. A failed read
+// is retried with backoff, logging its reason; nothing but application work on
+// a primary waits for it.
 func (pm *MultipoolerManager) runFenceReads(ctx context.Context) {
-	select {
-	case <-pm.record.Registered():
-	case <-ctx.Done():
-		return
-	}
 	needed := pm.qsc.FenceGateChanged()
 	backoff := retry.NewExponentialBackoff(fenceReadRetryBase, fenceReadRetryMax)
 	recheck := false

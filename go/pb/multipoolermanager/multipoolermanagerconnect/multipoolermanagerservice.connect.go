@@ -102,6 +102,9 @@ const (
 	// MultipoolerManagerAckFencesProcedure is the fully-qualified name of the MultipoolerManager's
 	// AckFences RPC.
 	MultipoolerManagerAckFencesProcedure = "/multipoolermanager.MultipoolerManager/AckFences"
+	// MultipoolerManagerRegisterShardPrimaryProcedure is the fully-qualified name of the
+	// MultipoolerManager's RegisterShardPrimary RPC.
+	MultipoolerManagerRegisterShardPrimaryProcedure = "/multipoolermanager.MultipoolerManager/RegisterShardPrimary"
 	// MultipoolerManagerReloadConfigProcedure is the fully-qualified name of the MultipoolerManager's
 	// ReloadConfig RPC.
 	MultipoolerManagerReloadConfigProcedure = "/multipoolermanager.MultipoolerManager/ReloadConfig"
@@ -206,9 +209,12 @@ type MultipoolerManagerClient interface {
 	//     every shard in scope, in parallel, and waits until each such shard
 	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
 	//     ack from every shard of the tablegroup that is preparing or active,
-	//     read when the acks are checked; a retired shard needs none. Shards
-	//     still missing an ack are refreshed again with backoff, finding their
-	//     primary again each time.
+	//     read when the acks are checked; a retired shard needs none. An ack
+	//     counts only if it was sent under the consensus rule the shard's
+	//     primary registered (RegisterShardPrimary), or a newer one, so a
+	//     primary deposed before a newer one registered cannot ack for the
+	//     shard. Shards still missing an ack are refreshed again with backoff,
+	//     finding their primary again each time.
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
@@ -311,6 +317,17 @@ type MultipoolerManagerClient interface {
 	// longer exists is skipped. An ack whose shard is not in the
 	// fence's scope fails the call with FAILED_PRECONDITION.
 	AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error)
+	// RegisterShardPrimary records in the catalog that the sender is its
+	// shard's primary under consensus_rule. The catalog keeps one registration
+	// per shard, the one under the newest rule: a registration under an older
+	// rule than the recorded one changes nothing, so the row names the newest
+	// primary that has registered, which after a failover is the old one until
+	// the new one registers. A shard the catalog does not hold records nothing.
+	// A routing primary registers when it becomes primary, and reads its fences
+	// only once it has (RefreshFences). Served only by the catalog primary, as
+	// AckFences; a catalog primary on which the catalog was never created
+	// answers NOT_FOUND.
+	RegisterShardPrimary(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardPrimaryRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardPrimaryResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
 	// waiting for pg_conf_load_time() to advance. The returned config_load_time
@@ -500,6 +517,12 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerManagerMethods.ByName("AckFences")),
 			connect.WithClientOptions(opts...),
 		),
+		registerShardPrimary: connect.NewClient[multipoolermanagerdata.RegisterShardPrimaryRequest, multipoolermanagerdata.RegisterShardPrimaryResponse](
+			httpClient,
+			baseURL+MultipoolerManagerRegisterShardPrimaryProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("RegisterShardPrimary")),
+			connect.WithClientOptions(opts...),
+		),
 		reloadConfig: connect.NewClient[multipoolermanagerdata.ReloadConfigRequest, multipoolermanagerdata.ReloadConfigResponse](
 			httpClient,
 			baseURL+MultipoolerManagerReloadConfigProcedure,
@@ -577,6 +600,7 @@ type multipoolerManagerClient struct {
 	unfenceScopes              *connect.Client[multipoolermanagerdata.UnfenceScopesRequest, multipoolermanagerdata.UnfenceScopesResponse]
 	refreshFences              *connect.Client[multipoolermanagerdata.RefreshFencesRequest, multipoolermanagerdata.RefreshFencesResponse]
 	ackFences                  *connect.Client[multipoolermanagerdata.AckFencesRequest, multipoolermanagerdata.AckFencesResponse]
+	registerShardPrimary       *connect.Client[multipoolermanagerdata.RegisterShardPrimaryRequest, multipoolermanagerdata.RegisterShardPrimaryResponse]
 	reloadConfig               *connect.Client[multipoolermanagerdata.ReloadConfigRequest, multipoolermanagerdata.ReloadConfigResponse]
 	createTableGroup           *connect.Client[multipoolermanagerdata.CreateTableGroupRequest, multipoolermanagerdata.CreateTableGroupResponse]
 	createForeignTableGroup    *connect.Client[multipoolermanagerdata.CreateForeignTableGroupRequest, multipoolermanagerdata.CreateForeignTableGroupResponse]
@@ -677,6 +701,11 @@ func (c *multipoolerManagerClient) RefreshFences(ctx context.Context, req *conne
 // AckFences calls multipoolermanager.MultipoolerManager.AckFences.
 func (c *multipoolerManagerClient) AckFences(ctx context.Context, req *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error) {
 	return c.ackFences.CallUnary(ctx, req)
+}
+
+// RegisterShardPrimary calls multipoolermanager.MultipoolerManager.RegisterShardPrimary.
+func (c *multipoolerManagerClient) RegisterShardPrimary(ctx context.Context, req *connect.Request[multipoolermanagerdata.RegisterShardPrimaryRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardPrimaryResponse], error) {
+	return c.registerShardPrimary.CallUnary(ctx, req)
 }
 
 // ReloadConfig calls multipoolermanager.MultipoolerManager.ReloadConfig.
@@ -800,9 +829,12 @@ type MultipoolerManagerHandler interface {
 	//     every shard in scope, in parallel, and waits until each such shard
 	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
 	//     ack from every shard of the tablegroup that is preparing or active,
-	//     read when the acks are checked; a retired shard needs none. Shards
-	//     still missing an ack are refreshed again with backoff, finding their
-	//     primary again each time.
+	//     read when the acks are checked; a retired shard needs none. An ack
+	//     counts only if it was sent under the consensus rule the shard's
+	//     primary registered (RegisterShardPrimary), or a newer one, so a
+	//     primary deposed before a newer one registered cannot ack for the
+	//     shard. Shards still missing an ack are refreshed again with backoff,
+	//     finding their primary again each time.
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
@@ -905,6 +937,17 @@ type MultipoolerManagerHandler interface {
 	// longer exists is skipped. An ack whose shard is not in the
 	// fence's scope fails the call with FAILED_PRECONDITION.
 	AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error)
+	// RegisterShardPrimary records in the catalog that the sender is its
+	// shard's primary under consensus_rule. The catalog keeps one registration
+	// per shard, the one under the newest rule: a registration under an older
+	// rule than the recorded one changes nothing, so the row names the newest
+	// primary that has registered, which after a failover is the old one until
+	// the new one registers. A shard the catalog does not hold records nothing.
+	// A routing primary registers when it becomes primary, and reads its fences
+	// only once it has (RefreshFences). Served only by the catalog primary, as
+	// AckFences; a catalog primary on which the catalog was never created
+	// answers NOT_FOUND.
+	RegisterShardPrimary(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardPrimaryRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardPrimaryResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
 	// waiting for pg_conf_load_time() to advance. The returned config_load_time
@@ -1090,6 +1133,12 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		connect.WithSchema(multipoolerManagerMethods.ByName("AckFences")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerManagerRegisterShardPrimaryHandler := connect.NewUnaryHandler(
+		MultipoolerManagerRegisterShardPrimaryProcedure,
+		svc.RegisterShardPrimary,
+		connect.WithSchema(multipoolerManagerMethods.ByName("RegisterShardPrimary")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerManagerReloadConfigHandler := connect.NewUnaryHandler(
 		MultipoolerManagerReloadConfigProcedure,
 		svc.ReloadConfig,
@@ -1182,6 +1231,8 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 			multipoolerManagerRefreshFencesHandler.ServeHTTP(w, r)
 		case MultipoolerManagerAckFencesProcedure:
 			multipoolerManagerAckFencesHandler.ServeHTTP(w, r)
+		case MultipoolerManagerRegisterShardPrimaryProcedure:
+			multipoolerManagerRegisterShardPrimaryHandler.ServeHTTP(w, r)
 		case MultipoolerManagerReloadConfigProcedure:
 			multipoolerManagerReloadConfigHandler.ServeHTTP(w, r)
 		case MultipoolerManagerCreateTableGroupProcedure:
@@ -1279,6 +1330,10 @@ func (UnimplementedMultipoolerManagerHandler) RefreshFences(context.Context, *co
 
 func (UnimplementedMultipoolerManagerHandler) AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.AckFences is not implemented"))
+}
+
+func (UnimplementedMultipoolerManagerHandler) RegisterShardPrimary(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardPrimaryRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardPrimaryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.RegisterShardPrimary is not implemented"))
 }
 
 func (UnimplementedMultipoolerManagerHandler) ReloadConfig(context.Context, *connect.Request[multipoolermanagerdata.ReloadConfigRequest]) (*connect.Response[multipoolermanagerdata.ReloadConfigResponse], error) {

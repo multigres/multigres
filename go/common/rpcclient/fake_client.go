@@ -112,6 +112,11 @@ type FakeClient struct {
 	// AckFencesErr, if set, fails every AckFences call, while the pooler's
 	// other methods still answer.
 	AckFencesErr error
+	// RegisterShardPrimaryRequests records every RegisterShardPrimary
+	// request, failed ones included, in call order.
+	RegisterShardPrimaryRequests []*multipoolermanagerdatapb.RegisterShardPrimaryRequest
+	// RegisterShardPrimaryErr, if set, fails every RegisterShardPrimary call.
+	RegisterShardPrimaryErr error
 
 	// OnManagerHealthStream, if set, is called after each FakeManagerHealthStream
 	// is created. Tests use this to capture the stream and inject snapshots.
@@ -694,6 +699,40 @@ func (f *FakeClient) AckFences(ctx context.Context, pooler *clustermetadatapb.Mu
 		return nil, err
 	}
 	return &multipoolermanagerdatapb.AckFencesResponse{}, nil
+}
+
+// RegisterShardPrimary records the request and answers success, unless
+// RegisterShardPrimaryErr or an error injected for the pooler is set.
+func (f *FakeClient) RegisterShardPrimary(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error) {
+	poolerID := f.getPoolerID(pooler)
+	f.logCall("RegisterShardPrimary", poolerID)
+	f.mu.Lock()
+	f.RegisterShardPrimaryRequests = append(f.RegisterShardPrimaryRequests, req)
+	regErr := f.RegisterShardPrimaryErr
+	f.mu.Unlock()
+	if regErr != nil {
+		return nil, regErr
+	}
+	if err := f.checkError(poolerID); err != nil {
+		return nil, err
+	}
+	return &multipoolermanagerdatapb.RegisterShardPrimaryResponse{}, nil
+}
+
+// SetRegisterShardPrimaryError sets the error every RegisterShardPrimary call
+// returns; nil clears it.
+func (f *FakeClient) SetRegisterShardPrimaryError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.RegisterShardPrimaryErr = err
+}
+
+// GetRegisterShardPrimaryRequests returns a copy of the RegisterShardPrimary
+// requests made so far.
+func (f *FakeClient) GetRegisterShardPrimaryRequests() []*multipoolermanagerdatapb.RegisterShardPrimaryRequest {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return slices.Clone(f.RegisterShardPrimaryRequests)
 }
 
 // SetAckFencesError sets the error every AckFences call returns; nil clears it.

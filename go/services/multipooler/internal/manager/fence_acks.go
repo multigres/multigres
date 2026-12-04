@@ -17,7 +17,9 @@ package manager
 import (
 	"context"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -29,8 +31,10 @@ import (
 // An ack (multigres.admission_fence_ack) records that a shard's primary was
 // drained for a fence (fence_refresh.go): one row per fence and shard. One ack
 // per shard is enough, since every later primary of the shard starts with its
-// gate unread and refuses work until it reads the fence. Deleting a fence
-// deletes its acks (ON DELETE CASCADE), so a missing ack means no guarantee.
+// gate unread and refuses work until it reads the fence. FenceScopes counts
+// it only if it was sent under the rule of the shard's registered primary or
+// a newer one (fenceAckState, shard_primary.go). Deleting a fence deletes its
+// acks (ON DELETE CASCADE), so a missing ack means no guarantee.
 // Acks are not in the routing snapshot: recording one takes no catalog_state
 // lock and advances no version. FenceScopes reads them, to move a fence to
 // FENCED once every shard in its scope has acknowledged it
@@ -67,9 +71,10 @@ ON CONFLICT (fence_id, shard_id) DO UPDATE
 	WHERE a.coordinator_term IS NULL OR EXCLUDED.coordinator_term IS NULL
 		OR (EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (a.coordinator_term, a.leader_subterm)`
 
-	// selectFenceAcksSQL reads every ack. The table holds at most one row per
-	// shard of each fence, and fences are few.
-	selectFenceAcksSQL = `SELECT fence_id, shard_id FROM multigres.admission_fence_ack`
+	// selectFenceAcksSQL reads every ack, with the rule it was sent under.
+	// The table holds at most one row per shard of each fence, and fences are
+	// few.
+	selectFenceAcksSQL = `SELECT fence_id, shard_id, coordinator_term, leader_subterm FROM multigres.admission_fence_ack`
 )
 
 // AckFences records that the sender's shard is drained for each fence. See
@@ -120,21 +125,55 @@ type fenceAckKey struct {
 	shardID int64
 }
 
-// readFenceAcks returns every recorded ack, in the caller's transaction.
-func readFenceAcks(ctx context.Context, tx executor.InternalTx) (map[fenceAckKey]bool, error) {
+// readFenceAcks returns every recorded ack, mapped to the consensus rule it
+// was sent under (nil for a sender with none), in the caller's transaction.
+func readFenceAcks(ctx context.Context, tx executor.InternalTx) (map[fenceAckKey]*clustermetadatapb.RuleNumber, error) {
 	result, err := tx.Query(ctx, selectFenceAcksSQL)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read admission fence acks")
 	}
-	acks := make(map[fenceAckKey]bool, len(result.Rows))
+	acks := make(map[fenceAckKey]*clustermetadatapb.RuleNumber, len(result.Rows))
 	for _, row := range result.Rows {
 		var k fenceAckKey
-		if err := executor.ScanRow(row, &k.fenceID, &k.shardID); err != nil {
+		var term, subterm *int64
+		if err := executor.ScanRow(row, &k.fenceID, &k.shardID, &term, &subterm); err != nil {
 			return nil, mterrors.Wrap(err, "failed to read admission fence ack")
 		}
-		acks[k] = true
+		var rule *clustermetadatapb.RuleNumber
+		if term != nil {
+			rule = &clustermetadatapb.RuleNumber{CoordinatorTerm: *term, LeaderSubterm: derefID(subterm)}
+		}
+		acks[k] = rule
 	}
 	return acks, nil
+}
+
+// fenceAckState is what a check of the acks reads: every recorded ack, with
+// the rule it was sent under, and the rule of every shard's registered
+// primary (shard_primary.go).
+type fenceAckState struct {
+	// acks maps each recorded ack to the rule its sender was primary under,
+	// nil for a sender with none (an unmanaged pooler).
+	acks map[fenceAckKey]*clustermetadatapb.RuleNumber
+	// primaryRules maps a shard id to the rule of its registered primary.
+	primaryRules map[int64]*clustermetadatapb.RuleNumber
+}
+
+// counts reports whether the shard's ack of the fence counts: it is
+// recorded, and, when the shard has a registered primary, was sent under that
+// primary's rule or a newer one, so an ack from a primary deposed before a
+// newer one registered does not count. An ack sent under no rule counts only
+// for a shard with no registered primary.
+func (st fenceAckState) counts(fenceID, shardID int64) bool {
+	rule, acked := st.acks[fenceAckKey{fenceID: fenceID, shardID: shardID}]
+	if !acked {
+		return false
+	}
+	recorded, ok := st.primaryRules[shardID]
+	if !ok {
+		return true
+	}
+	return rule != nil && commonconsensus.CompareRuleNumbers(rule, recorded) >= 0
 }
 
 // recordFenceAcks records acks in one transaction (see the file comment). An

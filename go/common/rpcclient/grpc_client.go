@@ -389,6 +389,19 @@ func (c *Client) AckFences(ctx context.Context, pooler *clustermetadatapb.Multip
 	return conn.managerClient.AckFences(ctx, request)
 }
 
+// RegisterShardPrimary records on the catalog primary pooler that the sender is its shard's primary.
+func (c *Client) RegisterShardPrimary(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error) {
+	conn, closer, err := c.dialPersistent(ctx, pooler)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = closer()
+	}()
+
+	return conn.managerClient.RegisterShardPrimary(ctx, request)
+}
+
 //
 // Manager Service Methods - PostgreSQL Configuration Reload
 //

@@ -259,6 +259,16 @@ func (s *managerService) AckFences(ctx context.Context, req *multipoolermanagerd
 	return resp, nil
 }
 
+// RegisterShardPrimary records that the sender is its shard's primary. Served by the catalog
+// primary, which is always managed, so unmanagedService does not serve it.
+func (s *managerService) RegisterShardPrimary(ctx context.Context, req *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error) {
+	resp, err := s.manager.RegisterShardPrimary(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // ReloadConfig triggers a PostgreSQL configuration reload and confirms it took effect.
 func (s *managerService) ReloadConfig(ctx context.Context, req *multipoolermanagerdatapb.ReloadConfigRequest) (*multipoolermanagerdatapb.ReloadConfigResponse, error) {
 	resp, err := s.manager.ReloadConfig(ctx, req)

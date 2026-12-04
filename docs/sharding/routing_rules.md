@@ -233,10 +233,11 @@ A pooler reads the fences from its database's catalog primary
   pooler serves it, unmanaged ones included.
 - when it starts, and each time it becomes primary. Until that read is
   applied it refuses application work with `MTF02` (it fails closed), which
-  the gateway retries with backoff. It reads only once it is registered in the
-  topology, so an operation that lists the
-  scope's poolers after recording a fence either lists the new pooler or the
-  new pooler reads the fence. A failed read is retried in the background with
+  the gateway retries with backoff. A routing primary reads only once it is
+  registered as its shard's primary in the catalog (see
+  [Fence acks](#fence-acks)), which is what makes a fence raised after its
+  read wait for its ack; it does not wait for its topology record, which the
+  operation needs only to reach it. A failed read is retried in the background with
   backoff; nothing but application work on that primary waits for it. A
   catalog primary on which the catalog was never created has no fences, since
   every fence lives in the catalog.
@@ -376,9 +377,41 @@ consensus rule (`coordinator_term`, `leader_subterm`), so after a failover the
 row names the new primary even if the old one's ack arrives late.
 
 One ack per shard is enough: every later primary starts with its gate unread
-and refuses work until it reads the fence. Deleting a fence deletes its acks,
-so a missing ack means no guarantee. Acks aren't in the routing snapshot and
-don't advance `routing_version`. `FenceScopes` reads them to decide when a
+and refuses work until it reads the fence. But the ack has to come from the
+shard's current primary. A promotion resets the new primary's gate before the
+topology names it, so a new primary could read the catalog before a fence was
+raised and open, while `FenceScopes`, which finds a shard's primary in the
+topology, still reached the deposed primary and took its ack.
+
+So a pooler that becomes a shard's routing primary registers itself in the
+catalog (`RegisterShardPrimary`, into `multigres.shard_primary`) under the
+consensus rule it is primary under, retrying until it succeeds. Every routing
+primary registers, fence gate or not: the registration is there for anything
+that needs a shard's newest primary from the catalog. The fence reader waits
+for it before every read. The catalog keeps one
+row per shard, the registration under the newest rule, so after a failover it
+names the old primary until the new one registers. `FenceScopes` counts a
+shard's ack only if it was sent under the registered rule or a newer one,
+checked under the `catalog_state` lock when it commits, which a registration
+also takes:
+
+- A new primary that read before the fence had registered a newer rule, so
+  the deposed primary's ack doesn't count. `FenceScopes` keeps refreshing the
+  shard's primary, which reaches the new one once the topology names it, and
+  that one acks under its own rule.
+- A new primary that reads after the fence sees it and never opens.
+- A new primary that hasn't read yet refuses work, so the deposed primary's
+  ack is safe to count.
+
+Failover doesn't depend on the topology for this: the new primary already
+needs the catalog primary to read its fences, and finds it the same way to
+register. It does need the catalog primary to accept a write: until it can, a
+new primary keeps refusing application work. A catalog primary on which the
+catalog was never created, or one from before the registration, can't
+register; the new primary then reads without it, which leaves the race open
+for that primary. Deleting a fence deletes its acks, so a missing ack means no
+guarantee. Acks aren't in the routing snapshot and don't advance
+`routing_version`. `FenceScopes` reads them to decide when a
 fence is `FENCED`.
 
 **Rollout.** `FenceScopes` waits for every primary in scope to ack, which
