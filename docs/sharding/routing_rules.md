@@ -233,12 +233,11 @@ A pooler reads the fences from its database's catalog primary
   pooler serves it, unmanaged ones included.
 - when it starts, and each time it becomes primary. Until that read is
   applied it refuses application work with `MTF02` (it fails closed), which
-  the gateway retries with backoff. It reads only once it is registered in the
-  topology, so an operation that lists the
-  scope's poolers after recording a fence either lists the new pooler or the
-  new pooler reads the fence. A routing primary reads only once it is
+  the gateway retries with backoff. A routing primary reads only once it is
   registered as its shard's primary in the catalog (see
-  [Fence acks](#fence-acks)). A failed read is retried in the background with
+  [Fence acks](#fence-acks)), which is what makes a fence raised after its
+  read wait for its ack; it does not wait for its topology record, which the
+  operation needs only to reach it. A failed read is retried in the background with
   backoff; nothing but application work on that primary waits for it. A
   catalog primary on which the catalog was never created has no fences, since
   every fence lives in the catalog.

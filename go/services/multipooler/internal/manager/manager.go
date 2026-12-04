@@ -2090,8 +2090,6 @@ func (pm *MultipoolerManager) startPostgresMonitorPollerLocked() {
 func (pm *MultipoolerManager) StartTopoRegistration(alarm func(string)) {
 	pm.record.Register(pm.shutdownCtx, alarm)
 	pm.startShardPrimaryRegistration()
-	// The fence reader waits for the registration to land before it reads
-	// the catalog (see runFenceReads).
 	pm.startFenceReads()
 }
 

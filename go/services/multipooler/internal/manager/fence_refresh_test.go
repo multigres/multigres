@@ -414,7 +414,6 @@ func (env *fenceTestEnv) waitAdmits(t *testing.T) {
 // startReads runs the background fence reader, as registration does.
 func (env *fenceTestEnv) startReads(t *testing.T) {
 	t.Helper()
-	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
 	go env.pm.runFenceReads(t.Context())
 }
 
@@ -437,14 +436,10 @@ func TestFenceReads_FailClosedOnStart(t *testing.T) {
 	env.client.SetError(env.catalog, errors.New("connection refused"))
 	env.serve(fenceTestSnapshot(3))
 
-	// Nothing is read before the pooler is registered.
-	go env.pm.runFenceReads(t.Context())
-	time.Sleep(50 * time.Millisecond)
-	assert.Zero(t, env.snapshotReads(), "no read before registration")
-
 	// The catalog primary is unreachable, so the pooler cannot register as
-	// its shard's primary, and the reader does not read: it retries.
-	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
+	// its shard's primary, and the reader does not read: it retries. It does
+	// not wait for the pooler's topology record, which never lands here.
+	go env.pm.runFenceReads(t.Context())
 	require.Eventually(t, func() bool { return len(env.client.GetRegisterShardPrimaryRequests()) >= 2 }, 5*time.Second, 10*time.Millisecond, "the registration retries")
 	assert.Zero(t, env.snapshotReads(), "no read before the shard primary registration")
 	env.requireFenced(t)
@@ -698,7 +693,6 @@ func TestFenceReads_RetryAFailedAck(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan struct{})
 	t.Cleanup(func() { cancel(); <-stopped })
-	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
 	go func() { defer close(stopped); env.pm.runFenceReads(ctx) }()
 	require.Eventually(t, func() bool { return len(env.acks()) >= 2 }, 5*time.Second, 10*time.Millisecond, "the reader retries the ack")
 	env.requireFenced(t)
