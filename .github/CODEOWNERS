@@ -42,6 +42,7 @@ go/common/topoclient/     @multigres/owners-cluster-management
 # Protobuf definitions
 proto/clustermetadata.proto         @multigres/owners-cluster-management @multigres/owners-operator
 proto/consensusdata.proto           @multigres/owners-cluster-management @multigres/owners-operator
+proto/consensus_state.proto         @multigres/owners-cluster-management
 proto/consensusservice.proto        @multigres/owners-cluster-management
 proto/migratorservice.proto         @multigres/owners-data-movement
 proto/multiadminservice.proto       @multigres/Maintainers
@@ -50,4 +51,5 @@ proto/multiorchdata.proto           @multigres/owners-cluster-management
 proto/multiorchservice.proto        @multigres/owners-cluster-management
 proto/multipoolermanagerdata.proto  @multigres/owners-cluster-management @multigres/owners-operator
 proto/pgctldservice.proto           @multigres/owners-cluster-management
+proto/pooler_signals.proto          @multigres/owners-cluster-management
 proto/query.proto                   @multigres/owners-query-serving
