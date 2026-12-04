@@ -20,8 +20,9 @@
 import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialMessage, PlainMessage } from "@bufbuild/protobuf";
 import { Duration, Message, proto3, protoInt64, Timestamp } from "@bufbuild/protobuf";
 import { RoutingRuleScope } from "./shardingcatalog_pb";
-import { Cell, ConsensusStatus, Database, ExternallyCertifiedRevocation, ID, KeyRange, Multigateway, Multiorch, Multipooler, RoutingRole, RulePosition, ShardRef, ShardRule } from "./clustermetadata_pb";
+import { Cell, Database, ID, KeyRange, Multigateway, Multiorch, Multipooler, RoutingRole, ShardRef } from "./clustermetadata_pb";
 import { Status, TableGroup } from "./multipoolermanagerdata_pb";
+import { ConsensusStatus, ExternallyCertifiedRevocation, RulePosition, ShardRule } from "./consensus_state_pb";
 import { ConsolidatorStats, QueryRegistrySnapshot } from "./multigatewaymanagerdata_pb";
 
 /**
