@@ -57,16 +57,16 @@ type Querier interface {
 //   - kind 2, a constraint: v1..v3 are contype, the definition, and the
 //     referenced table when it is in the same schema.
 //   - kind 3, an index that backs no constraint: v1 is its definition.
-//   - kind 4, a view (table is its name): v1..v5 are relkind, its query, its
-//     options, whether anyone but its owner holds a privilege on it, and
-//     what else is attached to it, such as "rules, triggers" (empty for
-//     nothing).
+//   - kind 4, a view (table is its name): v1..v4 are relkind, its query, its
+//     options, and what a DROP VIEW would lose, such as "grants, rules"
+//     (empty for nothing): grants, when anyone but its owner holds a
+//     privilege on it, column grants, rules, triggers, comments.
 //   - kind 5, a function or procedure (table is its name, name its identity
 //     arguments): v1..v5 are prokind, its definition (NULL for an aggregate
 //     or window function, which pg_get_functiondef refuses), its name
 //     qualified as the definition writes it, whether PUBLIC may execute it,
-//     whether anyone but its owner and PUBLIC holds a privilege on it, and
-//     whether it has a comment.
+//     and what a DROP FUNCTION would lose (empty for nothing): grants, when
+//     anyone but its owner and PUBLIC holds a privilege on it, comments.
 //   - kind 6, a use (table is the user, name what it uses, each as a useKey):
 //     a view's query, or a function's signature or BEGIN ATOMIC body,
 //     depending on a table, view or function of the schema, or a table's
@@ -129,9 +129,9 @@ WHERE n.nspname = $1 AND c.relkind = 'r'
 UNION ALL
 SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, true),
 	coalesce(pg_catalog.array_to_string(c.reloptions, ', '), ''),
-	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
-		WHERE a.grantee <> c.relowner)::text,
 	pg_catalog.concat_ws(', ',
+		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+			WHERE a.grantee <> c.relowner) THEN 'grants' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute va
 			WHERE va.attrelid = c.oid AND va.attacl IS NOT NULL) THEN 'column grants' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite vr
@@ -139,7 +139,7 @@ SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, tr
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_trigger vt WHERE vt.tgrelid = c.oid) THEN 'triggers' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_description vd
 			WHERE vd.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND vd.objoid = c.oid) THEN 'comments' END),
-	NULL
+	NULL, NULL
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
@@ -149,10 +149,12 @@ SELECT 5, p.proname, 0, pg_catalog.pg_get_function_identity_arguments(p.oid), p.
 	pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(p.proname),
 	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
 		WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')::text,
-	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
-		WHERE a.grantee NOT IN (0, p.proowner))::text,
-	EXISTS (SELECT 1 FROM pg_catalog.pg_description pd
-		WHERE pd.classoid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND pd.objoid = p.oid)::text
+	pg_catalog.concat_ws(', ',
+		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+			WHERE a.grantee NOT IN (0, p.proowner)) THEN 'grants' END,
+		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_description pd
+			WHERE pd.classoid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND pd.objoid = p.oid) THEN 'comments' END),
+	NULL
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = $1
@@ -343,27 +345,20 @@ func readView(schema, name string, v []string) (*View, error) {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "%s.%s is a materialized view, which schemadiff does not support", schema, name)
 	case v[2] != "":
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has options (%s), which schemadiff does not support", schema, name, v[2])
-	case v[3] == "true":
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has grants, which schemadiff does not support", schema, name)
-	case v[4] != "":
-		// Dropping the view to rebuild it would lose them.
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has %s, which schemadiff does not support", schema, name, v[4])
 	}
-	return &View{Name: name, Query: strings.TrimSuffix(strings.TrimSpace(v[1]), ";")}, nil
+	return &View{
+		Name:      name,
+		Query:     strings.TrimSuffix(strings.TrimSpace(v[1]), ";"),
+		Unmodeled: v[3],
+	}, nil
 }
 
 // readFunction returns the function of a kind 5 row, with the name in its
 // definition unqualified.
 func readFunction(schema, name, arguments string, v []string) (*Function, error) {
-	fn := &Function{Name: name, Arguments: arguments, Procedure: v[0] == "p", PublicExecute: v[3] == "true"}
-	switch {
-	case v[0] != "f" && v[0] != "p":
+	fn := &Function{Name: name, Arguments: arguments, Procedure: v[0] == "p", PublicExecute: v[3] == "true", Unmodeled: v[4]}
+	if v[0] != "f" && v[0] != "p" {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "%s.%s is an aggregate or window function, which schemadiff does not support", schema, fn.Key())
-	case v[4] == "true":
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "function %s.%s has grants, which schemadiff does not support", schema, fn.Key())
-	case v[5] == "true":
-		// Dropping the function to rebuild it would lose it.
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "function %s.%s has a comment, which schemadiff does not support", schema, fn.Key())
 	}
 	// pg_get_functiondef always qualifies the name.
 	head := "CREATE OR REPLACE " + fn.routine() + " "

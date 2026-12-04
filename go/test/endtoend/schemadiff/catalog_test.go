@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,6 +58,15 @@ var catalogSnapshots = []struct {
 	{"pr1677", "testdata/catalog/pr1677.golden"},
 	{"current", "../../../services/multipooler/internal/manager/testdata/catalog_schema.golden"},
 }
+
+// catalogDeclaredPath is the script catalogDeclaration embeds: the catalog as
+// plain DDL.
+const catalogDeclaredPath = "../../../services/multipooler/internal/manager/pg_catalog_declared.sql"
+
+// catalogFormat1SQL is the statement of catalog format 1
+// (catalogMigrations), which a full ensure runs on the legacy catalog before
+// catalogTables.
+const catalogFormat1SQL = "DROP TABLE IF EXISTS multigres.shard, multigres.tablegroup_table, multigres.tablegroup"
 
 // catalogSnapshot is one parsed snapshot.
 type catalogSnapshot struct {
@@ -269,12 +279,19 @@ func TestCatalogHistory_UpgradesAreAdditive(t *testing.T) {
 				for _, ch := range changes {
 					assert.False(t, ch.Breaking, ch.SQL)
 				}
-				res, err := c.QueryArgs(ctx, "SELECT count(*) FROM multigres.shard s JOIN multigres.tablegroup tg USING (tablegroup_id) WHERE tg.name = 'default' AND s.shard_name = '0-inf'")
-				require.NoError(t, err)
-				assert.Equal(t, "1", string(res.Rows[0].Values[0]), "the seed rows must survive the upgrade")
+				requireSeedSurvives(t, ctx, c)
 			})
 		}
 	}
+}
+
+// requireSeedSurvives requires the seed rows of a snapshot to be in c's
+// catalog.
+func requireSeedSurvives(t *testing.T, ctx context.Context, c conn) {
+	t.Helper()
+	res, err := c.QueryArgs(ctx, "SELECT count(*) FROM multigres.shard s JOIN multigres.tablegroup tg USING (tablegroup_id) WHERE tg.name = 'default' AND s.shard_name = '0-inf'")
+	require.NoError(t, err)
+	assert.Equal(t, "1", string(res.Rows[0].Values[0]), "the seed rows must survive the upgrade")
 }
 
 // TestCatalogHistory_EachReleaseDiff pins the diff of each frozen catalog
@@ -371,4 +388,84 @@ func TestCatalogHistory_LegacyNeedsAMigration(t *testing.T) {
 		"ALTER TABLE tablegroup_table DROP COLUMN name",
 	}, breaking)
 	require.ErrorContains(t, applyChanges(ctx, c, changes), "contains null values")
+}
+
+// introspectDeclaration runs catalogDeclaration, requalified, into the
+// scratch schema of a new database, and returns what it declares.
+func introspectDeclaration(t *testing.T, ctx context.Context, s *catalogServer) *schemadiff.Schema {
+	t.Helper()
+	c := s.createDB(t, ctx, "declared")
+	run(t, ctx, c, "CREATE SCHEMA scratch")
+	script, err := os.ReadFile(filepath.FromSlash(catalogDeclaredPath))
+	require.NoError(t, err)
+	stmts, err := schemadiff.Requalify(string(script), "multigres", "scratch")
+	require.NoError(t, err)
+	for _, stmt := range stmts {
+		run(t, ctx, c, stmt)
+	}
+	run(t, ctx, c, "BEGIN")
+	defer run(t, ctx, c, "ROLLBACK")
+	declared, err := schemadiff.Introspect(ctx, c, "scratch")
+	require.NoError(t, err)
+	return declared
+}
+
+// TestCatalogDeclaration_MatchesEveryEnsuredCatalog runs catalogDeclaration,
+// requalified, into a scratch schema, and diffs every catalog a full ensure of
+// today's catalog leaves to it: each snapshot, with today's catalogTables run
+// over it (after format 1 on legacy), as a full ensure upgrades it. Each must
+// diff to nothing, the declaration being the shape catalogTables gives every
+// catalog, however old.
+func TestCatalogDeclaration_MatchesEveryEnsuredCatalog(t *testing.T) {
+	ctx := t.Context()
+	snaps := readCatalogSnapshots(t)
+	current := snaps[len(snaps)-1]
+	require.Equal(t, "current", current.name)
+	s := startCatalogServer(t, ctx, []catalogSnapshot{current})
+	declared := introspectDeclaration(t, ctx, s)
+	require.Len(t, declared.Tables, len(s.want[current.name].Tables))
+
+	for _, snap := range snaps {
+		t.Run(snap.name, func(t *testing.T) {
+			var stmts []string
+			if snap.name == "legacy" {
+				stmts = append(stmts, catalogFormat1SQL)
+			}
+			stmts = slices.Concat(snap.tables, snap.seed, stmts, current.tables)
+			c := s.createDB(t, ctx, "have", stmts...)
+			changes, err := schemadiff.Diff(introspectCatalog(t, ctx, c), declared, schemadiff.Options{})
+			require.NoError(t, err)
+			assert.Empty(t, changeSQL(changes))
+		})
+	}
+}
+
+// TestCatalogDeclaration_UpgradesEveryCatalog upgrades a seeded catalog of
+// every snapshot straight to the declaration, as an ensure that applies the
+// diff will: Diff(catalog, declared) with KeepExtra, applied, must converge,
+// break nothing, and keep the seed rows. Legacy first runs format 1, which a
+// diff cannot do for it (TestCatalogHistory_LegacyNeedsAMigration), and loses
+// its seed rows with the tables format 1 drops.
+func TestCatalogDeclaration_UpgradesEveryCatalog(t *testing.T) {
+	ctx := t.Context()
+	snaps := readCatalogSnapshots(t)
+	s := startCatalogServer(t, ctx, nil)
+	declared := introspectDeclaration(t, ctx, s)
+
+	for _, snap := range snaps {
+		t.Run(snap.name, func(t *testing.T) {
+			stmts := slices.Concat(snap.tables, snap.seed)
+			if snap.name == "legacy" {
+				stmts = append(stmts, catalogFormat1SQL)
+			}
+			c := s.createDB(t, ctx, "have", stmts...)
+			changes := requireConverges(t, ctx, c, declared, schemadiff.Options{KeepExtra: true})
+			for _, ch := range changes {
+				assert.False(t, ch.Breaking, ch.SQL)
+			}
+			if snap.name != "legacy" {
+				requireSeedSurvives(t, ctx, c)
+			}
+		})
+	}
 }
