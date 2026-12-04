@@ -93,6 +93,13 @@ func TestManagerServiceMethods_ManagerNotReady(t *testing.T) {
 				return err
 			},
 		},
+		{
+			name: "AlterForeignTableGroupTables",
+			method: func() error {
+				_, err := svc.AlterForeignTableGroupTables(ctx, &multipoolermanagerdata.AlterForeignTableGroupTablesRequest{})
+				return err
+			},
+		},
 	}
 
 	for _, tt := range tests {

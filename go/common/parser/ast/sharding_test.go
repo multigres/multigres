@@ -39,7 +39,24 @@ func TestTableGroupStmts(t *testing.T) {
 	alter.Action = AlterTableGroupAction(99)
 	assert.Equal(t, "ALTER TABLEGROUP g", alter.SqlString())
 
+	members := NewAlterForeignTableGroupTables("g", AlterForeignTableGroupAddTables, true, nil)
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP", members.StatementType())
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP g ADD ALL TABLES", members.SqlString())
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP g DROP ALL TABLES",
+		NewAlterForeignTableGroupTables("g", AlterForeignTableGroupDropTables, true, nil).SqlString())
+	// Built directly with an empty list: deparsed as the form that re-parses.
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP g DROP ALL TABLES",
+		NewAlterForeignTableGroupTables("g", AlterForeignTableGroupDropTables, false, NewNodeList()).SqlString())
+
+	assert.Equal(t, "T_AlterForeignTableGroupStmt", members.NodeTag().String())
+	assert.True(t, EqualsStmt(members, CloneRefOfAlterForeignTableGroupStmt(members)))
+	assert.True(t, EqualsRefOfAlterForeignTableGroupStmt(members, members))
+	assert.False(t, EqualsRefOfAlterForeignTableGroupStmt(members, nil))
+	assert.False(t, EqualsStmt(members, NewAlterForeignTableGroupTables("g", AlterForeignTableGroupDropTables, true, nil)))
+	assert.False(t, EqualsStmt(members, create), "a statement of another type")
+
 	assert.True(t, IsTableGroupDDL(create))
+	assert.True(t, IsTableGroupDDL(members))
 	assert.True(t, IsTableGroupDDL(foreign))
 	assert.True(t, IsTableGroupDDL(&DropStmt{RemoveType: OBJECT_FOREIGN_TABLEGROUP}))
 	assert.False(t, IsTableGroupDDL(&DropStmt{RemoveType: OBJECT_TABLE}))
