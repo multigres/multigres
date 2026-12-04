@@ -87,3 +87,47 @@ func TestCatalogShardHealth(t *testing.T) {
 		assert.False(t, ok)
 	})
 }
+
+func TestSchemaTokenHealth(t *testing.T) {
+	report := func(pc *poolerConnection, role clustermetadatapb.RoutingRole, token string) {
+		pc.processHealthResponse(&multipoolerservice.StreamPoolerHealthResponse{
+			ServingStatus: clustermetadatapb.PoolerServingStatus_SERVING,
+			RoutingState:  &clustermetadatapb.RoutingState{Role: role, Rule: &clustermetadatapb.RuleNumber{CoordinatorTerm: 7}},
+			SchemaToken:   token,
+		})
+	}
+	t.Run("a primary of any shard reports its token", func(t *testing.T) {
+		pc := healthTestConn("commerce", "0-80")
+		report(pc, clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, "t1")
+
+		shard, poolerID, primary, rule, token := schemaTokenHealth(pc)
+		require.NotNil(t, shard)
+		assert.Equal(t, constants.DefaultPostgresDatabase, shard.GetDatabase())
+		assert.Equal(t, "commerce", shard.GetTableGroup())
+		assert.Equal(t, "0-80", shard.GetShard())
+		assert.Equal(t, string(pc.ID()), poolerID)
+		assert.True(t, primary)
+		assert.Equal(t, int64(7), rule.GetCoordinatorTerm())
+		assert.Equal(t, "t1", token)
+	})
+	t.Run("a replica is not a primary", func(t *testing.T) {
+		pc := healthTestConn(constants.DefaultTableGroup, constants.DefaultShard)
+		report(pc, clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, "")
+
+		shard, _, primary, rule, token := schemaTokenHealth(pc)
+		require.NotNil(t, shard)
+		assert.False(t, primary)
+		assert.Nil(t, rule, "the rule is unset unless primary")
+		assert.Empty(t, token)
+	})
+	t.Run("a stale stream is not a primary report and keeps the last token", func(t *testing.T) {
+		pc := healthTestConn(constants.DefaultTableGroup, constants.DefaultShard)
+		report(pc, clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, "t1")
+		pc.setHealthError(errors.New("stream stalled"))
+
+		shard, _, primary, _, token := schemaTokenHealth(pc)
+		require.NotNil(t, shard)
+		assert.False(t, primary)
+		assert.Equal(t, "t1", token)
+	})
+}
