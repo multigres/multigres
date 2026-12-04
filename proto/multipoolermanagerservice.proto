@@ -262,6 +262,25 @@ service MultipoolerManager {
   rpc GetRoutingSnapshot(multipoolermanagerdata.GetRoutingSnapshotRequest)
       returns (multipoolermanagerdata.GetRoutingSnapshotResponse);
 
+  // GetSchemaCatalog returns the user schema of this pooler's database: every
+  // relation the schema token covers, with its columns, indexes and
+  // constraints, together with the schema token of the same read. Gateways
+  // keep the result cached and call it again when the health stream reports a
+  // schema_token that differs from the last one this pooler reported.
+  //
+  // The token is computed as the health stream's is, so it equals the token
+  // the stream reports once the stream has caught up with the schema, and
+  // like it is comparable only with other tokens from this pooler. Everything
+  // is identified by name, never by relation OID.
+  //
+  // Served by a managed pooler that is the elected primary of its shard: only
+  // the primary accepts DDL, so only its schema is current. Any other managed
+  // pooler answers FAILED_PRECONDITION, for the caller to find the primary and
+  // ask again. An unmanaged pooler computes no schema token and does not serve
+  // the call (UNIMPLEMENTED).
+  rpc GetSchemaCatalog(multipoolermanagerdata.GetSchemaCatalogRequest)
+      returns (multipoolermanagerdata.GetSchemaCatalogResponse);
+
   // ManagerHealthStream is a bidirectional health stream between orchestrator
   // and pooler.
   //

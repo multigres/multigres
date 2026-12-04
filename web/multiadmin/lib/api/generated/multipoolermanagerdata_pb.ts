@@ -21,6 +21,7 @@ import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialM
 import { Duration, Message, proto3, protoInt64, Timestamp } from "@bufbuild/protobuf";
 import { AvailabilityStatus, ConsensusStatus, ID, PoolerPosition, PoolerType, RoutingRole, RuleNumber } from "./clustermetadata_pb";
 import { Snapshot, TableGroupState } from "./shardingcatalog_pb";
+import { Relation } from "./schemacatalog_pb";
 
 /**
  * PostgresStatus is the observed state of the PostgreSQL server process.
@@ -3575,6 +3576,104 @@ export class GetRoutingSnapshotResponse extends Message<GetRoutingSnapshotRespon
 
   static equals(a: GetRoutingSnapshotResponse | PlainMessage<GetRoutingSnapshotResponse> | undefined, b: GetRoutingSnapshotResponse | PlainMessage<GetRoutingSnapshotResponse> | undefined): boolean {
     return proto3.util.equals(GetRoutingSnapshotResponse, a, b);
+  }
+}
+
+/**
+ * GetSchemaCatalogRequest asks a shard's primary for the user schema of its
+ * database.
+ *
+ * @generated from message multipoolermanagerdata.GetSchemaCatalogRequest
+ */
+export class GetSchemaCatalogRequest extends Message<GetSchemaCatalogRequest> {
+  constructor(data?: PartialMessage<GetSchemaCatalogRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.GetSchemaCatalogRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetSchemaCatalogRequest {
+    return new GetSchemaCatalogRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetSchemaCatalogRequest {
+    return new GetSchemaCatalogRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetSchemaCatalogRequest {
+    return new GetSchemaCatalogRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetSchemaCatalogRequest | PlainMessage<GetSchemaCatalogRequest> | undefined, b: GetSchemaCatalogRequest | PlainMessage<GetSchemaCatalogRequest> | undefined): boolean {
+    return proto3.util.equals(GetSchemaCatalogRequest, a, b);
+  }
+}
+
+/**
+ * GetSchemaCatalogResponse is the user schema and the schema token it
+ * corresponds to.
+ *
+ * The relations are read in one REPEATABLE READ transaction, the one the token
+ * is computed in. The texts PostgreSQL deparses (definitions, expressions) are
+ * read from its catalog caches, which see every commit, so DDL that commits
+ * during the read can show in them without being in schema_token. The primary
+ * then reports a different token on its health stream, and the caller reads
+ * again.
+ *
+ * @generated from message multipoolermanagerdata.GetSchemaCatalogResponse
+ */
+export class GetSchemaCatalogResponse extends Message<GetSchemaCatalogResponse> {
+  /**
+   * schema_token is the schema token of this read, never empty. It is
+   * comparable only with other tokens from the same pooler: the ones on its
+   * health stream (StreamPoolerHealthResponse.schema_token) and in its earlier
+   * responses.
+   *
+   * @generated from field: string schema_token = 1;
+   */
+  schemaToken = "";
+
+  /**
+   * relations is every relation of the user schema, ordered by schema name and
+   * then name, both bytewise. It has the relation kinds and schemas the token
+   * covers: tables, partitioned tables, views, materialized views and foreign
+   * tables, outside the pg_* schemas, information_schema and the multigres
+   * schema.
+   *
+   * @generated from field: repeated schemacatalog.Relation relations = 2;
+   */
+  relations: Relation[] = [];
+
+  constructor(data?: PartialMessage<GetSchemaCatalogResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.GetSchemaCatalogResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "schema_token", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "relations", kind: "message", T: Relation, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetSchemaCatalogResponse {
+    return new GetSchemaCatalogResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetSchemaCatalogResponse {
+    return new GetSchemaCatalogResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetSchemaCatalogResponse {
+    return new GetSchemaCatalogResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetSchemaCatalogResponse | PlainMessage<GetSchemaCatalogResponse> | undefined, b: GetSchemaCatalogResponse | PlainMessage<GetSchemaCatalogResponse> | undefined): boolean {
+    return proto3.util.equals(GetSchemaCatalogResponse, a, b);
   }
 }
 

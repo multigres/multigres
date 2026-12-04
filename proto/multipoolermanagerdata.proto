@@ -19,6 +19,7 @@ package multipoolermanagerdata;
 import "clustermetadata.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "schemacatalog.proto";
 import "shardingcatalog.proto";
 
 option go_package = "github.com/multigres/multigres/go/pb/multipoolermanagerdata";
@@ -965,6 +966,33 @@ message GetRoutingSnapshotResponse {
   // consensus_rule is the rule under which this pooler was the catalog
   // shard's primary for the whole read, set in both cases.
   clustermetadata.RuleNumber consensus_rule = 5;
+}
+
+// GetSchemaCatalogRequest asks a shard's primary for the user schema of its
+// database.
+message GetSchemaCatalogRequest {}
+
+// GetSchemaCatalogResponse is the user schema and the schema token it
+// corresponds to.
+//
+// The relations are read in one REPEATABLE READ transaction, the one the token
+// is computed in. The texts PostgreSQL deparses (definitions, expressions) are
+// read from its catalog caches, which see every commit, so DDL that commits
+// during the read can show in them without being in schema_token. The primary
+// then reports a different token on its health stream, and the caller reads
+// again.
+message GetSchemaCatalogResponse {
+  // schema_token is the schema token of this read, never empty. It is
+  // comparable only with other tokens from the same pooler: the ones on its
+  // health stream (StreamPoolerHealthResponse.schema_token) and in its earlier
+  // responses.
+  string schema_token = 1;
+  // relations is every relation of the user schema, ordered by schema name and
+  // then name, both bytewise. It has the relation kinds and schemas the token
+  // covers: tables, partitioned tables, views, materialized views and foreign
+  // tables, outside the pg_* schemas, information_schema and the multigres
+  // schema.
+  repeated schemacatalog.Relation relations = 2;
 }
 
 // =============================================================================

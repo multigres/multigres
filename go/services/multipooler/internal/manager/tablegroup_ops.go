@@ -186,14 +186,22 @@ func (pm *MultipoolerManager) checkCatalogPrimary(ctx context.Context) error {
 // catalogPrimaryRule is checkCatalogPrimary that also returns the consensus
 // rule this pooler is the primary under.
 func (pm *MultipoolerManager) catalogPrimaryRule(ctx context.Context) (*clustermetadatapb.RuleNumber, error) {
+	return pm.primaryRule(ctx, "the catalog shard")
+}
+
+// primaryRule returns the consensus rule this pooler is the elected primary
+// under, by the checks checkCatalogPrimary describes. shard names the pooler's
+// shard in the error of a pooler that is not ("the catalog shard", "its
+// shard").
+func (pm *MultipoolerManager) primaryRule(ctx context.Context, shard string) (*clustermetadatapb.RuleNumber, error) {
 	if err := pm.checkPrimaryGuardrails(ctx); err != nil {
 		return nil, err
 	}
 	rs := pm.stateManager.RoutingState()
 	if role := rs.GetRole(); role != clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY {
 		return nil, &roleMismatchError{message: fmt.Sprintf(
-			"operation not allowed: this pooler is not the elected primary of the catalog shard (routing role %s, service_id: %s)",
-			role, pm.serviceID.String())}
+			"operation not allowed: this pooler is not the elected primary of %s (routing role %s, service_id: %s)",
+			shard, role, pm.serviceID.String())}
 	}
 	return rs.GetRule(), nil
 }

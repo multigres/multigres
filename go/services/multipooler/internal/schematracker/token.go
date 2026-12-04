@@ -38,11 +38,31 @@ SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
        pg_catalog.set_config('lc_monetary', 'C', true),
        pg_catalog.set_config('quote_all_identifiers', 'off', true)`
 
+// userSchemaFilter selects the user schemas among the pg_namespace rows aliased
+// n: every schema but the pg_* ones, information_schema and the multigres
+// sidecar schema. The token and the catalog read (ReadCatalog) both use it, so
+// the two always cover the same schemas.
+const userSchemaFilter = `n.nspname NOT LIKE 'pg\_%'
+    AND n.nspname NOT IN ('information_schema', 'multigres')`
+
+// userRelationsCTE is the common table expression rels(oid): the relations of
+// the user schema, of the kinds the gateway's catalog holds (ordinary and
+// partitioned tables, views, materialized views, foreign tables). Like
+// userSchemaFilter it is shared by the token and the catalog read.
+const userRelationsCTE = `rels AS (
+  SELECT c.oid
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND ` + userSchemaFilter + `
+)`
+
 // schemaHashQuery hashes a canonical dump of the user schema: one line per schema,
 // relation, column, default, index, constraint, rewrite rule and policy, named
 // rather than identified by OID, sorted bytewise and hashed with sha256.
 //
-// It covers the catalog rows the gateway's catalog cache will load. Objects in
+// It covers the catalog rows the gateway's catalog cache loads (ReadCatalog),
+// and more: partitioning, rewrite rules and policies. Objects in
 // pg_* schemas, information_schema and the multigres sidecar schema are left
 // out: they are not user schema, and the sidecar changes on its own (heartbeat,
 // sharding catalog). Statistics (reltuples, relpages) are left out too, since
@@ -51,19 +71,11 @@ SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),
 // The token is compared only with earlier tokens from the same pooler, so the
 // dump may change between releases; a changed dump costs one extra reload.
 const schemaHashQuery = `
-WITH rels AS (
-  SELECT c.oid
-  FROM pg_catalog.pg_class c
-  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    AND n.nspname NOT LIKE 'pg\_%'
-    AND n.nspname NOT IN ('information_schema', 'multigres')
-),
+WITH ` + userRelationsCTE + `,
 lines(line) AS (
   SELECT pg_catalog.format('schema %I', n.nspname)
   FROM pg_catalog.pg_namespace n
-  WHERE n.nspname NOT LIKE 'pg\_%'
-    AND n.nspname NOT IN ('information_schema', 'multigres')
+  WHERE ` + userSchemaFilter + `
   UNION ALL
   SELECT pg_catalog.format('rel %s %s %s %s %s %s',
            c.oid::pg_catalog.regclass, c.relkind, c.relrowsecurity, c.relforcerowsecurity,
@@ -124,7 +136,14 @@ func computeToken(ctx context.Context, qs executor.InternalQueryService) (string
 		return "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	return readToken(ctx, tx)
+}
 
+// readToken pins the settings in tx and computes the schema token there. The
+// pins are local to the transaction (set_config's is_local), so they last
+// until it ends, apply to every later statement in it, and never reach the
+// pooled connection.
+func readToken(ctx context.Context, tx executor.InternalTx) (string, error) {
 	if _, err := tx.Query(ctx, pinSettingsQuery); err != nil {
 		return "", err
 	}
