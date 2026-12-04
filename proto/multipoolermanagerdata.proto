@@ -1198,3 +1198,25 @@ message AckFencesRequest {
 // exists is recorded.
 message AckFencesResponse {
 }
+
+// RegisterShardPrimaryRequest registers the sender as its shard's primary in
+// the catalog (see RegisterShardPrimary). The shard is matched as the pooler
+// matches its own fences: by tablegroup id when it has one, else by
+// tablegroup name, then by shard name.
+message RegisterShardPrimaryRequest {
+  // tablegroup_id is the catalog id of the pooler's tablegroup, 0 when it has
+  // none (the default tablegroup).
+  int64 tablegroup_id = 1;
+  // tablegroup is the name of the pooler's tablegroup, used when
+  // tablegroup_id is 0.
+  string tablegroup = 2;
+  // shard is the name of the pooler's shard, e.g. "0-80".
+  string shard = 3;
+  // consensus_rule is the routing rule the pooler is primary under.
+  clustermetadata.RuleNumber consensus_rule = 4;
+  // pooler_id is the pooler's component id.
+  string pooler_id = 5;
+}
+
+message RegisterShardPrimaryResponse {
+}

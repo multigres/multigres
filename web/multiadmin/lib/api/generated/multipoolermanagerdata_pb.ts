@@ -4635,3 +4635,112 @@ export class AckFencesResponse extends Message<AckFencesResponse> {
   }
 }
 
+/**
+ * RegisterShardPrimaryRequest registers the sender as its shard's primary in
+ * the catalog (see RegisterShardPrimary). The shard is matched as the pooler
+ * matches its own fences: by tablegroup id when it has one, else by
+ * tablegroup name, then by shard name.
+ *
+ * @generated from message multipoolermanagerdata.RegisterShardPrimaryRequest
+ */
+export class RegisterShardPrimaryRequest extends Message<RegisterShardPrimaryRequest> {
+  /**
+   * tablegroup_id is the catalog id of the pooler's tablegroup, 0 when it has
+   * none (the default tablegroup).
+   *
+   * @generated from field: int64 tablegroup_id = 1;
+   */
+  tablegroupId = protoInt64.zero;
+
+  /**
+   * tablegroup is the name of the pooler's tablegroup, used when
+   * tablegroup_id is 0.
+   *
+   * @generated from field: string tablegroup = 2;
+   */
+  tablegroup = "";
+
+  /**
+   * shard is the name of the pooler's shard, e.g. "0-80".
+   *
+   * @generated from field: string shard = 3;
+   */
+  shard = "";
+
+  /**
+   * consensus_rule is the routing rule the pooler is primary under.
+   *
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 4;
+   */
+  consensusRule?: RuleNumber;
+
+  /**
+   * pooler_id is the pooler's component id.
+   *
+   * @generated from field: string pooler_id = 5;
+   */
+  poolerId = "";
+
+  constructor(data?: PartialMessage<RegisterShardPrimaryRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.RegisterShardPrimaryRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "shard", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "consensus_rule", kind: "message", T: RuleNumber },
+    { no: 5, name: "pooler_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RegisterShardPrimaryRequest {
+    return new RegisterShardPrimaryRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RegisterShardPrimaryRequest {
+    return new RegisterShardPrimaryRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RegisterShardPrimaryRequest {
+    return new RegisterShardPrimaryRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RegisterShardPrimaryRequest | PlainMessage<RegisterShardPrimaryRequest> | undefined, b: RegisterShardPrimaryRequest | PlainMessage<RegisterShardPrimaryRequest> | undefined): boolean {
+    return proto3.util.equals(RegisterShardPrimaryRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.RegisterShardPrimaryResponse
+ */
+export class RegisterShardPrimaryResponse extends Message<RegisterShardPrimaryResponse> {
+  constructor(data?: PartialMessage<RegisterShardPrimaryResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.RegisterShardPrimaryResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RegisterShardPrimaryResponse {
+    return new RegisterShardPrimaryResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RegisterShardPrimaryResponse {
+    return new RegisterShardPrimaryResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RegisterShardPrimaryResponse {
+    return new RegisterShardPrimaryResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RegisterShardPrimaryResponse | PlainMessage<RegisterShardPrimaryResponse> | undefined, b: RegisterShardPrimaryResponse | PlainMessage<RegisterShardPrimaryResponse> | undefined): boolean {
+    return proto3.util.equals(RegisterShardPrimaryResponse, a, b);
+  }
+}
+
