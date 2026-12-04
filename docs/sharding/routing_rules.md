@@ -332,12 +332,6 @@ traffic planned for `A` to `B`'s poolers, so while it is in effect a fence on
 that a rule routes must fence the rule's target too, as a rule change already
 must (see `SetRoutingRules` above).
 
-`FenceScopes` still writes `FENCED` directly and refreshes no pooler, so until
-the caller has refreshed every pooler of every scope, the fence is not
-enforced everywhere. A later change makes `FenceScopes` write the whole list as
-`FENCING`, refresh and drain every pooler of every scope in parallel, and only
-then write the list as `FENCED`.
-
 When a statement is refused with `MTF02`, the gateway
 (`go/services/multigateway/executor/fence.go`) waits until its cached catalog
 snapshot no longer fences the tablegroup and shard that refused it, then plans
