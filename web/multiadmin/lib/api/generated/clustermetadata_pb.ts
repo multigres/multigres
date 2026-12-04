@@ -2003,6 +2003,11 @@ export class LsnPosition extends Message<LsnPosition> {
  * promises. It is not used on the wire elsewhere — ConsensusStatus surfaces
  * term_revocation and recruit_blocked_until as separate top-level fields.
  *
+ * It is stored as JSON and read ignoring unknown keys, so never rename a field
+ * or enum value in it or in any message it contains: a pooler would read an
+ * older file as if the promise were absent. Adding fields is safe.
+ * TestPromisesFile_ReadsFrozenFormat guards this.
+ *
  * @generated from message clustermetadata.ConsensusPromises
  */
 export class ConsensusPromises extends Message<ConsensusPromises> {
