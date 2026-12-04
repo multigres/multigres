@@ -24,6 +24,7 @@ import (
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
+	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
 // The tablegroup completion loop.
@@ -85,7 +86,7 @@ func (pm *MultipoolerManager) startTableGroupOperationsLocked() {
 	if !pm.isCatalogShard() {
 		return
 	}
-	go pm.runTableGroupOperations(pm.ctx)
+	go pm.runTableGroupOperations(telemetry.WithTask(pm.ctx, "tablegroup-operations"))
 }
 
 // runTableGroupOperations runs a pass immediately and then every
@@ -465,6 +466,12 @@ func (pm *MultipoolerManager) finishDropTableGroup(ctx context.Context, name str
 			"DELETE FROM multigres.shard WHERE tablegroup_id = $1 AND EXISTS (SELECT 1 FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2)",
 			id, tableGroupStateDropping); err != nil {
 			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to delete shards")
+		}
+		// A foreign tablegroup's row goes with it, which releases its connection.
+		if _, err := tx.QueryArgs(ctx,
+			"DELETE FROM multigres.foreign_tablegroup WHERE tablegroup_id = $1 AND EXISTS (SELECT 1 FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2)",
+			id, tableGroupStateDropping); err != nil {
+			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to delete foreign tablegroup")
 		}
 		res, err = tx.QueryArgs(ctx,
 			"DELETE FROM multigres.tablegroup WHERE tablegroup_id = $1 AND state = $2 RETURNING tablegroup_id",

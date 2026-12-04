@@ -51,8 +51,9 @@ var catalogFormat1Columns = map[string][]string{
 		"rule_id", "operation_id", "scope", "from_tablegroup_id", "from_table_id", "to_tablegroup_id",
 		"to_shard_id", "to_shard_key_id", "created_at", "created_version",
 	},
-	"connections":     {"connection_id", "name", "dsn", "owner_role", "created_at", "conninfo"},
-	"admission_fence": {"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version"},
+	"connections":        {"connection_id", "name", "dsn", "owner_role", "created_at", "conninfo"},
+	"admission_fence":    {"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version"},
+	"foreign_tablegroup": {"tablegroup_id", "connection_id"},
 }
 
 // legacyCatalogSQL replaces the format 1 catalog with the pre-versioning
@@ -61,7 +62,7 @@ const legacyCatalogSQL = `BEGIN;
 DROP VIEW IF EXISTS multigres.stat_migration, multigres.operations;
 DROP FUNCTION IF EXISTS multigres.cancel_operation(uuid);
 ALTER TABLE multigres.migration DROP CONSTRAINT IF EXISTS migration_connections_fkey;
-DROP TABLE multigres.admission_fence, multigres.routing_rule, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
+DROP TABLE multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.routing_rule, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
 	multigres.tablegroup_table, multigres.shard, multigres.tablegroup, multigres.operation,
 	multigres.connections, multigres.catalog_state;
 CREATE TABLE multigres.tablegroup (
@@ -140,6 +141,24 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 	// migrator's schema ensure adds on this (the catalog) shard, right after the catalog.
 	requireMigrationForeignKey(t, db)
 
+	// A foreign tablegroup references its tablegroup and its connection by foreign keys, which a
+	// fresh catalog and an upgraded one both have.
+	foreignKeys := map[string]string{}
+	rows, err := db.Query(`SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid = 'multigres.foreign_tablegroup'::regclass AND contype = 'f'`)
+	require.NoError(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var name, def string
+		require.NoError(t, rows.Scan(&name, &def))
+		foreignKeys[name] = def
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, map[string]string{
+		"foreign_tablegroup_tablegroup_id_fkey": "FOREIGN KEY (tablegroup_id) REFERENCES multigres.tablegroup(tablegroup_id)",
+		"foreign_tablegroup_connection_id_fkey": "FOREIGN KEY (connection_id) REFERENCES multigres.connections(connection_id)",
+	}, foreignKeys)
+
 	var formatVersion int
 	var routingVersion, planEpoch int64
 	require.NoError(t, db.QueryRow(`SELECT format_version, routing_version, plan_epoch FROM multigres.catalog_state`).
@@ -172,7 +191,7 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 		  AND pg_get_constraintdef(oid) LIKE '%type%'`).Scan(&typeChecks))
 	assert.Zero(t, typeChecks, "shard_index.type must not be limited to a fixed list")
 
-	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "routing_rule", "admission_fence"} {
+	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "routing_rule", "admission_fence", "foreign_tablegroup"} {
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM multigres.`+table).Scan(&n))
 		assert.Zero(t, n, "multigres.%s should start empty", table)

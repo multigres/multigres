@@ -94,6 +94,15 @@ func (t *target) CheckDropPrivilege(ctx context.Context, tables []string, caller
 		fmt.Sprintf("role %q lacks DROP privilege on existing target table(s): %s", callerRole, strings.Join(forbidden, ", ")), "")
 }
 
+// ConnectionUseDeniedSQL returns a row when role $1 may not use a connection
+// whose owner_role is $2: $1 is not $2 and has no USAGE on it through
+// membership, or $2 no longer exists. Callers skip it when either role is
+// empty. See CheckConnectionOwnership.
+const ConnectionUseDeniedSQL = `SELECT 1
+FROM (VALUES ($2::name)) AS t(owner)
+LEFT JOIN pg_roles r ON r.rolname = t.owner
+WHERE r.rolname IS NULL OR NOT pg_has_role($1::name, r.rolname, 'USAGE')`
+
 // CheckConnectionOwnership verifies that callerRole could use the connection
 // ownerRole created, under PostgreSQL's own privilege model — pg_has_role's
 // USAGE check covers both the creator itself and any role whose privileges
@@ -113,11 +122,7 @@ func (t *target) CheckDropPrivilege(ctx context.Context, tables []string, caller
 // feeds it NULL instead in that case, which the STRICT pg_has_role returns
 // NULL for rather than erroring, so the OR still treats it as denied.
 func (t *target) CheckConnectionOwnership(ctx context.Context, callerRole, ownerRole string) error {
-	sql := `SELECT 1
-FROM (VALUES ($2::name)) AS t(owner)
-LEFT JOIN pg_roles r ON r.rolname = t.owner
-WHERE r.rolname IS NULL OR NOT pg_has_role($1::name, r.rolname, 'USAGE')`
-	res, err := t.qs.QueryAdminArgs(ctx, sql, callerRole, ownerRole)
+	res, err := t.qs.QueryAdminArgs(ctx, ConnectionUseDeniedSQL, callerRole, ownerRole)
 	if err != nil {
 		return fmt.Errorf("check connection ownership: %w", err)
 	}
@@ -518,88 +523,6 @@ func (t *target) DropPublication(ctx context.Context, name string) error {
 	return nil
 }
 
-// CreateSubscription creates a logical-replication subscription on the local
-// Postgres. conninfo is the source DSN, evaluated by the local Postgres. Uses
-// QueryAdminNoQueryText, not QueryAdmin: the statement's quoted CONNECTION
-// clause carries conninfo as-is, password included, and QueryAdmin's blanket
-// IncludeQueryText tracing would otherwise attach that plaintext password to
-// a span as db.query.text — confirmed against the tracing layer's own
-// semconv.DBQueryText call.
-func (t *target) CreateSubscription(ctx context.Context, name, conninfo, publication string, copyData bool) error {
-	// create_slot defaults on (slotName ""): the forward IMPORT subscription and
-	// the EXPORT->IMPORT reverse subscription both make their own slot on the
-	// external source they dial. Only the IMPORT->EXPORT reverse subscription,
-	// which dials the target through the gateway, attaches to a pre-created slot.
-	if _, err := t.qs.QueryAdminNoQueryText(ctx, createSubscriptionSQL(name, conninfo, publication, copyData, "")); err != nil {
-		return fmt.Errorf("create subscription: %w", err)
-	}
-	return nil
-}
-
-// DropSubscription drops a subscription (releasing its slot on the source) on
-// the local Postgres. Idempotent.
-func (t *target) DropSubscription(ctx context.Context, name string) error {
-	stmt := "DROP SUBSCRIPTION IF EXISTS " + ast.QuoteIdentifier(name)
-	if _, err := t.qs.QueryAdmin(ctx, stmt); err != nil {
-		return fmt.Errorf("drop subscription: %w", err)
-	}
-	return nil
-}
-
-// SubscriptionStatus is the derived view of a subscription's progress, read live
-// from pg_subscription_rel and pg_stat_subscription (never persisted).
-type SubscriptionStatus struct {
-	TotalRelations int64
-	ReadyRelations int64
-	CaughtUp       bool
-	ReceivedLSN    string
-	LatestEndLSN   string
-	// LagBytes / LagSeconds are the live replication lag measured on the current
-	// publisher (source in IMPORT, target in EXPORT). They are NOT filled by
-	// SubscriptionStatus (which is purely subscription-derived); Coordinator.liveStatus
-	// populates them best-effort via ReplicationLag so the projection can surface them.
-	LagBytes   uint64
-	LagSeconds float64
-}
-
-const subscriptionStatusSQL = `SELECT count(r.*),
-		        count(r.*) FILTER (WHERE r.srsubstate = 'r'),
-		        coalesce(max(ss.received_lsn)::text, ''),
-		        coalesce(max(ss.latest_end_lsn)::text, '')
-		 FROM pg_subscription s
-		 LEFT JOIN pg_subscription_rel r ON r.srsubid = s.oid
-		 LEFT JOIN pg_stat_subscription ss ON ss.subid = s.oid AND ss.relid IS NULL
-		 WHERE s.subname = $1`
-
-// SubscriptionStatus reads a subscription's copy/stream progress via the admin
-// pool in a single query.
-//
-// The per-relation counts come from pg_subscription_rel; the stream position
-// comes from the main apply worker's pg_stat_subscription row (relid IS NULL —
-// tablesync workers have relid set). That row is absent until the apply worker
-// connects, so it is LEFT JOINed and the LSNs coalesce to the empty string.
-// Because it is an aggregate with no GROUP BY, the query returns exactly one row
-// even for a missing/empty subscription (zero counts, empty LSNs), so the caller
-// never special-cases a missing row.
-func (t *target) SubscriptionStatus(ctx context.Context, name string) (*SubscriptionStatus, error) {
-	res, err := t.qs.QueryAdminArgs(ctx, subscriptionStatusSQL, name)
-	if err != nil {
-		return nil, fmt.Errorf("read subscription status: %w", err)
-	}
-	st := &SubscriptionStatus{}
-	if err := executor.ScanSingleRow(res, &st.TotalRelations, &st.ReadyRelations, &st.ReceivedLSN, &st.LatestEndLSN); err != nil {
-		return nil, fmt.Errorf("scan subscription status: %w", err)
-	}
-	st.CaughtUp = st.TotalRelations > 0 && st.ReadyRelations == st.TotalRelations
-	return st, nil
-}
-
-// SubscriptionExists reports whether a subscription with the given name exists on
-// the local Postgres. Used to make the direction switch idempotent on resume.
-func (t *target) SubscriptionExists(ctx context.Context, name string) (bool, error) {
-	return t.existsCount(ctx, "SELECT count(*) FROM pg_subscription WHERE subname = $1", name)
-}
-
 // PublicationExists reports whether a publication with the given name exists.
 func (t *target) PublicationExists(ctx context.Context, name string) (bool, error) {
 	return t.existsCount(ctx, "SELECT count(*) FROM pg_publication WHERE pubname = $1", name)
@@ -815,29 +738,6 @@ func (t *target) AdvanceSequences(ctx context.Context, tables []string, margin i
 		}
 	}
 	return nil
-}
-
-// createSubscriptionSQL builds a CREATE SUBSCRIPTION statement. conninfo is a
-// string literal (no bind params for utility DDL), doubly quoted — as a libpq
-// conninfo by the caller and as a SQL string literal here — and must never be
-// logged. When slotName is non-empty, the subscription attaches to a
-// pre-existing slot (create_slot = false) instead of creating its own — used
-// by the EXPORT reverse subscription, whose slot is pre-created on the target
-// during the switch so it captures every post-switch write.
-func createSubscriptionSQL(name, conninfo, publication string, copyData bool, slotName string) string {
-	// PostgreSQL defaults subscriptions to asynchronous commits, which bypass
-	// the configured physical replication quorum.
-	opts := fmt.Sprintf("copy_data = %t, synchronous_commit = on", copyData)
-	if slotName != "" {
-		opts += ", create_slot = false, slot_name = " + ast.QuoteIdentifier(slotName)
-	}
-	return fmt.Sprintf(
-		"CREATE SUBSCRIPTION %s CONNECTION %s PUBLICATION %s WITH (%s)",
-		ast.QuoteIdentifier(name),
-		ast.QuoteStringLiteral(conninfo),
-		ast.QuoteIdentifier(publication),
-		opts,
-	)
 }
 
 // createPublicationSQL builds a CREATE PUBLICATION ... FOR TABLE statement,

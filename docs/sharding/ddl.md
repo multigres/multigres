@@ -6,8 +6,8 @@ document grows with the implementation: it currently covers tablegroups.
 Table placement and shard keys will be added when their syntax lands.
 
 **Status:** the syntax below is parsed and deparsed by `go/common/parser`
-(grammar in `postgres.y`, nodes in `ast/sharding.go`). `CREATE TABLEGROUP` and
-`DROP TABLEGROUP` execute in the gateway when it runs with
+(grammar in `postgres.y`, nodes in `ast/sharding.go`). `CREATE [FOREIGN]
+TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` execute in the gateway when it runs with
 `--enable-tablegroup-ddl`; how they record intent, provision and complete is
 in [tablegroup-operations.md](tablegroup-operations.md). Only `CREATE
 TABLEGROUP` works end to end today: the catalog primary does not implement the
@@ -36,6 +36,9 @@ quoted: `"default"`.
 CREATE TABLEGROUP [IF NOT EXISTS] group_name
     [SHARDS ('range' [, ...])];
 
+CREATE FOREIGN TABLEGROUP [IF NOT EXISTS] group_name
+    CONNECTION connection_name;
+
 ALTER TABLEGROUP group_name RENAME TO new_name;
 
 ALTER TABLEGROUP group_name
@@ -43,17 +46,33 @@ ALTER TABLEGROUP group_name
     INTO ('target_range' [, ...]);
 
 DROP TABLEGROUP [IF EXISTS] group_name [RESTRICT | CASCADE];
+
+DROP FOREIGN TABLEGROUP [IF EXISTS] group_name [RESTRICT | CASCADE];
 ```
 
 Without `SHARDS`, a tablegroup has a single shard, `0-inf`, and is unsharded.
 A tablegroup is sharded exactly when it has more than one shard.
+
+A foreign tablegroup is served by the external database that
+`connection_name` names, a connection created with `CREATE CONNECTION`,
+instead of postgres instances of its own. It has one shard, `0-inf`, and no
+`SHARDS` clause. The connection must exist, be one the caller's role may use
+(as for `CREATE MIGRATION`), name one server, serve the database the cluster
+serves, and not already serve another foreign tablegroup. The default
+tablegroup is never foreign, and the connection cannot be dropped while a
+foreign tablegroup uses it. `IF NOT EXISTS` finds a
+managed tablegroup of the name, or a foreign one on another connection, an
+error, not a skipped statement. `DROP TABLEGROUP` refuses a foreign
+tablegroup and `DROP FOREIGN TABLEGROUP` a managed one (`wrong_object_type`),
+as `DROP TABLE` and `DROP FOREIGN TABLE` do. `ALTER TABLEGROUP` has no foreign
+form. See [tablegroup-operations.md](tablegroup-operations.md).
 
 A tablegroup name is a lowercase DNS label: letters, digits and hyphens,
 starting and ending with a letter or digit, at most 25 characters. The name is
 reused as a Kubernetes resource name, a pooler flag and a backup path, so it is
 held to the strictest of their rules.
 
-`CREATE TABLEGROUP` and `DROP TABLEGROUP` require a superuser. Like
+`CREATE [FOREIGN] TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` require a superuser. Like
 `CREATE DATABASE`, they cannot run inside a transaction block, a pipeline or a
 function body, nor in a read-only session, which includes every session on the
 gateway's replica-reads port. They return once the change is complete: for

@@ -82,7 +82,10 @@ import (
 // has ended the fence's work, so a closed gate is a drained one. A drain that
 // could not (a kill not confirmed, or work still left at its bound) leaves the
 // gate draining with no drain running: it refuses all new work, the pools stay
-// sealed, and the next read that finds the fence drains again.
+// sealed, and the next read that finds the fence drains again. Because a
+// closed gate on a primary is a drained one, it is what the manager records
+// in the catalog as an ack of the fence (FenceClosedOnPrimary; manager
+// fence_refresh.go); a draining gate, or a replica's closed one, is not.
 //
 // Transitions, each under s.mu:
 //
@@ -157,7 +160,8 @@ type fenceGate struct {
 	// becomes primary. A read takes it before it reads the catalog, and
 	// ApplyFence refuses the read (ABORTED) when it has changed: the read
 	// began before the promotion (see the checks at the top of this file).
-	epoch uint64
+	epoch       uint64
+	unreadSince time.Time // set at the reset, not the first failed retry
 	// floor is the position of the newest snapshot a read applied. ApplyFence
 	// refuses a read of an older one (UNAVAILABLE): a deposed catalog primary
 	// may still answer (see the checks at the top of this file). Resets keep
@@ -213,6 +217,7 @@ func (g *fenceGate) endDrain() {
 func (g *fenceGate) reset() {
 	g.endDrain()
 	g.state = fenceGateUnread
+	g.unreadSince = time.Now()
 	g.epoch++
 	g.notify()
 }
@@ -250,6 +255,10 @@ func (g fenceGateState) String() string {
 func (s *QueryPoolerServer) checkFenceLocked(kind RequestKind) error {
 	if s.routingRole != servingstate.RoutingRolePrimary || s.fence.admits(kind) {
 		return nil
+	}
+	if s.fence.state == fenceGateUnread {
+		// Keep the retry signal older gateways understand, without claiming a fence exists.
+		return mterrors.MTF02Unread.New()
 	}
 	return mterrors.MTF02.New()
 }
@@ -343,14 +352,30 @@ func (s *QueryPoolerServer) FenceGateChanged() <-chan struct{} {
 // reader: unread, a read before it admits work again; closed (draining or
 // closed), a periodic re-read, so an unfence it missed is eventually applied.
 // Both are false on a replica and on a gate that is off or open.
-func (s *QueryPoolerServer) FenceReadState() (unread, closed bool) {
+func (s *QueryPoolerServer) FenceReadState() (unreadSince time.Time, closed bool, epoch uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.routingRole != servingstate.RoutingRolePrimary {
-		return false, false
+		return time.Time{}, false, s.fence.epoch
 	}
-	return s.fence.state == fenceGateUnread,
-		s.fence.state == fenceGateDraining || s.fence.state == fenceGateClosed
+	if s.fence.state == fenceGateUnread {
+		return s.fence.unreadSince, false, s.fence.epoch
+	}
+	return time.Time{}, s.fence.state == fenceGateDraining || s.fence.state == fenceGateClosed, s.fence.epoch
+}
+
+// FenceClosedOnPrimary reports whether the pooler is routing primary with its
+// gate closed in epoch: a primary's gate closes only once its drain has ended
+// the fence's work, and every promotion advances the epoch, so it means the
+// pooler was drained as primary for the fences read in epoch. That is when
+// the manager may acknowledge them. A replica's gate closes with no drain, a
+// draining gate (a failed drain included) has not ended the work, and a
+// changed epoch means the pooler became primary again since the read, so all
+// report false. A demotion right after the check does not undo the drain.
+func (s *QueryPoolerServer) FenceClosedOnPrimary(epoch uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.routingRole == servingstate.RoutingRolePrimary && s.fence.state == fenceGateClosed && s.fence.epoch == epoch
 }
 
 // FenceRead is one read of the fences on the pooler's scope, for ApplyFence.
@@ -450,7 +475,7 @@ func (s *QueryPoolerServer) ApplyFence(ctx context.Context, read FenceRead, drai
 	drainErr := s.runDrain(drainCtx, drainSpec{
 		reason:  drainReasonFence,
 		role:    role,
-		timeout: s.fenceDrainTimeout(drainTimeout),
+		timeout: s.FenceDrainTimeout(drainTimeout),
 		phase:   &g.drainPhase,
 		seal:    d.seal,
 		refusal: mterrors.MTF02.New(),
@@ -511,9 +536,9 @@ func (s *QueryPoolerServer) awaitFenceDrain(ctx context.Context, epoch uint64, d
 	return errFenceDrainCancelled()
 }
 
-// fenceDrainTimeout bounds a fence drain: requested if positive, else the
-// drain grace period if positive, else defaultFenceDrainTimeout.
-func (s *QueryPoolerServer) fenceDrainTimeout(requested time.Duration) time.Duration {
+// FenceDrainTimeout is the bound of a fence drain: requested if positive, else
+// the drain grace period if positive, else defaultFenceDrainTimeout.
+func (s *QueryPoolerServer) FenceDrainTimeout(requested time.Duration) time.Duration {
 	switch {
 	case requested > 0:
 		return requested

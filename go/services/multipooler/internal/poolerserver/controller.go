@@ -86,14 +86,24 @@ type PoolerController interface {
 	// UNAVAILABLE. Calls may run concurrently. See fence_gate.go.
 	ApplyFence(ctx context.Context, read FenceRead, drainTimeout time.Duration) error
 
+	// FenceDrainTimeout returns the bound ApplyFence drains with for a
+	// requested drainTimeout: it if positive, else the pooler's drain grace
+	// period if positive, else 30 seconds.
+	FenceDrainTimeout(requested time.Duration) time.Duration
+
 	// FenceGateChanged receives a value whenever the fence gate is armed,
 	// reset (the pooler became primary) or closed.
 	FenceGateChanged() <-chan struct{}
 
-	// FenceReadState reports what the fence gate of a primary needs: unread,
+	// FenceReadState reports the epoch together with what a primary needs: a nonzero unreadSince,
 	// a fence read before it admits work; closed, a periodic re-read for a
-	// missed unfence. Both are false on a replica.
-	FenceReadState() (unread, closed bool)
+	// missed unfence. Neither read is needed on a replica.
+	FenceReadState() (unreadSince time.Time, closed bool, epoch uint64)
+
+	// FenceClosedOnPrimary reports whether the pooler is routing primary and
+	// its fence gate closed, drained, in epoch: when the fences read in epoch
+	// may be acknowledged.
+	FenceClosedOnPrimary(epoch uint64) bool
 
 	// AwaitStateChange blocks until the pooler's routing role and serving status
 	// match the given targets, or ctx is cancelled. Used by the health streamer to

@@ -181,3 +181,39 @@ func TestSelectFittestLeader(t *testing.T) {
 		assert.True(t, sawA && sawB, "both tied candidates must be reachable, not just one")
 	})
 }
+
+var resigningStatus = &clustermetadatapb.AvailabilityStatus{
+	LeadershipStatus: &clustermetadatapb.LeadershipStatus{
+		LeaderTerm: 5,
+		Signal:     clustermetadatapb.LeadershipSignal_LEADERSHIP_SIGNAL_REQUESTING_DEMOTION,
+	},
+}
+
+func TestWithRecruitedAvailability(t *testing.T) {
+	a := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "a"}
+	b := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "b"}
+	aKey, bKey := topoclient.ClusterIDString(a), topoclient.ClusterIDString(b)
+	snapshotHealth := map[string]*multiorchdatapb.PoolerHealthState{aKey: {}, bKey: {}}
+	signalOf := func(h map[string]*multiorchdatapb.PoolerHealthState, key string) clustermetadatapb.LeadershipSignal {
+		return h[key].GetAvailabilityStatus().GetLeadershipStatus().GetSignal()
+	}
+
+	t.Run("a recruit's reported availability replaces the snapshot's", func(t *testing.T) {
+		got := withRecruitedAvailability(snapshotHealth, map[string]*clustermetadatapb.AvailabilityStatus{aKey: resigningStatus})
+		assert.Equal(t, clustermetadatapb.LeadershipSignal_LEADERSHIP_SIGNAL_REQUESTING_DEMOTION, signalOf(got, aKey))
+		assert.Equal(t, clustermetadatapb.LeadershipSignal_LEADERSHIP_SIGNAL_UNKNOWN, signalOf(got, bKey))
+		assert.Nil(t, snapshotHealth[aKey].GetAvailabilityStatus(), "the cohort snapshot is not modified")
+	})
+
+	t.Run("a recruit that reported nothing keeps the snapshot's", func(t *testing.T) {
+		health := map[string]*multiorchdatapb.PoolerHealthState{aKey: {AvailabilityStatus: resigningStatus}}
+		got := withRecruitedAvailability(health, nil)
+		assert.Equal(t, clustermetadatapb.LeadershipSignal_LEADERSHIP_SIGNAL_REQUESTING_DEMOTION, signalOf(got, aKey))
+	})
+
+	t.Run("a pooler outside the cohort is ignored", func(t *testing.T) {
+		other := topoclient.ClusterIDString(&clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "other"})
+		got := withRecruitedAvailability(snapshotHealth, map[string]*clustermetadatapb.AvailabilityStatus{other: resigningStatus})
+		assert.Len(t, got, 2)
+	})
+}

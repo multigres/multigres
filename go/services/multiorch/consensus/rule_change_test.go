@@ -116,8 +116,9 @@ func newRuleChangeCoordinator(t *testing.T, fc *rpcclient.FakeClient) *Coordinat
 
 // fixedProposal builds a trivial tryBuildProposal callback that returns a pre-built
 // proposal once at least minNodes statuses have been collected.
-func fixedProposal(minNodes int, proposal *consensusdatapb.CoordinatorProposal) func(*clustermetadatapb.TermRevocation, []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
-	return func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
+func fixedProposal(minNodes int, proposal *consensusdatapb.CoordinatorProposal) buildFromRecruits {
+	return func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		statuses := recruitedStatuses(recruits)
 		if len(statuses) >= minNodes {
 			return proposal, nil
 		}
@@ -335,7 +336,8 @@ func TestRun_EarlyExit(t *testing.T) {
 	// leader. Which node responds first is non-deterministic, so the proposal is
 	// built dynamically from the first available status.
 	addressByID, _ := buildCohortMaps(cohort)
-	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
+	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		statuses := recruitedStatuses(recruits)
 		if len(statuses) < 1 {
 			return nil, errors.New("no nodes yet")
 		}
@@ -370,7 +372,8 @@ func TestRun_InsufficientRecruitment(t *testing.T) {
 
 	// No RecruitResponses set → fake client returns empty response (nil ConsensusStatus).
 
-	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
+	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		statuses := recruitedStatuses(recruits)
 		return nil, fmt.Errorf("not enough nodes: have %d", len(statuses))
 	}
 
@@ -378,6 +381,39 @@ func TestRun_InsufficientRecruitment(t *testing.T) {
 	err := rc.Run(ctx, cohort, newTestRevocation(t, c, cohort))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "recruitment failed")
+}
+
+func TestRun_RecruitResponseNamingAnotherPoolerIsDropped(t *testing.T) {
+	ctx := context.Background()
+	fc := rpcclient.NewFakeClient()
+	c := newRuleChangeCoordinator(t, fc)
+
+	mp1 := makePoolerState("zone1", "mp1")
+	mp2 := makePoolerState("zone1", "mp2")
+	cohort := []*multiorchdatapb.PoolerHealthState{mp1, mp2}
+
+	setRecruitOK(fc, mp1)
+	// mp2 answers with mp1's identity and a resignation signal.
+	fc.RecruitResponses[topoclient.ComponentIDString(mp2.Multipooler.Id)] = &consensusdatapb.RecruitResponse{
+		ConsensusStatus:    &clustermetadatapb.ConsensusStatus{Id: mp1.Multipooler.Id},
+		AvailabilityStatus: resigningStatus,
+	}
+
+	var seen []*consensusdatapb.RecruitResponse
+	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		seen = recruits
+		if len(recruits) < 2 {
+			return nil, fmt.Errorf("not enough nodes: have %d", len(recruits))
+		}
+		return &consensusdatapb.CoordinatorProposal{}, nil
+	}
+
+	rc := c.newRuleChange("test", tryBuildProposal, nopCheckProposalPossible)
+	err := rc.Run(ctx, cohort, newTestRevocation(t, c, cohort))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "recruitment failed")
+	require.Len(t, seen, 1)
+	assert.Nil(t, seen[0].GetAvailabilityStatus())
 }
 
 func TestRun_BackoffOnRecentAcceptance(t *testing.T) {
@@ -482,7 +518,8 @@ func TestRun_LeaderPromoteFails(t *testing.T) {
 	// their results to the channel and returned, so writing fc.Errors here is
 	// safe — promoteAll goroutines haven't launched yet, establishing a
 	// happens-before edge via goroutine creation.
-	tryBuildProposal := func(rev *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
+	tryBuildProposal := func(rev *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		statuses := recruitedStatuses(recruits)
 		if len(statuses) < 2 {
 			return nil, errors.New("need 2 nodes")
 		}
@@ -609,7 +646,8 @@ func TestRun_StragglersGetSetTermPrimary(t *testing.T) {
 	// sleep briefly so mp2's goroutine has time to pass the gate, complete Recruit,
 	// and write its result to the buffered channel before Phase 2's select runs.
 	gateOpened := false
-	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
+	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		statuses := recruitedStatuses(recruits)
 		if len(statuses) < 1 {
 			return nil, errors.New("need at least 1 node")
 		}

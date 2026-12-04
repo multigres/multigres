@@ -252,6 +252,54 @@ func TestRoutingSnapshot(t *testing.T) {
 		createdVersion = resp.GetRoutingVersion()
 	})
 
+	// CREATE FOREIGN TABLEGROUP waits for its creation to end, as CREATE
+	// TABLEGROUP does. Nothing serves the external database here, so the test
+	// ends the creation with DROP FOREIGN TABLEGROUP from another session.
+	t.Run("CREATE FOREIGN TABLEGROUP waits for the creation to end", func(t *testing.T) {
+		catalog := connectToCatalog(t, setup)
+		defer catalog.Close()
+		_, err := catalog.ExecContext(t.Context(), `INSERT INTO multigres.connections (name, dsn, conninfo) VALUES
+			('ext-gw', 'not read', '{"host":["db.example.com"],"port":[5432],"dbname":"postgres","user":"app","password":"secret","sslmode":"require"}')`)
+		require.NoError(t, err)
+
+		creator := gatewayConn(t, setup)
+		created := make(chan error, 1)
+		go func() {
+			_, err := creator.ExecContext(t.Context(), `CREATE FOREIGN TABLEGROUP external CONNECTION "ext-gw"`)
+			created <- err
+		}()
+
+		// The creation is recorded, on the connection, and the statement
+		// is still waiting for it.
+		require.Eventually(t, func() bool {
+			var state, connection string
+			err := catalog.QueryRowContext(t.Context(), `SELECT t.state, c.name FROM multigres.tablegroup t
+				JOIN multigres.foreign_tablegroup f USING (tablegroup_id)
+				JOIN multigres.connections c ON c.connection_id = f.connection_id
+				WHERE t.name = 'external'`).Scan(&state, &connection)
+			return err == nil && state == "creating" && connection == "ext-gw"
+		}, catalogPickupTimeout, 200*time.Millisecond, "the creation was never recorded")
+		select {
+		case err := <-created:
+			require.FailNow(t, "CREATE FOREIGN TABLEGROUP returned before its creation ended", "%v", err)
+		case <-time.After(2 * time.Second):
+		}
+
+		// The drop cancels the creation, which ends the wait with the
+		// creation's failure, and the drop succeeds once the name is free.
+		_, err = gatewayConn(t, setup).ExecContext(t.Context(), `DROP FOREIGN TABLEGROUP external`)
+		require.NoError(t, err)
+		select {
+		case err := <-created:
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `tablegroup "external" was not created: cancelled`)
+		case <-time.After(catalogPickupTimeout):
+			require.FailNow(t, "CREATE FOREIGN TABLEGROUP kept waiting after its creation was cancelled")
+		}
+		_, err = catalog.ExecContext(t.Context(), `DELETE FROM multigres.connections WHERE name = 'ext-gw'`)
+		require.NoError(t, err, "the dropped tablegroup no longer holds the connection")
+	})
+
 	t.Run("a new catalog primary serves a version no lower than before", func(t *testing.T) {
 		require.NotZero(t, createdVersion)
 		setup.KillPostgres(t, oldPrimaryName)
@@ -311,6 +359,19 @@ func execCatalogTx(t *testing.T, db *sql.DB, stmts ...string) {
 		require.NoError(t, err, stmt)
 	}
 	require.NoError(t, tx.Commit())
+}
+
+// gatewayConn opens a session on the gateway as the test user, closed when
+// the test ends.
+func gatewayConn(t *testing.T, setup *shardsetup.ShardSetup) *sql.Conn {
+	t.Helper()
+	db, err := sql.Open("postgres", clustersetup.GetTestUserDSN("localhost", setup.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
 }
 
 // createThroughGateway runs a CREATE TABLEGROUP through the gateway. Nothing

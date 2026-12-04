@@ -16,6 +16,7 @@ package manager
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -30,9 +31,21 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 )
 
-// dropLookup answers DropTableGroup's name lookup with one row, or none.
+// dropLookup answers DropTableGroup's name lookup with one row, or none, and
+// the read of the tablegroup's kind with a managed tablegroup.
 func (env *tableGroupTestEnv) dropLookup(rows ...[]any) {
+	env.dropLookupOn("", rows...)
+}
+
+// dropLookupOn is dropLookup for a tablegroup served by the named connection:
+// a foreign tablegroup, or a managed one when empty.
+func (env *tableGroupTestEnv) dropLookupOn(connection string, rows ...[]any) {
 	env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR UPDATE", []string{"tablegroup_id", "state"}, rows)
+	var served [][]any
+	if connection != "" {
+		served = [][]any{{connection}}
+	}
+	env.expect(regexp.QuoteMeta(selectTableGroupConnectionSQL), []string{"name"}, served)
 }
 
 // expectDropCounts answers the two checks DropTableGroup makes of an active
@@ -67,6 +80,7 @@ func TestDropTableGroup_ActiveRecordsADrop(t *testing.T) {
 		"SELECT pg_is_in_recovery()",
 		"SELECT routing_version, plan_epoch FROM multigres.catalog_state FOR UPDATE",
 		"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR UPDATE",
+		selectTableGroupConnectionSQL,
 		"SELECT count(*) FROM multigres.tablegroup_table WHERE tablegroup_id = $1",
 		"SELECT count(*) FROM multigres.routing_rule WHERE from_tablegroup_id = $1 OR to_tablegroup_id = $1",
 		"UPDATE multigres.tablegroup SET state = $2 WHERE tablegroup_id = $1 AND state = $3",
@@ -340,4 +354,66 @@ func TestDropTableGroup_ACorruptCatalogIsAnInternalError(t *testing.T) {
 		_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
 		assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
 	})
+}
+
+// DROP TABLEGROUP refuses a foreign tablegroup and DROP FOREIGN TABLEGROUP a
+// managed one, as PostgreSQL's DROP TABLE refuses a foreign table, before
+// anything is changed. The diagnostic carries the SQLSTATE and the statement
+// to use instead.
+func TestDropTableGroup_WrongKindIsRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		connection string
+		foreign    bool
+		message    string
+		hint       string
+	}{
+		"DROP TABLEGROUP of a foreign tablegroup": {
+			"src", false, `tablegroup "commerce" is a foreign tablegroup`, "Use DROP FOREIGN TABLEGROUP to remove a foreign tablegroup.",
+		},
+		"DROP FOREIGN TABLEGROUP of a managed tablegroup": {
+			"", true, `tablegroup "commerce" is not a foreign tablegroup`, "Use DROP TABLEGROUP to remove a tablegroup.",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newCatalogTestEnv(t)
+			env.expectLock()
+			env.dropLookupOn(tc.connection, []any{testTableGroupID, tableGroupStateActive})
+
+			var err error
+			if tc.foreign {
+				_, err = env.pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "commerce"})
+			} else {
+				_, err = env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+			}
+			require.Error(t, err)
+			assert.Equal(t, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.Code(err))
+			var d *mterrors.PgDiagnostic
+			require.ErrorAs(t, err, &d)
+			assert.Equal(t, mterrors.PgSSWrongObjectType, d.Code)
+			assert.Equal(t, tc.message, d.Message)
+			assert.Equal(t, tc.hint, d.Hint)
+			assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
+		})
+	}
+}
+
+// DropForeignTableGroup of a foreign tablegroup records the drop as
+// DropTableGroup does for a managed one, and answers with its response.
+func TestDropForeignTableGroup(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
+	env.expectDropCounts(0, 0)
+	env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
+	env.expect("INSERT INTO multigres.operation", nil, nil)
+	env.expectCatalogRows()
+	env.expectAdvance(5)
+	env.expectCommit()
+
+	resp, err := env.pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "commerce"})
+	require.NoError(t, err)
+	assert.Equal(t, testTableGroupID, resp.TablegroupId)
+	assert.NotEmpty(t, resp.OperationId)
+	assert.False(t, resp.NotFound)
+	assert.False(t, resp.CancelledCreation)
 }

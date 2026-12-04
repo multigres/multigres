@@ -36,12 +36,13 @@ type QueryService struct {
 }
 
 type queryPattern struct {
-	pattern     *regexp.Regexp
-	result      *sqltypes.Result
-	err         error
-	callback    func(string)
-	ctxCallback func(context.Context, string) // callback that receives context for blocking tests
-	consumeOnce bool                          // if true, pattern is removed after first match
+	pattern      *regexp.Regexp
+	result       *sqltypes.Result
+	err          error
+	callback     func(string)
+	argsCallback func(string, []any)           // callback that receives the query's arguments
+	ctxCallback  func(context.Context, string) // callback that receives context for blocking tests
+	consumeOnce  bool                          // if true, pattern is removed after first match
 }
 
 // NewQueryService creates a new mock query service for testing.
@@ -70,6 +71,18 @@ func (m *QueryService) AddQueryPatternWithCallback(pattern string, result *sqlty
 		pattern:  regexp.MustCompile(pattern),
 		result:   result,
 		callback: callback,
+	})
+}
+
+// AddQueryPatternWithArgsCallback adds a query pattern with a callback that also receives the
+// arguments the query was run with (nil for a query run without arguments).
+func (m *QueryService) AddQueryPatternWithArgsCallback(pattern string, result *sqltypes.Result, callback func(string, []any)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.patterns = append(m.patterns, queryPattern{
+		pattern:      regexp.MustCompile(pattern),
+		result:       result,
+		argsCallback: callback,
 	})
 }
 
@@ -156,6 +169,12 @@ func (m *QueryService) ExpectationsWereMet() error {
 
 // Query implements executor.InternalQueryService.
 func (m *QueryService) Query(ctx context.Context, queryStr string) (*sqltypes.Result, error) {
+	return m.query(ctx, queryStr, nil)
+}
+
+// query answers a query from the first pattern it matches; args are what the query was run
+// with, passed to an args callback and otherwise ignored.
+func (m *QueryService) query(ctx context.Context, queryStr string, args []any) (*sqltypes.Result, error) {
 	m.mu.Lock()
 	matchedIndex := -1
 	for i := range m.patterns {
@@ -182,6 +201,9 @@ func (m *QueryService) Query(ctx context.Context, queryStr string) (*sqltypes.Re
 	if matched.callback != nil {
 		matched.callback(queryStr)
 	}
+	if matched.argsCallback != nil {
+		matched.argsCallback(queryStr, args)
+	}
 	if matched.ctxCallback != nil {
 		matched.ctxCallback(ctx, queryStr)
 	}
@@ -199,9 +221,10 @@ func (m *QueryService) QueryMultiStatement(ctx context.Context, queryStr string)
 }
 
 // QueryArgs implements executor.InternalQueryService.
-// For the mock, arguments are ignored and matching is done solely on the query string.
+// For the mock, matching is done solely on the query string; the arguments reach only an args
+// callback.
 func (m *QueryService) QueryArgs(ctx context.Context, queryStr string, args ...any) (*sqltypes.Result, error) {
-	return m.Query(ctx, queryStr)
+	return m.query(ctx, queryStr, args)
 }
 
 // AdminQueryCount returns the number of QueryAdmin* calls.
@@ -233,7 +256,7 @@ func (m *QueryService) QueryAdminNoQueryText(ctx context.Context, queryStr strin
 // QueryAdminArgs implements executor.InternalQueryService (delegates to Query).
 func (m *QueryService) QueryAdminArgs(ctx context.Context, queryStr string, args ...any) (*sqltypes.Result, error) {
 	m.recordAdminQuery()
-	return m.Query(ctx, queryStr)
+	return m.query(ctx, queryStr, args)
 }
 
 // QueryAdminMultiStatement implements executor.InternalQueryService (delegates to Query).
@@ -314,7 +337,7 @@ func (tx *mockTx) QueryArgs(ctx context.Context, queryStr string, args ...any) (
 	if tx.finished {
 		return nil, errors.New("transaction already finished")
 	}
-	return tx.m.Query(ctx, queryStr)
+	return tx.m.query(ctx, queryStr, args)
 }
 
 // Commit implements executor.InternalTx.

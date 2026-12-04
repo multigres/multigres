@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package schemadiff computes the DDL that turns the tables of one PostgreSQL
-// schema into the tables of another.
+// Package schemadiff computes the DDL that turns the tables, views and
+// functions of one PostgreSQL schema into those of another.
 //
 // Both sides are read from the catalog (Introspect), not parsed from DDL text,
 // so PostgreSQL does all normalization: a type is what format_type prints, an
@@ -30,19 +30,98 @@
 // schema being changed.
 //
 // The model covers ordinary tables: columns (type, collation, default, NOT
-// NULL, identity, stored or virtual generation), constraints (primary key, unique, check,
-// foreign key, exclusion) and the indexes that back no constraint. It does not
-// cover sequences, table options, ownership, privileges, comments, row
-// security, triggers, or partitioning; Introspect fails on a partitioned
-// table, and Diff on a serial column it would have to create.
+// NULL, identity, stored or virtual generation), constraints (primary key,
+// unique, check, foreign key, exclusion) and the indexes that back no
+// constraint. It covers views (their query) and functions and procedures
+// (their definition, and whether PUBLIC may execute them), with what each
+// uses in the schema, and the functions a table's defaults, constraints,
+// indexes and triggers call. It does not cover sequences, types, table or
+// view options, ownership, other privileges, comments, row security,
+// triggers, or partitioning. Introspect fails on what it cannot model
+// faithfully: a partitioned table, a materialized view, a view with options,
+// column grants, rules or triggers, a view or function with grants or a
+// comment, a view or function that depends on a constraint, an aggregate or
+// window function. Diff fails on a serial column it would have to create, and
+// on a function it would have to drop or create while a table calls it.
 package schemadiff
 
 import "github.com/multigres/multigres/go/common/parser/ast"
 
-// Schema is the set of ordinary tables in one PostgreSQL schema, by name.
+// Schema is the ordinary tables, views and functions of one PostgreSQL
+// schema.
 type Schema struct {
+	// Tables are by name.
 	Tables map[string]*Table
+	// Views are by name.
+	Views map[string]*View
+	// Functions are the functions and procedures, by Function.Key.
+	Functions map[string]*Function
 }
+
+// View is one view.
+type View struct {
+	Name string
+	// Query is pg_get_viewdef of the view: its SELECT, without the trailing
+	// semicolon.
+	Query string
+	// Uses are what the view's query reads in the schema (see Use).
+	Uses []Use
+}
+
+// Function is one function or procedure.
+type Function struct {
+	Name string
+	// Arguments is pg_get_function_identity_arguments of the function: the
+	// argument types that identify it, such as "uuid" or "a integer, b text".
+	Arguments string
+	// Procedure reports a procedure rather than a function.
+	Procedure bool
+	// Definition is pg_get_functiondef of the function, a CREATE OR REPLACE
+	// FUNCTION (or PROCEDURE) statement, with the function's name unqualified.
+	Definition string
+	// PublicExecute reports whether PUBLIC may execute the function, as it may
+	// unless EXECUTE was revoked from it.
+	PublicExecute bool
+	// Uses are what the function's body depends on in the schema, which only
+	// a SQL function with a BEGIN ATOMIC body records (see Use).
+	Uses []Use
+}
+
+// routine returns FUNCTION or PROCEDURE, as DDL names f's kind.
+func (f *Function) routine() string {
+	if f.Procedure {
+		return "PROCEDURE"
+	}
+	return "FUNCTION"
+}
+
+// Key returns the name and argument types that identify f, such as
+// "cancel_operation(uuid)".
+func (f *Function) Key() string {
+	return f.Name + "(" + f.Arguments + ")"
+}
+
+// Use is a table, view or function that a view or function uses, in the same
+// schema, as pg_depend records it.
+type Use struct {
+	Kind UseKind
+	// Name is the table or view name, or the Function.Key.
+	Name string
+	// Column is the column of a table a view or function uses, or empty for
+	// a use of the table as a whole, such as of its row type. A use of a view
+	// or function has none.
+	Column string
+}
+
+// UseKind is the kind of object a Use names.
+type UseKind int
+
+// The kinds of object a Use names.
+const (
+	UseTable UseKind = iota
+	UseView
+	UseFunction
+)
 
 // Table is one ordinary table.
 type Table struct {
@@ -55,6 +134,9 @@ type Table struct {
 	// Indexes are the CREATE INDEX statements (pg_get_indexdef) of the
 	// table's indexes that back no constraint, by index name.
 	Indexes map[string]string
+	// Uses are the functions of the schema that the table's column defaults,
+	// constraints, indexes and triggers call, each a Use of kind UseFunction.
+	Uses []Use
 }
 
 // Column is one column of a table.

@@ -32,6 +32,7 @@ import (
 	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/sqltypes"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
@@ -42,18 +43,22 @@ const testTableGroupOpID = "6b9c6d1e-9c4e-4f2d-8c0a-1d2e3f4a5b6c"
 // fakeTableGroupAdmin scripts the catalog primary. GetOperation answers from
 // ops in order and repeats the last answer.
 type fakeTableGroupAdmin struct {
-	mu        sync.Mutex
-	createReq *multipoolermanagerdatapb.CreateTableGroupRequest
-	createRes *multipoolermanagerdatapb.CreateTableGroupResponse
-	createErr error
-	dropRes   []*multipoolermanagerdatapb.DropTableGroupResponse
-	dropReqs  []*multipoolermanagerdatapb.DropTableGroupRequest
-	dropErr   error
-	dropErrs  []error // per call, nil meaning success; dropErr applies to every call
-	dropCalls int
-	ops       []fakeOpAnswer
-	getCalls  int
-	databases []string
+	mu         sync.Mutex
+	createReq  *multipoolermanagerdatapb.CreateTableGroupRequest
+	createRes  *multipoolermanagerdatapb.CreateTableGroupResponse
+	createErr  error
+	foreignReq *multipoolermanagerdatapb.CreateForeignTableGroupRequest
+	dropRes    []*multipoolermanagerdatapb.DropTableGroupResponse
+	dropReqs   []*multipoolermanagerdatapb.DropTableGroupRequest
+	dropErr    error
+	dropErrs   []error // per call, nil meaning success; dropErr applies to every call
+	dropCalls  int
+	// foreignDrops counts the calls that came through DropForeignTableGroup;
+	// they are recorded in dropReqs too.
+	foreignDrops int
+	ops          []fakeOpAnswer
+	getCalls     int
+	databases    []string
 }
 
 type fakeOpAnswer struct {
@@ -67,6 +72,19 @@ func (f *fakeTableGroupAdmin) CreateTableGroup(_ context.Context, database strin
 	f.databases = append(f.databases, database)
 	f.createReq = req
 	return f.createRes, f.createErr
+}
+
+func (f *fakeTableGroupAdmin) CreateForeignTableGroup(_ context.Context, database string, req *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.databases = append(f.databases, database)
+	f.foreignReq = req
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	return &multipoolermanagerdatapb.CreateForeignTableGroupResponse{
+		OperationId: f.createRes.GetOperationId(), TablegroupId: f.createRes.GetTablegroupId(), AlreadyExists: f.createRes.GetAlreadyExists(),
+	}, nil
 }
 
 func (f *fakeTableGroupAdmin) DropTableGroup(_ context.Context, database string, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
@@ -84,6 +102,22 @@ func (f *fakeTableGroupAdmin) DropTableGroup(_ context.Context, database string,
 	res := f.dropRes[min(f.dropCalls, len(f.dropRes)-1)]
 	f.dropCalls++
 	return res, nil
+}
+
+func (f *fakeTableGroupAdmin) DropForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error) {
+	f.mu.Lock()
+	f.foreignDrops++
+	f.mu.Unlock()
+	resp, err := f.DropTableGroup(ctx, database, &multipoolermanagerdatapb.DropTableGroupRequest{
+		Name: req.GetName(), IfExists: req.GetIfExists(), TablegroupId: req.GetTablegroupId(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &multipoolermanagerdatapb.DropForeignTableGroupResponse{
+		OperationId: resp.GetOperationId(), TablegroupId: resp.GetTablegroupId(),
+		NotFound: resp.GetNotFound(), CancelledCreation: resp.GetCancelledCreation(),
+	}, nil
 }
 
 func (f *fakeTableGroupAdmin) GetOperation(_ context.Context, database, _ string) (*multipoolermanagerdatapb.Operation, error) {
@@ -118,7 +152,7 @@ func sessionExec(readOnly, allowed string) *capturingExec {
 func runTableGroupDDL(t *testing.T, ctx context.Context, prim *TableGroupDDL, exec IExecute) ([]*sqltypes.Result, error) {
 	t.Helper()
 	prim.pollInterval = time.Millisecond
-	conn := server.NewTestConn(&bytes.Buffer{}, server.WithTestDatabase("testdb")).Conn
+	conn := server.NewTestConn(&bytes.Buffer{}, server.WithTestDatabase("testdb"), server.WithTestUser("alice")).Conn
 	var results []*sqltypes.Result
 	err := prim.StreamExecute(ctx, exec, conn, handler.NewMultigatewayConnectionState(), nil, PlanExecInfo{},
 		func(_ context.Context, r *sqltypes.Result) error {
@@ -142,7 +176,7 @@ func newTestCreate(admin TableGroupAdmin, ifNotExists bool) *TableGroupDDL {
 }
 
 func newTestDrop(admin TableGroupAdmin, ifExists bool) *TableGroupDDL {
-	return NewDropTableGroup(admin, "DROP TABLEGROUP commerce", "commerce", ifExists)
+	return NewDropTableGroup(admin, "DROP TABLEGROUP commerce", "commerce", false, ifExists)
 }
 
 func TestTableGroupDDL_CreateWaitsForCompletion(t *testing.T) {
@@ -169,6 +203,78 @@ func TestTableGroupDDL_CreateWaitsForCompletion(t *testing.T) {
 	assert.Contains(t, notice.Detail, "continues if this statement is cancelled")
 	assert.Contains(t, notice.Hint, "SELECT multigres.cancel_operation('"+testTableGroupOpID+"')")
 	assert.Equal(t, "CREATE TABLEGROUP", results[1].CommandTag)
+}
+
+// CREATE FOREIGN TABLEGROUP calls CreateForeignTableGroup with the connection
+// and the caller's role, and waits for the creation like any other.
+func TestTableGroupDDL_CreateForeign(t *testing.T) {
+	admin := &fakeTableGroupAdmin{
+		createRes: &multipoolermanagerdatapb.CreateTableGroupResponse{OperationId: testTableGroupOpID, TablegroupId: 7},
+		ops:       []fakeOpAnswer{opIn(multipoolermanagerdatapb.OperationState_OPERATION_STATE_CREATING, ""), opIn(multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE, "")},
+	}
+	prim := NewCreateForeignTableGroup(admin, "CREATE FOREIGN TABLEGROUP srctg CONNECTION ext", "srctg", "ext", true)
+	results, err := runTableGroupDDL(t, t.Context(), prim, privilegeExec("t"))
+	require.NoError(t, err)
+
+	require.NotNil(t, admin.foreignReq)
+	assert.Nil(t, admin.createReq, "not created as a managed tablegroup")
+	assert.Equal(t, "srctg", admin.foreignReq.Name)
+	assert.Equal(t, "ext", admin.foreignReq.Connection)
+	assert.True(t, admin.foreignReq.IfNotExists)
+	assert.Equal(t, "alice", admin.foreignReq.CallerRole, "the connection is checked against the caller's role")
+	assert.Equal(t, 2, admin.getCalls, "polls until done")
+	require.Len(t, results, 2)
+	assert.Equal(t, "CREATE FOREIGN TABLEGROUP", results[1].CommandTag)
+}
+
+// CREATE FOREIGN TABLEGROUP IF NOT EXISTS finding the tablegroup active is a
+// notice, under its own command tag.
+func TestTableGroupDDL_CreateForeignAlreadyExists(t *testing.T) {
+	admin := &fakeTableGroupAdmin{createRes: &multipoolermanagerdatapb.CreateTableGroupResponse{TablegroupId: 7, AlreadyExists: true}}
+	prim := NewCreateForeignTableGroup(admin, "CREATE FOREIGN TABLEGROUP IF NOT EXISTS srctg CONNECTION ext", "srctg", "ext", true)
+	results, err := runTableGroupDDL(t, t.Context(), prim, privilegeExec("t"))
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "CREATE FOREIGN TABLEGROUP", results[0].CommandTag)
+	require.Len(t, results[0].Notices, 1)
+	assert.Equal(t, mterrors.PgSSDuplicateObject, results[0].Notices[0].Code)
+}
+
+// DROP FOREIGN TABLEGROUP asks for a foreign tablegroup, on the first drop and
+// on the one that follows a cancelled creation.
+func TestTableGroupDDL_DropForeign(t *testing.T) {
+	admin := &fakeTableGroupAdmin{
+		dropRes: []*multipoolermanagerdatapb.DropTableGroupResponse{{OperationId: testTableGroupOpID, TablegroupId: 7}},
+		ops:     []fakeOpAnswer{opIn(multipoolermanagerdatapb.OperationState_OPERATION_STATE_DONE, "")},
+	}
+	prim := NewDropTableGroup(admin, "DROP FOREIGN TABLEGROUP srctg", "srctg", true, false)
+	results, err := runTableGroupDDL(t, t.Context(), prim, privilegeExec("t"))
+	require.NoError(t, err)
+	require.Len(t, admin.dropReqs, 1)
+	assert.Equal(t, 1, admin.foreignDrops, "DROP FOREIGN TABLEGROUP calls DropForeignTableGroup")
+	assert.Equal(t, "DROP FOREIGN TABLEGROUP", results[len(results)-1].CommandTag)
+}
+
+// A drop of the wrong kind of tablegroup reaches the client as the pooler's
+// diagnostic, with its SQLSTATE and hint, not as a generic code mapping.
+func TestTableGroupDDL_DropWrongKindKeepsDiagnostic(t *testing.T) {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSWrongObjectType, `tablegroup "srctg" is a foreign tablegroup`, "")
+	diag.Hint = "Use DROP FOREIGN TABLEGROUP to remove a foreign tablegroup."
+	admin := &fakeTableGroupAdmin{dropErr: mterrors.ToGRPC(mterrors.WithCode(diag, mtrpcpb.Code_INVALID_ARGUMENT))}
+	_, err := runTableGroupDDL(t, t.Context(), NewDropTableGroup(admin, "DROP TABLEGROUP srctg", "srctg", false, false), privilegeExec("t"))
+	d := requirePgError(t, err, mterrors.PgSSWrongObjectType)
+	assert.Equal(t, diag.Message, d.Message)
+	assert.Equal(t, diag.Hint, d.Hint)
+}
+
+// The privilege error names the kind of tablegroup.
+func TestTableGroupDDL_ForeignPrivilegeError(t *testing.T) {
+	admin := &fakeTableGroupAdmin{}
+	_, err := runTableGroupDDL(t, t.Context(), NewCreateForeignTableGroup(admin, "CREATE FOREIGN TABLEGROUP srctg CONNECTION ext", "srctg", "ext", false), privilegeExec("f"))
+	d := requirePgError(t, err, mterrors.PgSSInsufficientPrivilege)
+	assert.Equal(t, "permission denied to create foreign tablegroup", d.Message)
+	assert.Equal(t, "Must be superuser to create a foreign tablegroup.", d.Hint)
+	assert.Nil(t, admin.foreignReq, "nothing is recorded")
 }
 
 func TestTableGroupDDL_CreateIfNotExistsAlreadyActive(t *testing.T) {

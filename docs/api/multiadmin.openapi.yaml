@@ -525,9 +525,16 @@ paths:
   /api/v1/databases/{database}/routing/operations/{operation_id}/fence:
     post:
       description: |-
-        FenceScopes raises an operation's admission fences on a list of scopes,
-         in one catalog write. Scopes already fenced are skipped, so a retry
-         succeeds. It records intent only: nothing enforces fences yet.
+        FenceScopes raises an operation's admission fences on a list of scopes
+         and returns once the primary of every shard in them has drained and
+         acknowledged. Scopes already fenced are skipped. A call that fails lifts
+         every fence of its scopes still FENCING, unless the catalog primary
+         changed or that cleanup failed, which the error says. After any failure,
+         retry the call, with a freshly read routing version, or unfence: both
+         are safe in every case.
+         The call can take up to drain_timeout plus 30 seconds, and
+         multiadmin adds no deadline of its own: set the request's deadline above
+         that. See the multipooler manager's FenceScopes for the full contract.
       operationId: multiadmin.MultiadminService.FenceScopes
       parameters:
         - description: database must be the database the pooler serves.
@@ -552,14 +559,24 @@ paths:
             schema:
               additionalProperties: false
               description: |-
-                FenceScopesRequest raises an operation's fences on a list of scopes, in one
-                 catalog write.
+                FenceScopesRequest raises an operation's fences on a list of scopes and
+                 waits until every shard in them is drained.
               properties:
+                drainTimeout:
+                  $ref: '#/components/schemas/google.protobuf.Duration'
+                  description: |-
+                    drain_timeout bounds the drain of each primary pooler in scope, at most
+                     10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+                     uses the catalog primary's drain grace period, or 30 seconds when that is
+                     zero, and every pooler is asked for that same bound. The call waits for
+                     the acks for the drain timeout plus a fixed margin (see FenceScopes).
+                  title: drain_timeout
                 expectedRoutingVersion:
                   description: |-
                     expected_routing_version is the routing version the change is based on,
-                     as GetRoutingSnapshot returned it. A change whose every scope is already
-                     fenced succeeds whatever its value.
+                     as GetRoutingSnapshot returned it. It is checked only when the call has a
+                     fence to insert: a call whose every scope the operation already holds,
+                     FENCED or still FENCING, succeeds or resumes whatever its value.
                   pattern: ^-?[0-9]+$
                   title: expected_routing_version
                   type: string
@@ -4366,6 +4383,10 @@ components:
       description: FenceScopesResponse returns the routing version after the change.
       properties:
         routingVersion:
+          description: |-
+            routing_version is the routing version at which every fence of the call
+             is FENCED: the version of the write that made them FENCED, or the current
+             version when they all already were.
           pattern: ^-?[0-9]+$
           title: routing_version
           type: string
@@ -4742,6 +4763,13 @@ components:
       additionalProperties: false
       description: TableGroup is a tablegroup as recorded in the catalog.
       properties:
+        connection:
+          description: |-
+            connection is the name of the connection that serves a foreign
+             tablegroup (its one shard, from the external PostgreSQL the connection
+             names); empty for a managed tablegroup.
+          title: connection
+          type: string
         name:
           title: name
           type: string

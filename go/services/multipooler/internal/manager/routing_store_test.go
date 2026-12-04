@@ -37,6 +37,9 @@ import (
 type fakeRoutingTx struct {
 	results map[string]*sqltypes.Result
 	calls   []fakeRoutingCall
+	// insertedFences counts insertFenceSQL calls, each of which returns fence
+	// id 500 plus its count.
+	insertedFences int64
 }
 
 type fakeRoutingCall struct {
@@ -50,6 +53,10 @@ func (f *fakeRoutingTx) Query(ctx context.Context, sql string) (*sqltypes.Result
 
 func (f *fakeRoutingTx) QueryArgs(_ context.Context, sql string, args ...any) (*sqltypes.Result, error) {
 	f.calls = append(f.calls, fakeRoutingCall{sql: sql, args: args})
+	if sql == insertFenceSQL {
+		f.insertedFences++
+		return mock.MakeQueryResult([]string{"fence_id"}, [][]any{{500 + f.insertedFences}}), nil
+	}
 	if r, ok := f.results[sql]; ok {
 		return r, nil
 	}
@@ -65,7 +72,9 @@ func (f *fakeRoutingTx) writes() []fakeRoutingCall {
 	for _, c := range f.calls {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectRoutingRulesSQL,
-			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL:
+			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL,
+			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery, snapshotShardIndicesQuery,
+			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery:
 			continue
 		}
 		out = append(out, c)
@@ -106,6 +115,16 @@ func routingCatalogResults(rules ...[]any) map[string]*sqltypes.Result {
 			"rule_id", "operation_id", "scope", "from_tablegroup_id", "from_table_id",
 			"to_tablegroup_id", "to_shard_id", "to_shard_key_id", "created_version",
 		}, rules),
+		// The same layout, as loadRoutingSnapshot reads it.
+		snapshotTableGroupsQuery: mock.MakeQueryResult([]string{"tablegroup_id", "name", "state"}, [][]any{
+			{1, "default", "active"}, {2, "srctg", "active"}, {3, "commerce", "active"},
+		}),
+		snapshotShardsQuery: mock.MakeQueryResult([]string{"shard_id", "tablegroup_id", "shard_name", "range_start", "range_end", "state"}, [][]any{
+			{1, 1, "0-inf", "", "", "active"},
+			{2, 2, "0-inf", "", "", "active"},
+			{11, 3, "0-80", "", "80", "active"},
+			{12, 3, "80-inf", "80", "", "active"},
+		}),
 		countDefaultTablesSQL: mock.MakeQueryResult([]string{"count"}, [][]any{{0}}),
 		selectOperationSQL:    mock.MakeQueryResult([]string{"kind", "state"}, [][]any{{importOperationKind, "preparing"}}),
 		selectFencesSQL: fenceResult(
@@ -308,15 +327,16 @@ func (env *tableGroupTestEnv) expectCatalogWrite(results map[string]*sqltypes.Re
 	env.expect("FROM multigres.catalog_state FOR UPDATE", []string{"routing_version", "plan_epoch"},
 		[][]any{{testRoutingCurrent.routingVersion, testRoutingCurrent.planEpoch}})
 	for sql, res := range results {
-		env.qs.AddQueryPatternWithCallback("^"+regexp.QuoteMeta(sql)+"$", res, func(q string) {
+		env.qs.AddQueryPatternWithArgsCallback("^"+regexp.QuoteMeta(sql)+"$", res, func(q string, args []any) {
 			env.queries = append(env.queries, q)
+			env.args = append(env.args, args)
 		})
 	}
 	env.expect("^"+regexp.QuoteMeta(selectOtherOperationsSQL)+"$", []string{"operation_id", "tablegroup_id"}, nil)
 	env.expect("^"+regexp.QuoteMeta(deleteOperationRulesSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(insertRoutingRuleSQL)+"$", nil, nil)
-	env.expect("^"+regexp.QuoteMeta(insertFenceSQL)+"$", nil, nil)
-	env.expect("^"+regexp.QuoteMeta(updateFenceSQL)+"$", nil, nil)
+	env.expect("^"+regexp.QuoteMeta(insertFenceSQL)+"$", []string{"fence_id"}, [][]any{{int64(500)}})
+	env.expect("^"+regexp.QuoteMeta(markFenceFencedSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(deleteFenceSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(snapshotTableGroupsQuery)+"$", []string{"tablegroup_id", "name", "state"}, [][]any{
 		{int64(1), "default", "active"}, {int64(2), "srctg", "active"}, {int64(3), "commerce", "active"},

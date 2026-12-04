@@ -328,7 +328,10 @@ func (pm *MultipoolerManager) Recruit(ctx context.Context, req *consensusdatapb.
 
 	// Step 5: Return ConsensusStatus with the stable post-revoke position.
 	// Uses the cached position warmed by the getConsensusStatus call in step 3.
-	return &consensusdatapb.RecruitResponse{ConsensusStatus: pm.consensusMgr.CachedConsensusStatus()}, nil
+	return &consensusdatapb.RecruitResponse{
+		ConsensusStatus:    pm.consensusMgr.CachedConsensusStatus(),
+		AvailabilityStatus: pm.buildAvailabilityStatus(),
+	}, nil
 }
 
 // recruitDrainTimeout is the drain window when recruiting a primary.
@@ -837,7 +840,7 @@ func (pm *MultipoolerManager) SetPrimary(ctx context.Context, req *consensusdata
 
 	// Compare by rule position only — LSN is intentionally not part of the
 	// gate. See SetPrimaryRequest's proto comment for the reasoning.
-	if commonconsensus.CompareRulePosition(rp.GetPosition(), selfPos.GetPosition()) <= 0 {
+	if commonconsensus.CompareAuthority(rp.GetPosition(), selfPos.GetPosition()) <= 0 {
 		pm.logger.InfoContext(ctx, "SetPrimary: incoming position not higher, no-op", //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			"incoming_position", commonconsensus.FormatRulePosition(rp.GetPosition()),
 			"incoming_rule_coordinator", undecidedRule.GetCoordinatorId().GetName(),

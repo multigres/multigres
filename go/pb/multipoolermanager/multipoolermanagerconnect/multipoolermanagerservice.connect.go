@@ -99,18 +99,27 @@ const (
 	// MultipoolerManagerRefreshFencesProcedure is the fully-qualified name of the MultipoolerManager's
 	// RefreshFences RPC.
 	MultipoolerManagerRefreshFencesProcedure = "/multipoolermanager.MultipoolerManager/RefreshFences"
+	// MultipoolerManagerAckFencesProcedure is the fully-qualified name of the MultipoolerManager's
+	// AckFences RPC.
+	MultipoolerManagerAckFencesProcedure = "/multipoolermanager.MultipoolerManager/AckFences"
 	// MultipoolerManagerReloadConfigProcedure is the fully-qualified name of the MultipoolerManager's
 	// ReloadConfig RPC.
 	MultipoolerManagerReloadConfigProcedure = "/multipoolermanager.MultipoolerManager/ReloadConfig"
 	// MultipoolerManagerCreateTableGroupProcedure is the fully-qualified name of the
 	// MultipoolerManager's CreateTableGroup RPC.
 	MultipoolerManagerCreateTableGroupProcedure = "/multipoolermanager.MultipoolerManager/CreateTableGroup"
+	// MultipoolerManagerCreateForeignTableGroupProcedure is the fully-qualified name of the
+	// MultipoolerManager's CreateForeignTableGroup RPC.
+	MultipoolerManagerCreateForeignTableGroupProcedure = "/multipoolermanager.MultipoolerManager/CreateForeignTableGroup"
 	// MultipoolerManagerGetOperationProcedure is the fully-qualified name of the MultipoolerManager's
 	// GetOperation RPC.
 	MultipoolerManagerGetOperationProcedure = "/multipoolermanager.MultipoolerManager/GetOperation"
 	// MultipoolerManagerDropTableGroupProcedure is the fully-qualified name of the MultipoolerManager's
 	// DropTableGroup RPC.
 	MultipoolerManagerDropTableGroupProcedure = "/multipoolermanager.MultipoolerManager/DropTableGroup"
+	// MultipoolerManagerDropForeignTableGroupProcedure is the fully-qualified name of the
+	// MultipoolerManager's DropForeignTableGroup RPC.
+	MultipoolerManagerDropForeignTableGroupProcedure = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
 	// MultipoolerManagerListTableGroupsProcedure is the fully-qualified name of the
 	// MultipoolerManager's ListTableGroups RPC.
 	MultipoolerManagerListTableGroupsProcedure = "/multipoolermanager.MultipoolerManager/ListTableGroups"
@@ -188,33 +197,73 @@ type MultipoolerManagerClient interface {
 	// DeleteRoutingRules deletes every routing rule of an operation, with the
 	// same rules as SetRoutingRules.
 	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
-	// FenceScopes raises an operation's admission fences on a list of scopes
-	// (whole tablegroups or shards) and advances the database's routing
-	// version, in one catalog write: every fence the call writes takes the same
-	// version, and a call it refuses writes none. Served, refused and retried
-	// like SetRoutingRules: scopes the operation has already fenced are
-	// skipped, and a call whose every scope is already fenced returns the
-	// current version and writes nothing. A malformed list (empty, or with two
-	// overlapping scopes) returns INVALID_ARGUMENT; a stale
-	// expected_routing_version, a finished operation, a tablegroup being
-	// dropped, or a fence of another unfinished operation on an
-	// overlapping scope (a whole-tablegroup fence overlaps every shard fence of
-	// the tablegroup) returns FAILED_PRECONDITION.
+	// FenceScopes fences an operation's scopes (whole tablegroups or shards)
+	// and returns once every shard in them is drained. It runs in three steps,
+	// holding no catalog lock between them:
 	//
-	// In this version FenceScopes records the fences as FENCED directly and
-	// refreshes no pooler: a pooler of a fenced scope enforces the fence only
-	// once it reads it (RefreshFences, or on start and promotion), so the
-	// caller must refresh every pooler of every scope before changing routing
-	// rules.
+	//  1. One catalog write records every fence of the call as FENCING, at one
+	//     new routing version V. Scopes the operation already holds FENCED are
+	//     skipped; scopes it holds FENCING (an earlier call that did not
+	//     finish) are kept with the acks they already have.
+	//  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+	//     every shard in scope, in parallel, and waits until each such shard
+	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
+	//     ack from every shard of the tablegroup that is preparing or active,
+	//     read when the acks are checked; a retired shard needs none. Shards
+	//     still missing an ack are refreshed again with backoff, finding their
+	//     primary again each time.
+	//  3. One catalog write moves every fence of the call to FENCED, at one new
+	//     routing version, which the call returns.
+	//
+	// Validation is done in step 1 and is that of SetRoutingRules: a malformed
+	// list (empty, or with two overlapping scopes) or drain_timeout returns
+	// INVALID_ARGUMENT; a stale expected_routing_version, a finished operation,
+	// a tablegroup being dropped, or a fence of another unfinished operation
+	// on an overlapping scope (a whole-tablegroup fence overlaps every shard
+	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
+	// scope is already FENCED returns the current version and writes nothing,
+	// whatever its expected_routing_version; one whose scopes are all held,
+	// some still FENCING, resumes at step 2 from the acks already recorded,
+	// whatever its expected_routing_version. A commit that fails is tried again
+	// while the wait lasts. A commit that lands is a success, even if the
+	// wait's deadline passes just after it.
+	//
+	// The wait is bounded by drain_timeout plus 30 seconds, for the snapshot
+	// reads, refreshes and acks around the drains, and by the caller's
+	// deadline. A caller should set its deadline above drain_timeout plus 30
+	// seconds. If a shard has not acknowledged by then, the call returns
+	// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or its own
+	// context's error if that ended first. It also ends early, with
+	// FAILED_PRECONDITION, if the operation lifts one of the call's fences
+	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
+	// not validate.
+	//
+	// Whenever the call fails after step 1, one catalog write deletes every
+	// fence of the call that is still FENCING, those it inserted and those it
+	// resumed, and their primaries are refreshed as after an unfence; a fence
+	// another call of the operation committed meanwhile is FENCED and stays.
+	// So a failed call leaves none of its scopes FENCING, except when this
+	// pooler stops being the catalog primary (UNAVAILABLE) or the deletion
+	// fails, which the error says. Whatever the failure, the caller then
+	// retries or calls UnfenceScopes, and both are safe: a retry resumes the
+	// fences left FENCING, or raises them again, and an unfence lifts whatever
+	// the operation still holds. A retry that raises again must carry a
+	// routing version read after the failure: the raise and the deletion have
+	// both advanced it.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
-	// it deletes them in one catalog write, at one new routing version. Scopes
-	// the operation holds no fence on are skipped, and a call with none to
-	// lift returns the current version and writes nothing. An operation that
-	// has finished may still lift its fences. The expected version is checked
-	// against the versions the lifted fences were set at, not the catalog's
-	// routing version (see UnfenceScopesRequest); a fence set after it returns
-	// FAILED_PRECONDITION.
+	// it deletes them in one catalog write, at one new routing version, with
+	// their acks. Scopes the operation holds no fence on are skipped, and a
+	// call with none to lift returns the current version and writes nothing.
+	// An operation that has finished may still lift its fences. The expected
+	// version is checked against the versions the lifted fences were set at,
+	// not the catalog's routing version (see UnfenceScopesRequest); a fence set
+	// after it returns FAILED_PRECONDITION.
+	//
+	// Once the delete commits, it calls RefreshFences on the routing primary of
+	// every shard of the lifted scopes, in parallel and for at most 5 seconds,
+	// so they reopen at once. It returns success whatever those calls do: a
+	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *connect.Request[multipoolermanagerdata.UnfenceScopesRequest]) (*connect.Response[multipoolermanagerdata.UnfenceScopesResponse], error)
 	// RefreshFences makes this pooler read the admission fences from its
 	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
@@ -244,7 +293,27 @@ type MultipoolerManagerClient interface {
 	// snapshot below min_routing_version returns FAILED_PRECONDITION. A drain
 	// that is cancelled by a concurrent unfence or a change of the pooler's
 	// role is followed by a new read, whose result is returned.
+	//
+	// A primary pooler whose gate the call closed, or found closed, records
+	// that it is drained for each fence on its scope (AckFences) before it
+	// returns. If the catalog primary cannot be reached, the call fails with
+	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+	// ack.
 	RefreshFences(context.Context, *connect.Request[multipoolermanagerdata.RefreshFencesRequest]) (*connect.Response[multipoolermanagerdata.RefreshFencesResponse], error)
+	// AckFences records that the sender's shard is drained for each fence: the
+	// sender is a routing-primary pooler whose fence gate closed after a drain,
+	// in the gate epoch in which it read the fences (see RefreshFences).
+	// Served only by the catalog primary; a pooler of the catalog shard that is
+	// not its elected primary answers UNAVAILABLE, for the sender to find the
+	// primary and ask again, and a pooler off the catalog shard answers
+	// FAILED_PRECONDITION.
+	//
+	// An ack replaces the one recorded for the same fence and shard, unless that
+	// one was sent under a newer consensus rule. An ack of a fence that no
+	// longer exists is skipped. An ack whose shard is not in the
+	// fence's scope fails the call with FAILED_PRECONDITION.
+	AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
 	// waiting for pg_conf_load_time() to advance. The returned config_load_time
@@ -258,6 +327,14 @@ type MultipoolerManagerClient interface {
 	// primary registered in topology. Idempotent on the name: a repeat while the
 	// tablegroup is still creating returns the existing operation.
 	CreateTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateTableGroupResponse], error)
+	// CreateForeignTableGroup records the intent to create a foreign
+	// tablegroup, served by the external PostgreSQL a connection names: the
+	// same rows CreateTableGroup writes for one 0-inf shard, and a
+	// multigres.foreign_tablegroup row naming the connection. The provisioner
+	// starts a pooler for that shard in front of the external database, and
+	// the completion loop finishes the operation as for any tablegroup.
+	// Idempotent on the name and connection.
+	CreateForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateForeignTableGroupResponse], error)
 	// GetOperation returns the current state of a catalog operation, with
 	// progress derived from topology for an in-flight tablegroup creation.
 	GetOperation(context.Context, *connect.Request[multipoolermanagerdata.GetOperationRequest]) (*connect.Response[multipoolermanagerdata.GetOperationResponse], error)
@@ -272,6 +349,11 @@ type MultipoolerManagerClient interface {
 	// rule names as source or target cannot be dropped. Idempotent: a repeat
 	// while dropping returns the existing operation.
 	DropTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropTableGroupResponse], error)
+	// DropForeignTableGroup records the intent to drop a foreign tablegroup, as
+	// DropTableGroup does for a managed one, with the same lifecycle and
+	// refusals. Each refuses a tablegroup of the other kind with
+	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
+	DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -432,6 +514,12 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerManagerMethods.ByName("RefreshFences")),
 			connect.WithClientOptions(opts...),
 		),
+		ackFences: connect.NewClient[multipoolermanagerdata.AckFencesRequest, multipoolermanagerdata.AckFencesResponse](
+			httpClient,
+			baseURL+MultipoolerManagerAckFencesProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("AckFences")),
+			connect.WithClientOptions(opts...),
+		),
 		reloadConfig: connect.NewClient[multipoolermanagerdata.ReloadConfigRequest, multipoolermanagerdata.ReloadConfigResponse](
 			httpClient,
 			baseURL+MultipoolerManagerReloadConfigProcedure,
@@ -444,6 +532,12 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerManagerMethods.ByName("CreateTableGroup")),
 			connect.WithClientOptions(opts...),
 		),
+		createForeignTableGroup: connect.NewClient[multipoolermanagerdata.CreateForeignTableGroupRequest, multipoolermanagerdata.CreateForeignTableGroupResponse](
+			httpClient,
+			baseURL+MultipoolerManagerCreateForeignTableGroupProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("CreateForeignTableGroup")),
+			connect.WithClientOptions(opts...),
+		),
 		getOperation: connect.NewClient[multipoolermanagerdata.GetOperationRequest, multipoolermanagerdata.GetOperationResponse](
 			httpClient,
 			baseURL+MultipoolerManagerGetOperationProcedure,
@@ -454,6 +548,12 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			httpClient,
 			baseURL+MultipoolerManagerDropTableGroupProcedure,
 			connect.WithSchema(multipoolerManagerMethods.ByName("DropTableGroup")),
+			connect.WithClientOptions(opts...),
+		),
+		dropForeignTableGroup: connect.NewClient[multipoolermanagerdata.DropForeignTableGroupRequest, multipoolermanagerdata.DropForeignTableGroupResponse](
+			httpClient,
+			baseURL+MultipoolerManagerDropForeignTableGroupProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("DropForeignTableGroup")),
 			connect.WithClientOptions(opts...),
 		),
 		listTableGroups: connect.NewClient[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse](
@@ -502,10 +602,13 @@ type multipoolerManagerClient struct {
 	fenceScopes                *connect.Client[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse]
 	unfenceScopes              *connect.Client[multipoolermanagerdata.UnfenceScopesRequest, multipoolermanagerdata.UnfenceScopesResponse]
 	refreshFences              *connect.Client[multipoolermanagerdata.RefreshFencesRequest, multipoolermanagerdata.RefreshFencesResponse]
+	ackFences                  *connect.Client[multipoolermanagerdata.AckFencesRequest, multipoolermanagerdata.AckFencesResponse]
 	reloadConfig               *connect.Client[multipoolermanagerdata.ReloadConfigRequest, multipoolermanagerdata.ReloadConfigResponse]
 	createTableGroup           *connect.Client[multipoolermanagerdata.CreateTableGroupRequest, multipoolermanagerdata.CreateTableGroupResponse]
+	createForeignTableGroup    *connect.Client[multipoolermanagerdata.CreateForeignTableGroupRequest, multipoolermanagerdata.CreateForeignTableGroupResponse]
 	getOperation               *connect.Client[multipoolermanagerdata.GetOperationRequest, multipoolermanagerdata.GetOperationResponse]
 	dropTableGroup             *connect.Client[multipoolermanagerdata.DropTableGroupRequest, multipoolermanagerdata.DropTableGroupResponse]
+	dropForeignTableGroup      *connect.Client[multipoolermanagerdata.DropForeignTableGroupRequest, multipoolermanagerdata.DropForeignTableGroupResponse]
 	listTableGroups            *connect.Client[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse]
 	getRoutingSnapshot         *connect.Client[multipoolermanagerdata.GetRoutingSnapshotRequest, multipoolermanagerdata.GetRoutingSnapshotResponse]
 	getSchemaCatalog           *connect.Client[multipoolermanagerdata.GetSchemaCatalogRequest, multipoolermanagerdata.GetSchemaCatalogResponse]
@@ -598,6 +701,11 @@ func (c *multipoolerManagerClient) RefreshFences(ctx context.Context, req *conne
 	return c.refreshFences.CallUnary(ctx, req)
 }
 
+// AckFences calls multipoolermanager.MultipoolerManager.AckFences.
+func (c *multipoolerManagerClient) AckFences(ctx context.Context, req *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error) {
+	return c.ackFences.CallUnary(ctx, req)
+}
+
 // ReloadConfig calls multipoolermanager.MultipoolerManager.ReloadConfig.
 func (c *multipoolerManagerClient) ReloadConfig(ctx context.Context, req *connect.Request[multipoolermanagerdata.ReloadConfigRequest]) (*connect.Response[multipoolermanagerdata.ReloadConfigResponse], error) {
 	return c.reloadConfig.CallUnary(ctx, req)
@@ -608,6 +716,11 @@ func (c *multipoolerManagerClient) CreateTableGroup(ctx context.Context, req *co
 	return c.createTableGroup.CallUnary(ctx, req)
 }
 
+// CreateForeignTableGroup calls multipoolermanager.MultipoolerManager.CreateForeignTableGroup.
+func (c *multipoolerManagerClient) CreateForeignTableGroup(ctx context.Context, req *connect.Request[multipoolermanagerdata.CreateForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateForeignTableGroupResponse], error) {
+	return c.createForeignTableGroup.CallUnary(ctx, req)
+}
+
 // GetOperation calls multipoolermanager.MultipoolerManager.GetOperation.
 func (c *multipoolerManagerClient) GetOperation(ctx context.Context, req *connect.Request[multipoolermanagerdata.GetOperationRequest]) (*connect.Response[multipoolermanagerdata.GetOperationResponse], error) {
 	return c.getOperation.CallUnary(ctx, req)
@@ -616,6 +729,11 @@ func (c *multipoolerManagerClient) GetOperation(ctx context.Context, req *connec
 // DropTableGroup calls multipoolermanager.MultipoolerManager.DropTableGroup.
 func (c *multipoolerManagerClient) DropTableGroup(ctx context.Context, req *connect.Request[multipoolermanagerdata.DropTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropTableGroupResponse], error) {
 	return c.dropTableGroup.CallUnary(ctx, req)
+}
+
+// DropForeignTableGroup calls multipoolermanager.MultipoolerManager.DropForeignTableGroup.
+func (c *multipoolerManagerClient) DropForeignTableGroup(ctx context.Context, req *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error) {
+	return c.dropForeignTableGroup.CallUnary(ctx, req)
 }
 
 // ListTableGroups calls multipoolermanager.MultipoolerManager.ListTableGroups.
@@ -702,33 +820,73 @@ type MultipoolerManagerHandler interface {
 	// DeleteRoutingRules deletes every routing rule of an operation, with the
 	// same rules as SetRoutingRules.
 	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
-	// FenceScopes raises an operation's admission fences on a list of scopes
-	// (whole tablegroups or shards) and advances the database's routing
-	// version, in one catalog write: every fence the call writes takes the same
-	// version, and a call it refuses writes none. Served, refused and retried
-	// like SetRoutingRules: scopes the operation has already fenced are
-	// skipped, and a call whose every scope is already fenced returns the
-	// current version and writes nothing. A malformed list (empty, or with two
-	// overlapping scopes) returns INVALID_ARGUMENT; a stale
-	// expected_routing_version, a finished operation, a tablegroup being
-	// dropped, or a fence of another unfinished operation on an
-	// overlapping scope (a whole-tablegroup fence overlaps every shard fence of
-	// the tablegroup) returns FAILED_PRECONDITION.
+	// FenceScopes fences an operation's scopes (whole tablegroups or shards)
+	// and returns once every shard in them is drained. It runs in three steps,
+	// holding no catalog lock between them:
 	//
-	// In this version FenceScopes records the fences as FENCED directly and
-	// refreshes no pooler: a pooler of a fenced scope enforces the fence only
-	// once it reads it (RefreshFences, or on start and promotion), so the
-	// caller must refresh every pooler of every scope before changing routing
-	// rules.
+	//  1. One catalog write records every fence of the call as FENCING, at one
+	//     new routing version V. Scopes the operation already holds FENCED are
+	//     skipped; scopes it holds FENCING (an earlier call that did not
+	//     finish) are kept with the acks they already have.
+	//  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+	//     every shard in scope, in parallel, and waits until each such shard
+	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
+	//     ack from every shard of the tablegroup that is preparing or active,
+	//     read when the acks are checked; a retired shard needs none. Shards
+	//     still missing an ack are refreshed again with backoff, finding their
+	//     primary again each time.
+	//  3. One catalog write moves every fence of the call to FENCED, at one new
+	//     routing version, which the call returns.
+	//
+	// Validation is done in step 1 and is that of SetRoutingRules: a malformed
+	// list (empty, or with two overlapping scopes) or drain_timeout returns
+	// INVALID_ARGUMENT; a stale expected_routing_version, a finished operation,
+	// a tablegroup being dropped, or a fence of another unfinished operation
+	// on an overlapping scope (a whole-tablegroup fence overlaps every shard
+	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
+	// scope is already FENCED returns the current version and writes nothing,
+	// whatever its expected_routing_version; one whose scopes are all held,
+	// some still FENCING, resumes at step 2 from the acks already recorded,
+	// whatever its expected_routing_version. A commit that fails is tried again
+	// while the wait lasts. A commit that lands is a success, even if the
+	// wait's deadline passes just after it.
+	//
+	// The wait is bounded by drain_timeout plus 30 seconds, for the snapshot
+	// reads, refreshes and acks around the drains, and by the caller's
+	// deadline. A caller should set its deadline above drain_timeout plus 30
+	// seconds. If a shard has not acknowledged by then, the call returns
+	// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or its own
+	// context's error if that ended first. It also ends early, with
+	// FAILED_PRECONDITION, if the operation lifts one of the call's fences
+	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
+	// not validate.
+	//
+	// Whenever the call fails after step 1, one catalog write deletes every
+	// fence of the call that is still FENCING, those it inserted and those it
+	// resumed, and their primaries are refreshed as after an unfence; a fence
+	// another call of the operation committed meanwhile is FENCED and stays.
+	// So a failed call leaves none of its scopes FENCING, except when this
+	// pooler stops being the catalog primary (UNAVAILABLE) or the deletion
+	// fails, which the error says. Whatever the failure, the caller then
+	// retries or calls UnfenceScopes, and both are safe: a retry resumes the
+	// fences left FENCING, or raises them again, and an unfence lifts whatever
+	// the operation still holds. A retry that raises again must carry a
+	// routing version read after the failure: the raise and the deletion have
+	// both advanced it.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
-	// it deletes them in one catalog write, at one new routing version. Scopes
-	// the operation holds no fence on are skipped, and a call with none to
-	// lift returns the current version and writes nothing. An operation that
-	// has finished may still lift its fences. The expected version is checked
-	// against the versions the lifted fences were set at, not the catalog's
-	// routing version (see UnfenceScopesRequest); a fence set after it returns
-	// FAILED_PRECONDITION.
+	// it deletes them in one catalog write, at one new routing version, with
+	// their acks. Scopes the operation holds no fence on are skipped, and a
+	// call with none to lift returns the current version and writes nothing.
+	// An operation that has finished may still lift its fences. The expected
+	// version is checked against the versions the lifted fences were set at,
+	// not the catalog's routing version (see UnfenceScopesRequest); a fence set
+	// after it returns FAILED_PRECONDITION.
+	//
+	// Once the delete commits, it calls RefreshFences on the routing primary of
+	// every shard of the lifted scopes, in parallel and for at most 5 seconds,
+	// so they reopen at once. It returns success whatever those calls do: a
+	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *connect.Request[multipoolermanagerdata.UnfenceScopesRequest]) (*connect.Response[multipoolermanagerdata.UnfenceScopesResponse], error)
 	// RefreshFences makes this pooler read the admission fences from its
 	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
@@ -758,7 +916,27 @@ type MultipoolerManagerHandler interface {
 	// snapshot below min_routing_version returns FAILED_PRECONDITION. A drain
 	// that is cancelled by a concurrent unfence or a change of the pooler's
 	// role is followed by a new read, whose result is returned.
+	//
+	// A primary pooler whose gate the call closed, or found closed, records
+	// that it is drained for each fence on its scope (AckFences) before it
+	// returns. If the catalog primary cannot be reached, the call fails with
+	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
+	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
+	// ack.
 	RefreshFences(context.Context, *connect.Request[multipoolermanagerdata.RefreshFencesRequest]) (*connect.Response[multipoolermanagerdata.RefreshFencesResponse], error)
+	// AckFences records that the sender's shard is drained for each fence: the
+	// sender is a routing-primary pooler whose fence gate closed after a drain,
+	// in the gate epoch in which it read the fences (see RefreshFences).
+	// Served only by the catalog primary; a pooler of the catalog shard that is
+	// not its elected primary answers UNAVAILABLE, for the sender to find the
+	// primary and ask again, and a pooler off the catalog shard answers
+	// FAILED_PRECONDITION.
+	//
+	// An ack replaces the one recorded for the same fence and shard, unless that
+	// one was sent under a newer consensus rule. An ack of a fence that no
+	// longer exists is skipped. An ack whose shard is not in the
+	// fence's scope fails the call with FAILED_PRECONDITION.
+	AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
 	// waiting for pg_conf_load_time() to advance. The returned config_load_time
@@ -772,6 +950,14 @@ type MultipoolerManagerHandler interface {
 	// primary registered in topology. Idempotent on the name: a repeat while the
 	// tablegroup is still creating returns the existing operation.
 	CreateTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateTableGroupResponse], error)
+	// CreateForeignTableGroup records the intent to create a foreign
+	// tablegroup, served by the external PostgreSQL a connection names: the
+	// same rows CreateTableGroup writes for one 0-inf shard, and a
+	// multigres.foreign_tablegroup row naming the connection. The provisioner
+	// starts a pooler for that shard in front of the external database, and
+	// the completion loop finishes the operation as for any tablegroup.
+	// Idempotent on the name and connection.
+	CreateForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateForeignTableGroupResponse], error)
 	// GetOperation returns the current state of a catalog operation, with
 	// progress derived from topology for an in-flight tablegroup creation.
 	GetOperation(context.Context, *connect.Request[multipoolermanagerdata.GetOperationRequest]) (*connect.Response[multipoolermanagerdata.GetOperationResponse], error)
@@ -786,6 +972,11 @@ type MultipoolerManagerHandler interface {
 	// rule names as source or target cannot be dropped. Idempotent: a repeat
 	// while dropping returns the existing operation.
 	DropTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropTableGroupResponse], error)
+	// DropForeignTableGroup records the intent to drop a foreign tablegroup, as
+	// DropTableGroup does for a managed one, with the same lifecycle and
+	// refusals. Each refuses a tablegroup of the other kind with
+	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
+	DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -942,6 +1133,12 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		connect.WithSchema(multipoolerManagerMethods.ByName("RefreshFences")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerManagerAckFencesHandler := connect.NewUnaryHandler(
+		MultipoolerManagerAckFencesProcedure,
+		svc.AckFences,
+		connect.WithSchema(multipoolerManagerMethods.ByName("AckFences")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerManagerReloadConfigHandler := connect.NewUnaryHandler(
 		MultipoolerManagerReloadConfigProcedure,
 		svc.ReloadConfig,
@@ -954,6 +1151,12 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		connect.WithSchema(multipoolerManagerMethods.ByName("CreateTableGroup")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerManagerCreateForeignTableGroupHandler := connect.NewUnaryHandler(
+		MultipoolerManagerCreateForeignTableGroupProcedure,
+		svc.CreateForeignTableGroup,
+		connect.WithSchema(multipoolerManagerMethods.ByName("CreateForeignTableGroup")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerManagerGetOperationHandler := connect.NewUnaryHandler(
 		MultipoolerManagerGetOperationProcedure,
 		svc.GetOperation,
@@ -964,6 +1167,12 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		MultipoolerManagerDropTableGroupProcedure,
 		svc.DropTableGroup,
 		connect.WithSchema(multipoolerManagerMethods.ByName("DropTableGroup")),
+		connect.WithHandlerOptions(opts...),
+	)
+	multipoolerManagerDropForeignTableGroupHandler := connect.NewUnaryHandler(
+		MultipoolerManagerDropForeignTableGroupProcedure,
+		svc.DropForeignTableGroup,
+		connect.WithSchema(multipoolerManagerMethods.ByName("DropForeignTableGroup")),
 		connect.WithHandlerOptions(opts...),
 	)
 	multipoolerManagerListTableGroupsHandler := connect.NewUnaryHandler(
@@ -1026,14 +1235,20 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 			multipoolerManagerUnfenceScopesHandler.ServeHTTP(w, r)
 		case MultipoolerManagerRefreshFencesProcedure:
 			multipoolerManagerRefreshFencesHandler.ServeHTTP(w, r)
+		case MultipoolerManagerAckFencesProcedure:
+			multipoolerManagerAckFencesHandler.ServeHTTP(w, r)
 		case MultipoolerManagerReloadConfigProcedure:
 			multipoolerManagerReloadConfigHandler.ServeHTTP(w, r)
 		case MultipoolerManagerCreateTableGroupProcedure:
 			multipoolerManagerCreateTableGroupHandler.ServeHTTP(w, r)
+		case MultipoolerManagerCreateForeignTableGroupProcedure:
+			multipoolerManagerCreateForeignTableGroupHandler.ServeHTTP(w, r)
 		case MultipoolerManagerGetOperationProcedure:
 			multipoolerManagerGetOperationHandler.ServeHTTP(w, r)
 		case MultipoolerManagerDropTableGroupProcedure:
 			multipoolerManagerDropTableGroupHandler.ServeHTTP(w, r)
+		case MultipoolerManagerDropForeignTableGroupProcedure:
+			multipoolerManagerDropForeignTableGroupHandler.ServeHTTP(w, r)
 		case MultipoolerManagerListTableGroupsProcedure:
 			multipoolerManagerListTableGroupsHandler.ServeHTTP(w, r)
 		case MultipoolerManagerGetRoutingSnapshotProcedure:
@@ -1119,6 +1334,10 @@ func (UnimplementedMultipoolerManagerHandler) RefreshFences(context.Context, *co
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.RefreshFences is not implemented"))
 }
 
+func (UnimplementedMultipoolerManagerHandler) AckFences(context.Context, *connect.Request[multipoolermanagerdata.AckFencesRequest]) (*connect.Response[multipoolermanagerdata.AckFencesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.AckFences is not implemented"))
+}
+
 func (UnimplementedMultipoolerManagerHandler) ReloadConfig(context.Context, *connect.Request[multipoolermanagerdata.ReloadConfigRequest]) (*connect.Response[multipoolermanagerdata.ReloadConfigResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.ReloadConfig is not implemented"))
 }
@@ -1127,12 +1346,20 @@ func (UnimplementedMultipoolerManagerHandler) CreateTableGroup(context.Context, 
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.CreateTableGroup is not implemented"))
 }
 
+func (UnimplementedMultipoolerManagerHandler) CreateForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateForeignTableGroupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.CreateForeignTableGroup is not implemented"))
+}
+
 func (UnimplementedMultipoolerManagerHandler) GetOperation(context.Context, *connect.Request[multipoolermanagerdata.GetOperationRequest]) (*connect.Response[multipoolermanagerdata.GetOperationResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.GetOperation is not implemented"))
 }
 
 func (UnimplementedMultipoolerManagerHandler) DropTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropTableGroupResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.DropTableGroup is not implemented"))
+}
+
+func (UnimplementedMultipoolerManagerHandler) DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.DropForeignTableGroup is not implemented"))
 }
 
 func (UnimplementedMultipoolerManagerHandler) ListTableGroups(context.Context, *connect.Request[multipoolermanagerdata.ListTableGroupsRequest]) (*connect.Response[multipoolermanagerdata.ListTableGroupsResponse], error) {

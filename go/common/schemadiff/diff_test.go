@@ -128,22 +128,22 @@ func TestDiff_ExistingTable(t *testing.T) {
 	changes, err := Diff(from, to, Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []Change{
-		{Table: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_fk"},
-		{Table: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_check"},
-		{Table: "t", SQL: "DROP INDEX t_old_idx"},
-		{Table: "t", SQL: "ALTER TABLE t DROP COLUMN gone", Breaking: true},
-		{Table: "t", SQL: "ALTER TABLE t ALTER COLUMN id TYPE bigint", Breaking: true},
-		{Table: "t", SQL: "ALTER TABLE t ALTER COLUMN d DROP DEFAULT"},
-		{Table: "t", SQL: "ALTER TABLE t ALTER COLUMN n DROP NOT NULL"},
-		{Table: "t", SQL: "ALTER TABLE t ADD COLUMN added jsonb DEFAULT '{}'::jsonb NOT NULL"},
-		{Table: "t", SQL: "ALTER TABLE t ADD CONSTRAINT t_check CHECK (id > 1)"},
-		{Table: "t", SQL: "CREATE INDEX t_new_idx ON t USING btree (added)"},
+		{Object: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_fk"},
+		{Object: "t", SQL: "ALTER TABLE t DROP CONSTRAINT t_check"},
+		{Object: "t", SQL: "DROP INDEX t_old_idx"},
+		{Object: "t", SQL: "ALTER TABLE t DROP COLUMN gone", Breaking: true},
+		{Object: "t", SQL: "ALTER TABLE t ALTER COLUMN id TYPE bigint", Breaking: true},
+		{Object: "t", SQL: "ALTER TABLE t ALTER COLUMN d DROP DEFAULT"},
+		{Object: "t", SQL: "ALTER TABLE t ALTER COLUMN n DROP NOT NULL"},
+		{Object: "t", SQL: "ALTER TABLE t ADD COLUMN added jsonb DEFAULT '{}'::jsonb NOT NULL"},
+		{Object: "t", SQL: "ALTER TABLE t ADD CONSTRAINT t_check CHECK (id > 1)"},
+		{Object: "t", SQL: "CREATE INDEX t_new_idx ON t USING btree (added)"},
 	}, changes)
 }
 
-func TestDiff_KeepExtraTablesLeavesATableOnlyInFromAlone(t *testing.T) {
+func TestDiff_KeepExtraLeavesATableOnlyInFromAlone(t *testing.T) {
 	from := schema(table("legacy", []*Column{{Name: "id", Type: "integer"}}, nil, nil))
-	changes, err := Diff(from, schema(), Options{KeepExtraTables: true})
+	changes, err := Diff(from, schema(), Options{KeepExtra: true})
 	require.NoError(t, err)
 	assert.Empty(t, changes)
 }
@@ -208,14 +208,14 @@ func TestDiff_RekeyedTableRebuildsTheForeignKeysReferencingIt(t *testing.T) {
 	assert.Equal(t, []string{"ALTER TABLE p ADD CONSTRAINT p_check CHECK (id > 0)"}, sqls(changes))
 }
 
-func TestDiff_KeepExtraTablesRefusesAnExtraTableReferencingARekeyedTable(t *testing.T) {
+func TestDiff_KeepExtraRefusesAnExtraTableReferencingARekeyedTable(t *testing.T) {
 	fk := &Constraint{Name: "c_p_fkey", Type: ast.CONSTR_FOREIGN, Definition: "FOREIGN KEY (p) REFERENCES p(id)", References: "p"}
 	from := schema(
 		table("c", []*Column{{Name: "p", Type: "bigint"}}, []*Constraint{fk}, nil),
 		table("p", []*Column{{Name: "id", Type: "bigint", NotNull: true}},
 			[]*Constraint{{Name: "p_pkey", Type: ast.CONSTR_PRIMARY, Definition: "PRIMARY KEY (id)"}}, nil))
 	to := schema(table("p", []*Column{{Name: "id", Type: "bigint", NotNull: true}}, nil, nil))
-	_, err := Diff(from, to, Options{KeepExtraTables: true})
+	_, err := Diff(from, to, Options{KeepExtra: true})
 	require.ErrorContains(t, err, "foreign key c_p_fkey of table c, which the target schema does not have, references table p")
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 }
@@ -243,17 +243,17 @@ func TestDiff_DropsTheTablesOnlyInFrom(t *testing.T) {
 	changes, err := Diff(from, to, Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []Change{
-		{Table: "a", SQL: "ALTER TABLE a DROP CONSTRAINT a_b_fkey"},
-		{Table: "b", SQL: "ALTER TABLE b DROP CONSTRAINT b_a_fkey"},
-		{Table: "k", SQL: "ALTER TABLE k DROP CONSTRAINT k_a_fkey"},
-		{Table: "a", SQL: "DROP TABLE a", Breaking: true},
-		{Table: "b", SQL: "DROP TABLE b", Breaking: true},
-		{Table: "p", SQL: "ALTER TABLE p DROP CONSTRAINT p_pkey"},
-		{Table: "p", SQL: "ALTER TABLE p ADD CONSTRAINT p_pkey PRIMARY KEY (id, r)"},
+		{Object: "a", SQL: "ALTER TABLE a DROP CONSTRAINT a_b_fkey"},
+		{Object: "b", SQL: "ALTER TABLE b DROP CONSTRAINT b_a_fkey"},
+		{Object: "k", SQL: "ALTER TABLE k DROP CONSTRAINT k_a_fkey"},
+		{Object: "a", SQL: "DROP TABLE a", Breaking: true},
+		{Object: "b", SQL: "DROP TABLE b", Breaking: true},
+		{Object: "p", SQL: "ALTER TABLE p DROP CONSTRAINT p_pkey"},
+		{Object: "p", SQL: "ALTER TABLE p ADD CONSTRAINT p_pkey PRIMARY KEY (id, r)"},
 	}, changes)
 
 	// Keeping the extra tables, b's foreign key would pin p_pkey.
-	_, err = Diff(from, to, Options{KeepExtraTables: true})
+	_, err = Diff(from, to, Options{KeepExtra: true})
 	require.ErrorContains(t, err, "foreign key b_p_fkey of table b")
 }
 
@@ -307,4 +307,180 @@ func TestDiff_VirtualGeneratedColumn(t *testing.T) {
 	changes, err := Diff(schema(), schema(table("t", cols, nil, nil)), Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"CREATE TABLE t (\n\ta integer,\n\tb integer GENERATED ALWAYS AS (a + 1) VIRTUAL\n)"}, sqls(changes))
+}
+
+func view(name, query string, uses ...Use) *View {
+	return &View{Name: name, Query: query, Uses: uses}
+}
+
+func function(name, args, body string, publicExecute bool, uses ...Use) *Function {
+	return &Function{
+		Name: name, Arguments: args, PublicExecute: publicExecute, Uses: uses,
+		Definition: "CREATE OR REPLACE FUNCTION " + name + "(" + args + ") RETURNS integer LANGUAGE sql AS $$" + body + "$$",
+	}
+}
+
+func withObjects(s *Schema, views []*View, fns []*Function) *Schema {
+	s.Views, s.Functions = map[string]*View{}, map[string]*Function{}
+	for _, v := range views {
+		s.Views[v.Name] = v
+	}
+	for _, f := range fns {
+		s.Functions[f.Key()] = f
+	}
+	return s
+}
+
+func TestDiff_CreatesViewsAndFunctionsDependenciesFirst(t *testing.T) {
+	tbl := table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)
+	f := function("f", "x integer", "SELECT x", false)
+	// b reads a, and a calls f: f, then a, then b.
+	a := view("a", "SELECT f(t.a) AS a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"}, Use{Kind: UseFunction, Name: "f(x integer)"})
+	b := view("b", "SELECT a.a FROM a", Use{Kind: UseView, Name: "a"})
+
+	changes, err := Diff(schema(), withObjects(schema(tbl), []*View{b, a}, []*Function{f}), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE TABLE t (\n\ta integer\n)",
+		"CREATE OR REPLACE FUNCTION f(x integer) RETURNS integer LANGUAGE sql AS $$SELECT x$$",
+		"REVOKE EXECUTE ON FUNCTION f(x integer) FROM PUBLIC",
+		"CREATE VIEW a AS SELECT f(t.a) AS a FROM t",
+		"CREATE VIEW b AS SELECT a.a FROM a",
+	}, sqls(changes))
+}
+
+func TestDiff_ChangedViewRebuildsTheViewsThatUseIt(t *testing.T) {
+	tbl := table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)
+	b := view("b", "SELECT a.a FROM a", Use{Kind: UseView, Name: "a"})
+	from := withObjects(schema(tbl), []*View{view("a", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"}), b}, nil)
+	to := withObjects(schema(tbl), []*View{view("a", "SELECT t.a + 1 AS a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"}), b}, nil)
+
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "b", SQL: "DROP VIEW b"},
+		// a changes, so its readers may break; b is rebuilt unchanged.
+		{Object: "a", SQL: "DROP VIEW a", Breaking: true},
+		{Object: "a", SQL: "CREATE VIEW a AS SELECT t.a + 1 AS a FROM t"},
+		{Object: "b", SQL: "CREATE VIEW b AS SELECT a.a FROM a"},
+	}, changes)
+}
+
+func TestDiff_RetypedColumnRebuildsTheViewsOnItsTable(t *testing.T) {
+	v := view("v", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"})
+	other := view("other", "SELECT 1 AS one")
+	from := withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), []*View{v, other}, nil)
+	to := withObjects(schema(table("t", []*Column{{Name: "a", Type: "bigint"}}, nil, nil)), []*View{v, other}, nil)
+
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"DROP VIEW v",
+		"ALTER TABLE t ALTER COLUMN a TYPE bigint",
+		"CREATE VIEW v AS SELECT t.a FROM t",
+	}, sqls(changes))
+
+	// An added column changes nothing a view uses.
+	to = withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}, {Name: "b", Type: "text"}}, nil, nil)), []*View{v, other}, nil)
+	changes, err = Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE t ADD COLUMN b text"}, sqls(changes))
+}
+
+func TestDiff_ColumnChangesRebuildOnlyTheViewsUsingTheColumn(t *testing.T) {
+	cols := []*Column{{Name: "a", Type: "integer"}, {Name: "b", Type: "integer"}}
+	onA := view("on_a", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"})
+	// A use of the whole table, such as of its row type, is only refused
+	// while the table is dropped.
+	whole := function("whole", "", "SELECT 1", true, Use{Kind: UseTable, Name: "t"})
+	from := withObjects(schema(table("t", cols, nil, nil)), []*View{onA}, []*Function{whole})
+
+	// b is retyped: nothing uses it, so nothing is rebuilt, even with the
+	// view and function kept as extras.
+	to := withObjects(schema(table("t", []*Column{cols[0], {Name: "b", Type: "bigint"}}, nil, nil)), nil, nil)
+	changes, err := Diff(from, to, Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE t ALTER COLUMN b TYPE bigint"}, sqls(changes))
+
+	// Dropping t rebuilds the function that uses it as a whole.
+	changes, err = Diff(from, withObjects(schema(), nil, []*Function{whole}), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"DROP VIEW on_a",
+		"DROP FUNCTION whole()",
+		"DROP TABLE t",
+		"CREATE OR REPLACE FUNCTION whole() RETURNS integer LANGUAGE sql AS $$SELECT 1$$",
+	}, sqls(changes))
+}
+
+func TestDiff_RefusesToDropOrCreateAFunctionATableCalls(t *testing.T) {
+	cols := []*Column{{Name: "a", Type: "integer", Default: "f()"}}
+	calls := func() *Table {
+		tbl := table("t", cols, nil, nil)
+		tbl.Uses = []Use{{Kind: UseFunction, Name: "f()"}}
+		return tbl
+	}
+
+	// Changing f drops it, which PostgreSQL refuses while t's default calls it.
+	from := withObjects(schema(calls()), nil, []*Function{function("f", "", "SELECT 1", true)})
+	to := withObjects(schema(calls()), nil, []*Function{function("f", "", "SELECT 2", true)})
+	_, err := Diff(from, to, Options{})
+	require.ErrorContains(t, err, "table t calls function f() in a default, constraint, index or trigger, and the diff drops that function")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+
+	// A new f would come after the new table whose default calls it.
+	_, err = Diff(schema(), to, Options{})
+	require.ErrorContains(t, err, "table t calls function f() in a default, constraint, index or trigger, and the diff creates that function")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+
+	// An unchanged f is fine.
+	changes, err := Diff(to, to, Options{})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+}
+
+func TestDiff_PublicExecuteAloneIsAGrantOrRevoke(t *testing.T) {
+	from := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", true)})
+	to := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", false)})
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC"}, sqls(changes))
+
+	changes, err = Diff(to, from, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"GRANT EXECUTE ON FUNCTION f() TO PUBLIC"}, sqls(changes))
+}
+
+func TestDiff_ExtraViewsAndFunctions(t *testing.T) {
+	p := &Function{Name: "p", Arguments: "", Procedure: true, PublicExecute: true, Definition: "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$SELECT 1$$"}
+	v := view("v", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"})
+	from := withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), []*View{v}, []*Function{p})
+
+	changes, err := Diff(from, withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), nil, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "v", SQL: "DROP VIEW v", Breaking: true},
+		{Object: "p()", SQL: "DROP PROCEDURE p()", Breaking: true},
+	}, changes)
+
+	// Kept, they are left alone, unless one uses what changes.
+	to := withObjects(schema(table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)), nil, nil)
+	changes, err = Diff(from, to, Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+
+	to = withObjects(schema(table("t", []*Column{{Name: "a", Type: "text"}}, nil, nil)), nil, nil)
+	_, err = Diff(from, to, Options{KeepExtra: true})
+	require.ErrorContains(t, err, "view v, which the target schema does not have, uses column t.a, which the diff drops or retypes")
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+}
+
+func TestDiff_RefusesACycleOfViews(t *testing.T) {
+	// PostgreSQL cannot create such views; a model with a cycle is refused,
+	// not looped over.
+	a := view("a", "SELECT 1", Use{Kind: UseView, Name: "b"})
+	b := view("b", "SELECT 2", Use{Kind: UseView, Name: "a"})
+	_, err := Diff(schema(), withObjects(schema(), []*View{a, b}, nil), Options{})
+	require.ErrorContains(t, err, "cycle")
+	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
 }

@@ -16,6 +16,7 @@ package manager
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,7 +97,9 @@ func TestPromoteForgetsMigrationsReadBeforeTheTenure(t *testing.T) {
 	m.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"f"}}))
 	m.AddQueryPatternOnce(selectMigrationsPattern, &sqltypes.Result{})
+	addTenureMigrationEnsure(m)
 	expectLeaderPromoteMocks(m)
+	addTenureMigrationEnsure(m)
 	// After promotion: the migration has arrived by physical replication.
 	m.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"f"}}))
@@ -120,5 +123,7 @@ func TestPromoteForgetsMigrationsReadBeforeTheTenure(t *testing.T) {
 	got, err := coord.GetMigration(t.Context(), ref, "")
 	require.NoError(t, err, "the promoted primary must see the migration it inherited")
 	assert.Equal(t, migration.PhaseCopying, got.Phase)
-	assert.NoError(t, m.ExpectationsWereMet())
+	// Promote sweeps unlogged tables in a goroutine, so its query may not have run yet.
+	require.Eventually(t, func() bool { return m.ExpectationsWereMet() == nil },
+		30*time.Second, 10*time.Millisecond, "expected queries were not executed")
 }

@@ -16,6 +16,7 @@ package poolerserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -143,23 +144,25 @@ func TestStartRequest_FenceMatrix(t *testing.T) {
 // once a read finds none; a read that finds a fence closes it.
 func TestFenceGate_FailsClosedUntilRead(t *testing.T) {
 	s := newFencedTestPooler(t, newDrainMockPoolManager(), servingstate.RoutingRolePrimary)
-	requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)))
+	err := admit(s.StartRequest(nil, RequestSingleQuery))
+	requireMTF02(t, err)
+	require.ErrorContains(t, err, "admission fences have not yet been read")
 	requireMTF02(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	unread, closed := s.FenceReadState()
-	assert.True(t, unread)
+	unread, closed, _ := s.FenceReadState()
+	assert.False(t, unread.IsZero())
 	assert.False(t, closed)
 
 	applyFence(t, s, false)
 	require.NoError(t, admit(s.StartRequest(nil, RequestSingleQuery)))
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	unread, closed = s.FenceReadState()
-	assert.False(t, unread)
+	unread, closed, _ = s.FenceReadState()
+	assert.True(t, unread.IsZero())
 	assert.False(t, closed)
 
 	applyFence(t, s, true)
 	requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)))
 	require.NoError(t, admit(s.StartRequest(nil, RequestExistingReserved)), "an existing reserved connection is always admitted")
-	_, closed = s.FenceReadState()
+	_, closed, _ = s.FenceReadState()
 	assert.True(t, closed)
 	assert.True(t, s.IsServing(), "a fenced pooler stays serving")
 
@@ -175,8 +178,8 @@ func TestFenceGate_FailsClosedUntilRead(t *testing.T) {
 func TestFenceGate_PromotionResetsTheGate(t *testing.T) {
 	s := newFencedTestPooler(t, newDrainMockPoolManager(), servingstate.RoutingRoleReplica)
 	require.NoError(t, admit(s.StartRequest(nil, RequestSingleQuery)), "a replica is not fenced, read or not")
-	unread, closed := s.FenceReadState()
-	assert.False(t, unread, "a replica needs no read")
+	unread, closed, _ := s.FenceReadState()
+	assert.True(t, unread.IsZero(), "a replica needs no read")
 	assert.False(t, closed)
 	applyFence(t, s, true)
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)), "a replica the read finds fenced is not gated")
@@ -218,8 +221,8 @@ func TestFenceGate_Off(t *testing.T) {
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
 	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: 0, Fenced: true}, time.Second))
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	unread, closed := s.FenceReadState()
-	assert.False(t, unread)
+	unread, closed, _ := s.FenceReadState()
+	assert.True(t, unread.IsZero())
 	assert.False(t, closed)
 }
 
@@ -544,8 +547,47 @@ func TestFenceGate_RoleChangeCancelsTheDrain(t *testing.T) {
 // period, else the default.
 func TestFenceDrainTimeout(t *testing.T) {
 	s := newStartRequestTestServer()
-	assert.Equal(t, 7*time.Second, s.fenceDrainTimeout(7*time.Second))
-	assert.Equal(t, s.gracePeriod, s.fenceDrainTimeout(0))
+	assert.Equal(t, 7*time.Second, s.FenceDrainTimeout(7*time.Second))
+	assert.Equal(t, s.gracePeriod, s.FenceDrainTimeout(0))
 	s.gracePeriod = 0
-	assert.Equal(t, defaultFenceDrainTimeout, s.fenceDrainTimeout(0))
+	assert.Equal(t, defaultFenceDrainTimeout, s.FenceDrainTimeout(0))
+}
+
+// FenceClosedOnPrimary holds only for a primary whose gate closed after a
+// drain, in the epoch asked about.
+func TestFenceGate_FenceClosedOnPrimary(t *testing.T) {
+	t.Run("a primary drained in the epoch", func(t *testing.T) {
+		s := newFencedTestPooler(t, newDrainMockPoolManager(), servingstate.RoutingRolePrimary)
+		epoch := s.FenceEpoch()
+		assert.False(t, s.FenceClosedOnPrimary(epoch), "an unread gate")
+		applyFence(t, s, false)
+		assert.False(t, s.FenceClosedOnPrimary(epoch), "an open gate")
+		applyFence(t, s, true)
+		assert.True(t, s.FenceClosedOnPrimary(epoch), "a gate closed after its drain")
+		assert.False(t, s.FenceClosedOnPrimary(epoch-1), "another epoch")
+
+		// A demotion keeps the gate closed, but the pooler is no longer
+		// primary; becoming primary again starts a new epoch.
+		require.NoError(t, s.OnStateChange(t.Context(), servingState(servingstate.RoutingRoleReplica)))
+		assert.False(t, s.FenceClosedOnPrimary(epoch), "a replica")
+		require.NoError(t, s.OnStateChange(t.Context(), servingState(servingstate.RoutingRolePrimary)))
+		assert.NotEqual(t, epoch, s.FenceEpoch())
+		assert.False(t, s.FenceClosedOnPrimary(epoch), "the epoch before a promotion")
+		assert.False(t, s.FenceClosedOnPrimary(s.FenceEpoch()), "unread after the promotion")
+	})
+	t.Run("a replica's gate closes without a drain", func(t *testing.T) {
+		s := newFencedTestPooler(t, newDrainMockPoolManager(), servingstate.RoutingRoleReplica)
+		applyFence(t, s, true)
+		assert.False(t, s.FenceClosedOnPrimary(s.FenceEpoch()))
+	})
+	t.Run("a failed drain leaves the gate draining", func(t *testing.T) {
+		mock := newDrainMockPoolManager()
+		mock.killErr = errors.New("backend 42 did not exit within 50ms")
+		s := newFencedTestPooler(t, mock, servingstate.RoutingRolePrimary)
+		applyFence(t, s, false)
+		mock.reservedAdd(1)
+		err := s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond)
+		require.ErrorIs(t, err, ErrDrainIncomplete)
+		assert.False(t, s.FenceClosedOnPrimary(s.FenceEpoch()))
+	})
 }

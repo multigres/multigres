@@ -1,0 +1,183 @@
+# Copyright 2026 Supabase, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Multigres Upgrade Tests
+
+# Runs the end-to-end suite against shards that were bootstrapped with the
+# pgctld and multipooler of the PR's base commit and then upgraded in place to
+# the PR's pgctld and multipooler, one Postgres pod at a time (see
+# shardsetup.BaselineBinDirEnv). A PR that breaks upgrading from main fails here.
+# The baseline is the base commit, so the check protects only what a PR changes:
+# an incompatibility already on main is part of every later baseline and is not
+# exercised.
+on: # yamllint disable-line rule:truthy
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  build-baseline:
+    name: Build baseline
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    environment:
+      name: ci
+      deployment: false
+
+    steps:
+      # The tests run on the merge of the PR into the base branch, so the
+      # baseline is that merge's first parent: the base branch exactly as the
+      # tests see it. pull_request.base.sha can lag behind the base branch, and
+      # a baseline older than the tests would not support what they exercise.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out the base branch side of the merge
+        run: |
+          set -euo pipefail
+          git checkout --detach HEAD^1
+          git log -1 --oneline
+
+      - name: Set up Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build baseline binaries from the PR base
+        run: |
+          set -euo pipefail
+          mkdir -p baseline-bin
+          go build -o baseline-bin/ ./go/cmd/pgctld ./go/cmd/multipooler
+          # pgctld verifies the WAL command wrappers installed beside it, as
+          # make build installs them. A baseline that predates the script has
+          # no wrappers to install.
+          if [ -x tools/install-wal-commands.sh ]; then
+            ./tools/install-wal-commands.sh baseline-bin
+          fi
+          ls -l baseline-bin
+
+      - name: Upload baseline binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: baseline-binaries
+          path: baseline-bin
+          retention-days: 1
+          if-no-files-found: error
+
+  test-upgrade:
+    name: Upgrade (${{ matrix.name }})
+    needs: build-baseline
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every slice runs the same upgrade (see the header). They differ only in
+        # which end-to-end packages run on the upgraded shards, and the big
+        # packages are sharded to cut wall-clock time.
+        include:
+          # Everything not covered by the slices below: pgctld, migrator,
+          # backups, cluster setup and the other smaller suites.
+          - name: rest
+            packages: ./go/test/endtoend/...
+            skip_packages: /endtoend/(multiorch|queryserving|multipooler)$
+          # Orchestration on upgraded poolers: bootstrap, failover, planned
+          # switchover, recovery and replication. The largest package.
+          - name: multiorch-1
+            packages: ./go/test/endtoend/multiorch/
+            shard: 1/3
+          - name: multiorch-2
+            packages: ./go/test/endtoend/multiorch/
+            shard: 2/3
+          - name: multiorch-3
+            packages: ./go/test/endtoend/multiorch/
+            shard: 3/3
+          # The client query path through a multigateway (current build) to
+          # upgraded poolers: wire protocol, prepared statements and routing.
+          - name: queryserving-1
+            packages: ./go/test/endtoend/queryserving/
+            shard: 1/2
+          - name: queryserving-2
+            packages: ./go/test/endtoend/queryserving/
+            shard: 2/2
+          # The multipooler itself: the catalog and sidecar schema migrated
+          # from the older build, routing snapshots and the serving state.
+          - name: multipooler
+            packages: ./go/test/endtoend/multipooler/
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    environment:
+      name: ci
+      deployment: false
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+
+      - name: Set up test environment
+        run: .github/scripts/setup-test-environment.sh
+
+      - name: Build
+        run: make build
+
+      - name: Download baseline binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: baseline-binaries
+          path: ${{ runner.temp }}/baseline-bin
+
+      - name: Select the baseline for upgrade mode
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP"/baseline-bin/*
+          echo "MULTIGRES_E2E_BASELINE_BINDIR=$RUNNER_TEMP/baseline-bin" >> "$GITHUB_ENV"
+
+      - name: Install gotestsum
+        run: go install gotest.tools/gotestsum@v1.13.0
+
+      - name: Start port pool server
+        run: |
+          ./bin/portpoolserver --socket /tmp/multigres-port-pool.sock &
+          echo "PORT_POOL_PID=$!" >> "$GITHUB_ENV"
+          echo "MULTIGRES_PORT_POOL_ADDR=/tmp/multigres-port-pool.sock" >> "$GITHUB_ENV"
+
+      - name: Run integration tests on upgraded shards
+        env:
+          TEST_PRINT_LOGS: "1"
+          AWS_ACCESS_KEY_ID: test-access-key
+          AWS_SECRET_ACCESS_KEY: test-secret-key
+          MULTIGRES_E2E_TOPOLOGY: multigres
+          TEST_PACKAGES: ${{ matrix.packages }}
+          SKIP_PACKAGES: ${{ matrix.skip_packages }}
+          SHARD: ${{ matrix.shard }}
+        run: .github/scripts/run-integration-slice.sh
+
+      - name: Stop port pool server
+        if: always()
+        run: kill "$PORT_POOL_PID" || true
+
+      - name: Upload test logs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ failure() }}
+        with:
+          name: upgrade-${{ matrix.name }}-test-logs
+          path: |
+            integration-test-results.jsonl
+            integration-test-results.xml
+          retention-days: 14

@@ -38,6 +38,8 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'Run Extended Query Serving Tests') ||
       contains(github.event.pull_request.labels.*.name, 'Run all Query Serving Tests')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     environment:
       name: ci
       deployment: false

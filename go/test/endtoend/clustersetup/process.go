@@ -48,8 +48,14 @@ type ProcessInstance struct {
 	EtcdAddr   string // Used by multipooler for topology
 	GlobalRoot string // Topology global root path (used by multipooler, multiorch, multigateway)
 	// Process: don't attach StdoutPipe/StderrPipe here — see IsRunningOrZombie below.
-	Process     *executil.Cmd
-	Binary      string
+	Process *executil.Cmd
+	Binary  string
+	// BinaryPath, when set, is the executable started in place of Binary, which
+	// is otherwise resolved through PATH. Binary still names the process type.
+	BinaryPath string
+	// Baseline marks BinaryPath as an older build than the harness targets, so
+	// flags it does not support are dropped from its command line.
+	Baseline    bool
 	Environment []string
 
 	// Multiorch-specific fields
@@ -259,7 +265,7 @@ func (p *ProcessInstance) startMinigres(ctx context.Context, t *testing.T) error
 
 	t.Logf("Starting %s: binary '%s', PG port %d, gRPC port %d, cell %s", p.Name, p.Binary, p.PgPort, p.GrpcPort, p.Cell)
 
-	p.Process = executil.Command(ctx, p.Binary, p.minigresArgs()...).WithProcessGroup()
+	p.Process = p.newCommand(ctx, t, p.minigresArgs())
 	if len(p.Environment) > 0 {
 		p.Process.SetEnv(p.Environment)
 	}
@@ -343,7 +349,7 @@ func (p *ProcessInstance) startPgctld(ctx context.Context, t *testing.T) error {
 
 	args := BuildPgctldServerArgs(p)
 
-	p.Process = executil.Command(ctx, p.Binary, args...).WithProcessGroup()
+	p.Process = p.newCommand(ctx, t, args)
 
 	// Set MULTIGRES_TESTDATA_DIR for directory-deletion triggered cleanup
 	if len(p.Environment) > 0 {
@@ -370,7 +376,7 @@ func (p *ProcessInstance) startMultipooler(ctx context.Context, t *testing.T) er
 	args := p.multipoolerArgs()
 
 	// Start the multipooler server
-	p.Process = executil.Command(ctx, p.Binary, args...).WithProcessGroup()
+	p.Process = p.newCommand(ctx, t, args)
 
 	// Set MULTIGRES_TESTDATA_DIR for directory-deletion triggered cleanup
 	if len(p.Environment) > 0 {
@@ -418,7 +424,7 @@ func (p *ProcessInstance) startMultiorch(ctx context.Context, t *testing.T) erro
 		args = append(args, "--verify-replication-timeout", "15s")
 	}
 
-	p.Process = executil.Command(ctx, p.Binary, args...).WithProcessGroup()
+	p.Process = p.newCommand(ctx, t, args)
 	if p.PoolerDir != "" {
 		p.Process.SetDir(p.PoolerDir)
 	}
@@ -483,7 +489,7 @@ func (p *ProcessInstance) startMultigateway(ctx context.Context, t *testing.T) e
 	// Append any extra args (e.g., buffer configuration flags)
 	args = append(args, p.ExtraArgs...)
 
-	p.Process = executil.Command(ctx, p.Binary, args...).WithProcessGroup()
+	p.Process = p.newCommand(ctx, t, args)
 
 	// Set MULTIGRES_TESTDATA_DIR for directory-deletion triggered cleanup
 	if len(p.Environment) > 0 {
@@ -537,7 +543,7 @@ func (p *ProcessInstance) startMultiadmin(ctx context.Context, t *testing.T) err
 		"--log-level", p.logLevelOrDefault(),
 	}
 
-	p.Process = executil.Command(ctx, p.Binary, args...).WithProcessGroup()
+	p.Process = p.newCommand(ctx, t, args)
 
 	if len(p.Environment) > 0 {
 		p.Process.SetEnv(p.Environment)
@@ -702,9 +708,14 @@ func (p *ProcessInstance) stopPostgreSQL(mode string) {
 // waiting for graceful shutdown, and only using SIGKILL if necessary.
 // For pgctld, it first stops PostgreSQL via gRPC so that System V shared memory
 // segments are released (macOS kern.sysv.shmmni defaults to 32).
-func (p *ProcessInstance) TerminateGracefully(logf func(string, ...any), timeout time.Duration) {
+//
+// It reports whether the process exited on its own within timeout. It returns
+// false when the process had to be killed (or could not be stopped at all), so
+// a caller that depends on the shutdown hooks having run can fail on it. Callers
+// that only clean up may ignore the result.
+func (p *ProcessInstance) TerminateGracefully(logf func(string, ...any), timeout time.Duration) bool {
 	if p.Process == nil || p.Process.Process == nil {
-		return
+		return true
 	}
 
 	// For pgctld, stop PostgreSQL first via gRPC. pg_ctl stop -m fast
@@ -717,13 +728,21 @@ func (p *ProcessInstance) TerminateGracefully(logf func(string, ...any), timeout
 	defer cancel()
 
 	exitErr, stopped := p.Process.Stop(ctx)
-	if !stopped {
+	// Stop reports success after a SIGKILL too. It only sends SIGKILL once the
+	// graceful wait has used the whole budget, so an expired context means the
+	// process did not exit by itself.
+	graceful := stopped && ctx.Err() == nil
+	switch {
+	case !stopped:
 		logf("WARNING: %s did not terminate within %v (shared memory segments may leak)", p.Name, timeout)
-	} else if exitErr != nil {
+	case !graceful:
+		logf("WARNING: %s did not exit within %v and was killed", p.Name, timeout)
+	case exitErr != nil:
 		logf("%s terminated with error: %v", p.Name, exitErr)
-	} else {
+	default:
 		logf("%s terminated gracefully", p.Name)
 	}
+	return graceful
 }
 
 // CleanupFunc returns a cleanup function that gracefully terminates the process.

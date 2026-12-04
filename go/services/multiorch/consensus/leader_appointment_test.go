@@ -175,7 +175,7 @@ func TestAppointLeader(t *testing.T) {
 	}
 }
 
-// TestAppointLeader_PropagatesUndecidedMostAdvancedPosition confirms that
+// TestAppointLeader_PropagatesUndecidedMostAdvancedWALPosition confirms that
 // normal failover (requireOutgoingQuorum) trusts the cohort's most-advanced
 // position as the outgoing baseline even when it's an undecided proposal —
 // no separate quorum-verification step is needed, since the fresh write
@@ -184,7 +184,7 @@ func TestAppointLeader(t *testing.T) {
 // member and the only node reporting the undecided proposal, so recruitment
 // trivially succeeds; the resulting rule keeps mp1 as leader (propagation
 // never changes cohort or durability policy — see validateProposal).
-func TestAppointLeader_PropagatesUndecidedMostAdvancedPosition(t *testing.T) {
+func TestAppointLeader_PropagatesUndecidedMostAdvancedWALPosition(t *testing.T) {
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	coordID := &clustermetadatapb.ID{
@@ -294,7 +294,7 @@ func TestAppointInitialLeader(t *testing.T) {
 		mp.Status.PostgresReady = true
 		mp.Status.PostgresRunning = true
 		// Cached cohort statuses populate Id and CurrentPosition (with sentinel
-		// rule) so MostAdvancedPosition can derive the cert and pre-vote can
+		// rule) so MostAdvancedWALPosition can derive the cert and pre-vote can
 		// run on real positions. Fresh nodes carry no prior term revocation.
 		mp.ConsensusStatus = &clustermetadatapb.ConsensusStatus{
 			Id: id,
@@ -759,4 +759,66 @@ func TestAppointLeader_TiebreaksByPostgresReadiness(t *testing.T) {
 	require.True(t, ok, "SetPrimary must be sent to the not-yet-ready node as a follower")
 	require.Equal(t, "ready", stp.GetReplicationPrimary().GetPrimary().GetId().GetName(),
 		"not-yet-ready follower must be directed toward the ready leader")
+}
+
+// TestAppointLeader_ResigningLeaderLosesTieFromRecruitResponse covers a planned
+// failover that starts before the resigning leader publishes REQUESTING_DEMOTION:
+// the cohort snapshot the failover starts from has no signal for either pooler,
+// and both recruit at the same WAL position. The leader's Recruit response
+// carries the signal, so the standby is appointed every time rather than the
+// choice being a coin flip.
+func TestAppointLeader_ResigningLeaderLosesTieFromRecruitResponse(t *testing.T) {
+	old := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "old"}
+	standby := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "standby"}
+	rule := &clustermetadatapb.ShardRule{
+		RuleNumber:       &clustermetadatapb.RuleNumber{CoordinatorTerm: 5},
+		LeaderId:         old,
+		CohortMembers:    []*clustermetadatapb.ID{old, standby},
+		DurabilityPolicy: topoclient.AtLeastN(2),
+	}
+	const lsn = "0/2000000"
+
+	run := func(t *testing.T) *rpcclient.FakeClient {
+		ctx := context.Background()
+		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		fakeClient := rpcclient.NewFakeClient()
+		ts, _ := memorytopo.NewServerAndFactory(ctx, "zone1")
+		t.Cleanup(func() { _ = ts.Close() })
+		c := NewCoordinator(&clustermetadatapb.ID{
+			Component: clustermetadatapb.ID_MULTIORCH, Cell: "zone1", Name: "test-coordinator",
+		}, ts, fakeClient, logger)
+
+		var shard []*multiorchdatapb.PoolerHealthState
+		for _, id := range []*clustermetadatapb.ID{old, standby} {
+			mp := createMockNode(fakeClient, id.Name, 5, lsn, true, rule)
+			position := &clustermetadatapb.PoolerPosition{
+				Lsn:      lsn,
+				Position: &clustermetadatapb.RulePosition{Decision: rule},
+			}
+			mp.ConsensusStatus.Id = id
+			mp.ConsensusStatus.CurrentPosition = position
+			resp := &consensusdatapb.RecruitResponse{
+				ConsensusStatus: &clustermetadatapb.ConsensusStatus{Id: id, CurrentPosition: position},
+			}
+			if id == old {
+				resp.AvailabilityStatus = resigningStatus
+			}
+			fakeClient.RecruitResponses[topoclient.ComponentIDString(id)] = resp
+			require.NoError(t, ts.CreateMultipooler(ctx, mp.Multipooler))
+			shard = append(shard, mp)
+		}
+		shardRef := &clustermetadatapb.ShardRef{Database: "postgres", TableGroup: "default", Shard: "0-inf"}
+		require.NoError(t, c.AppointLeader(ctx, shardRef, shard, "LeaderUnhealthy"))
+		return fakeClient
+	}
+
+	// With the signal missing from the choice, the old leader wins about half
+	// the time, so this many rounds make a pass by luck vanishingly unlikely.
+	for i := range 30 {
+		fakeClient := run(t)
+		_, oldPromoted := fakeClient.PromoteRequests[topoclient.ComponentIDString(old)]
+		require.False(t, oldPromoted, "round %d: the resigning leader was appointed again", i)
+		_, standbyPromoted := fakeClient.PromoteRequests[topoclient.ComponentIDString(standby)]
+		require.True(t, standbyPromoted, "round %d: the standby is appointed", i)
+	}
 }

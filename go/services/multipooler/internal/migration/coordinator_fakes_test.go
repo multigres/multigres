@@ -98,7 +98,7 @@ func (f *fakeStore) ListConnections(context.Context) ([]*Connection, error) {
 	return out, nil
 }
 
-func (f *fakeStore) EnsureSchema(context.Context) error { return f.ensureErr }
+func (f *fakeStore) EnsureSchemaForTenure(context.Context) error { return f.ensureErr }
 
 // Forget is a no-op: fakeStore keeps no cache in front of its map.
 func (f *fakeStore) Forget() {}
@@ -242,6 +242,8 @@ type fakeTarget struct {
 
 	status    *SubscriptionStatus
 	statusErr error
+	// statusErrBySub fails SubscriptionStatus for the named subscriptions only.
+	statusErrBySub map[string]error
 
 	subExists     bool
 	subExistsErr  error
@@ -254,6 +256,9 @@ type fakeTarget struct {
 
 	currentLSN    string
 	currentLSNErr error
+
+	applyProgress    *ApplyProgress
+	applyProgressErr error
 
 	createSlotErr  error
 	advanceSlotErr error
@@ -375,7 +380,10 @@ func (t *fakeTarget) DropSubscription(context.Context, string) error {
 	return t.dropSubErr
 }
 
-func (t *fakeTarget) SubscriptionStatus(context.Context, string) (*SubscriptionStatus, error) {
+func (t *fakeTarget) SubscriptionStatus(_ context.Context, sub string) (*SubscriptionStatus, error) {
+	if err := t.statusErrBySub[sub]; err != nil {
+		return nil, err
+	}
 	if t.statusErr != nil {
 		return nil, t.statusErr
 	}
@@ -394,6 +402,16 @@ func (t *fakeTarget) SubscriptionExists(context.Context, string) (bool, error) {
 
 func (t *fakeTarget) PublicationExists(context.Context, string) (bool, error) {
 	return t.pubExists, t.pubExistsErr
+}
+
+func (t *fakeTarget) ApplyProgress(context.Context, string) (*ApplyProgress, error) {
+	if t.applyProgressErr != nil {
+		return nil, t.applyProgressErr
+	}
+	if t.applyProgress != nil {
+		return t.applyProgress, nil
+	}
+	return &ApplyProgress{}, nil
 }
 
 func (t *fakeTarget) CurrentLSN(context.Context) (string, error) {
@@ -454,14 +472,23 @@ type fakeSource struct {
 	dumpSchema string
 	dumpErr    error
 
-	createPubErr    error
-	dropPubErr      error
-	createSubErr    error
-	dropSubErr      error
-	setROErr        error
-	setSessionROErr error
-	currentLSNErr   error
-	currentLSN      string
+	createPubErr error
+	dropPubErr   error
+	createSubErr error
+	// createSubCopyData captures the copyData argument of the last
+	// CreateSubscription call, so tests can assert the coordinator chose the
+	// correct full-copy-vs-resume behavior.
+	createSubCopyData bool
+	dropSubErr        error
+	setROErr          error
+	setSessionROErr   error
+	currentLSNErr     error
+	currentLSN        string
+
+	walPositions    *WALPositions
+	walPositionsErr error
+	slotProgress    *SlotProgress
+	slotProgressErr error
 
 	lag        uint64
 	lagSeconds float64
@@ -471,6 +498,13 @@ type fakeSource struct {
 	// for a change that lands while SetMigrationDirection's readiness wait is
 	// unlocked (e.g. simulating the connection's ownership changing mid-wait).
 	onReplicationLag func()
+
+	// status, when nil, defaults to caught up: most tests exercising the EXPORT
+	// reverse link care only about subscription/slot existence, not the
+	// source-side copy-readiness gate (see TestReseedReverseLink_* and
+	// TestEnsureReverseExportLink_* for the tests that set this explicitly).
+	status    *SubscriptionStatus
+	statusErr error
 
 	subExists    bool
 	subExistsErr error
@@ -506,6 +540,9 @@ type fakeSource struct {
 	roleConnLimits      map[string]int32
 	roleConnLimitsErr   error
 	checkRolesErr       error
+
+	barrierLSN    string
+	barrierLSNErr error
 
 	closed int
 }
@@ -554,8 +591,9 @@ func (s *fakeSource) DropPublication(string) error {
 	return s.dropPubErr
 }
 
-func (s *fakeSource) CreateSubscription(string, string, string, bool, string) error {
+func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _ string) error {
 	s.record("CreateSubscription")
+	s.createSubCopyData = copyData
 	return s.createSubErr
 }
 
@@ -617,6 +655,34 @@ func (s *fakeSource) RolesHadConnect(roles []string) (map[string]bool, error) {
 	return s.rolesHadConnect, s.rolesHadConnectErr
 }
 func (s *fakeSource) checkQuiesceRoles([]string) error { return s.checkRolesErr }
+func (s *fakeSource) WALPositions() (*WALPositions, error) {
+	if s.walPositionsErr != nil {
+		return nil, s.walPositionsErr
+	}
+	if s.walPositions != nil {
+		return s.walPositions, nil
+	}
+	return &WALPositions{}, nil
+}
+
+func (s *fakeSource) SlotProgress(string) (*SlotProgress, error) {
+	if s.slotProgressErr != nil {
+		return nil, s.slotProgressErr
+	}
+	if s.slotProgress != nil {
+		return s.slotProgress, nil
+	}
+	return &SlotProgress{}, nil
+}
+
+func (s *fakeSource) BarrierLSN() (string, error) {
+	s.record("BarrierLSN")
+	if s.barrierLSN != "" {
+		return s.barrierLSN, s.barrierLSNErr
+	}
+	return s.CurrentLSN()
+}
+
 func (s *fakeSource) CurrentLSN() (string, error) {
 	if s.currentLSN == "" {
 		return "0/0", s.currentLSNErr
@@ -631,6 +697,18 @@ func (s *fakeSource) ReplicationLag(string) (uint64, float64, bool, error) {
 	return s.lag, s.lagSeconds, s.lagPresent, s.lagErr
 }
 
+func (s *fakeSource) SubscriptionStatus(string) (*SubscriptionStatus, error) {
+	if s.statusErr != nil {
+		return nil, s.statusErr
+	}
+	if s.status == nil {
+		return &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1, CaughtUp: true}, nil
+	}
+	st := s.status
+	st.CaughtUp = st.TotalRelations > 0 && st.ReadyRelations == st.TotalRelations
+	return st, nil
+}
+
 func (s *fakeSource) SubscriptionExists(string) (bool, error) {
 	return s.subExists, s.subExistsErr
 }
@@ -638,7 +716,12 @@ func (s *fakeSource) SubscriptionExists(string) (bool, error) {
 func (s *fakeSource) PublicationExists(string) (bool, error) {
 	return s.pubExists, s.pubExistsErr
 }
-func (s *fakeSource) WaitSlotConfirmed(string, string) error { return s.waitSlotErr }
+
+func (s *fakeSource) WaitSlotConfirmed(_, lsn string) error {
+	s.record("WaitSlotConfirmed(" + lsn + ")")
+	return s.waitSlotErr
+}
+
 func (s *fakeSource) AdvanceSequences([]string, int64) error {
 	s.record("AdvanceSequences")
 	return s.advSeqErr

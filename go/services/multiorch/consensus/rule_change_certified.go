@@ -102,8 +102,8 @@ func (c *Coordinator) ApplyCertifiedRuleChange(
 	}
 	incomingCohort := proposedTransition.GetProposal().GetCohortMembers()
 	incomingPolicy := proposedTransition.GetProposal().GetDurabilityPolicy()
-	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) (*consensusdatapb.CoordinatorProposal, error) {
-		return commonconsensus.BuildExternallyCertifiedProposal(cert, incomingCohort, incomingPolicy, statuses, buildProposal)
+	tryBuildProposal := func(_ *clustermetadatapb.TermRevocation, recruits []*consensusdatapb.RecruitResponse) (*consensusdatapb.CoordinatorProposal, error) {
+		return commonconsensus.BuildExternallyCertifiedProposal(cert, incomingCohort, incomingPolicy, recruitedStatuses(recruits), buildProposal)
 	}
 	checkProposalPossible := func(_ *clustermetadatapb.TermRevocation, statuses []*clustermetadatapb.ConsensusStatus) error {
 		return commonconsensus.CheckExternallyCertifiedProposalPossible(cert, incomingCohort, incomingPolicy, statuses, buildProposal)
