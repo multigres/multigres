@@ -152,6 +152,51 @@ func (env *fenceEnv) fences(t *testing.T) []*shardingcatalog.Fence {
 	return out
 }
 
+// shardPrimary is a multigres.shard_primary row.
+type shardPrimary struct {
+	term, subterm int64
+	poolerID      string
+}
+
+// shardPrimaries returns, by shard name, the registered primary of each
+// shard of tablegroup that has one.
+func (env *fenceEnv) shardPrimaries(t *testing.T, tablegroup string) map[string]shardPrimary {
+	t.Helper()
+	rows, err := env.catalog.QueryContext(t.Context(), `SELECT s.shard_name, r.coordinator_term, r.leader_subterm, r.pooler_id
+FROM multigres.shard_primary r
+JOIN multigres.shard s USING (shard_id)
+JOIN multigres.tablegroup g USING (tablegroup_id)
+WHERE g.name = $1`, tablegroup)
+	require.NoError(t, err)
+	defer rows.Close()
+	out := map[string]shardPrimary{}
+	for rows.Next() {
+		var shard string
+		var r shardPrimary
+		require.NoError(t, rows.Scan(&shard, &r.term, &r.subterm, &r.poolerID))
+		out[shard] = r
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+// setPrimaryTerm overwrites the rule of the registered primary of a shard of
+// tablegroup, bypassing the registration's never-lower rule, and returns a
+// func that puts the old row back.
+func (env *fenceEnv) setPrimaryTerm(t *testing.T, tablegroup, shard string, term int64) (restore func()) {
+	t.Helper()
+	old := env.shardPrimaries(t, tablegroup)[shard]
+	set := func(term, subterm int64) {
+		_, err := env.catalog.ExecContext(context.Background(), `UPDATE multigres.shard_primary r
+SET coordinator_term = $3, leader_subterm = $4
+FROM multigres.shard s JOIN multigres.tablegroup g USING (tablegroup_id)
+WHERE r.shard_id = s.shard_id AND g.name = $1 AND s.shard_name = $2`, tablegroup, shard, term, subterm)
+		require.NoError(t, err)
+	}
+	set(term, 0)
+	return func() { set(old.term, old.subterm) }
+}
+
 // ackedShards returns, by shard name, the pooler that acknowledged each
 // shard of the operation's fences.
 func (env *fenceEnv) ackedShards(t *testing.T) map[string]string {
@@ -247,6 +292,43 @@ func TestFenceScopes_TableGroupFencedOnceEveryShardAcks(t *testing.T) {
 	requireReopened(t, marks)
 }
 
+// Every shard's routing primary registers itself as the shard's primary in
+// the catalog, under its consensus rule.
+func TestFenceScopes_PrimariesRegisterInTheCatalog(t *testing.T) {
+	skipUnlessIntegration(t)
+	setup := getSharedSetup(t)
+	env := newFenceEnv(t, setup)
+	for _, tg := range []string{"commerce", "customer"} {
+		primaries := env.shardPrimaries(t, tg)
+		for _, sh := range setup.TableGroup(t, tg).Shards {
+			r, ok := primaries[sh.Name]
+			require.True(t, ok, "%s has a registered primary", sh)
+			assert.Contains(t, r.poolerID, sh.RefreshPrimary(t).Name, "%s: its current primary", sh)
+			assert.Positive(t, r.term, "%s: a managed primary's rule", sh)
+		}
+	}
+}
+
+// An ack sent under an older rule than the shard's registered primary's does
+// not count: here the registered rule is raised above the current primary's,
+// as a newer primary's registration would raise it, and the fence never
+// commits.
+func TestFenceScopes_AckUnderAnOlderRuleDoesNotCount(t *testing.T) {
+	skipUnlessIntegration(t)
+	setup := getSharedSetup(t)
+	env := newFenceEnv(t, setup)
+	defer env.setPrimaryTerm(t, "customer", "0-40", 1_000_000)()
+
+	done := env.startFence(t, env.fenceRequest(t, time.Second, &mdpb.FenceScopeSpec{Tablegroup: "customer", Shard: "0-40"}))
+	require.Eventually(t, func() bool { return env.ackedShards(t)["0-40"] != "" }, 20*time.Second, 200*time.Millisecond,
+		"the current primary acknowledges")
+	err := awaitFence(t, done)
+	require.Error(t, err)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+	assert.Contains(t, err.Error(), "customer/0-40", "its ack, under an older rule, does not count")
+	assert.Empty(t, env.fences(t), "the fence is lifted")
+}
+
 // A primary that cannot be reached never acknowledges: FenceScopes fails at
 // its deadline, lifts the fence it raised, and reopens the shards that did
 // acknowledge.
@@ -312,6 +394,8 @@ func TestFenceScopes_FailoverDuringWait(t *testing.T) {
 	require.NoError(t, awaitFence(t, done))
 	assert.Equal(t, shardingcatalogpb.FenceState_FENCE_STATE_FENCED, env.fences(t)[0].State())
 	assert.Contains(t, env.ackedShards(t)["0-80"], newPrimary, "the new primary acknowledged")
+	assert.Contains(t, env.shardPrimaries(t, "commerce")["0-80"].poolerID, newPrimary,
+		"the new primary registered as the shard's primary")
 }
 
 // A pooler that starts during FenceScopes reads the FENCING fence before it
