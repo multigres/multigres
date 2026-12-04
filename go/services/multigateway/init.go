@@ -372,15 +372,6 @@ func NewMultigateway(reg *viperutil.Registry, resources servenv.ProcessResources
 	return mg
 }
 
-// ShardingCatalog returns the per-database sharding catalog snapshots, or nil
-// with a single pooler. Nothing on the query path reads it yet.
-func (mg *Multigateway) ShardingCatalog() shardingcatalogcache.Source {
-	if mg.shardingCatalog == nil {
-		return nil
-	}
-	return mg.shardingCatalog
-}
-
 // Executor returns the query executor for this multigateway.
 func (mg *Multigateway) Executor() *executor.Executor {
 	return mg.executor
@@ -557,7 +548,7 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 				}
 				return client.GetRoutingSnapshot(ctx, req)
 			},
-			mg.shardingCatalogPollInterval.Get())
+			mg.shardingCatalogPollInterval.Get(), nil)
 		onCatalogShardHealth = mg.shardingCatalog.ObserveCatalogShard
 	}
 
