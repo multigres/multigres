@@ -2399,6 +2399,16 @@ export class SwitchPrimaryRequest extends Message<SwitchPrimaryRequest> {
    */
   reason = "";
 
+  /**
+   * The leader to move off of, like Vitess's avoid_primary. If another pooler
+   * already leads, the switchover has happened (for example, on a retry) and
+   * SwitchPrimary returns it without resigning anyone. Unset resigns whichever
+   * pooler leads now, so a retry after a timeout would move leadership again.
+   *
+   * @generated from field: clustermetadata.ID avoid_leader_id = 3;
+   */
+  avoidLeaderId?: ID;
+
   constructor(data?: PartialMessage<SwitchPrimaryRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -2409,6 +2419,7 @@ export class SwitchPrimaryRequest extends Message<SwitchPrimaryRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "shard_ref", kind: "message", T: ShardRef },
     { no: 2, name: "reason", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "avoid_leader_id", kind: "message", T: ID },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SwitchPrimaryRequest {
@@ -2429,7 +2440,7 @@ export class SwitchPrimaryRequest extends Message<SwitchPrimaryRequest> {
 }
 
 /**
- * SwitchPrimaryResponse identifies the demoted pooler; election of its replacement is asynchronous.
+ * SwitchPrimaryResponse identifies the demoted pooler and its replacement.
  *
  * @generated from message multiadmin.SwitchPrimaryResponse
  */
@@ -2441,6 +2452,13 @@ export class SwitchPrimaryResponse extends Message<SwitchPrimaryResponse> {
    */
   oldLeaderId?: ID;
 
+  /**
+   * The pooler named leader by the first decided rule after the switchover.
+   *
+   * @generated from field: clustermetadata.ID new_leader_id = 2;
+   */
+  newLeaderId?: ID;
+
   constructor(data?: PartialMessage<SwitchPrimaryResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -2450,6 +2468,7 @@ export class SwitchPrimaryResponse extends Message<SwitchPrimaryResponse> {
   static readonly typeName = "multiadmin.SwitchPrimaryResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "old_leader_id", kind: "message", T: ID },
+    { no: 2, name: "new_leader_id", kind: "message", T: ID },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SwitchPrimaryResponse {
