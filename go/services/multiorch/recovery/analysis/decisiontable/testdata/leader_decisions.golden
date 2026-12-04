@@ -1,0 +1,1193 @@
+# What multiorch decides to do about a shard, given one moment's reports from
+# its poolers. Every check multiorch runs on a shard (the analyzers in this
+# package) runs on every case. Written by leader_decision_table_test.go;
+# regenerate with: make update-golden
+#
+# Each case shows the shard's rule, what each pooler last reported, and what
+# multiorch does, most urgent first; "keep" means nothing. "replace the
+# leader" starts a failover after re-checking with fresh reports, and
+# "immediately" skips that re-check. "keep, alert" changes nothing but raises
+# the named problem. A rule is written term.subterm. KNOWN BUG marks a
+# decision that is wrong today, and says what it should be; NOTE marks one
+# worth revisiting.
+#
+# Time to act after a failure is the time limit below that applies, plus how
+# often multiorch polls and the re-check before acting, which aren't modeled
+# here.
+
+## Time limits
+leader report trusted for         15s
+follower report trusted for       15s
+follower keepalive stale after    30s
+followers connect, promotion held 10s
+postgres silent before unhealthy  30s
+quorum commits stalled after      20s
+recruit abandoned after           12s
+
+
+## The leader's postgres
+
+### a healthy primary
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### postgres is a standby
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a standby; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(standby)]
+
+### postgres became a standby just now, last quorum commit 1s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a standby; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(standby)]
+
+### postgres hasn't answered for 29s
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres running, last answered 29s ago; last quorum commit 29s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 29s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 29s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### postgres hasn't answered for 30s
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres running, last answered 30s ago; last quorum commit 30s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 30s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 30s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### postgres hasn't answered for 31s
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres running, last answered 31s ago; last quorum commit 31s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 31s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 31s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### postgres isn't running
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### postgres stopped 1s ago, last quorum commit 1s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1s ago; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+   NOTE: fails over at once, though the pooler restarts a stopped postgres within seconds; a short grace might avoid an unneeded failover
+
+### postgres stopped 29s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 29s ago; last quorum commit 29s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### postgres stopped 31s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 31s ago; last quorum commit 31s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### told it leads a new term, pg_promote running 9s
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 9s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [LeaderPromotionInProgress]
+
+### told it leads a new term, pg_promote running 10s
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 10s ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 10s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 10s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 10s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [ShardAtRisk]
+   KNOWN BUG: should keep holding with an alert while the promotion runs, then replace the leader once it has run too long: the alert stops after 10s and a hung Promote is waited on with no limit
+
+### told it leads a new term, pg_promote running 11s
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 11s ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 11s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 11s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 11s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [ShardAtRisk]
+   KNOWN BUG: should keep holding with an alert while the promotion runs, then replace the leader once it has run too long: the alert stops after 10s and a hung Promote is waited on with no limit
+
+### told it leads a new term, pg_promote running 1h
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 1h ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 1h ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [ShardAtRisk]
+   KNOWN BUG: should keep holding with an alert while the promotion runs, then replace the leader once it has run too long: the alert stops after 10s and a hung Promote is waited on with no limit
+
+
+## A promotion while quorum commits lag
+
+### pg_promote running for 9s, no commit since
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 9s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [LeaderPromotionInProgress]
+
+### pg_promote running for 9s, the old leader's last commit 25s ago
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [LeaderPromotionInProgress]
+
+### promoted, new rule proposed 15s ago, no commit since
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 15s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 15s ago; WAL: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 15s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 15s ago
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 15s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 15s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [ShardAtRisk]
+
+### promoted, new rule proposed 25s ago, no commit since, new WAL still arriving
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 25s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 25s ago
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 25s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [ShardAtRisk]
+
+### promoted, new rule proposed 25s ago, no commit since, no new WAL
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 25s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 25s ago
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 25s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### new rule decided 25s ago, commits stopped 21s ago, new WAL still arriving
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 25s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### told it leads, as a primary, 9s ago, no commit since
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 9s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+
+### told it leads, as a primary, 25s ago, no commit since
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 25s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 25s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 25s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 25s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+
+### told it leads again, as a primary, 25s ago, no commit since
+shard       rule 6.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 25s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided); told: rule 5.0 names leader-1 as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6 25s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6 25s ago
+-> replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+
+
+## How recently multiorch heard from the leader
+
+### heard 14s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 14s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### heard 15s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 15s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### heard 16s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 16s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### heard 16s ago, when postgres wasn't running
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 16s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnreachableByCohort]
+
+### never heard from
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+
+## A leader that was told it leads but hasn't finished taking over
+
+### told it leads a new term, as a primary
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 1h ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+
+### proposed its new term, as a primary
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 1h ago
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6 1h ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### told it leads again at a new term, as a primary
+shard       rule 6.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided); told: rule 5.0 names leader-1 as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6 1h ago
+-> replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+
+### told it leads a new term, postgres isn't running
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 1h ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+
+## Where else the leader can stand
+
+### its own rule change is proposed, waiting on followers
+shard       rule 5.1 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided), then rule 5.1 names leader-1 as leader (proposed)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### another coordinator recruited it for a new term and named no leader yet
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 6 1h ago
+-> replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+
+
+## Stepping down
+
+### says it is leaving the cohort
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided); says it is leaving the cohort
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader immediately [LeaderResigned]
+
+### says it is leaving the cohort, pg_promote running, rule written 9s ago
+shard       rule 6.0 names leader-1 as leader over prior, leader-1, follower-1, follower-2; any 2 of 4 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is promoting, last answered 1s ago; last quorum commit 9s ago; WAL: rule 5.0 names prior as leader (decided); told: rule 5.0 names prior as leader (decided), then rule 6.0 names leader-1 as leader (proposed); accepted a recruit for term 6; says it is leaving the cohort
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names prior as leader (decided); accepted a recruit for term 6 9s ago
+prior       reported 1h ago; postgres is a primary; WAL: rule 5.0 names prior as leader (decided)
+-> keep, alert [LeaderPromotionInProgress]
+   KNOWN BUG: should replace the leader immediately: it is stepping down, but is held for its promotion first
+
+### said it was leaving the cohort, then went silent
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader immediately [LeaderResigned]
+
+### asks to step down
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided); asks to step down as leader of term 5
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader immediately [LeaderResigned]
+
+### asks to step down, postgres isn't running
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided); asks to step down as leader of term 5
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader immediately [LeaderResigned]
+
+### asks to step down as leader of an earlier term
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided); asks to step down as leader of term 4
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### shut down cleanly
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader immediately [LeaderResigned]
+
+### the shard's rule names no leader
+shard       rule 7.0 names no leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 7.0 names no leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 7.0 names no leader (decided)
+-> replace the leader immediately [LeaderUnspecified]
+
+
+## Followers of a healthy leader
+
+### one follower hasn't heard from the leader in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### one follower isn't streaming
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> fix replication on follower-2 [ReplicaNotReplicating]
+
+### one follower streams from another primary
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from another primary, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### one follower is leaving the cohort
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided); says it is leaving the cohort
+-> fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+
+### one follower hasn't reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardAtRisk]
+
+### neither follower is streaming
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+
+### neither follower is streaming, rule written 9s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+
+### neither follower has reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(no-takeover)]
+
+### both followers accepted a recruit for a new term that named no leader
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+-> replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+
+
+## Postgres isn't running: can a follower take over?
+
+### one follower reporting, the other hasn't reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### one follower streams from another primary, the other hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from another primary, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### one follower is leaving the cohort, the other hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided); says it is leaving the cohort
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(no-takeover)]
+
+### neither follower has reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(no-takeover)]
+
+### both followers accepted a recruit for a new term that named no leader
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+
+## A leader multiorch hasn't heard from: judged by its followers
+
+### both followers streaming
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### one follower streaming, one not
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### one follower streaming, one hasn't reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardAtRisk]
+
+### both followers last heard from it 29s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 29s ago, last quorum commit 29s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 29s ago, last quorum commit 29s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### both followers last heard from it 30s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 30s ago, last quorum commit 30s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 30s ago, last quorum commit 30s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### both followers last heard from it 31s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 31s ago, last quorum commit 31s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 31s ago, last quorum commit 31s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnreachableByCohort]
+
+### neither follower streaming, rule written 9s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 9s ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [LeaderHealthUnknown]
+
+### neither follower streaming, rule written 10s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 10s ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [LeaderHealthUnknown]
+
+### one follower cut off, one streams from another primary
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from another primary, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [LeaderHealthUnknown]
+   KNOWN BUG: should replace the leader: no quorum of its followers can confirm its writes, so it can't commit
+
+### one follower cut off, one last reported 15s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 15s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnreachableByCohort]
+
+### one follower cut off, one last reported 16s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 16s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(unconfirmed)]
+   KNOWN BUG: should alert LeaderHealthUnknown, not ShardStuck: too few followers report a problem to prove the shard is stuck
+
+### neither follower has reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [NoHealthyCohortMembers]
+
+### both followers accepted a recruit for a new term that named no leader
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+-> keep, alert [LeaderHealthUnknown]
+   KNOWN BUG: should replace the leader: a revocation set of followers has revoked its term
+
+
+## Too little evidence to call the leader stuck
+
+### one follower's last commit is 25s old, the other's is recent
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### never heard from the leader; one follower's last commit is 25s old, the other's is recent
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### never heard from the leader; one follower's last commit is 25s old, the other hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(no-takeover)]
+   KNOWN BUG: should alert LeaderHealthUnknown, not ShardStuck: too few followers report a problem to prove the shard is stuck
+
+### never heard from the leader; both followers' last commit is 25s old
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### five members, never heard from the leader; two followers cut off, two streaming
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### five members, never heard from the leader; three followers cut off, one streaming
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnreachableByCohort]
+
+### five members, never heard from the leader; two followers cut off, two haven't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(unconfirmed)]
+   KNOWN BUG: should alert LeaderHealthUnknown, not ShardStuck: too few followers report a problem to prove the shard is stuck
+
+### five members, never heard from the leader; two followers' last commit is 25s old, two haven't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(no-takeover)]
+   KNOWN BUG: should alert LeaderHealthUnknown, not ShardStuck: too few followers report a problem to prove the shard is stuck
+
+### five members, never heard from the leader; three followers' last commit is 25s old, one hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 0s ago; postgres is a standby; streaming from the leader, last message 25s ago, last quorum commit 25s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+
+## Other cohorts and policies
+
+### all three must confirm writes
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 3 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### all three must confirm writes, one follower hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 3 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+   KNOWN BUG: should alert ShardStuck, not fail over: any replacement still needs the member that's gone
+
+### all three must confirm writes, never heard from the leader, one follower hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 3 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(unconfirmed)]
+
+### all three must confirm writes, never heard from the leader, one follower not streaming
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 3 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnreachableByCohort]
+
+### two cells must confirm writes
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2@zone2; confirmations from 2 cells needed, of 3 members; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2@zone2 reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### two cells must confirm writes, the follower in the other cell hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2@zone2; confirmations from 2 cells needed, of 3 members; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2@zone2 reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+   KNOWN BUG: should alert ShardStuck, not fail over: any replacement still needs the member that's gone
+
+### two cells must confirm writes, postgres isn't running, the follower in the other cell hasn't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2@zone2; confirmations from 2 cells needed, of 3 members; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2@zone2 reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+   KNOWN BUG: should alert ShardStuck, not fail over: any replacement still needs the member that's gone
+
+### five members, any three confirm writes
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### five members, two followers haven't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardAtRisk]
+
+### five members, postgres isn't running, two followers haven't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### five members, postgres isn't running, three followers haven't reported
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardStuck(no-takeover)]
+
+
+## A follower that accepted a recruit no one finished
+
+### follower-2 accepted it 11s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 11s ago
+-> keep
+
+### follower-2 accepted it 12s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 12s ago
+-> reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+
+### follower-2 accepted it 13s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 13s ago
+-> reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+
+### follower-2 accepted it 1h ago, the leader's postgres isn't running
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### follower-2 accepted it 1h ago, never heard from the leader
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided); accepted a recruit for term 7 1h ago
+-> keep
+
+
+## An earlier leader still running as a primary
+
+### follower-2 still leads under an older rule
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a primary; WAL: rule 2.0 names follower-2 as leader (decided)
+-> demote follower-2 [StaleLeader]
+
+### follower-2 still leads under an older rule, never heard from the current leader
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a primary; WAL: rule 2.0 names follower-2 as leader (decided)
+-> demote follower-2 [StaleLeader]
+
+
+## A follower that isn't replicating
+
+### follower-2 has no primary configured
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided)
+-> fix replication on follower-2 [ReplicaNotReplicating]
+
+### follower-2 has no primary configured, the leader's postgres isn't running
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; no primary configured; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### follower-2 isn't streaming, rule written 9s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> fix replication on follower-2 [ReplicaNotReplicating]
+
+
+## Cohort membership
+
+### a pooler outside the cohort streams from the leader
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+observer    reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> add observer to the cohort [PoolerNotInCohort]
+
+### a pooler outside the cohort streams from the leader, whose postgres isn't running
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres not running, last answered 1h ago; last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+observer    reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderUnhealthy(postgres)]
+
+### five members, follower-4 is leaving the cohort
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 0s ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided); says it is leaving the cohort
+-> fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+
+### five members, follower-4 hasn't reported in 1h
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-3, follower-4; any 3 of 5 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-3  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-4  reported 1h ago; postgres is a standby; configured for the leader, not streaming; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+
+## A shard that was never bootstrapped
+
+### every pooler reporting, none holds a rule
+shard       no pooler holds a rule yet; bootstrap needs any 2 to confirm writes
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1h ago
+-> initialize the shard [ShardNeedsInitialization]
+
+### only one pooler reporting, none holds a rule
+shard       no pooler holds a rule yet; bootstrap needs any 2 to confirm writes
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1h ago
+follower-1  reported 1h ago; postgres is a standby; configured for the leader, not streaming
+follower-2  reported 1h ago; postgres is a standby; configured for the leader, not streaming
+-> keep
+
+
+## Rule states that should be impossible
+
+### follower-2 holds a different rule with the same number, naming itself
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names follower-2 as leader (decided); told: rule 5.0 names leader-1 as leader (decided)
+-> demote follower-2 [StaleLeader]; keep, alert [ShardRuleStateInvalid(same-number)]
+
+### follower-2 holds the same rule number with a smaller cohort
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader over leader-1, follower-1 (decided); told: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(same-number)]
+
+### follower-2 has a proposal outstanding that is older than its decision
+shard       rule 4.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided), then rule 4.0 names leader-1 as leader (proposed); told: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(proposal-behind)]
+
+### the shard's rule names a leader outside its cohort
+shard       rule 5.0 names leader-1 as leader over follower-1, follower-2; any 2 of 2 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(leader-outside)]
+
+### the shard's rule lists follower-1 twice
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2, follower-1; any 2 of 4 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(duplicate-member)]
+
+### the shard's rule needs 4 confirmations from 3 members
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 4 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(unsatisfiable)]
+
+### the shard's rule has a durability policy of unknown type
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; durability policy of unknown type QUORUM_TYPE_UNKNOWN, 3 members; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [ShardRuleStateInvalid(unreadable-policy)]
+   ERROR: LeaderNeedsReplacement failed: leader-needs-replacement: durability policy unavailable: unsupported quorum type: QUORUM_TYPE_UNKNOWN
+
+
+## Writes stalling
+
+### no pooler reports a quorum commit
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### last quorum commit 1s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 1s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### last quorum commit 20s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 20s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 20s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 20s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### last quorum commit 21s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### last quorum commit 21s ago, new WAL still arriving
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### own rule change proposed, last quorum commit 21s ago
+shard       rule 5.1 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided), then rule 5.1 names leader-1 as leader (proposed)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### own rule change proposed, last quorum commit 21s ago, new WAL still arriving
+shard       rule 5.1 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided), then rule 5.1 names leader-1 as leader (proposed)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+   KNOWN BUG: should replace the leader: its own rule change that never decides excuses stalled writes forever
+
+### own rule change proposed 9s ago, last quorum commit 21s ago, new WAL still arriving
+shard       rule 5.1 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 9s ago
+leader-1    reported 0s ago; postgres is a primary; last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided), then rule 5.1 names leader-1 as leader (proposed)
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, new WAL 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep
+
+### never heard from the leader, followers streaming, last quorum commit 21s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from the leader, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> replace the leader [LeaderQuorumWritesStalled]
+
+### never heard from the leader, one follower cut off, one streams from another primary, last quorum commit 21s ago
+shard       rule 5.0 names leader-1 as leader over leader-1, follower-1, follower-2; any 2 of 3 must confirm writes; written 1h ago
+leader-1    never reported
+follower-1  reported 0s ago; postgres is a standby; streaming from the leader, last message 1h ago, last quorum commit 1h ago; WAL: rule 5.0 names leader-1 as leader (decided)
+follower-2  reported 0s ago; postgres is a standby; streaming from another primary, last message 0s ago, last quorum commit 21s ago; WAL: rule 5.0 names leader-1 as leader (decided)
+-> keep, alert [LeaderHealthUnknown]
+   KNOWN BUG: should replace the leader: no quorum of its followers can confirm its writes, so it can't commit
+
+
+## Decisions over all 137160 generated cases
+# Every combination of the inputs above, so a change in any case shows up
+# here even when no case above covers it.
+     12  add observer to the cohort [PoolerNotInCohort]
+     20  demote follower-1 [StaleLeader]
+     80  demote follower-1 [StaleLeader]; keep, alert [LeaderHealthUnknown]
+      6  demote follower-1 [StaleLeader]; keep, alert [LeaderPromotionInProgress]
+     10  demote follower-1 [StaleLeader]; keep, alert [ShardAtRisk]
+    111  demote follower-2 [StaleLeader]
+     20  demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]
+     80  demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]; keep, alert [LeaderHealthUnknown]
+      6  demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]; keep, alert [LeaderPromotionInProgress]
+     10  demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]; keep, alert [ShardAtRisk]
+      1  demote follower-2 [StaleLeader]; fix replication on follower-1 [ReplicaNotReplicating]
+      1  demote follower-2 [StaleLeader]; fix replication on follower-1 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+    382  demote follower-2 [StaleLeader]; keep, alert [LeaderHealthUnknown]
+     42  demote follower-2 [StaleLeader]; keep, alert [LeaderPromotionInProgress]
+    113  demote follower-2 [StaleLeader]; keep, alert [ShardAtRisk]
+      2  demote follower-2 [StaleLeader]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]
+     87  fix replication on follower-1 [ReplicaNotReplicating]
+      2  fix replication on follower-1 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+     89  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+      2  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+    180  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+      3  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; add observer to the cohort [PoolerNotInCohort]
+     24  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]
+     43  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]
+      1  fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; add observer to the cohort [PoolerNotInCohort]
+    221  fix replication on follower-1 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+      4  fix replication on follower-1 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; add observer to the cohort [PoolerNotInCohort]
+     24  fix replication on follower-1 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]
+    122  fix replication on follower-2 [ReplicaNotReplicating]
+      4  fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+    210  fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+      5  fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; add observer to the cohort [PoolerNotInCohort]
+     74  fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]
+      1  fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; add observer to the cohort [PoolerNotInCohort]
+      4  fix replication on follower-3 [ReplicaNotReplicating]
+      2  fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+      2  fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  fix replication on follower-3 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      4  fix replication on follower-4 [ReplicaNotReplicating]
+      6  fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+   4200  initialize the shard [ShardNeedsInitialization]
+   5940  keep
+  15466  keep, alert [LeaderHealthUnknown]
+   1728  keep, alert [LeaderPromotionInProgress]
+   3458  keep, alert [NoHealthyCohortMembers]
+   8918  keep, alert [ShardAtRisk]
+      8  keep, alert [ShardAtRisk]; add observer to the cohort [PoolerNotInCohort]
+  20308  keep, alert [ShardStuck(no-takeover)]
+     43  keep, alert [ShardStuck(no-takeover)]; add observer to the cohort [PoolerNotInCohort]
+     58  keep, alert [ShardStuck(no-takeover)]; demote follower-2 [StaleLeader]
+      8  keep, alert [ShardStuck(no-takeover)]; demote follower-2 [StaleLeader]; fix replication on follower-1 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]
+    392  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]
+     27  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+    233  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+     16  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+      4  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      4  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      8  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]
+    116  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]
+      8  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; add observer to the cohort [PoolerNotInCohort]
+    165  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]
+     11  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; add observer to the cohort [PoolerNotInCohort]
+    124  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]
+      8  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-1 [ReplicaNotReplicating]; remove follower-1 from the cohort [CohortMemberIneligible(ineligible)]; add observer to the cohort [PoolerNotInCohort]
+      8  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-2 [ReplicaNotReplicating]
+     12  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+     12  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+    278  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]
+     19  keep, alert [ShardStuck(no-takeover)]; fix replication on follower-2 [ReplicaNotReplicating]; remove follower-2 from the cohort [CohortMemberIneligible(ineligible)]; add observer to the cohort [PoolerNotInCohort]
+      2  keep, alert [ShardStuck(no-takeover)]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]
+  34837  keep, alert [ShardStuck(unconfirmed)]
+     40  keep, alert [ShardStuck(unconfirmed)]; demote follower-1 [StaleLeader]
+    428  keep, alert [ShardStuck(unconfirmed)]; demote follower-2 [StaleLeader]
+     40  keep, alert [ShardStuck(unconfirmed)]; demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]
+     24  reconnect follower-1 to the leader [ReplicaRecruitAbandoned]
+     13  reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; fix replication on follower-2 [ReplicaNotReplicating]
+     11  reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; fix replication on follower-2 [ReplicaNotReplicating]; keep, alert [ShardAtRisk]
+     11  reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; keep, alert [ShardAtRisk]
+     11  reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+      2  reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+   2394  replace the leader [LeaderQuorumWritesStalled]
+     59  replace the leader [LeaderQuorumWritesStalled]; add observer to the cohort [PoolerNotInCohort]
+     12  replace the leader [LeaderQuorumWritesStalled]; demote follower-1 [StaleLeader]; fix replication on follower-2 [ReplicaNotReplicating]
+     60  replace the leader [LeaderQuorumWritesStalled]; demote follower-2 [StaleLeader]
+     12  replace the leader [LeaderQuorumWritesStalled]; demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]
+     22  replace the leader [LeaderQuorumWritesStalled]; demote follower-2 [StaleLeader]; fix replication on follower-1 [ReplicaNotReplicating]
+      5  replace the leader [LeaderQuorumWritesStalled]; demote follower-2 [StaleLeader]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]
+    387  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]
+     25  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+    427  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+     25  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+    551  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]
+     31  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+      8  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      8  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-3 [ReplicaNotReplicating]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+     10  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+     10  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-4 [ReplicaNotReplicating]
+     14  replace the leader [LeaderQuorumWritesStalled]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+     33  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]
+      3  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; add observer to the cohort [PoolerNotInCohort]
+     27  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; fix replication on follower-2 [ReplicaNotReplicating]
+      2  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+     16  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+      1  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]; add observer to the cohort [PoolerNotInCohort]
+     13  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+      8  replace the leader [LeaderQuorumWritesStalled]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]; fix replication on follower-1 [ReplicaNotReplicating]
+  16052  replace the leader [LeaderUnhealthy(postgres)]
+     60  replace the leader [LeaderUnhealthy(postgres)]; demote follower-1 [StaleLeader]
+    383  replace the leader [LeaderUnhealthy(postgres)]; demote follower-2 [StaleLeader]
+     60  replace the leader [LeaderUnhealthy(postgres)]; demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]
+   1180  replace the leader [LeaderUnhealthy(standby)]
+     82  replace the leader [LeaderUnhealthy(standby)]; add observer to the cohort [PoolerNotInCohort]
+     12  replace the leader [LeaderUnhealthy(standby)]; demote follower-1 [StaleLeader]; fix replication on follower-2 [ReplicaNotReplicating]
+     52  replace the leader [LeaderUnhealthy(standby)]; demote follower-2 [StaleLeader]
+     12  replace the leader [LeaderUnhealthy(standby)]; demote follower-2 [StaleLeader]; demote follower-1 [StaleLeader]
+     24  replace the leader [LeaderUnhealthy(standby)]; demote follower-2 [StaleLeader]; fix replication on follower-1 [ReplicaNotReplicating]
+    420  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]
+     30  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+    432  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+     30  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+      4  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      2  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+    610  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]
+     42  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; add observer to the cohort [PoolerNotInCohort]
+      8  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]
+      4  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+      4  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      4  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-2 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+     12  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-3 [ReplicaNotReplicating]
+      6  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]
+     12  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+      6  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-3 [ReplicaNotReplicating]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+     12  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-3 [ReplicaNotReplicating]; remove follower-3 from the cohort [CohortMemberIneligible(ineligible)]
+      8  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-4 [ReplicaNotReplicating]
+     20  replace the leader [LeaderUnhealthy(standby)]; fix replication on follower-4 [ReplicaNotReplicating]; remove follower-4 from the cohort [CohortMemberIneligible(ineligible)]
+   4303  replace the leader [LeaderUnreachableByCohort]
+   6438  replace the leader immediately [LeaderResigned]
+     60  replace the leader immediately [LeaderResigned]; fix replication on follower-1 [ReplicaNotReplicating]
+     60  replace the leader immediately [LeaderResigned]; fix replication on follower-1 [ReplicaNotReplicating]; fix replication on follower-2 [ReplicaNotReplicating]
+     82  replace the leader immediately [LeaderResigned]; fix replication on follower-2 [ReplicaNotReplicating]
+     11  replace the leader immediately [LeaderResigned]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]
+      2  replace the leader immediately [LeaderResigned]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; fix replication on follower-2 [ReplicaNotReplicating]
+      3  replace the leader immediately [LeaderResigned]; reconnect follower-1 to the leader [ReplicaRecruitAbandoned]; reconnect follower-2 to the leader [ReplicaRecruitAbandoned]
+   3360  replace the leader immediately [LeaderUnspecified]
+
+## Messages
+CohortMemberIneligible(ineligible): Cohort member <pooler> self-reported INELIGIBLE
+LeaderHealthUnknown: Shard <shard> leader health is unknown: orch cannot confirm it is serving a quorum nor that its cohort is cut off from it
+LeaderPromotionInProgress: Leader <pooler> is promoting and the shard accepts no writes until it finishes; failover suppressed (rule age <duration>)
+LeaderQuorumWritesStalled: Leader for shard <shard> appears healthy but quorum commits have not advanced in over <duration>
+LeaderResigned: Leader for shard <shard> is stepping down
+LeaderUnhealthy(postgres): Leader for shard <shard> is reachable but its postgres is unhealthy
+LeaderUnhealthy(standby): Leader for shard <shard> is reachable but its postgres is in recovery (not a primary)
+LeaderUnreachableByCohort: Leader for shard <shard> is unreachable by a durability-sufficient set of its cohort
+LeaderUnspecified: Shard <shard> has cohort members but no designated leader
+NoHealthyCohortMembers: Shard <shard> has no healthy cohort members: no initialized pooler has a fresh, valid health report, so the leader cannot be judged
+PoolerNotInCohort: Pooler <pooler> is replicating and eligible but not in the cohort
+ReplicaNotReplicating: Replica <pooler> has no replication configured
+ReplicaRecruitAbandoned: Follower <pooler> is stranded by an abandoned recruit (revocation outranks the committed rule)
+ShardAtRisk: Shard <shard> could not recover if its leader were lost: cohort members are unreachable
+ShardNeedsInitialization: Shard <shard> needs initialization
+ShardRuleStateInvalid(duplicate-member): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> lists <pooler> in its cohort twice
+ShardRuleStateInvalid(leader-outside): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> names <pooler> as leader, outside its cohort
+ShardRuleStateInvalid(proposal-behind): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: <pooler> has proposal <rule> outstanding but has already decided <rule>
+ShardRuleStateInvalid(same-number): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: <pooler> and <pooler> report different rules numbered <rule>
+ShardRuleStateInvalid(unreadable-policy): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> has a durability policy that can't be read: unsupported quorum type: QUORUM_TYPE_UNKNOWN
+ShardRuleStateInvalid(unsatisfiable): Shard <shard> rule state is invalid and needs a human: Code: INTERNAL: rule <rule> can never confirm a write: its cohort can't satisfy its durability policy: durability not satisfied: 3 poolers, required 4
+ShardStuck(no-takeover): Shard <shard> needs a new leader (<cause>) but cannot reach a sufficient recruitment quorum
+ShardStuck(unconfirmed): Shard <shard> cannot confirm leader progress and cannot reach a sufficient recruitment quorum
+StaleLeader: Stale leader detected: <pooler> (stale_leader_position <rule>) is stale, current leader <pooler> (leader_position <rule>)
