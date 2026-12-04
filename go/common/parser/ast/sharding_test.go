@@ -39,7 +39,17 @@ func TestTableGroupStmts(t *testing.T) {
 	alter.Action = AlterTableGroupAction(99)
 	assert.Equal(t, "ALTER TABLEGROUP g", alter.SqlString())
 
+	members := NewAlterForeignTableGroupTables("g", AlterForeignTableGroupAddTables, true, nil)
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP", members.StatementType())
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP g ADD ALL TABLES", members.SqlString())
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP g DROP ALL TABLES",
+		NewAlterForeignTableGroupTables("g", AlterForeignTableGroupDropTables, true, nil).SqlString())
+	// Built directly with an empty list: deparsed as the form that re-parses.
+	assert.Equal(t, "ALTER FOREIGN TABLEGROUP g DROP ALL TABLES",
+		NewAlterForeignTableGroupTables("g", AlterForeignTableGroupDropTables, false, NewNodeList()).SqlString())
+
 	assert.True(t, IsTableGroupDDL(create))
+	assert.True(t, IsTableGroupDDL(members))
 	assert.True(t, IsTableGroupDDL(foreign))
 	assert.True(t, IsTableGroupDDL(&DropStmt{RemoveType: OBJECT_FOREIGN_TABLEGROUP}))
 	assert.False(t, IsTableGroupDDL(&DropStmt{RemoveType: OBJECT_TABLE}))

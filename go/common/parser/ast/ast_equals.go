@@ -155,6 +155,12 @@ func EqualsNode(inA, inB Node) bool {
 			return false
 		}
 		return EqualsRefOfAlterForeignServerStmt(a, b)
+	case *AlterForeignTableGroupStmt:
+		b, ok := inB.(*AlterForeignTableGroupStmt)
+		if !ok {
+			return false
+		}
+		return EqualsRefOfAlterForeignTableGroupStmt(a, b)
 	case *AlterFunctionStmt:
 		b, ok := inB.(*AlterFunctionStmt)
 		if !ok {
@@ -2079,6 +2085,21 @@ func EqualsRefOfAlterForeignServerStmt(a, b *AlterForeignServerStmt) bool {
 		a.HasVersion == b.HasVersion &&
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsRefOfNodeList(a.Options, b.Options)
+}
+
+// EqualsRefOfAlterForeignTableGroupStmt does a deep equality check between the two inputs.
+func EqualsRefOfAlterForeignTableGroupStmt(a, b *AlterForeignTableGroupStmt) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Name == b.Name &&
+		a.Action == b.Action &&
+		a.AllTables == b.AllTables &&
+		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
+		EqualsRefOfNodeList(a.Objects, b.Objects)
 }
 
 // EqualsRefOfAlterFunctionStmt does a deep equality check between the two inputs.
@@ -6817,6 +6838,12 @@ func EqualsStmt(inA, inB Stmt) bool {
 			return false
 		}
 		return EqualsRefOfAlterForeignServerStmt(a, b)
+	case *AlterForeignTableGroupStmt:
+		b, ok := inB.(*AlterForeignTableGroupStmt)
+		if !ok {
+			return false
+		}
+		return EqualsRefOfAlterForeignTableGroupStmt(a, b)
 	case *AlterFunctionStmt:
 		b, ok := inB.(*AlterFunctionStmt)
 		if !ok {

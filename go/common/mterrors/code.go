@@ -55,6 +55,7 @@ const (
 
 	PgSSDuplicateObject              = "42710" // duplicate_object
 	PgSSObjectNotInPrerequisiteState = "55000" // object_not_in_prerequisite_state
+	PgSSProgramLimitExceeded         = "54000" // program_limit_exceeded
 	PgSSOperatorIntervention         = "57000" // operator_intervention
 	PgSSSystemError                  = "58000" // system_error
 )

@@ -7,7 +7,8 @@ Table placement and shard keys will be added when their syntax lands.
 
 **Status:** the syntax below is parsed and deparsed by `go/common/parser`
 (grammar in `postgres.y`, nodes in `ast/sharding.go`). `CREATE [FOREIGN]
-TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` execute in the gateway when it runs with
+TABLEGROUP`, `DROP [FOREIGN] TABLEGROUP` and `ALTER FOREIGN TABLEGROUP ...
+{ ADD | DROP } ALL TABLES` execute in the gateway when it runs with
 `--enable-tablegroup-ddl`; how they record intent, provision and complete is
 in [tablegroup-operations.md](tablegroup-operations.md). Only `CREATE
 TABLEGROUP` works end to end today: the catalog primary does not implement the
@@ -39,6 +40,8 @@ CREATE TABLEGROUP [IF NOT EXISTS] group_name
 CREATE FOREIGN TABLEGROUP [IF NOT EXISTS] group_name
     CONNECTION connection_name;
 
+ALTER FOREIGN TABLEGROUP group_name { ADD | DROP } ALL TABLES;
+
 ALTER TABLEGROUP group_name RENAME TO new_name;
 
 ALTER TABLEGROUP group_name
@@ -65,14 +68,18 @@ managed tablegroup of the name, or a foreign one on another connection, an
 error, not a skipped statement. `DROP TABLEGROUP` refuses a foreign
 tablegroup and `DROP FOREIGN TABLEGROUP` a managed one (`wrong_object_type`),
 as `DROP TABLE` and `DROP FOREIGN TABLE` do. `ALTER TABLEGROUP` has no foreign
-form. See [tablegroup-operations.md](tablegroup-operations.md).
+form; `ALTER FOREIGN TABLEGROUP` only changes which of the external database's
+tables belong to the tablegroup (see
+[Foreign tablegroup tables](#foreign-tablegroup-tables)). See
+[tablegroup-operations.md](tablegroup-operations.md).
 
 A tablegroup name is a lowercase DNS label: letters, digits and hyphens,
 starting and ending with a letter or digit, at most 25 characters. The name is
 reused as a Kubernetes resource name, a pooler flag and a backup path, so it is
 held to the strictest of their rules.
 
-`CREATE [FOREIGN] TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` require a superuser. Like
+`CREATE [FOREIGN] TABLEGROUP`, `DROP [FOREIGN] TABLEGROUP` and
+`ALTER FOREIGN TABLEGROUP` require a superuser. Like
 `CREATE DATABASE`, they cannot run inside a transaction block, a pipeline or a
 function body, nor in a read-only session, which includes every session on the
 gateway's replica-reads port. They return once the change is complete: for
@@ -108,7 +115,10 @@ no-op with a notice instead of an error.
 `DROP TABLEGROUP` defaults to `RESTRICT`, requiring the tablegroup to be
 empty and named by no routing rule. `CASCADE` drops its contained objects and recursively follows their
 dependencies, using PostgreSQL dependency semantics; the gateway rejects it
-with `feature_not_supported`. All applicable privilege and protected-object
+with `feature_not_supported`. A foreign tablegroup with tables is not empty:
+`DROP FOREIGN TABLEGROUP` refuses it with `object_not_in_prerequisite_state`
+and a hint to run `ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES` first, which
+leaves the external database's tables where they are. All applicable privilege and protected-object
 checks must pass before execution. Dropping a tablegroup that is still being
 created cancels the creation and, like any drop, returns once the name is
 free again.
@@ -116,3 +126,52 @@ free again.
 The default tablegroup is protected: it cannot be renamed, resharded, or
 dropped. It houses the metadata tables and the database catalog (MUL-1783),
 which the implementation locates by name and expects on a single shard.
+
+### Foreign tablegroup tables
+
+A foreign tablegroup's tables are the external database's tables that route to
+it. They are recorded in the catalog as the tablegroup's members, by schema
+and table name, and are read from the external database, never created there.
+
+`ALTER FOREIGN TABLEGROUP group_name ADD ALL TABLES` connects to the external
+database as the connection's role and registers every table that role owns
+(directly or through a role it is a member of) in the schemas of its default
+`search_path`, without the system schemas. A partition is not a table of its
+own here: its rows belong to its parent, so the resolution leaves partitions
+out. The resolution is live: the set follows the role, so a
+change to the connection's user, to the role's or the database's
+`search_path`, or to who owns a table changes what the next `ADD ALL TABLES`
+finds. Tables in those schemas that the role does not own are left out, and a
+notice names them.
+
+Membership is all or nothing:
+
+- `ADD ALL TABLES` refuses a tablegroup that already has tables
+  (`object_not_in_prerequisite_state`). To pick up tables created since, run
+  `DROP ALL TABLES` and then `ADD ALL TABLES`.
+- It refuses the whole set, registering nothing, when the resolution finds no
+  table, finds a partitioned table, or a partition whose parent it does not
+  find, which it names (`feature_not_supported`; partitioned tables are not
+  supported yet), finds more than
+  10,000 tables (`program_limit_exceeded`), or finds a table another
+  tablegroup already has (`duplicate_object`).
+- `DROP ALL TABLES` removes every member and leaves the external tables
+  untouched.
+
+Neither form runs while the tablegroup is in use: while a routing rule names it
+or an operation that has not finished, such as a migration, refers to it
+(`object_in_use`). Both run only on an active foreign tablegroup and refuse a
+managed one (`wrong_object_type`). Like `CREATE FOREIGN TABLEGROUP`, both also
+require the caller's role to be one that may use the tablegroup's connection
+(`insufficient_privilege`); a superuser always may. `ADD` and `DROP` with a list of tables
+(`TABLE name [, ...]`) or schemas (`TABLES IN SCHEMA name [, ...]`) parse, as
+in `ALTER PUBLICATION`, but are refused with `feature_not_supported`. The
+statement returns once the catalog records the change; there is no operation
+to wait for.
+
+Registering a table does not by itself make multigres see every write to it.
+In this version every writer of a foreign tablegroup's tables, DDL included,
+must go through the gateways; a client that writes to the external database
+directly is not supported. Whether tables that belong to an extension should
+be members is an open question; today they are registered like any other
+table the role owns.

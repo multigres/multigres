@@ -34,6 +34,11 @@ import (
 // short catalog transaction or read; the statement's own wait loop retries.
 const tableGroupAdminCallTimeout = 30 * time.Second
 
+// foreignTableGroupTablesCallTimeout bounds AlterForeignTableGroupTables,
+// which first dials the external database and resolves its tables. The
+// catalog primary bounds that resolution itself, below this.
+const foreignTableGroupTablesCallTimeout = 90 * time.Second
+
 // tableGroupAdmin implements engine.TableGroupAdmin by calling the pooler
 // manager service on the catalog shard's writable pooler, over the gateway's
 // existing connection to it. GetOperation goes to the same pooler, so a
@@ -114,6 +119,18 @@ func (a *tableGroupAdmin) DropForeignTableGroup(ctx context.Context, database st
 	ctx, cancel := context.WithTimeout(ctx, tableGroupAdminCallTimeout)
 	defer cancel()
 	return c.DropForeignTableGroup(ctx, req)
+}
+
+func (a *tableGroupAdmin) AlterForeignTableGroupTables(ctx context.Context, database string, req *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse, error) {
+	c, err := a.client(database)
+	if err != nil {
+		return nil, err
+	}
+	// ADD dials the external database and resolves its tables before it
+	// writes, so it gets the longer bound.
+	ctx, cancel := context.WithTimeout(ctx, foreignTableGroupTablesCallTimeout)
+	defer cancel()
+	return c.AlterForeignTableGroupTables(ctx, req)
 }
 
 func (a *tableGroupAdmin) GetOperation(ctx context.Context, database, operationID string) (*multipoolermanagerdatapb.Operation, error) {

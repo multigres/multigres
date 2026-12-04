@@ -64,6 +64,8 @@ func (a *application) rewriteNode(parent Node, node Node, replacer replacerFunc)
 		return a.rewriteRefOfAlterFdwStmt(parent, node, replacer)
 	case *AlterForeignServerStmt:
 		return a.rewriteRefOfAlterForeignServerStmt(parent, node, replacer)
+	case *AlterForeignTableGroupStmt:
+		return a.rewriteRefOfAlterForeignTableGroupStmt(parent, node, replacer)
 	case *AlterFunctionStmt:
 		return a.rewriteRefOfAlterFunctionStmt(parent, node, replacer)
 	case *AlterMigrationStmt:
@@ -1391,6 +1393,40 @@ func (a *application) rewriteRefOfAlterForeignServerStmt(parent Node, node *Alte
 	}
 	if !a.rewriteRefOfNodeList(node, node.Options, func(newNode, parent Node) {
 		parent.(*AlterForeignServerStmt).Options = newNode.(*NodeList)
+	}) {
+		return false
+	}
+	if a.post != nil {
+		a.cur.replacer = replacer
+		a.cur.parent = parent
+		a.cur.node = node
+		if !a.post(&a.cur) {
+			return false
+		}
+	}
+	return true
+}
+
+// Function Generation Source: PtrToStructMethod
+func (a *application) rewriteRefOfAlterForeignTableGroupStmt(parent Node, node *AlterForeignTableGroupStmt, replacer replacerFunc) bool {
+	if node == nil {
+		return true
+	}
+	if a.pre != nil {
+		a.cur.replacer = replacer
+		a.cur.parent = parent
+		a.cur.node = node
+		kontinue := !a.pre(&a.cur)
+		if a.cur.revisit {
+			a.cur.revisit = false
+			return a.rewriteNode(parent, a.cur.node, replacer)
+		}
+		if kontinue {
+			return true
+		}
+	}
+	if !a.rewriteRefOfNodeList(node, node.Objects, func(newNode, parent Node) {
+		parent.(*AlterForeignTableGroupStmt).Objects = newNode.(*NodeList)
 	}) {
 		return false
 	}
@@ -11357,6 +11393,8 @@ func (a *application) rewriteStmt(parent Node, node Stmt, replacer replacerFunc)
 		return a.rewriteRefOfAlterFdwStmt(parent, node, replacer)
 	case *AlterForeignServerStmt:
 		return a.rewriteRefOfAlterForeignServerStmt(parent, node, replacer)
+	case *AlterForeignTableGroupStmt:
+		return a.rewriteRefOfAlterForeignTableGroupStmt(parent, node, replacer)
 	case *AlterFunctionStmt:
 		return a.rewriteRefOfAlterFunctionStmt(parent, node, replacer)
 	case *AlterMigrationStmt:

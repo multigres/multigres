@@ -885,6 +885,12 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 			return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read the tablegroup's table count")
 		}
 		if tables > 0 {
+			if foreign {
+				diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+					fmt.Sprintf("tablegroup %q contains %d table(s)", req.GetName(), tables), "")
+				diag.Hint = dropMembersHint(req.GetName())
+				return nil, catalogNoSnapshotChange, mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+			}
 			return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup %q contains %d table(s)", req.GetName(), tables)
 		}
 		// A routing rule sends traffic from or to the tablegroup for as long

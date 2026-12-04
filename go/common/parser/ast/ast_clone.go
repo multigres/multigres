@@ -64,6 +64,8 @@ func CloneNode(in Node) Node {
 		return CloneRefOfAlterFdwStmt(in)
 	case *AlterForeignServerStmt:
 		return CloneRefOfAlterForeignServerStmt(in)
+	case *AlterForeignTableGroupStmt:
+		return CloneRefOfAlterForeignTableGroupStmt(in)
 	case *AlterFunctionStmt:
 		return CloneRefOfAlterFunctionStmt(in)
 	case *AlterMigrationStmt:
@@ -855,6 +857,17 @@ func CloneRefOfAlterForeignServerStmt(n *AlterForeignServerStmt) *AlterForeignSe
 	out := *n
 	out.BaseNode = CloneBaseNode(n.BaseNode)
 	out.Options = CloneRefOfNodeList(n.Options)
+	return &out
+}
+
+// CloneRefOfAlterForeignTableGroupStmt creates a deep clone of the input.
+func CloneRefOfAlterForeignTableGroupStmt(n *AlterForeignTableGroupStmt) *AlterForeignTableGroupStmt {
+	if n == nil {
+		return nil
+	}
+	out := *n
+	out.BaseNode = CloneBaseNode(n.BaseNode)
+	out.Objects = CloneRefOfNodeList(n.Objects)
 	return &out
 }
 
@@ -4132,6 +4145,8 @@ func CloneStmt(in Stmt) Stmt {
 		return CloneRefOfAlterFdwStmt(in)
 	case *AlterForeignServerStmt:
 		return CloneRefOfAlterForeignServerStmt(in)
+	case *AlterForeignTableGroupStmt:
+		return CloneRefOfAlterForeignTableGroupStmt(in)
 	case *AlterFunctionStmt:
 		return CloneRefOfAlterFunctionStmt(in)
 	case *AlterMigrationStmt:
