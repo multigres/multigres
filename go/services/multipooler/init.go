@@ -98,9 +98,6 @@ const managerClientConnections = 4
 
 // Multipooler represents the main multipooler instance with all configuration and state
 type Multipooler struct {
-	// backingConnection names the connection an unmanaged pooler fronts. Setting
-	// it makes the pooler unmanaged (see leadershipModeFor).
-	backingConnection   viperutil.Value[string]
 	pgctldAddr          viperutil.Value[string]
 	cell                viperutil.Value[string]
 	database            viperutil.Value[string]
@@ -171,12 +168,14 @@ type Multipooler struct {
 	telemetry *telemetry.Telemetry
 	// connPoolConfig holds connection pool configuration (manager created inside MultipoolerManager)
 	connPoolConfig *connpoolmanager.Config
-	// managerClientConfig configures the client this pooler reads its
-	// admission fences from the catalog primary with (TLS, etc.). Nil for a
-	// static leader, which has nothing to fence: its settings are not even
-	// created, so they cannot clash with a gateway's in the same process.
+	// managerClientConfig configures the client this pooler dials the manager
+	// service of the catalog's default primary with (TLS, etc.): to read its
+	// admission fences, and for an unmanaged pooler to learn its backing
+	// connection (see catalogSource). Nil for a static leader, which does
+	// neither: its settings are not even created, so they cannot clash with a
+	// gateway's in the same process.
 	managerClientConfig *rpcclient.ConnConfig
-	// connections is where an unmanaged pooler gets its backing connection from.
+	// connections overrides the default primary as the connection source (tests only).
 	connections connectionSource
 
 	// ts is set from Init's ts argument. Owned by whoever constructed this
@@ -219,8 +218,7 @@ func NewMultipooler(telemetry *telemetry.Telemetry, reg *viperutil.Registry, res
 		panic("multipooler: reg is required")
 	}
 	mp := &Multipooler{
-		reg:         reg,
-		connections: unconfiguredSource{},
+		reg: reg,
 		pgctldAddr: viperutil.Configure(reg, "pgctld-addr", viperutil.Options[string]{
 			Default:  "localhost:15200",
 			FlagName: "pgctld-addr",
@@ -258,11 +256,6 @@ func NewMultipooler(telemetry *telemetry.Telemetry, reg *viperutil.Registry, res
 			FlagName: "service-id",
 			Dynamic:  false,
 			EnvVars:  []string{"MT_SERVICE_ID"},
-		}),
-		backingConnection: viperutil.Configure(reg, "backing-connection", viperutil.Options[string]{
-			Default:  "",
-			FlagName: "backing-connection",
-			Dynamic:  false,
 		}),
 		socketFilePath: viperutil.Configure(reg, "socket-file", viperutil.Options[string]{
 			Default:  "",
@@ -384,6 +377,8 @@ func NewMultipooler(telemetry *telemetry.Telemetry, reg *viperutil.Registry, res
 	mp.sequencedShutdown = resources.SequencedShutdown
 	mp.statusPath = statusPath
 	mp.staticLeader = staticLeader
+	// A static leader is single-process (minigres): it never dials the default primary, and the
+	// gateway of that process owns flags of the --multipooler-grpc-* names.
 	if !staticLeader {
 		mp.managerClientConfig = rpcclient.NewConnConfig(reg)
 	}
@@ -404,7 +399,6 @@ func (mp *Multipooler) consensusEnabled() bool {
 
 // RegisterFlags registers all multipooler flags with the given FlagSet
 func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
-	flags.String("backing-connection", mp.backingConnection.Default(), "Name of the connection of an external postgres to front. Setting it makes this an unmanaged pooler: no pgctld, backups or consensus")
 	flags.String("pgctld-addr", mp.pgctldAddr.Default(), "Address of pgctld gRPC service")
 	flags.String("cell", mp.cell.Default(), "cell to use")
 	flags.String("database", mp.database.Default(), "database name this multipooler serves (overrides "+constants.PgDatabaseEnvVar+" env var)")
@@ -434,7 +428,6 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 
 	viperutil.BindFlags(
 		flags,
-		mp.backingConnection,
 		mp.pgctldAddr,
 		mp.cell,
 		mp.database,
@@ -465,6 +458,7 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 	mp.flagSet = flags
 
 	mp.connPoolConfig.RegisterFlags(flags)
+	// The client flags of the transport to the default primary, as every dial to a pooler has.
 	if mp.managerClientConfig != nil {
 		mp.managerClientConfig.RegisterFlags(flags)
 	}
@@ -505,16 +499,6 @@ func (mp *Multipooler) pgBackRestCipherKeyFilePath() (string, bool) {
 	return "", false
 }
 
-// resolveLeadershipMode derives the leadership mode from --backing-connection
-// and whether this is a static leader, and checks that the backend flags agree
-// with it.
-func (mp *Multipooler) resolveLeadershipMode() (clustermetadatapb.LeadershipMode, error) {
-	if err := validateBackendFlags(mp.backingConnection.Get(), mp.flagExplicitlySet); err != nil {
-		return 0, err
-	}
-	return leadershipModeFor(mp.backingConnection.Get(), mp.staticLeader)
-}
-
 // Init initializes the multipooler. If any services fail to start,
 // or if some connections fail, it launches goroutines that retry
 // until successful. ts is the process's already-open topology store (main
@@ -551,14 +535,8 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 		return errors.New("database is required")
 	}
 
-	mode, err := mp.resolveLeadershipMode()
-	if err != nil {
-		return err
-	}
-	unmanaged := !topoclient.IsManagedLeadershipMode(mode)
-
-	// A tablegroup and shard this pooler cannot serve are refused here, before anything is
-	// fetched or dialed.
+	// Refuse a tablegroup or shard this pooler cannot serve before registering or dialing, so a
+	// pooler that exits leaves no record.
 	tableGroup, shard := mp.tableGroup.Get(), mp.shard.Get()
 	if tableGroup == "" {
 		return errors.New("table group is required")
@@ -577,10 +555,17 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 	if err != nil {
 		return err
 	}
-	if unmanaged {
-		if err := manager.ValidateUnmanagedTableGroup(tableGroup); err != nil {
-			return err
-		}
+
+	// How this pooler is managed: its own topology record, else its shard's catalog row,
+	// read through the default primary. An unmanaged pooler learns its connection with it.
+	lead, err := mp.resolveLeadership(startCtx, logger, topoclient.NewMultipooler(serviceID, cell, "").Id)
+	if err != nil {
+		return err
+	}
+	mode := lead.mode
+	unmanaged := !topoclient.IsManagedLeadershipMode(mode)
+	if err := validateBackendFlags(unmanaged, mp.flagExplicitlySet); err != nil {
+		return err
 	}
 
 	// The pooler's topology record, built once from what is known now.
@@ -597,7 +582,7 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 	multipooler.ServingStatus = clustermetadatapb.PoolerServingStatus_DISABLED
 	multipooler.LeadershipMode = mode
 
-	// An unmanaged pooler takes its endpoint and credentials from the named backing
+	// An unmanaged pooler takes its endpoint and credentials from its shard's backing
 	// connection, and has no pgctld, no data directory and no backups. A managed one takes the
 	// admin password from its own configuration, manages backup keys, and adopts the
 	// configuration pgctld owns (postgres port, pooler dir, pgBackRest port and cert paths)
@@ -610,20 +595,22 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 		adopted         adoptedPgctldValues
 	)
 	if unmanaged {
-		backing, err := fetchBackingConnection(startCtx, mp.connections, mp.backingConnection.Get())
-		if err != nil {
-			return fmt.Errorf("resolve backing connection: %w", err)
-		}
+		backing := lead.backing
+		warnInsecureCredentialTransport(startCtx, logger, backing, mp.managerClientConfig.TLSConfigured())
 
 		// The endpoint of an unmanaged pooler is set here and nowhere else: the record
 		// publishes its port, the TLS validation below checks its host, and the manager
 		// dials, probes and serves from it, so they can never disagree.
 		externalBackend = &manager.ExternalBackend{Host: backing.Host(), Port: backing.Port(), Database: backing.Database}
-		if err := checkBackingDatabase(mp.backingConnection.Get(), externalBackend, mp.database.Get()); err != nil {
+		if err := checkBackingDatabase(backing, mp.database.Get()); err != nil {
 			return err
 		}
 		mp.connPoolConfig.SetBackingCredentials(backing.User, backing.Password, backing.SSLMode, backing.SSLRootCert, backing.SSLNegotiation)
 		multipooler.PortMap["postgres"] = int32(externalBackend.Port)
+		// The record is published once the server runs, with every pooler's (see
+		// StartTopoRegistration), not while the manager comes up: a gateway dials a pooler as
+		// soon as it is in the topology, and one that finds its gRPC port closed backs off for
+		// seconds before it tries again.
 	} else {
 		if err := mp.connPoolConfig.ResolvePgPassword(); err != nil {
 			return fmt.Errorf("resolve admin password: %w", err)
@@ -669,10 +656,6 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 		pgHost = mp.senv.GetHostname()
 	}
 	if err := mp.connPoolConfig.ValidatePGSSL(pgHost); err != nil {
-		return err
-	}
-
-	if err := requireUnchangedManagement(startCtx, mp.ts, multipooler.Id, mode, logger); err != nil {
 		return err
 	}
 
