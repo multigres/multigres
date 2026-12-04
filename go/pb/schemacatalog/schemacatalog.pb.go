@@ -373,7 +373,7 @@ type Relation struct {
 	// dropped ones.
 	Columns []*Column `protobuf:"bytes,7,rep,name=columns,proto3" json:"columns,omitempty"`
 	// indexes is the relation's indexes, ordered by name.
-	Indexes []*Index `protobuf:"bytes,8,rep,name=indexes,proto3" json:"indexes,omitempty"`
+	Indices []*Index `protobuf:"bytes,8,rep,name=indices,proto3" json:"indices,omitempty"`
 	// constraints is the relation's constraints, ordered by name.
 	Constraints []*Constraint `protobuf:"bytes,9,rep,name=constraints,proto3" json:"constraints,omitempty"`
 	// view_definition is pg_get_viewdef of a view or materialized view, empty
@@ -462,9 +462,9 @@ func (x *Relation) GetColumns() []*Column {
 	return nil
 }
 
-func (x *Relation) GetIndexes() []*Index {
+func (x *Relation) GetIndices() []*Index {
 	if x != nil {
-		return x.Indexes
+		return x.Indices
 	}
 	return nil
 }
@@ -911,7 +911,7 @@ const file_schemacatalog_proto_rawDesc = "" +
 	"\frow_security\x18\x05 \x01(\bR\vrowSecurity\x12,\n" +
 	"\x12force_row_security\x18\x06 \x01(\bR\x10forceRowSecurity\x12/\n" +
 	"\acolumns\x18\a \x03(\v2\x15.schemacatalog.ColumnR\acolumns\x12.\n" +
-	"\aindexes\x18\b \x03(\v2\x14.schemacatalog.IndexR\aindexes\x12;\n" +
+	"\aindices\x18\b \x03(\v2\x14.schemacatalog.IndexR\aindices\x12;\n" +
 	"\vconstraints\x18\t \x03(\v2\x19.schemacatalog.ConstraintR\vconstraints\x12'\n" +
 	"\x0fview_definition\x18\n" +
 	" \x01(\tR\x0eviewDefinition\"\xe9\x03\n" +
@@ -1023,7 +1023,7 @@ var file_schemacatalog_proto_depIdxs = []int32{
 	0, // 0: schemacatalog.Relation.kind:type_name -> schemacatalog.RelationKind
 	1, // 1: schemacatalog.Relation.persistence:type_name -> schemacatalog.RelationPersistence
 	6, // 2: schemacatalog.Relation.columns:type_name -> schemacatalog.Column
-	7, // 3: schemacatalog.Relation.indexes:type_name -> schemacatalog.Index
+	7, // 3: schemacatalog.Relation.indices:type_name -> schemacatalog.Index
 	8, // 4: schemacatalog.Relation.constraints:type_name -> schemacatalog.Constraint
 	2, // 5: schemacatalog.Column.generated:type_name -> schemacatalog.ColumnGenerated
 	3, // 6: schemacatalog.Column.identity:type_name -> schemacatalog.ColumnIdentity

@@ -304,7 +304,7 @@ func (r *catalogReader) addIndex(row *sqltypes.Row) error {
 	if err := json.Unmarshal([]byte(expressionsJSON), &expressions); err != nil {
 		return mterrors.Wrapf(err, "index %q: expressions", indexName)
 	}
-	rel.Indexes = append(rel.Indexes, &schemacatalogpb.Index{
+	rel.Indices = append(rel.Indices, &schemacatalogpb.Index{
 		Name:                     indexName,
 		Unique:                   unique,
 		Primary:                  primary,

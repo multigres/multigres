@@ -338,9 +338,9 @@ export class Relation extends Message<Relation> {
   /**
    * indexes is the relation's indexes, ordered by name.
    *
-   * @generated from field: repeated schemacatalog.Index indexes = 8;
+   * @generated from field: repeated schemacatalog.Index indices = 8;
    */
-  indexes: Index[] = [];
+  indices: Index[] = [];
 
   /**
    * constraints is the relation's constraints, ordered by name.
@@ -372,7 +372,7 @@ export class Relation extends Message<Relation> {
     { no: 5, name: "row_security", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 6, name: "force_row_security", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 7, name: "columns", kind: "message", T: Column, repeated: true },
-    { no: 8, name: "indexes", kind: "message", T: Index, repeated: true },
+    { no: 8, name: "indices", kind: "message", T: Index, repeated: true },
     { no: 9, name: "constraints", kind: "message", T: Constraint, repeated: true },
     { no: 10, name: "view_definition", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);

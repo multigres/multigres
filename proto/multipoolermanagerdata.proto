@@ -970,7 +970,8 @@ message GetRoutingSnapshotResponse {
 
 // GetSchemaCatalogRequest asks a shard's primary for the user schema of its
 // database.
-message GetSchemaCatalogRequest {}
+message GetSchemaCatalogRequest {
+}
 
 // GetSchemaCatalogResponse is the user schema and the schema token it
 // corresponds to.

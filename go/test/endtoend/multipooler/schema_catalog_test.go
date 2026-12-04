@@ -193,7 +193,7 @@ func TestGetSchemaCatalog(t *testing.T) {
 		assert.Equal(t, "sc_e2e.mood", feeling.GetTypeName(), "user types are schema-qualified under the pinned search_path")
 
 		indexes := map[string]*schemacatalogpb.Index{}
-		for _, idx := range child.GetIndexes() {
+		for _, idx := range child.GetIndices() {
 			indexes[idx.GetName()] = idx
 		}
 		require.Len(t, indexes, 3)
@@ -258,7 +258,7 @@ func TestGetSchemaCatalog(t *testing.T) {
 		assert.Equal(t, schemacatalogpb.RelationKind_RELATION_KIND_VIEW, view.GetKind())
 		assert.Contains(t, view.GetViewDefinition(), "FROM sc_e2e.child")
 		assert.Len(t, view.GetColumns(), 2)
-		assert.Empty(t, view.GetIndexes())
+		assert.Empty(t, view.GetIndices())
 	})
 
 	t.Run("a pooler that is not the primary refuses", func(t *testing.T) {

@@ -118,7 +118,7 @@ message Relation {
   // dropped ones.
   repeated Column columns = 7;
   // indexes is the relation's indexes, ordered by name.
-  repeated Index indexes = 8;
+  repeated Index indices = 8;
   // constraints is the relation's constraints, ordered by name.
   repeated Constraint constraints = 9;
   // view_definition is pg_get_viewdef of a view or materialized view, empty

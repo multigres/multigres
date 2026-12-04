@@ -107,8 +107,8 @@ func TestGetSchemaCatalog_Primary(t *testing.T) {
 	assert.Equal(t, "(id * 2)", twice.GetGenerationExpression())
 	assert.Empty(t, twice.GetDefaultExpression(), "a generated column's expression is not a default")
 
-	require.Len(t, table.GetIndexes(), 1)
-	idx := table.GetIndexes()[0]
+	require.Len(t, table.GetIndices(), 1)
+	idx := table.GetIndices()[0]
 	assert.Equal(t, []int32{0, 1}, idx.GetKeyAttributeNumbers())
 	assert.Equal(t, []int32{3}, idx.GetIncludedAttributeNumbers())
 	assert.Equal(t, []string{"lower((kind)::text)"}, idx.GetExpressions())
