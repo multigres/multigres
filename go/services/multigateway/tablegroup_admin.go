@@ -55,25 +55,43 @@ func newTableGroupAdmin(pg *poolergateway.PoolerGateway) *tableGroupAdmin {
 // catalogPrimaryClient returns a manager client for the writable pooler of
 // the catalog shard of database, over the gateway's existing connection to it.
 func catalogPrimaryClient(pg *poolergateway.PoolerGateway, database string) (multipoolermanagerpb.MultipoolerManagerClient, error) {
-	conn, err := pg.GetConnection(&querypb.Target{
-		ShardRef: &clustermetadatapb.ShardRef{
-			Database:   database,
-			TableGroup: constants.DefaultTableGroup,
-			Shard:      constants.DefaultShard,
-		},
-		Mode: querypb.Mode_MODE_WRITABLE,
-	})
+	primary, err := shardPrimary(pg, &clustermetadatapb.ShardRef{
+		Database:   database,
+		TableGroup: constants.DefaultTableGroup,
+		Shard:      constants.DefaultShard,
+	}, "the catalog shard")
+	return primary.client, err
+}
+
+// primaryPooler is the writable pooler of a shard, as the gateway routes to it.
+type primaryPooler struct {
+	client   multipoolermanagerpb.MultipoolerManagerClient
+	poolerID string
+	// rule is the consensus rule the pooler last reported being the primary
+	// under.
+	rule *clustermetadatapb.RuleNumber
+}
+
+// shardPrimary returns the writable pooler of shard, with a manager client
+// over the gateway's existing connection to it. what names the shard in the
+// error when there is none.
+func shardPrimary(pg *poolergateway.PoolerGateway, shard *clustermetadatapb.ShardRef, what string) (primaryPooler, error) {
+	conn, err := pg.GetConnection(&querypb.Target{ShardRef: shard, Mode: querypb.Mode_MODE_WRITABLE})
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "no writable pooler for the catalog shard of database %q: %v", database, err)
+		return primaryPooler{}, status.Errorf(codes.Unavailable, "no writable pooler for %s of database %q: %v", what, shard.GetDatabase(), err)
 	}
 	if conn == nil {
-		return nil, status.Errorf(codes.Unavailable, "no writable pooler for the catalog shard of database %q", database)
+		return primaryPooler{}, status.Errorf(codes.Unavailable, "no writable pooler for %s of database %q", what, shard.GetDatabase())
 	}
 	client, err := conn.ManagerClient()
 	if err != nil {
-		return nil, status.Error(codes.Unimplemented, err.Error())
+		return primaryPooler{}, status.Error(codes.Unimplemented, err.Error())
 	}
-	return client, nil
+	primary := primaryPooler{client: client, poolerID: string(conn.ID())}
+	if health := conn.Health(); health != nil {
+		primary.rule = health.RoutingState.GetRule()
+	}
+	return primary, nil
 }
 
 func (a *tableGroupAdmin) CreateTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.CreateTableGroupRequest) (*multipoolermanagerdatapb.CreateTableGroupResponse, error) {
