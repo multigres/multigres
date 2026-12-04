@@ -121,7 +121,8 @@ catalog of each loaded tablegroup, and the generation. A `DatabaseSchema`
 never changes. An installed load, and a pushed snapshot, each replace the
 database's `DatabaseSchema` with a new one; a pushed snapshot sets again, on
 every loaded relation of the database, what the relation takes from the
-sharding catalog.
+sharding catalog, and drops the catalog of a tablegroup the snapshot does not
+have.
 
 A reader takes the database's `DatabaseSchema` once for a statement
 (`SchemaInformation.Database`) and asks it for each relation by schema and

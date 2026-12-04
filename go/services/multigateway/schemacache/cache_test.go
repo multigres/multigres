@@ -48,6 +48,8 @@ type shardingFixture struct {
 	// sharded splits salesTG into the shards 0-80 and 80-inf; otherwise it has
 	// the single shard 0-inf.
 	sharded bool
+	// dropped leaves salesTG out of the snapshot.
+	dropped bool
 	// shardKeys is the primary shard key columns of tables of salesTG, by
 	// table name in the public schema.
 	shardKeys map[string][]string
@@ -70,6 +72,12 @@ func shardingSnapshot(t *testing.T, f shardingFixture) *shardingcatalog.Snapshot
 		ShardIndices: []*shardingcatalogpb.ShardIndex{
 			{ShardIndexId: 1, Name: "hash", Type: "hash", State: shardingcatalogpb.ShardIndexState_SHARD_INDEX_STATE_ACTIVE},
 		},
+	}
+	if f.dropped {
+		pb.Tablegroups = pb.Tablegroups[:1]
+		snap, err := shardingcatalog.New(pb)
+		require.NoError(t, err)
+		return snap
 	}
 	ranges := []*clustermetadatapb.KeyRange{{}}
 	if f.sharded {
@@ -627,6 +635,43 @@ func TestCache_SourceShardUnknown(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, 1, p.calls())
 		assert.True(t, h.status(t).Installed)
+	})
+}
+
+// TestCache_DroppedTableGroup: the catalog of a tablegroup goes with the
+// tablegroup, and a load that was in flight when it was dropped is not
+// installed.
+func TestCache_DroppedTableGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, shardingFixture{})
+		c, p := h.cache, h.primaries
+		sales := shardOf(salesTG, "0-inf")
+		gate := make(chan struct{})
+
+		p.set("p1", "t1", table("a"))
+		c.Observe(sales, "p1", true, nil, "t1")
+		synctest.Wait()
+		require.True(t, h.status(t).Installed)
+
+		// A load is in flight when the sharding catalog drops the tablegroup.
+		p.mu.Lock()
+		p.gate = gate
+		p.mu.Unlock()
+		p.set("p1", "t2", table("a"), table("b"))
+		c.Observe(sales, "p1", true, nil, "t2")
+		synctest.Wait()
+		require.Equal(t, 2, p.calls())
+		c.SetShardingSnapshot(testDB, shardingSnapshot(t, shardingFixture{dropped: true}))
+		_, ok := catalogOf(c, testDB, salesTG)
+		assert.False(t, ok, "the catalog is dropped with the tablegroup")
+		assert.False(t, h.status(t).Installed)
+		assert.Equal(t, uint64(1), generationOf(c, testDB), "a sharding catalog change does not move the generation")
+
+		gate <- struct{}{}
+		synctest.Wait()
+		_, ok = catalogOf(c, testDB, salesTG)
+		assert.False(t, ok, "the load of a dropped tablegroup is not installed")
+		assert.Equal(t, uint64(1), generationOf(c, testDB))
 	})
 }
 

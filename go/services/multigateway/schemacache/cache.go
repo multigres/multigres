@@ -83,7 +83,8 @@
 // and a pushed snapshot, each replace the database's DatabaseSchema with a
 // new one. A pushed snapshot sets, on every loaded relation of the database,
 // what the relation takes from the sharding catalog: its TableGroup, Sharding
-// and Global flags.
+// and Global flags. It also drops the catalog of a tablegroup the snapshot
+// does not have.
 //
 // # Lookup
 //
@@ -329,7 +330,8 @@ func New(ctx context.Context, opts Options) *Cache {
 // snapshot, which is not nil. The sharding catalog cache calls it with each
 // snapshot it installs, in install order. The database's schema is replaced
 // by one on the snapshot: every loaded relation takes its TableGroup, Sharding
-// and Global flags from it. The work is done on the caller's goroutine.
+// and Global flags from it, and the catalog of a tablegroup the snapshot does
+// not have is dropped. The work is done on the caller's goroutine.
 func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snapshot) {
 	c.mu.Lock()
 	db := c.databases[name]
@@ -352,6 +354,9 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 		tableGroups: make(map[string]*loadedCatalog, len(cur.tableGroups)),
 	}
 	for tableGroup, loaded := range cur.tableGroups {
+		if _, ok := snapshot.TableGroupByName(tableGroup); !ok {
+			continue
+		}
 		placed := *loaded
 		placed.catalog = loaded.catalog.withPlacement(snapshot, tableGroup)
 		next.tableGroups[tableGroup] = &placed
@@ -395,9 +400,10 @@ func (c *Cache) Database(name string) (*DatabaseSchema, error) {
 
 // Observe takes a health update from a pooler: the shard it serves, whether
 // the update is a live report of the routing primary, the consensus rule it is
-// the primary under, and the schema token it carries. It schedules a load of the pooler's tablegroup when the package
-// comment's conditions hold. It takes a mutex for a map lookup and never
-// waits for a load, so it is cheap enough to call on every health message.
+// the primary under, and the schema token it carries. It schedules a load of
+// the pooler's tablegroup when the package comment's conditions hold. It
+// takes a mutex for a map lookup and never waits for a load, so it is cheap
+// enough to call on every health message.
 func (c *Cache) Observe(shard *clustermetadatapb.ShardRef, poolerID string, primary bool, rule *clustermetadatapb.RuleNumber, token string) {
 	if !primary || token == "" {
 		return
@@ -555,6 +561,11 @@ func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, 
 	db := c.database(g.key.database)
 	db.mu.Lock()
 	cur := db.current.Load()
+	// The sharding catalog may have dropped the tablegroup during the fetch.
+	if _, ok := cur.sharding.TableGroupByName(g.key.tableGroup); !ok {
+		db.mu.Unlock()
+		return outcomeFailed, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %q is not in the sharding catalog of database %q", g.key.tableGroup, g.key.database)
+	}
 	applyPlacement(cat.relations, cur.sharding, g.key.tableGroup)
 	next := &DatabaseSchema{
 		name:        cur.name,
