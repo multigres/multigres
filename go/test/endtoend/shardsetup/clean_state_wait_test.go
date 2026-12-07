@@ -18,8 +18,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 )
@@ -79,4 +81,79 @@ func TestIsPlannedFailoverInProgress(t *testing.T) {
 			assert.Equal(t, tt.want, isPlannedFailoverInProgress(tt.err))
 		})
 	}
+}
+
+// TestAwaitSettledState covers the retry policy that SetupTest's clean-state
+// check runs on: wait only for a planned failover that is still settling, and
+// treat everything else as the leak the guard exists to catch.
+func TestAwaitSettledState(t *testing.T) {
+	mtf01 := mterrors.MTF01.New()
+	leak := errors.New("pooler-2 pg_is_in_recovery=t (expected f)")
+
+	t.Run("returns once the failover settles", func(t *testing.T) {
+		var probes, retries int
+		err := awaitSettledState(t, 5*time.Second, func(retry bool) error {
+			probes++
+			if retry {
+				retries++
+			}
+			if probes < 3 {
+				return mtf01
+			}
+			return nil
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, 3, probes, "should keep probing until the failover settles")
+		assert.Equal(t, 2, retries, "every probe after the first is a retry, so the caller can refresh stale state")
+	})
+
+	t.Run("fails immediately on a real leak", func(t *testing.T) {
+		var probes int
+		err := awaitSettledState(t, 5*time.Second, func(retry bool) error {
+			probes++
+			return leak
+		})
+
+		require.ErrorIs(t, err, leak)
+		assert.Equal(t, 1, probes, "a leak must not be waited out")
+	})
+
+	t.Run("fails immediately on a leak that follows a failover", func(t *testing.T) {
+		var probes int
+		err := awaitSettledState(t, 5*time.Second, func(retry bool) error {
+			probes++
+			if probes == 1 {
+				return mtf01
+			}
+			return leak
+		})
+
+		require.ErrorIs(t, err, leak)
+		assert.Equal(t, 2, probes, "the wait must stop as soon as the error stops being a failover")
+	})
+
+	t.Run("gives up when the failover never settles", func(t *testing.T) {
+		var probes int
+		err := awaitSettledState(t, 0, func(retry bool) error {
+			probes++
+			return mtf01
+		})
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, mtf01, "the give-up error must still carry the cause")
+		assert.Contains(t, err.Error(), "still in progress")
+		assert.Equal(t, 1, probes)
+	})
+
+	t.Run("passes through success on the first probe", func(t *testing.T) {
+		var probes int
+		err := awaitSettledState(t, 5*time.Second, func(retry bool) error {
+			probes++
+			return nil
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, 1, probes)
+	})
 }

@@ -1833,12 +1833,31 @@ func (s *ShardSetup) rebaselineAfterPrimaryChange(t *testing.T) {
 func (s *ShardSetup) waitForCleanState(t *testing.T) error {
 	t.Helper()
 
-	timeout := utils.ScaleTimeout(testconst.FailoverSettleTimeout)
+	return awaitSettledState(t, utils.ScaleTimeout(testconst.FailoverSettleTimeout), func(retry bool) error {
+		if retry {
+			// The in-flight failover may also be what leaves s.PrimaryName
+			// pointing at the node being demoted.
+			s.rebaselineAfterPrimaryChange(t)
+		}
+		return s.ValidateCleanState()
+	})
+}
+
+// awaitSettledState calls probe until it succeeds, until it reports something
+// other than a planned failover in progress, or until timeout elapses. retry is
+// false on the first call and true on every later one, so a caller can refresh
+// whatever the earlier attempt may have read stale.
+//
+// Split out from waitForCleanState so the retry and give-up behaviour can be
+// tested without a live cluster.
+func awaitSettledState(t *testing.T, timeout time.Duration, probe func(retry bool) error) error {
+	t.Helper()
+
 	deadline := time.Now().Add(timeout)
 	logged := false
 
-	for {
-		err := s.ValidateCleanState()
+	for attempt := 0; ; attempt++ {
+		err := probe(attempt > 0)
 		if err == nil || !isPlannedFailoverInProgress(err) {
 			return err
 		}
@@ -1850,7 +1869,6 @@ func (s *ShardSetup) waitForCleanState(t *testing.T) error {
 			logged = true
 		}
 		time.Sleep(failoverSettleInterval)
-		s.rebaselineAfterPrimaryChange(t)
 	}
 }
 
