@@ -41,6 +41,11 @@ const (
 	// goroutine is running, but no gRPC server is serving yet. The listener
 	// has to be closed, but there is no in-flight gRPC work to drain.
 	runStateStarting
+	// runStatePartiallyServing means at least one gRPC server is serving but
+	// Start did not finish, so the serving hooks never announced this process
+	// to the rest of the cluster. There is in-flight work to drain, but no
+	// caller was ever routed here to wait for.
+	runStatePartiallyServing
 	// runStateServing means Start ran to completion: the gRPC servers are
 	// serving and the full graceful-shutdown sequence applies.
 	runStateServing
@@ -145,6 +150,11 @@ func (sv *ServEnv) Start(bindAddress string, port int, grpcServers ...*GrpcServe
 		if err := grpcServer.Serve(sv); err != nil {
 			return fmt.Errorf("grpc server serve: %w", err)
 		}
+		// Record this before the socket file, which can still fail: Serve has
+		// put the server on its port and registered its GracefulStop as an
+		// OnTermSync hook, so from here Stop has in-flight work to drain even
+		// if a later phase returns an error.
+		sv.setRunState(runStatePartiallyServing, l)
 		if err := grpcServer.serveSocketFile(); err != nil {
 			return fmt.Errorf("grpc socket file: %w", err)
 		}
@@ -177,10 +187,11 @@ func (sv *ServEnv) Wait() error {
 // It is safe to call after a Start that failed partway, and safe to call more
 // than once - repeat calls do nothing. How much it does depends on how far
 // Start got: after a Start that never bound the HTTP port there is nothing to
-// unwind at all, and after one that failed before the gRPC servers were
-// serving it closes the HTTP listener and runs the OnClose hooks but does not
-// drain servers that never served or sit out the lameduck period for callers
-// that never reached them.
+// unwind at all, and after one that failed before any gRPC server served it
+// closes the HTTP listener and runs the OnClose hooks but does not drain
+// servers that never served. A Start that failed once a server was already
+// serving is drained like a normal shutdown, minus the lameduck remainder,
+// which only a process the serving hooks announced has callers to wait for.
 func (sv *ServEnv) Stop() {
 	state, l := sv.takeRunState()
 	if state == runStateStopped {
@@ -201,13 +212,20 @@ func (sv *ServEnv) Stop() {
 	go sv.onTermHooks.Fire()
 
 	// OnTermSync hooks drain in-flight work from servers that are serving -
-	// GrpcServer.Serve registers its GracefulStop as one. After a Start that
-	// failed before any server served there is nothing to drain, and no
-	// reason to hold the process in lameduck for callers that never reached
-	// it.
-	if state == runStateServing {
+	// GrpcServer.Serve registers its GracefulStop as one. A Start that failed
+	// after a server began serving still has that work to drain, so this runs
+	// for a partial start too; only a Start that never got a server serving
+	// has nothing to do here.
+	if state == runStatePartiallyServing || state == runStateServing {
 		slog.Info("entering lameduck mode", "period", sv.lameduckPeriod.Get())
 		sv.fireOnTermSyncHooks(sv.onTermTimeout.Get())
+	}
+
+	// The rest of the lameduck period is for callers already routed here, and
+	// only a completed Start announced this process through the serving hooks.
+	// After a partial start there is nobody to wait for, so draining in-flight
+	// work is all there is to do and the remainder would be dead time.
+	if state == runStateServing {
 		if remain := sv.lameduckPeriod.Get() - time.Since(startTime); remain > 0 {
 			slog.Info(fmt.Sprintf("sleeping an extra %v after OnTermSync to finish lameduck period", remain))
 			time.Sleep(remain)
