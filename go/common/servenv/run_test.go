@@ -16,6 +16,7 @@ package servenv
 
 import (
 	"net"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,6 +112,32 @@ func TestStopAfterFailedGrpcServe(t *testing.T) {
 	sv.Stop()
 
 	assert.Zero(t, onTermSync.Load(), "OnTermSync hooks must not run for servers that never served")
+	assert.Equal(t, int32(1), onClose.Load(), "OnClose hooks should still release what Start set up")
+	requireClosed(t, addr)
+}
+
+// TestStopAfterFailedSocketFile covers the half-started case where a server is
+// already accepting: Serve binds the gRPC port and registers its GracefulStop,
+// then serveSocketFile fails. Stop has to drain that server rather than tear
+// the service down underneath it.
+func TestStopAfterFailedSocketFile(t *testing.T) {
+	sv, g := newRunTestEnv(t)
+
+	// A socket path whose parent directory does not exist, so the unix listen
+	// fails after the TCP server is already serving.
+	g.socketFile.Set(filepath.Join(t.TempDir(), "missing", "grpc.sock"))
+
+	var onTermSync, onClose atomic.Int32
+	sv.OnTermSync(func() { onTermSync.Add(1) })
+	sv.OnClose(func() { onClose.Add(1) })
+
+	err := sv.Start("127.0.0.1", 0, g)
+	require.ErrorContains(t, err, "cannot listen on socket file")
+	addr := httpListenerAddr(t, sv)
+
+	sv.Stop()
+
+	assert.Equal(t, int32(1), onTermSync.Load(), "a server that began serving must still be drained")
 	assert.Equal(t, int32(1), onClose.Load(), "OnClose hooks should still release what Start set up")
 	requireClosed(t, addr)
 }
