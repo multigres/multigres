@@ -2140,6 +2140,9 @@ func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction)
 			// ACTIVATE fully succeeds. The helper only restores a recorded quiesce.
 			c.restoreSourceConnect(ctx, m, src)
 			logErr("drop source publication", src.DropPublication(m.PublicationName()))
+			if m.CopyRecovery != nil {
+				logErr("drop table recovery publication", src.DropPublication(copyRecoveryPublication(m)))
+			}
 		}
 		return
 	}
@@ -2203,9 +2206,15 @@ func (c *Coordinator) reconcileLocked(ctx context.Context, m *Migration) error {
 func (c *Coordinator) reconcileStep(ctx context.Context, m *Migration) (bool, error) {
 	switch m.Phase {
 	case PhaseCopying:
+		if m.CopyRecovery != nil {
+			return true, c.reconcileCopyRecovery(ctx, m)
+		}
 		status, err := c.target.SubscriptionStatus(ctx, m.SubscriptionName())
 		if err != nil {
 			return true, err
+		}
+		if !status.CaughtUp {
+			return true, c.startCopyRecovery(ctx, m)
 		}
 		if status.CaughtUp {
 			now := c.now()
@@ -2445,7 +2454,7 @@ func (c *Coordinator) project(ctx context.Context, m *Migration, status *Subscri
 	if status != nil {
 		p.TotalRelations = status.TotalRelations
 		p.ReadyRelations = status.ReadyRelations
-		p.CaughtUp = status.CaughtUp
+		p.CaughtUp = status.CaughtUp && m.CopyRecovery == nil
 		p.ReceivedLSN = status.ReceivedLSN
 		p.LatestEndLSN = status.LatestEndLSN
 		p.LagBytes = status.LagBytes
