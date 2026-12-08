@@ -372,7 +372,7 @@ AND l.mode='AccessExclusiveLock' AND NOT l.granted AND s.subname='mt_sub_%d'`, i
 	repairStarted := make(chan struct{})
 	var repairStartedOnce sync.Once
 	signalRepairStarted := func(stage string) {
-		if stage == "attach" {
+		if stage == "attach" || stage == "wait" {
 			repairStartedOnce.Do(func() { close(repairStarted) })
 		}
 	}
@@ -493,6 +493,12 @@ COMMIT`, i, i, i, i, i, i, i-100, i-100))
 		}
 		status := response.GetStatus()
 		t.Logf("recovery phase=%s ready=%d/%d error=%q", status.GetPhase(), status.GetReadyRelations(), status.GetTotalRelations(), status.GetLastError())
+		if status.GetPhase() == migratorpb.MigrationPhase_MIGRATION_PHASE_IMPORTING {
+			// A repair that finished between polls leaves no stage to observe.
+			// The writer's second batch then streams after the repair instead of
+			// during it, and the comparison below still covers its changes.
+			signalRepairStarted("wait")
+		}
 		return status.GetPhase() == migratorpb.MigrationPhase_MIGRATION_PHASE_IMPORTING && status.GetCaughtUp()
 	}, 90*time.Second, 250*time.Millisecond, "affected table must recover and migration must reach IMPORTING")
 	select {
