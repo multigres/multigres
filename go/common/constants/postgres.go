@@ -371,3 +371,6 @@ func PostgresSocketFilePath(poolerDir string, pgPort int) string {
 func PgBackRestCertFiles(dir string) (certFile, keyFile, caFile string) {
 	return filepath.Join(dir, "pgbackrest.crt"), filepath.Join(dir, "pgbackrest.key"), filepath.Join(dir, "ca.crt")
 }
+
+// WALSocketEnv names the local WAL sidecar socket override.
+const WALSocketEnv = "MULTIGRES_WAL_SOCKET"

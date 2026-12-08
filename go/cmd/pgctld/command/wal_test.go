@@ -18,6 +18,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,84 +37,63 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 )
 
-func TestWALHelper(t *testing.T) {
-	sub := os.Getenv("TEST_WAL_SUBCOMMAND")
-	if sub == "" {
-		t.Skip("subprocess helper")
+func TestWALCommands(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(backup.WALPoolerDirEnv, dir)
+	listener, err := net.Listen("unix", filepath.Join(dir, "wal.sock"))
+	require.NoError(t, err)
+	t.Setenv(backup.WALSocketEnv, listener.Addr().String())
+	requests := make(chan string, 8)
+	server := &http.Server{ReadHeaderTimeout: 2 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Method + " " + r.URL.Path
+		switch r.URL.Path {
+		case "/wal/00000001.history":
+			w.Header().Set("Content-Length", "4")
+			_, _ = w.Write([]byte("good"))
+		case "/wal/00000002.history":
+			w.Header().Set("Content-Length", "4")
+			_, _ = w.Write([]byte("bad"))
+		case "/wal/00000003.history":
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	require.NoError(t, RunWALCommand(backup.ArchiveWALExecutable, []string{"pg_wal/00000001.history"}))
+	require.Equal(t, "POST /wal/00000001.history", <-requests)
+	dest := filepath.Join(dir, "target with space")
+	require.NoError(t, RunWALCommand(backup.RestoreWALExecutable, []string{"00000001.history", dest}))
+	require.Equal(t, "GET /wal/00000001.history", <-requests)
+	for _, name := range []string{"00000002.history", "00000003.history"} {
+		require.Error(t, RunWALCommand(backup.RestoreWALExecutable, []string{name, dest}))
+		require.Equal(t, "GET /wal/"+name, <-requests)
+		got, err := os.ReadFile(dest)
+		require.NoError(t, err)
+		require.Equal(t, "good", string(got))
+		temps, err := filepath.Glob(filepath.Join(dir, ".multigres-wal-*"))
+		require.NoError(t, err)
+		require.Empty(t, temps)
 	}
-	var args []string
-	if sub == "pgbackrest-restore-wal" {
-		args = append(args, "00000001.history")
+	require.NoFileExists(t, filepath.Join(dir, constants.RestoreCommandPIDFile))
+	for _, sub := range []string{backup.ArchiveWALExecutable, backup.RestoreWALExecutable} {
+		require.Error(t, RunWALCommand(sub, nil))
+		require.Error(t, RunWALCommand(sub, []string{"one", "two", "three"}))
 	}
-	args = append(args, "pg_wal/path with space")
-	require.NoError(t, RunWALCommand(sub, args))
 }
 
-func TestWALCommands(t *testing.T) {
-	for _, sub := range []string{"pgbackrest-archive-wal", "pgbackrest-restore-wal"} {
-		t.Run(sub, func(t *testing.T) {
-			dir := t.TempDir()
-			t.Setenv(backup.WALPoolerDirEnv, dir)
-			t.Setenv("TEST_WAL_SUBCOMMAND", sub)
-			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-			log := filepath.Join(dir, "args")
-			t.Setenv("TEST_WAL_ARGS", log)
-			stub := filepath.Join(dir, "pgbackrest")
-			require.NoError(t, os.WriteFile(stub, []byte(`#!/bin/sh
-printf '%s\n' "$@" > "$TEST_WAL_ARGS"
-exit "$TEST_WAL_EXIT"
-`), 0o700))
-			helper := func() *executil.Cmd { return executil.Command(t.Context(), os.Args[0], "-test.run=^TestWALHelper$") }
-			for _, code := range []int{0, 37} {
-				t.Setenv("TEST_WAL_EXIT", strconv.Itoa(code))
-				err := helper().Run()
-				if code == 0 {
-					require.NoError(t, err)
-				} else {
-					var e *exec.ExitError
-					require.ErrorAs(t, err, &e)
-					require.NotZero(t, e.ExitCode())
-				}
-			}
-			got, err := os.ReadFile(log)
-			require.NoError(t, err)
-			want := []string{"--stanza=multigres", "--config=" + filepath.Join(dir, "pgbackrest", "pgbackrest.conf")}
-			if sub == "pgbackrest-restore-wal" {
-				want = append(want, "archive-get", "00000001.history")
-			} else {
-				want = append(want, "--reset-archive-push-queue-max", "archive-push")
-			}
-			want = append(want, "pg_wal/path with space")
-			require.Equal(t, want, strings.Split(strings.TrimSuffix(string(got), "\n"), "\n"))
-			require.Error(t, RunWALCommand(sub, nil))
-			require.Error(t, RunWALCommand(sub, []string{"one", "two", "three"}))
-			// The child announces readiness only after installing its TERM handler.
-			ready := filepath.Join(dir, "ready")
-			t.Setenv("TEST_WAL_READY", ready)
-			require.NoError(t, os.WriteFile(stub, []byte(`#!/bin/sh
-trap 'exit 19' TERM
-echo $$ > "$TEST_WAL_READY"
-while :; do :; done
-`), 0o700))
-			c := helper()
-			require.NoError(t, c.Start())
-			t.Cleanup(func() { _, _ = c.Stop(context.Background()) })
-			var pid int
-			require.Eventually(t, func() bool {
-				data, _ := os.ReadFile(ready)
-				pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
-				return pid > 0
-			}, 5*time.Second, 10*time.Millisecond)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			defer cancel()
-			err, exited := c.Terminate(ctx)
-			require.True(t, exited)
-			require.Error(t, err)
-			require.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH)
-			require.NoFileExists(t, filepath.Join(dir, constants.RestoreCommandPIDFile))
-		})
-	}
+func TestWALPublishRefusesSupersededInvocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), constants.RestoreCommandPIDFile)
+	older, err := publishPidfile(path, 1)
+	require.NoError(t, err)
+	defer releasePidfile(path, older)
+	newer, err := publishPidfile(path, 2)
+	require.NoError(t, err)
+	defer releasePidfile(path, newer)
+	var result string
+	require.NoError(t, publishIfOwner(path, newer, func() error { result = "new"; return nil }))
+	require.ErrorContains(t, publishIfOwner(path, older, func() error { result = "old"; return nil }), "no longer owns")
+	require.Equal(t, "new", result)
 }
 
 func TestUnknownSubcommandFails(t *testing.T) {
@@ -188,7 +169,7 @@ func TestWALInstallReprobe(t *testing.T) {
 	archive := filepath.Join(dir, backup.ArchiveWALExecutable)
 	restore := filepath.Join(dir, backup.RestoreWALExecutable)
 	write := func(p, body string) { require.NoError(t, os.WriteFile(p, []byte(body), 0o700)) }
-	success := "#!/bin/sh\necho wal-wrapper-v1\n"
+	success := "#!/bin/sh\necho wal-wrapper-v2\n"
 	write(archive, success)
 	write(restore, success)
 	check := func(ctx context.Context, force bool, v uint32, unknown bool) {
@@ -197,7 +178,7 @@ func TestWALInstallReprobe(t *testing.T) {
 		require.Equal(t, v, got)
 		require.Equal(t, unknown, u)
 	}
-	check(t.Context(), false, 1, false)
+	check(t.Context(), false, backup.WALWrapperVersion, false)
 	info, err := os.Stat(archive)
 	require.NoError(t, err)
 	write(archive, "#!/bin/sh\nexit 127\n"+strings.Repeat("#", len(success)-len("#!/bin/sh\nexit 127\n")))
@@ -223,10 +204,10 @@ func TestWALInstallCachesIncompatibleOutput(t *testing.T) {
 	require.NoError(t, os.WriteFile(archive, []byte(`#!/bin/sh
 printf 'probe\n' >> "$TEST_WAL_PROBES"
 # A valid prefix followed by excess output must not be accepted.
-printf 'wal-wrapper-v1\n'
+printf 'wal-wrapper-v2\n'
 while :; do printf 'excess output\n'; done
 `), 0o700))
-	require.NoError(t, os.WriteFile(restore, []byte("#!/bin/sh\necho wal-wrapper-v1\n"), 0o700))
+	require.NoError(t, os.WriteFile(restore, []byte("#!/bin/sh\necho wal-wrapper-v2\n"), 0o700))
 	var cache walInstallCache
 	for _, force := range []bool{false, false, true, false} {
 		version, unknown := cache.check(t.Context(), dir, force)
@@ -246,7 +227,7 @@ func TestWALProbeBoundsDescendantPipeWait(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(`#!/bin/sh
 /bin/sleep 10 &
 printf '%s\n' "$!" > "$TEST_WAL_DESCENDANT_PID"
-echo wal-wrapper-v1
+echo wal-wrapper-v2
 `), 0o700))
 	t.Cleanup(func() {
 		if data, err := os.ReadFile(pidFile); err == nil {
@@ -270,11 +251,11 @@ func TestWALInstallOrdinaryCheckDoesNotWaitForForcedProbe(t *testing.T) {
 	archive := filepath.Join(dir, backup.ArchiveWALExecutable)
 	restore := filepath.Join(dir, backup.RestoreWALExecutable)
 	for _, path := range []string{archive, restore} {
-		require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\necho wal-wrapper-v1\n"), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\necho wal-wrapper-v2\n"), 0o700))
 	}
 	var cache walInstallCache
 	version, unknown := cache.check(t.Context(), dir, false)
-	require.EqualValues(t, 1, version)
+	require.EqualValues(t, backup.WALWrapperVersion, version)
 	require.False(t, unknown)
 	require.NoError(t, os.WriteFile(archive, []byte(`#!/bin/sh
 : > "$TEST_WAL_PROBE_STARTED"
@@ -313,9 +294,10 @@ func TestWALChildEnvRetriesInconclusiveCheck(t *testing.T) {
 		}
 		return backup.WALWrapperVersion, false
 	}
+	t.Setenv(backup.WALSocketEnv, "")
 	env, err := walChildEnvForInstall(t.Context(), check, bin, "/pooler")
 	require.NoError(t, err)
-	require.Equal(t, []string{backup.WALBinDirEnv + "=" + bin, backup.WALPoolerDirEnv + "=/pooler"}, env)
+	require.Equal(t, []string{backup.WALBinDirEnv + "=" + bin, backup.WALSocketEnv + "=" + backup.WALSocketDefault, backup.WALPoolerDirEnv + "=/pooler"}, env)
 	require.Equal(t, 2, calls)
 }
 
@@ -333,6 +315,7 @@ func TestWALChildEnvRejectsInconclusiveCheck(t *testing.T) {
 
 func TestWALChildEnvKeepsDefinitiveIncompatibilityFailClosed(t *testing.T) {
 	bin := t.TempDir()
+	t.Setenv(backup.WALSocketEnv, "")
 	// A definite result ends the check, even if it follows a transient failure.
 	for _, unknownBefore := range []int{1, 0} {
 		calls := 0
@@ -342,7 +325,7 @@ func TestWALChildEnvKeepsDefinitiveIncompatibilityFailClosed(t *testing.T) {
 		}
 		env, err := walChildEnvForInstall(t.Context(), check, bin, "/pooler")
 		require.NoError(t, err)
-		require.Equal(t, []string{backup.WALBinDirEnv + "=", backup.WALPoolerDirEnv + "=/pooler"}, env)
+		require.Equal(t, []string{backup.WALBinDirEnv + "=", backup.WALSocketEnv + "=" + backup.WALSocketDefault, backup.WALPoolerDirEnv + "=/pooler"}, env)
 		require.Equal(t, unknownBefore+1, calls, "retry only inconclusive checks")
 	}
 }
@@ -397,7 +380,7 @@ func TestWALChildEnvDoesNotUsePATHFallback(t *testing.T) {
 	for _, path := range []string{archive, restore} {
 		require.NoError(t, os.WriteFile(path, []byte(`#!/bin/sh
 if [ "$1" = --probe ]; then
-  echo wal-wrapper-v1
+  echo wal-wrapper-v2
 else
   echo 'approved sibling'
 fi
@@ -424,4 +407,96 @@ fi
 	require.NoError(t, os.Remove(archive))
 	require.NoError(t, os.Symlink(ctl, archive))
 	assertResolution(bin, false)
+}
+
+func TestWALFetchSubprocess(t *testing.T) {
+	dest := os.Getenv("MULTIGRES_TEST_WAL_FETCH_DEST")
+	if dest == "" {
+		return
+	}
+	if err := RunWALCommand(backup.RestoreWALExecutable, []string{os.Getenv("MULTIGRES_TEST_WAL_FETCH_SEGMENT"), dest}); err != nil {
+		os.Exit(1) //nolint:forbidigo // The subprocess conveys the real command exit status.
+	}
+	os.Exit(0) //nolint:forbidigo // Dedicated subprocess entry point.
+}
+
+func TestWALFetchSignalAndSupersession(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "w3-wal-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	sock, dest := filepath.Join(dir, "wal.sock"), filepath.Join(dir, "target")
+	listener, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	release := make(chan struct{})
+	server := &http.Server{ReadHeaderTimeout: 2 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		if strings.HasSuffix(r.URL.Path, "02.history") {
+			_, _ = w.Write([]byte("new!"))
+			return
+		}
+		_, _ = w.Write([]byte("o"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			_, _ = w.Write([]byte("ld!"))
+		case <-r.Context().Done():
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	start := func(segment string) (*exec.Cmd, <-chan error) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestWALFetchSubprocess$") //nolint:gocritic // Exercise raw child signal handling.
+		cmd.Env = append(os.Environ(), backup.WALPoolerDirEnv+"="+dir, backup.WALSocketEnv+"="+sock,
+			"MULTIGRES_TEST_WAL_FETCH_DEST="+dest, "MULTIGRES_TEST_WAL_FETCH_SEGMENT="+segment)
+		require.NoError(t, cmd.Start())
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		t.Cleanup(func() { _ = cmd.Process.Kill() }) //nolint:gocritic // Reap a stuck helper without retrying the signal under test.
+		return cmd, done
+	}
+	wait := func(done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("WAL fetch did not exit")
+			return nil
+		}
+	}
+	waitForPartial := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			paths, _ := filepath.Glob(filepath.Join(dir, ".multigres-wal-*"))
+			if len(paths) != 1 {
+				return false
+			}
+			fi, err := os.Stat(paths[0])
+			return err == nil && fi.Size() == 1
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	cmd, signalled := start("00000001.history")
+	waitForPartial()
+	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM)) //nolint:gocritic // Send the exact signal under test.
+	var exit *exec.ExitError
+	require.ErrorAs(t, wait(signalled), &exit)
+	require.Equal(t, 1, exit.ExitCode(), "ordinary nonzero status, not signal death")
+	require.NoFileExists(t, dest)
+	temps, err := filepath.Glob(filepath.Join(dir, ".multigres-wal-*"))
+	require.NoError(t, err)
+	require.Empty(t, temps)
+
+	_, older := start("00000001.history")
+	waitForPartial()
+	_, newer := start("00000002.history")
+	require.NoError(t, wait(newer))
+	close(release)
+	require.ErrorAs(t, wait(older), &exit)
+	got, err := os.ReadFile(dest)
+	require.NoError(t, err)
+	require.Equal(t, "new!", string(got))
+	temps, err = filepath.Glob(filepath.Join(dir, ".multigres-wal-*"))
+	require.NoError(t, err)
+	require.Empty(t, temps)
 }

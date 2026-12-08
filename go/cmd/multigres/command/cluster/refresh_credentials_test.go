@@ -21,7 +21,9 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/provisioner/local"
 	"github.com/multigres/multigres/go/test/utils"
 )
 
@@ -33,47 +35,6 @@ func TestRefreshCredentials(t *testing.T) {
 		wantErr        bool
 		wantErrContain string
 	}{
-		{
-			name: "refresh credentials with session token",
-			setupConfig: func(t *testing.T, dir string) {
-				utils.NewTestConfig().
-					WithS3Backup("test-bucket", "us-east-1").
-					WithEndpoint("https://localhost:9443/").
-					WriteToDir(t, dir)
-
-				utils.WritePgBackrestConfig(t, dir, utils.PgBackrestOpts{
-					AccessKey:    "ASIAOLDACCESSKEY",
-					SecretKey:    "oldsecretkey",
-					SessionToken: "oldsessiontoken",
-					Bucket:       "test-bucket",
-				})
-			},
-			envVars: map[string]string{
-				"AWS_ACCESS_KEY_ID":     "ASIANEWACCESSKEY",
-				"AWS_SECRET_ACCESS_KEY": "newsecretkey",
-				"AWS_SESSION_TOKEN":     "newsessiontoken",
-			},
-			wantErr: false,
-		},
-		{
-			name: "refresh credentials without session token",
-			setupConfig: func(t *testing.T, dir string) {
-				utils.NewTestConfig().
-					WithS3Backup("test-bucket", "us-east-1").
-					WriteToDir(t, dir)
-
-				utils.WritePgBackrestConfig(t, dir, utils.PgBackrestOpts{
-					AccessKey: "AKIAOLDACCESSKEY",
-					SecretKey: "oldsecretkey",
-					Bucket:    "test-bucket",
-				})
-			},
-			envVars: map[string]string{
-				"AWS_ACCESS_KEY_ID":     "AKIANEWACCESSKEY",
-				"AWS_SECRET_ACCESS_KEY": "newsecretkey",
-			},
-			wantErr: false,
-		},
 		{
 			name: "error when no config file exists",
 			setupConfig: func(t *testing.T, dir string) {
@@ -178,103 +139,33 @@ func TestRefreshCredentials(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-
-			// Verify pgbackrest.conf files were updated in all pooler directories
-			poolerDirs, err := filepath.Glob(filepath.Join(tmpDir, "data", "pooler_*"))
-			if err != nil {
-				t.Fatalf("failed to find pooler directories: %v", err)
-			}
-
-			if len(poolerDirs) == 0 {
-				t.Fatal("no pooler directories found")
-			}
-
-			for _, poolerDir := range poolerDirs {
-				pgbackrestConf := filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf")
-				content, err := os.ReadFile(pgbackrestConf)
-				if err != nil {
-					t.Fatalf("failed to read pgbackrest.conf: %v", err)
-				}
-
-				contentStr := string(content)
-
-				// Verify new credentials are present
-				if accessKey := tt.envVars["AWS_ACCESS_KEY_ID"]; accessKey != "" {
-					if !strings.Contains(contentStr, "repo1-s3-key="+accessKey) {
-						t.Errorf("pgbackrest.conf missing new access key: %s", accessKey)
-					}
-				}
-
-				if secretKey := tt.envVars["AWS_SECRET_ACCESS_KEY"]; secretKey != "" {
-					if !strings.Contains(contentStr, "repo1-s3-key-secret="+secretKey) {
-						t.Errorf("pgbackrest.conf missing new secret key")
-					}
-				}
-
-				if sessionToken := tt.envVars["AWS_SESSION_TOKEN"]; sessionToken != "" {
-					if !strings.Contains(contentStr, "repo1-s3-token="+sessionToken) {
-						t.Errorf("pgbackrest.conf missing new session token")
-					}
-				}
-
-				// Verify permissions are still restrictive (0600)
-				info, err := os.Stat(pgbackrestConf)
-				if err != nil {
-					t.Fatalf("failed to stat pgbackrest.conf: %v", err)
-				}
-
-				if info.Mode().Perm() != 0o600 {
-					t.Errorf("pgbackrest.conf permissions = %o, want 0600", info.Mode().Perm())
-				}
-			}
 		})
 	}
 }
 
-func TestMaskCredential(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{
-			name:  "long credential",
-			input: "AKIAIOSFODNN7EXAMPLE",
-			want:  "AKIA************MPLE",
-		},
-		{
-			name:  "short credential (8 chars)",
-			input: "12345678",
-			want:  "12345678",
-		},
-		{
-			name:  "credential with 9 chars",
-			input: "123456789",
-			want:  "1234*6789",
-		},
-		{
-			name:  "credential with 10 chars",
-			input: "1234567890",
-			want:  "1234**7890",
-		},
-		{
-			name:  "very short credential (4 chars)",
-			input: "1234",
-			want:  "1234",
-		},
-		{
-			name:  "empty string",
-			input: "",
-			want:  "",
-		},
+func TestWriteSidecarCredentials(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "fixture-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "fixture-token")
+	dirs := []string{filepath.Join(t.TempDir(), "pooler-a"), filepath.Join(t.TempDir(), "pooler-b")}
+	cells := make(map[string]any)
+	for _, dir := range dirs {
+		cells[filepath.Base(dir)] = map[string]any{"pgctld": map[string]any{"pooler-dir": dir}}
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := maskCredential(tt.input)
-			if got != tt.want {
-				t.Errorf("maskCredential(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
+	cfg := map[string]any{"cells": cells}
+	require.NoError(t, writeSidecarCredentials(cfg, ""))
+	t.Setenv("AWS_ACCESS_KEY_ID", "replacement-key")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	require.NoError(t, writeSidecarCredentials(cfg, ""))
+	for _, dir := range dirs {
+		keys := local.NewPgBackRestdPaths(dir).S3KeyDir
+		keyPath := filepath.Join(keys, "AWS_ACCESS_KEY_ID")
+		data, err := os.ReadFile(keyPath)
+		require.NoError(t, err)
+		require.Equal(t, "replacement-key", string(data))
+		info, err := os.Stat(keyPath)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		require.NoFileExists(t, filepath.Join(keys, "AWS_SESSION_TOKEN"))
 	}
 }

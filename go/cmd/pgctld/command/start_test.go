@@ -76,11 +76,23 @@ func TestRunStart(t *testing.T) {
 			expectError:   false,
 		},
 		{
+			name: "running postmaster without sidecar marker cannot be adopted",
+			setupDataDir: func(dir string) string {
+				dataDir := testutil.CreateDataDir(t, dir, true)
+				testutil.CreatePIDFile(t, dataDir, 12345)
+				return dataDir
+			},
+			setupBinaries: true,
+			expectError:   true,
+			errorContains: "managed restart is required",
+		},
+		{
 			name: "server already running",
 			setupDataDir: func(pgDataDir string) string {
 				dataDir := testutil.CreateDataDir(t, pgDataDir, true)
 				// Create PID file to simulate running server
 				testutil.CreatePIDFile(t, dataDir, 12345)
+				require.NoError(t, os.WriteFile(filepath.Join(dataDir, "postmaster.opts"), []byte(`postgres "-c" "multigres.wal_backend=sidecar-v2"`), 0o600))
 				return dataDir
 			},
 			setupBinaries: true,
@@ -162,6 +174,12 @@ func TestCheckNoIncompleteRestore(t *testing.T) {
 		err := checkNoIncompleteRestore(poolerDir)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "refusing to start PostgreSQL")
+	})
+
+	t.Run("dangling sentinel symlink", func(t *testing.T) {
+		poolerDir := t.TempDir()
+		require.NoError(t, os.Symlink("missing", filepath.Join(poolerDir, constants.RestoreSentinelFile)))
+		require.ErrorContains(t, checkNoIncompleteRestore(poolerDir), "refusing to start PostgreSQL")
 	})
 
 	t.Run("sentinel unreadable", func(t *testing.T) {

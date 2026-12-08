@@ -31,11 +31,6 @@ func (e *Engine) Expire(ctx context.Context, overrides map[string]string) ([]str
 		return nil, err
 	}
 
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return nil, err
-	}
-
 	// List backups before expiration to detect what gets removed
 	beforeBackups, err := e.ListBackups(ctx)
 	if err != nil {
@@ -50,8 +45,6 @@ func (e *Engine) Expire(ctx context.Context, overrides map[string]string) ([]str
 	defer cancel()
 
 	args := []string{
-		"--stanza=" + stanzaName,
-		"--config=" + configPath,
 		"expire",
 	}
 
@@ -60,12 +53,12 @@ func (e *Engine) Expire(ctx context.Context, overrides map[string]string) ([]str
 		return nil, err
 	}
 
-	cmd := e.pgbackrestCmd(ctx, args...)
+	cmd := e.command(ctx, args...)
 
 	var output []byte
 	err = telemetry.WithSpan(ctx, "expire-backups", func(ctx context.Context) error {
 		var runErr error
-		output, runErr = e.run(ctx, cmd, "pgbackrest expire")
+		output, runErr = e.execute(ctx, cmd, "pgbackrest expire")
 		return runErr
 	})
 	if err != nil {

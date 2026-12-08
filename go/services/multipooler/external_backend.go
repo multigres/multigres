@@ -91,24 +91,18 @@ func leadershipModeFor(backingConnection string, staticLeader bool) (clustermeta
 	}
 }
 
-// The flags that describe a postgres managed through pgctld. A managed pooler adopts the first
-// two groups from pgctld's Status unless they are set (adoptPgctldValues); an unmanaged pooler
-// fronts an external postgres that has no pgctld, no pgBackRest and no data directory of its own,
-// so it refuses every one of them (validateBackendFlags).
+// Unmanaged poolers front external Postgres and reject local backend flags.
 var (
-	// pgctldRequiredFlags are the identity of the postgres pgctld runs: Init fails when pgctld
-	// is unreachable and these are not set.
+	// Init adopts these identity settings from pgctld when not set explicitly.
 	pgctldRequiredFlags = []string{"pg-port", "pooler-dir"}
-	// pgctldOptionalFlags have workable defaults: Init starts degraded when pgctld is
-	// unreachable and these are not set.
-	pgctldOptionalFlags = []string{"pgbackrest-port", "pgbackrest-cert-file", "pgbackrest-key-file", "pgbackrest-ca-file"}
-	// managedOnlyFlags are never adopted from pgctld and still mean nothing without it.
-	managedOnlyFlags = []string{"socket-file", "pgctld-addr", "pgbackrest-cipher-key-file"}
+	// Preserve unmanaged validation for retired backup settings, including in static config.
+	retiredBackupFlags = []string{"pgbackrest-port", "pgbackrest-cert-file", "pgbackrest-key-file", "pgbackrest-ca-file"}
+	managedOnlyFlags   = []string{"socket-file", "pgctld-addr", "pgbackrest-cipher-key-file"}
 )
 
 // managedPostgresFlags returns every flag that belongs to pgctld or to a postgres it manages.
 func managedPostgresFlags() []string {
-	return slices.Concat(pgctldRequiredFlags, pgctldOptionalFlags, managedOnlyFlags)
+	return slices.Concat(pgctldRequiredFlags, retiredBackupFlags, managedOnlyFlags)
 }
 
 // validateBackendFlags rejects flags that describe a pgctld-managed local

@@ -417,6 +417,16 @@ func TestGRPCUninitializedDatabase(t *testing.T) {
 		statusResp, err = client.Status(ctx, &pb.StatusRequest{})
 		require.NoError(t, err)
 		assert.Equal(t, pb.ServerStatus_STOPPED, statusResp.GetStatus())
+
+		// Both entry points must respect the manager's ticket-bearing marker.
+		marker := filepath.Join(dataDir, constants.RestoreSentinelFile)
+		require.NoError(t, os.WriteFile(marker, []byte("0123456789abcdef0123456789abcdef\n"), 0o600))
+		_, err = client.Start(ctx, &pb.StartRequest{})
+		require.ErrorContains(t, err, "restore sentinel")
+		_, err = client.Restart(ctx, &pb.RestartRequest{Mode: "fast", AsStandby: true})
+		require.ErrorContains(t, err, "restore sentinel")
+		require.NoFileExists(t, filepath.Join(dataDir, "pg_data", "standby.signal"))
+		require.FileExists(t, marker)
 	})
 }
 
@@ -455,8 +465,6 @@ func TestGRPCPortableConfig(t *testing.T) {
 			30,
 			dataDir,
 			"localhost",
-			0,  // pgbackrestPort
-			"", // pgbackrestCertDir
 		)
 		require.NoError(t, err)
 
@@ -479,8 +487,6 @@ func TestGRPCPortableConfig(t *testing.T) {
 			30,
 			dataDir,
 			"localhost",
-			0,  // pgbackrestPort
-			"", // pgbackrestCertDir
 		)
 		require.NoError(t, err)
 		assert.NotNil(t, service2, "Should be able to create service with different port for portability")
@@ -517,8 +523,6 @@ func createTestGRPCServer(t *testing.T, dataDir, binDir string) (net.Listener, f
 		30,
 		dataDir,
 		"localhost",
-		0,  // pgbackrestPort
-		"", // pgbackrestCertDir
 	)
 
 	require.NoError(t, err)

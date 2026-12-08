@@ -50,21 +50,12 @@ func (e *Engine) List(ctx context.Context, limit uint32) ([]*multipoolermanagerd
 // ListBackups retrieves backup metadata from pgbackrest, sorted newest-first
 // by start time.
 func (e *Engine) ListBackups(ctx context.Context) ([]*multipoolermanagerdata.BackupMetadata, error) {
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return nil, mterrors.Wrap(err, "pgbackrest config not found")
-	}
-
 	if _, err := e.requireBackupConfig(); err != nil {
 		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "backup config not loaded from topology")
 	}
 
-	output, err := e.runInfoCmd(ctx, configPath)
+	output, err := e.runInfoCmd(ctx)
 	if err != nil {
-		// Handle case where stanza doesn't exist yet or config file is missing - return empty list
-		if output == "" || isStanzaMissing(output) {
-			return []*multipoolermanagerdata.BackupMetadata{}, nil
-		}
 		return nil, mterrors.New(mtrpcpb.Code_INTERNAL,
 			fmt.Sprintf("pgbackrest info failed: %v\nOutput: %s", err, output))
 	}
@@ -78,6 +69,13 @@ func (e *Engine) ListBackups(ctx context.Context) ([]*multipoolermanagerdata.Bac
 	}
 	backups := e.parseBackups(ctx, infoData)
 
+	sortBackupsNewestFirst(backups)
+
+	return backups, nil
+}
+
+// sortBackupsNewestFirst orders backups by descending start time and then label.
+func sortBackupsNewestFirst(backups []*multipoolermanagerdata.BackupMetadata) {
 	// Sort by StartTimestamp descending rather than relying on pgbackrest to
 	// report backups in a particular order. Falls back to comparing BackupId
 	// (pgbackrest's label is itself a sortable YYYYMMDD-HHMMSS-derived
@@ -93,8 +91,6 @@ func (e *Engine) ListBackups(ctx context.Context) ([]*multipoolermanagerdata.Bac
 		}
 		return strings.Compare(b.BackupId, a.BackupId)
 	})
-
-	return backups, nil
 }
 
 // repoStatusError inspects the per-repository status pgbackrest reports and
@@ -121,28 +117,18 @@ func repoStatusError(infoData []pgBackRestInfo) error {
 	return nil
 }
 
-// runInfoCmd runs `pgbackrest info --output=json` with the given config path and
-// returns the combined output. It is shared by ListBackups, FindByJobID, and the
+// runInfoCmd runs `pgbackrest info --output=json` over the sidecar transport and
+// returns JSON from stdout. It is shared by ListBackups, FindByJobID, and the
 // health poller so a single code path produces the repo's JSON.
-func (e *Engine) runInfoCmd(ctx context.Context, configPath string) (string, error) {
+func (e *Engine) runInfoCmd(ctx context.Context) (string, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, commonbackup.InfoTimeout)
 	defer cancel()
 
-	cmd := e.pgbackrestIOTimeoutCmd(queryCtx,
-		"--stanza="+stanzaName,
-		"--config="+configPath,
+	cmd := e.command(queryCtx,
 		"--output=json",
 		"--log-level-console=off", // Override console logging to prevent contaminating JSON output
 		"info")
-	return safeCombinedOutput(cmd)
-}
-
-// isStanzaMissing reports whether pgbackrest info output indicates the stanza
-// has not been created yet (a normal pre-init state), as opposed to a repo
-// that is unreachable.
-func isStanzaMissing(output string) bool {
-	return strings.Contains(output, "does not exist") ||
-		strings.Contains(output, "unable to open missing file")
+	return e.output(cmd)
 }
 
 // decodeInfo unmarshals `pgbackrest info` JSON output. This can fail even
@@ -273,12 +259,7 @@ func (e *Engine) FindByJobID(
 	ctx context.Context,
 	jobID string,
 ) (string, error) {
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return "", mterrors.Wrap(err, "pgbackrest config not found")
-	}
-
-	output, err := e.runInfoCmd(ctx, configPath)
+	output, err := e.runInfoCmd(ctx)
 	if err != nil {
 		return "", mterrors.New(mtrpcpb.Code_INTERNAL,
 			fmt.Sprintf("pgbackrest info failed: %v\nOutput: %s", err, output))

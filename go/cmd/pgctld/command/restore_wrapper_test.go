@@ -68,7 +68,8 @@ func TestRestoreWrapperHelperProcess(t *testing.T) {
 	}
 	err := runRestoreWrapper(nil, []string{
 		os.Getenv("MULTIGRES_RESTORE_WRAPPER_PIDFILE"), "--", "sh", "-c",
-		`for s in TERM INT QUIT; do trap "echo $s >> '$2'" $s; done; echo $$ > "$1"; while :; do sleep 1; done`,
+		// A shell can defer its trap while waiting for a foreground command.
+		`for s in TERM INT QUIT; do trap "echo $s >> '$2'" $s; done; echo $$ > "$1"; while :; do sleep 1 & wait $!; done`,
 		"sh", os.Getenv("MULTIGRES_RESTORE_WRAPPER_CHILD_PIDFILE"), os.Getenv("MULTIGRES_RESTORE_WRAPPER_CHILD_SIGNALS"),
 	})
 	require.NoError(t, err)

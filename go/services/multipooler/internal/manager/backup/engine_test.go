@@ -16,14 +16,11 @@ package backup
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
+
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +29,6 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/test/utils"
-	"github.com/multigres/multigres/go/tools/executil"
 )
 
 // fakeIdentity is a test Identity for the backup engine. It exposes a fixed
@@ -78,52 +74,26 @@ func newTestEngine(t *testing.T, poolerDir, tableGroup, shard, backupLocation st
 	}
 
 	logger := slog.Default()
-	run := func(ctx context.Context, cmd *executil.Cmd, _ string) ([]byte, error) {
-		return cmd.CombinedOutput()
-	}
-	e := NewEngine(logger, run, fid, Settings{PgDataDir: poolerDir})
+	e := NewEngine(logger, fid, Settings{PgDataDir: poolerDir})
 	if backupConfig != nil {
 		e.SetBackupConfig(backupConfig)
 	}
 	return e, fid
 }
 
-// setupMockPgBackRestConfig creates a mock pgbackrest.conf file and returns its path.
-func setupMockPgBackRestConfig(t *testing.T, poolerDir string) string {
-	t.Helper()
-
-	pgbackrestDir := filepath.Join(poolerDir, "pgbackrest")
-	require.NoError(t, os.MkdirAll(pgbackrestDir, 0o755), "failed to create pgbackrest directory")
-
-	configPath := filepath.Join(pgbackrestDir, "pgbackrest.conf")
-	configContent := `[global]
-log-path=` + filepath.Join(pgbackrestDir, "logs") + `
-spool-path=` + filepath.Join(pgbackrestDir, "spool") + `
-lock-path=` + filepath.Join(pgbackrestDir, "lock") + `
-
-[multigres]
-repo1-path=/tmp/backups
-pg1-path=` + filepath.Join(poolerDir, "pg_data") + `
-pg1-socket-path=` + filepath.Join(poolerDir, "pg_sockets") + `
-pg1-port=5432
-`
-	require.NoError(t, os.WriteFile(configPath, []byte(configContent), 0o600), "failed to create pgbackrest.conf")
-	return configPath
+func infoReply(json string) SidecarRunFunc {
+	return func(_ context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		if req.GetCommand() == pb.Command_COMMAND_INFO {
+			return []byte(json), nil, 0, nil
+		}
+		return nil, nil, 0, nil
+	}
 }
 
-// stubPgbackrest installs a fake `pgbackrest` executable on PATH for the test,
-// so engine methods that shell out can be exercised without real pgbackrest.
-func stubPgbackrest(t *testing.T, script string) {
-	t.Helper()
-	binDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-}
-
-// pgbackrestInfoStub returns a stub script that emits the given JSON for the
-// `info` subcommand and exits 0 for any other subcommand.
-func pgbackrestInfoStub(jsonOutput string) string {
-	return "#!/bin/bash\nif [[ \"$*\" == *\"info\"* ]]; then\ncat <<'JSONEOF'\n" + jsonOutput + "\nJSONEOF\nexit 0\nfi\nexit 0\n"
+func exitReply(out, diagnostic string, code int32) SidecarRunFunc {
+	return func(context.Context, *pb.RunRequest) ([]byte, []byte, int32, error) {
+		return []byte(out), []byte(diagnostic), code, nil
+	}
 }
 
 func TestFindByJobID(t *testing.T) {
@@ -229,33 +199,9 @@ func TestFindByJobID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create temp directory for mock pgbackrest binary
-			binDir := t.TempDir()
-
-			// Create mock pgbackrest binary that returns the test JSON
-			mockScript := `#!/bin/bash
-if [[ "$*" == *"info"* ]]; then
-    cat << 'JSONEOF'
-` + tt.jsonOutput + `
-JSONEOF
-    exit 0
-fi
-exit 1
-`
-			pgbackrestPath := binDir + "/pgbackrest"
-			err := exec.Command("sh", "-c", "cat > "+pgbackrestPath+" << 'EOF'\n"+mockScript+"\nEOF").Run()
-			require.NoError(t, err)
-			err = exec.Command("chmod", "+x", pgbackrestPath).Run()
-			require.NoError(t, err)
-
-			// Prepend bin dir to PATH so our mock pgbackrest is found first
-			t.Setenv("PATH", binDir+":/usr/bin:/bin")
-
-			// Use separate directory for pooler data
 			poolerDir := t.TempDir()
-			configPath := setupMockPgBackRestConfig(t, poolerDir)
 			e, _ := newTestEngine(t, poolerDir, "test-tg", "0", poolerDir)
-			e.SetConfigPath(configPath)
+			e.settings.Sidecar = infoReply(tt.jsonOutput)
 
 			backupID, err := e.FindByJobID(context.Background(), tt.jobID)
 
@@ -270,43 +216,6 @@ exit 1
 			}
 		})
 	}
-}
-
-func TestRequireConfigPath(t *testing.T) {
-	t.Run("Success when config path is set", func(t *testing.T) {
-		poolerDir := t.TempDir()
-		configPath := setupMockPgBackRestConfig(t, poolerDir)
-		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/test-backups")
-		e.SetConfigPath(configPath)
-
-		result, err := e.requireConfigPath()
-		require.NoError(t, err)
-		assert.Equal(t, configPath, result)
-	})
-
-	t.Run("Error when config path is not set", func(t *testing.T) {
-		poolerDir := t.TempDir()
-		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/test-backups")
-
-		result, err := e.requireConfigPath()
-		require.Error(t, err)
-		assert.Empty(t, result)
-		assert.Contains(t, err.Error(), "not yet generated")
-	})
-
-	t.Run("Repeated calls return same path", func(t *testing.T) {
-		poolerDir := t.TempDir()
-		configPath := setupMockPgBackRestConfig(t, poolerDir)
-		e, _ := newTestEngine(t, poolerDir, "test-tg", "0", "/tmp/backups")
-		e.SetConfigPath(configPath)
-
-		result1, err := e.requireConfigPath()
-		require.NoError(t, err)
-
-		result2, err := e.requireConfigPath()
-		require.NoError(t, err)
-		assert.Equal(t, result1, result2, "should return same path on repeated calls")
-	})
 }
 
 func TestRequireBackupConfig(t *testing.T) {
@@ -332,47 +241,20 @@ func TestEngineAccessors(t *testing.T) {
 	assert.NotNil(t, e.Metrics())
 }
 
-// TestPgbackrestCmd_IOTimeout checks --io-timeout reaches repository commands
-// and not start and stop, which reject it.
-func TestPgbackrestCmd_IOTimeout(t *testing.T) {
-	callLog := filepath.Join(t.TempDir(), "calls")
-	stubPgbackrest(t, fmt.Sprintf("#!/bin/bash\necho \"$*\" >> %s\n", callLog))
-	e, _ := newTestEngine(t, t.TempDir(), "", "", "/tmp/backups")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	require.NoError(t, e.pgbackrestIOTimeoutCmd(ctx, "info").Run())
-	require.NoError(t, e.pgbackrestCmd(ctx, "stop").Run())
-
-	data, err := os.ReadFile(callLog)
+func TestRepositoryRequestsBoundDeadline(t *testing.T) {
+	e, _ := newTestEngine(t, t.TempDir(), "tg1", "0", "/tmp/backups")
+	e.settings.Sidecar = func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+		want := commonbackup.InfoTimeout
+		if req.GetCommand() == pb.Command_COMMAND_STANZA_CREATE {
+			want = 5 * time.Second
+		}
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Positive(t, time.Until(deadline))
+		require.LessOrEqual(t, time.Until(deadline), want)
+		return infoReply(`[]`)(ctx, req)
+	}
+	_, err := e.ListBackups(t.Context())
 	require.NoError(t, err)
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	require.Len(t, lines, 2)
-	require.Equal(t, "--io-timeout=19 info", lines[0])
-	require.Equal(t, "stop", lines[1])
-}
-
-// TestRepositoryCommandsPassIOTimeout checks info and stanza-create pass an
-// --io-timeout derived from their own timeouts.
-func TestRepositoryCommandsPassIOTimeout(t *testing.T) {
-	callLog := filepath.Join(t.TempDir(), "calls")
-	stubPgbackrest(t, fmt.Sprintf("#!/bin/bash\necho \"$*\" >> %s\n", callLog))
-	poolerDir := t.TempDir()
-	e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-	configPath := setupMockPgBackRestConfig(t, poolerDir)
-	e.SetConfigPath(configPath)
-
-	_, err := e.runInfoCmd(context.Background(), configPath)
-	require.NoError(t, err)
-	require.NoError(t, e.StanzaCreate(context.Background()))
-
-	data, err := os.ReadFile(callLog)
-	require.NoError(t, err)
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	require.Len(t, lines, 2)
-	assert.True(t, strings.HasPrefix(lines[0], "--io-timeout=19 "), lines[0])
-	assert.Contains(t, lines[0], " info")
-	assert.True(t, strings.HasPrefix(lines[1], "--io-timeout=3 "), lines[1])
-	assert.Contains(t, lines[1], " stanza-create")
+	require.NoError(t, e.StanzaCreate(t.Context()))
 }

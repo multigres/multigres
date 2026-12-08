@@ -31,7 +31,9 @@ import (
 const (
 	ArchiveWALExecutable = "pgbackrest-archive-wal"
 	RestoreWALExecutable = "pgbackrest-restore-wal"
-	WALWrapperVersion    = 1
+	WALWrapperVersion    = 2
+	WALSocketDefault     = "/run/pgbackrest-wal/wal.sock"
+	WALSocketEnv         = constants.WALSocketEnv
 	WALBinDirEnv         = "MULTIGRES_WAL_BIN_DIR"
 	walCommandPrefix     = `"${` + WALBinDirEnv + `:?}"/`
 	ArchiveWALCommand    = walCommandPrefix + ArchiveWALExecutable + ` "%p"`
@@ -39,6 +41,9 @@ const (
 	WALStanza            = "multigres"
 	WALPoolerDirEnv      = "MULTIGRES_WAL_POOLER_DIR"
 )
+
+// WALProbeToken is the standalone wrappers' successful probe response, without the newline.
+const WALProbeToken = "wal-wrapper-v2" //nolint:gosec // G101: protocol response, not a credential.
 
 func ClientConfigPath(poolerDir string) string {
 	return filepath.Join(poolerDir, "pgbackrest", "pgbackrest.conf")

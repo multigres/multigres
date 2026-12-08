@@ -70,8 +70,15 @@ func New(cfg Config, logger *slog.Logger) (*Server, error) {
 	if err := cfg.validateLocal(); err != nil {
 		return nil, err
 	}
+	bin := cfg.PgBackRestBinary
+	if bin == "" {
+		bin = "/usr/bin/pgbackrest"
+	}
+	if !cleanAbsolute(bin) {
+		return nil, errors.New("--pgbackrest-binary must be a clean absolute path")
+	}
 	return &Server{
-		cfg: cfg, logger: logger, bin: "/usr/bin/pgbackrest",
+		cfg: cfg, logger: logger, bin: bin,
 		fetches: make(chan struct{}, 2), live: make(map[*request]struct{}), ticket: newTicket(), retry: 100 * time.Millisecond,
 	}, nil
 }

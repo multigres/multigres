@@ -81,7 +81,7 @@ func TestDiscoverPostgresState_NotInitialized(t *testing.T) {
 		config:       &Config{},
 		record:       newRecordFromProto(&clustermetadatapb.Multipooler{PoolerDir: t.TempDir()}),
 	}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 
 	state, err := pm.discoverPostgresState(ctx)
 	// The data dir is not initialized, so discoverPostgresState checks whether
@@ -1194,7 +1194,7 @@ func TestTakeRemedialAction_RestoreFromBackupFails(t *testing.T) {
 	pm.pgctldClient = &mockPgctldClient{
 		statusResponse: &pgctldpb.StatusResponse{Status: pgctldpb.ServerStatus_NOT_INITIALIZED},
 	}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 
 	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
 	require.NoError(t, err)
@@ -1567,7 +1567,7 @@ func TestRepositoryBackupState_UnreadableRepoSurfacesError(t *testing.T) {
 		config:     &Config{},
 		record:     newRecordFromProto(&clustermetadatapb.Multipooler{PoolerDir: poolerDir}),
 	}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 
 	// With no usable pgbackrest config the repository cannot be inspected.
 	// That is unknown state, not an absence of backups: repositoryBackupState
@@ -1588,7 +1588,7 @@ func TestRepositoryBackupState_ActionLockTimeout(t *testing.T) {
 		config:     &Config{},
 		record:     newRecordFromProto(&clustermetadatapb.Multipooler{PoolerDir: poolerDir}),
 	}
-	pm.backup = backupengine.NewEngine(pm.logger, pm.runLongCommand, pm.record, backupengine.Settings{})
+	pm.backup = backupengine.NewEngine(pm.logger, pm.record, backupengine.Settings{})
 
 	// Acquire the action lock to block repositoryBackupState
 	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test-holder")
@@ -2643,4 +2643,46 @@ func TestRemedialActionString_AllNamed(t *testing.T) {
 		seen[name] = a
 	}
 	assert.Equal(t, "unknown-999", remedialAction(999).String())
+}
+
+func TestMonitorPostgres_QuarantinesTaintedRewindWithoutSidecar(t *testing.T) {
+	t.Setenv("PGDATA", t.TempDir())
+	pm := newSentinelTestManager(t)
+	pm.readyChan = make(chan struct{})
+	close(pm.readyChan)
+	pm.state = ManagerStateReady
+	pm.sidecar = &sidecarClient{} // No shard fingerprint, so ensureSidecar cannot configure it.
+	require.NoError(t, pm.rewindTainted().write())
+
+	_, err := pm.monitorPostgresIteration(t.Context())
+	assert.NoError(t, err)
+	quarantined, reason, _ := quarantineState(pm)
+	assert.True(t, quarantined)
+	assert.Equal(t, rewindTaintedReason, reason)
+}
+
+func TestMonitorPostgres_SidecarFailureBlocksStartWithoutCountingRecoveryFailure(t *testing.T) {
+	t.Setenv("PGDATA", t.TempDir())
+	pm := NewTestMultipoolerManager(t)
+	pm.readyChan = make(chan struct{})
+	close(pm.readyChan)
+	pm.state = ManagerStateReady
+	pm.unrecoverableTimeout = time.Minute
+	pgctld := &mockPgctldClient{statusResponse: &pgctldpb.StatusResponse{Status: pgctldpb.ServerStatus_STOPPED}}
+	pm.pgctldClient = pgctld
+	pm.sidecar = &sidecarClient{}
+	_, sidecarErr := pm.ensureSidecar(t.Context())
+	require.Error(t, sidecarErr)
+
+	state, err := pm.monitorPostgresIteration(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, remedialActionStartPostgres, pm.determineRemedialAction(t.Context(), state))
+	assert.Zero(t, pm.unrecoverableFailedAttempts)
+	assert.Empty(t, pm.pgMonitorLastLoggedReason, "start must be blocked before it is announced")
+
+	withLock(t, pm, func(ctx context.Context) {
+		err := pm.takeRemedialAction(ctx, remedialActionStartPostgres, state)
+		require.EqualError(t, err, sidecarErr.Error())
+	})
+	assert.False(t, pgctld.startCalled)
 }

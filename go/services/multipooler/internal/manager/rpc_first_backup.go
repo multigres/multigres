@@ -17,8 +17,6 @@ package manager
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"time"
 
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -53,6 +51,10 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 
 	if pm.pgctldClient == nil {
 		return false, false, mterrors.New(mtrpcpb.Code_UNAVAILABLE, "pgctld client not available")
+	}
+
+	if err := pm.requireNoRestore(); err != nil {
+		return false, false, err
 	}
 
 	// A sentinel from a prior attempt means we crashed between initdb and the
@@ -97,7 +99,7 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	if err != nil {
 		return false, false, mterrors.Wrap(err, "failed to load database record")
 	}
-	if err := requireInitialRepoEncryptionError(db.BackupLocation, pm.config.BackupCipherKeys); err != nil {
+	if err := pm.checkBootstrapEncryption(ctx, db.BackupLocation); err != nil {
 		return false, false, mterrors.Wrap(err, "refusing to bootstrap")
 	}
 
@@ -106,14 +108,6 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	// (not PGDATA), so it is not captured by pgBackRest backups.
 	if err := pm.bootstrapSentinel().write(); err != nil {
 		return false, false, mterrors.Wrap(err, "failed to write bootstrap sentinel")
-	}
-
-	// A restore sentinel left by an interrupted restore would make pgctld refuse
-	// the start below. Bootstrap rebuilds the data directory from scratch, and the
-	// bootstrap sentinel written above now guards whatever is on disk, so the
-	// restore sentinel can go.
-	if err := pm.restoreSentinel().remove(); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to remove restore sentinel")
 	}
 
 	// Cleanup runs on every exit path. On success it tears down the local
@@ -157,8 +151,11 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 		}
 	}()
 
-	if err := clearArchiveSpool(pm.record.PoolerDir()); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to clear stale archive spool")
+	if _, err := pm.ensureSidecar(ctx); err != nil {
+		return false, false, err
+	}
+	if err := pm.backup.ResetArchiveSpool(ctx); err != nil {
+		return false, false, err
 	}
 
 	// Initialize a fresh data directory.
@@ -167,14 +164,12 @@ func (pm *MultipoolerManager) createFirstBackupAndInitializeLocked(ctx context.C
 	}
 
 	// Configure archive_mode before starting PostgreSQL.
-	if err := pm.backup.ConfigureArchiveMode(ctx, pm.supportsWALWrappers(ctx)); err != nil {
+	if err := pm.backup.ConfigureArchiveMode(ctx); err != nil {
 		return false, false, mterrors.Wrap(err, "failed to configure archive mode")
 	}
 
-	// A stop file left by an interrupted stanza reset would block stanza-create
-	// and archive-push.
-	if err := pm.backup.StanzaStart(ctx); err != nil {
-		return false, false, mterrors.Wrap(err, "failed to start the pgbackrest stanza")
+	if err := pm.prepareSidecarStart(ctx); err != nil {
+		return false, false, err
 	}
 
 	// Start PostgreSQL as a writable primary: this one-time bootstrap of a
@@ -332,13 +327,6 @@ func (pm *MultipoolerManager) prepareStanzaLocked(ctx context.Context) (backupFo
 		return false, mterrors.Wrap(createErr, "failed to create pgbackrest stanza")
 	}
 	return false, nil
-}
-
-// clearArchiveSpool removes async archive-push state from earlier attempts. A new
-// initdb restarts WAL numbering, so a stale acknowledgement would make
-// archive-push skip the new cluster's first segment and the archive check time out.
-func clearArchiveSpool(poolerDir string) error {
-	return os.RemoveAll(filepath.Join(poolerDir, "pgbackrest", "spool", "archive"))
 }
 
 // bootstrapSentinel returns the first-backup bootstrap sentinel; see

@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,10 +75,9 @@ func TestRepositoryInfo(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stubPgbackrest(t, pgbackrestInfoStub(tt.json))
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = infoReply(tt.json)
 
 			info, err := e.RepositoryInfo(t.Context())
 			require.NoError(t, err)
@@ -92,26 +93,19 @@ func TestRepositoryInfo(t *testing.T) {
 // deleting the stanza.
 func TestRepositoryInfo_ErrorWhenInfoGivesNoPositiveAnswer(t *testing.T) {
 	tests := []struct {
-		name   string
-		script string
+		name, diagnostic string
+		code             int32
 	}{
-		{name: "nonzero exit with no output", script: "#!/bin/bash\nexit 1\n"},
-		{name: "killed by a signal with no output", script: "#!/bin/bash\nkill -9 $$\n"},
-		{
-			name:   "nonzero exit with an unrelated error",
-			script: "#!/bin/bash\necho \"ERROR: [039]: unable to connect to repository\" >&2\nexit 1\n",
-		},
-		{
-			name:   "nonzero exit with text that looks like a missing stanza",
-			script: "#!/bin/bash\necho \"ERROR: [055]: unable to open missing file '/x/pgbackrest.conf' for read\" >&2\nexit 1\n",
-		},
+		{name: "nonzero exit with no output", code: 1},
+		{name: "killed by a signal with no output", code: -1},
+		{name: "nonzero exit with an unrelated error", diagnostic: "[039]", code: 39},
+		{name: "nonzero exit with missing file", diagnostic: "[055]", code: 55},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stubPgbackrest(t, tt.script)
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = exitReply("", tt.diagnostic, tt.code)
 
 			_, err := e.RepositoryInfo(t.Context())
 			require.Error(t, err)
@@ -123,10 +117,12 @@ func TestRepositoryInfo_ErrorWhenInfoGivesNoPositiveAnswer(t *testing.T) {
 // TestRepositoryInfo_ErrorWhenInfoTimesOut checks an info killed by the expired
 // context is an error, not an empty result.
 func TestRepositoryInfo_ErrorWhenInfoTimesOut(t *testing.T) {
-	stubPgbackrest(t, "#!/bin/bash\nexec sleep 30\n")
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-	e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+	e.settings.Sidecar = func(ctx context.Context, _ *pb.RunRequest) ([]byte, []byte, int32, error) {
+		<-ctx.Done()
+		return nil, nil, -1, ctx.Err()
+	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
@@ -136,19 +132,18 @@ func TestRepositoryInfo_ErrorWhenInfoTimesOut(t *testing.T) {
 	assert.Contains(t, err.Error(), "pgbackrest info failed")
 }
 
-func TestRepositoryInfo_ErrorsWithoutConfig(t *testing.T) {
-	t.Run("pgbackrest config path not set", func(t *testing.T) {
+func TestRepositoryInfo_ErrorsWithoutControlClient(t *testing.T) {
+	t.Run("control client not configured", func(t *testing.T) {
 		e, _ := newTestEngine(t, t.TempDir(), "tg1", "0", "/tmp/backups")
 
 		_, err := e.RepositoryInfo(t.Context())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "pgbackrest config not found")
+		assert.Contains(t, err.Error(), "pgbackrestd control client is not configured")
 	})
 
 	t.Run("backup config not loaded", func(t *testing.T) {
 		poolerDir := t.TempDir()
 		e, _ := newTestEngine(t, poolerDir, "tg1", "0", "")
-		e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
 
 		_, err := e.RepositoryInfo(t.Context())
 		require.Error(t, err)
@@ -169,10 +164,9 @@ func TestRepositoryInfo_ErrorWhenOutputCannotBeTrusted(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stubPgbackrest(t, pgbackrestInfoStub(tt.output))
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "tg1", "0", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = infoReply(tt.output)
 
 			_, err := e.RepositoryInfo(t.Context())
 			require.Error(t, err)
@@ -207,4 +201,18 @@ func TestStanzaExists(t *testing.T) {
 			assert.Equal(t, tt.want, stanzaExists(tt.info))
 		})
 	}
+}
+
+func TestRepositoryInfo_ReturnsNewestCompleteBackupFirst(t *testing.T) {
+	const fixture = `[{"name":"multigres","repo":[{"key":1,"status":{"code":0,"message":"ok"}}],"backup":[
+		{"label":"20261116-100000F","type":"full","error":false,"annotation":{"table_group":"tg1","shard":"0"},"timestamp":{"start":1700000000,"stop":1700000100}},
+		{"label":"20261116-110000F","type":"full","error":false,"annotation":{"table_group":"tg1","shard":"0"},"timestamp":{"start":1700003600,"stop":1700003700}}
+	]}]`
+	e, _ := newTestEngine(t, t.TempDir(), "tg1", "0", "/tmp/backups")
+	e.settings.Sidecar = infoReply(fixture)
+	info, err := e.RepositoryInfo(t.Context())
+	require.NoError(t, err)
+	require.Len(t, info.Backups, 2)
+	require.Equal(t, "20261116-110000F", info.Backups[0].GetBackupId())
+	require.Equal(t, "20261116-100000F", info.Backups[1].GetBackupId())
 }

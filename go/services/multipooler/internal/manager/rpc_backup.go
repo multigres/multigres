@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/multigres/multigres/go/common/backup"
@@ -31,7 +32,6 @@ import (
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
 	backupengine "github.com/multigres/multigres/go/services/multipooler/internal/manager/backup"
-	"github.com/multigres/multigres/go/tools/executil"
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
@@ -187,105 +187,34 @@ func (pm *MultipoolerManager) allowBackupOnPrimary(ctx context.Context, forcePri
 	return nil
 }
 
-// GetPrimaryAsPg2Args returns pgbackrest CLI arguments for pg2 (primary) configuration.
-//
-// When backing up from PRIMARY: Returns empty slice - pgBackRest does local backup from pg1.
-// When backing up from REPLICA with TLS certs: Returns TLS connection parameters and pg2-path
-// (resolved from topology or overrides) to the primary's pgBackRest server.
-// When backing up from REPLICA without TLS certs: Returns direct postgres connection parameters (test mode).
-//
-// Returns error if this is a replica pooler without primary information.
-func (pm *MultipoolerManager) GetPrimaryAsPg2Args(
-	ctx context.Context,
-	overrides map[string]string,
-	forcePrimary bool,
-) ([]string, error) {
-	// Primary poolers (or forced-primary nodes, e.g. during first-backup creation)
-	// backup locally from pg1 — no pg2 needed.
-	if pm.stateManager.RoutingRole() == clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY || forcePrimary {
-		return []string{}, nil
-	}
-
-	// Replica poolers MUST have primary info to backup from primary. The
-	// canonical source is consensusPromises.ReplicationPrimary, populated by
-	// every RPC that informs this pooler of a primary (SetPrimary and
-	// Promote's leader path for the rare self-as-primary case).
-	primary := pm.consensusMgr.GetReplicationPrimary().GetPrimary()
-	primaryHost := primary.GetHost()
-	primaryPort := primary.GetPostgresPort()
-	primaryPoolerID := primary.GetId()
-
-	if primaryHost == "" || primaryPort == 0 {
-		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-			"cannot backup from replica: primary host/port not configured")
-	}
-
-	// Check if TLS certs are configured to determine mode
-	caFile := pm.config.PgBackRestCAFile
-	certFile := pm.config.PgBackRestCertFile
-	keyFile := pm.config.PgBackRestKeyFile
-	isTLSMode := (caFile != "" && certFile != "" && keyFile != "")
-
-	var args []string
-
-	if isTLSMode {
-		// TLS mode: need to get the PRIMARY's pgBackRest port and data dir from topology
-		if primaryPoolerID == nil {
-			return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-				"primary pooler ID not available")
-		}
-
-		primaryInfo, err := pm.topoClient.GetMultipooler(ctx, primaryPoolerID)
-		if err != nil {
-			return nil, mterrors.Wrap(err, "failed to get primary pooler info from topology")
-		}
-
-		primaryPgBackRestPort, ok := primaryInfo.Multipooler.PortMap["pgbackrest"]
-		if !ok {
-			return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-				"primary pooler does not have pgbackrest port configured")
-		}
-
-		// pg2-path is required by pgBackRest even in TLS mode.
-		// Use the override if provided, otherwise read from topology.
-		pg2Path := overrides["pg2_path"]
-		if pg2Path == "" {
-			pg2Path = primaryInfo.Multipooler.PgDataDir
-		}
-		if pg2Path == "" {
-			return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-				"primary pooler does not have pg_data_dir set in topology (required for pg2-path)")
-		}
-
-		args = []string{
-			"--pg2-host=" + primaryHost,
-			"--pg2-path=" + pg2Path,
-			"--pg2-host-type=tls",
-			fmt.Sprintf("--pg2-host-port=%d", primaryPgBackRestPort),
-			"--pg2-host-ca-file=" + caFile,
-			"--pg2-host-cert-file=" + certFile,
-			"--pg2-host-key-file=" + keyFile,
-		}
-	} else {
-		// Local mode: pg2_path override is REQUIRED
-		pg2Path := overrides["pg2_path"]
-		if pg2Path == "" {
-			return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-				"local mode backup requires pg2_path override (TLS certs not configured)")
-		}
-
-		args = []string{
-			"--pg2-host=" + primaryHost,
-			fmt.Sprintf("--pg2-port=%d", primaryPort),
-			"--pg2-path=" + pg2Path,
-		}
-	}
-
-	args, err := backup.ApplyPgBackRestOverrides(args, overrides)
+// GetPrimaryAsPg2Args identifies the replica backup's primary from topology.
+// pgbackrestd supplies credentials and the trusted peer PGDATA path.
+func (pm *MultipoolerManager) GetPrimaryAsPg2Args(ctx context.Context, overrides map[string]string, forcePrimary bool) ([]string, error) {
+	args, err := backup.ApplyPgBackRestOverrides(nil, overrides)
 	if err != nil {
 		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, err.Error())
 	}
-	return args, nil
+	for _, arg := range args {
+		if flag, _, _ := strings.Cut(arg, "="); flag != "--repo" {
+			return nil, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "backup override %s is not supported by pgbackrestd", flag)
+		}
+	}
+	if forcePrimary || pm.stateManager.RoutingRole() == clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY {
+		return args, nil
+	}
+	primary := pm.consensusMgr.GetReplicationPrimary().GetPrimary()
+	if primary.GetId() == nil {
+		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "cannot backup from replica: primary pooler ID not configured")
+	}
+	record, err := pm.topoClient.GetMultipooler(ctx, primary.GetId())
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to get primary pooler info from topology")
+	}
+	host, port := record.Multipooler.GetHostname(), record.Multipooler.GetPortMap()["pgbackrest"]
+	if host == "" || port <= 0 || port > 65535 {
+		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "primary pgbackrestd host/port is missing or invalid in topology")
+	}
+	return append(args, "--pg2-host="+host, fmt.Sprintf("--pg2-host-port=%d", port)), nil
 }
 
 // restoreFromBackupLocked restores from a backup to a standby without a data
@@ -353,56 +282,13 @@ func (pm *MultipoolerManager) restoreFromBackupLocked(ctx context.Context, backu
 			"cannot restore: PGDATA already exists; caller must stop PostgreSQL and remove PGDATA first")
 	}
 
-	// Restore the backup. A partial restore can leave PG_VERSION on disk,
-	// which hasDataDirectory() would misread as "already initialized" next
-	// tick. Two layers guard against starting postgres on unverified data:
-	//
-	//   - The restore sentinel is written before pgbackrest touches PGDATA, so
-	//     a process crash mid-restore (when no cleanup can run) leaves a
-	//     durable marker; restoreAndStartPostgres uses it to remove the partial
-	//     data directory and restore again.
-	//   - A restore that fails without the process dying is cleaned up here,
-	//     so the next tick retries.
-	//
-	// Keep the sentinel through durable configuration finalization. Later
-	// startup or connection failures must not discard a finalized restore.
-	if err := pm.restoreSentinel().write(); err != nil {
-		return mterrors.Wrap(err, "failed to write restore sentinel")
-	}
-	if err := telemetry.WithSpan(ctx, "restore/pgbackrest", func(ctx context.Context) error {
-		// pgBackRest needs a recovery option to write while extracting, but
-		// PostgreSQL cannot start with the sentinel set. Select the ABI that
-		// will actually be used only after extraction finishes.
-		return pm.backup.Restore(ctx, backupID, false, pm.record.PoolerDir())
-	}); err != nil {
-		// Ordering matters: only clear the sentinel after the data directory is
-		// gone, to preserve the "partial data dir present ⇒ sentinel present"
-		// invariant. If removal fails, the sentinel stays so the next attempt
-		// removes the partial directory instead of starting postgres on it.
-		if removeErr := pm.removeDataDirectory(); removeErr != nil {
-			pm.logger.WarnContext(ctx, "failed to remove partial data directory after failed restore", "error", removeErr)
-			return err
-		}
-		if removeErr := pm.restoreSentinel().remove(); removeErr != nil {
-			pm.logger.WarnContext(ctx, "failed to remove restore sentinel after failed restore", "error", removeErr)
-		}
+	if err := pm.runMarkedRestore(ctx, backupID); err != nil {
 		return err
 	}
+	return pm.completeRestore(ctx, backupID)
+}
 
-	if err := telemetry.WithSpan(ctx, "restore/finalize-wal-config", func(ctx context.Context) error {
-		wrappers := pm.supportsWALWrappers(ctx)
-		return mterrors.Wrap(pm.backup.FinalizeRestore(ctx, wrappers, pm.record.PoolerDir()), "failed to finalize restored WAL configuration")
-	}); err != nil {
-		return err
-	}
-
-	// PGDATA and both local WAL commands are durable. If unlink fails, the
-	// sentinel still blocks startup and the monitor retries the restore. If
-	// only the directory sync after unlink fails, PGDATA is safe to start.
-	if err := pm.restoreSentinel().remove(); err != nil {
-		return mterrors.Wrap(err, "failed to remove restore sentinel after restore")
-	}
-
+func (pm *MultipoolerManager) completeRestore(ctx context.Context, backupID string) error {
 	if err := telemetry.WithSpan(ctx, "restore/start-postgres", func(ctx context.Context) error {
 		return pm.startPostgreSQLAfterRestore(ctx, backupID)
 	}); err != nil {
@@ -437,6 +323,9 @@ func (pm *MultipoolerManager) restoreFromBackupLocked(ctx context.Context, backu
 }
 
 func (pm *MultipoolerManager) startPostgreSQLAfterRestore(ctx context.Context, backupID string) error {
+	if err := pm.prepareSidecarStart(ctx); err != nil {
+		return err
+	}
 	pgctldClient := pm.getPgCtldClient()
 	if pgctldClient == nil {
 		return mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "pgctld_client is required")
@@ -531,55 +420,6 @@ func (pm *MultipoolerManager) GetBackupByJobId(ctx context.Context, jobID string
 
 	pm.logger.DebugContext(ctx, "backup not found by job_id", "job_id", jobID)
 	return nil, nil
-}
-
-// runLongCommand executes a long-running command with periodic progress logging.
-// Logs progress every 10 seconds. The cmd should be created with exec.CommandContext(ctx, ...)
-// to ensure proper cleanup on context cancellation.
-func (pm *MultipoolerManager) runLongCommand(ctx context.Context, cmd *executil.Cmd, operationName string) ([]byte, error) {
-	pm.logger.InfoContext(ctx, "starting command", "operation", operationName)
-
-	startTime := time.Now()
-
-	// Create a context for the logging goroutine
-	logCtx, cancelLog := context.WithCancel(ctx)
-
-	// Log progress periodically in background
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-logCtx.Done():
-				return
-			case <-ticker.C:
-				elapsed := time.Since(startTime)
-				pm.logger.InfoContext(ctx, "command still in progress",
-					"operation", operationName,
-					"elapsed_seconds", int(elapsed.Seconds()))
-			}
-		}
-	}()
-
-	output, err := cmd.CombinedOutput()
-
-	cancelLog()
-
-	// Log completion
-	elapsed := time.Since(startTime)
-	if err != nil {
-		pm.logger.ErrorContext(ctx, "command failed",
-			"operation", operationName,
-			"elapsed_seconds", int(elapsed.Seconds()),
-			"error", err)
-	} else {
-		pm.logger.InfoContext(ctx, "command completed",
-			"operation", operationName,
-			"elapsed_seconds", int(elapsed.Seconds()))
-	}
-
-	return output, err
 }
 
 // ExpireBackups runs pgbackrest expire to remove backups that exceed the

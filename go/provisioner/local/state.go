@@ -29,6 +29,7 @@ import (
 
 // LocalProvisionedService represents a service instance that has been provisioned
 type LocalProvisionedService struct {
+	SidecarPID int            `json:"sidecar-pid,omitempty"`
 	ID         string         `json:"id"`                    // Unique instance ID
 	Service    string         `json:"service"`               // Service name (etcd, multigateway, etc.)
 	PID        int            `json:"pid,omitempty"`         // For binary processes

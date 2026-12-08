@@ -63,6 +63,8 @@ message StatusResponse {
   RestoreOutcome last_restore_outcome = 30;
   // Current local configuration failures, without secret values.
   repeated string configuration_errors = 31;
+  // Trusted launch value used for the first Configure.
+  uint32 wal_segment_size_bytes = 32;
 }
 
 enum RestoreOutcome {
