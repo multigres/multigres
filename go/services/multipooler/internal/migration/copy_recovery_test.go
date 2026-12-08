@@ -42,6 +42,7 @@ type recoveryTarget struct {
 	snapshot    *CopySnapshot
 	locked      *CopySnapshot
 	lockErr     error
+	snapshotErr error
 	setErr      error
 	truncateErr error
 	actions     []string
@@ -56,6 +57,9 @@ func (t *recoveryTarget) action(s string) {
 }
 
 func (t *recoveryTarget) CopySnapshot(context.Context, string) (*CopySnapshot, error) {
+	if t.snapshotErr != nil {
+		return nil, t.snapshotErr
+	}
 	return t.snapshot, nil
 }
 
@@ -337,4 +341,175 @@ func TestCopyRecoveryCanRetryAfterSecondFailover(t *testing.T) {
 	require.Contains(t, src.actions, "drop:"+copyRecoveryPublication(m))
 	require.NoError(t, tc.c.reconcileLocked(ctx, m))
 	require.Equal(t, CopyRecoveryAttach, m.CopyRecovery.Stage)
+}
+
+func TestCheckCopySnapshot(t *testing.T) {
+	m := &Migration{ID: 1, Tables: []string{"public.a", "public.b"}}
+	snapshot := func(edit func(*CopySnapshot)) *CopySnapshot {
+		s := &CopySnapshot{
+			SubscriptionOID: 5, SystemID: "9", SlotName: m.SubscriptionName(), Enabled: true,
+			Relations: []CopyRelation{
+				{Name: "public.a", OID: 10, State: "r", Ordinary: true},
+				{Name: "public.b", OID: 20, State: "f", Ordinary: true},
+			},
+		}
+		if edit != nil {
+			edit(s)
+		}
+		return s
+	}
+	recovery := func(stage string, edit func(*CopyRecovery)) *CopyRecovery {
+		r := &CopyRecovery{Stage: stage, SubscriptionOID: 5, SystemID: "9", Tables: []CopyRecoveryTable{{Name: "public.b", OID: 20}}}
+		if edit != nil {
+			edit(r)
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		name     string
+		snapshot *CopySnapshot
+		recovery *CopyRecovery
+		want     string
+	}{
+		{name: "diagnosis", snapshot: snapshot(nil)},
+		{name: "detach", snapshot: snapshot(nil), recovery: recovery(CopyRecoveryDetach, nil)},
+		{name: "no snapshot", want: "identity or configuration changed"},
+		{name: "disabled", snapshot: snapshot(func(s *CopySnapshot) { s.Enabled = false }), want: "identity or configuration changed"},
+		{name: "other slot", snapshot: snapshot(func(s *CopySnapshot) { s.SlotName = "other" }), want: "identity or configuration changed"},
+		{name: "subscription recreated", snapshot: snapshot(func(s *CopySnapshot) { s.SubscriptionOID = 6 }), recovery: recovery(CopyRecoveryDetach, nil), want: "subscription identity changed"},
+		{name: "foreign selected table", snapshot: snapshot(nil), recovery: recovery(CopyRecoveryDetach, func(r *CopyRecovery) { r.Tables[0].Name = "public.other" }), want: "invalid selected relation"},
+		{name: "selected twice", snapshot: snapshot(nil), recovery: recovery(CopyRecoveryDetach, func(r *CopyRecovery) { r.Tables = append(r.Tables, r.Tables[0]) }), want: "invalid selected relation"},
+		{name: "selected without identity", snapshot: snapshot(nil), recovery: recovery(CopyRecoveryDetach, func(r *CopyRecovery) { r.Tables[0].OID = 0 }), want: "invalid selected relation"},
+		{name: "unexpected relation", snapshot: snapshot(func(s *CopySnapshot) { s.Relations[0].Name = "public.other" }), want: "unexpected or unsupported relation"},
+		{name: "duplicate relation", snapshot: snapshot(func(s *CopySnapshot) { s.Relations[1].Name = "public.a" }), want: "unexpected or unsupported relation"},
+		{name: "partitioned relation", snapshot: snapshot(func(s *CopySnapshot) { s.Relations[1].Ordinary = false }), want: "unexpected or unsupported relation"},
+		{name: "left FINISHEDCOPY", snapshot: snapshot(func(s *CopySnapshot) { s.Relations[1].State = "s" }), recovery: recovery(CopyRecoveryDetach, nil), want: "left FINISHEDCOPY"},
+		{name: "relation replaced", snapshot: snapshot(func(s *CopySnapshot) { s.Relations[1].OID = 21 }), recovery: recovery(CopyRecoveryAttach, nil), want: "was replaced"},
+		{name: "another table copying", snapshot: snapshot(func(s *CopySnapshot) { s.Relations[0].State = "d" }), recovery: recovery(CopyRecoveryAttach, nil), want: "another table is still copying"},
+		{name: "missing in diagnosis", snapshot: snapshot(func(s *CopySnapshot) { s.Relations = s.Relations[:1] }), want: `relation "public.b" is missing`},
+		{name: "detached table is expected missing", snapshot: snapshot(func(s *CopySnapshot) { s.Relations = s.Relations[:1] }), recovery: recovery(CopyRecoveryAttach, nil)},
+		{name: "missing while waiting", snapshot: snapshot(func(s *CopySnapshot) { s.Relations = s.Relations[:1] }), recovery: recovery(CopyRecoveryWait, nil), want: `relation "public.b" is missing`},
+		{name: "unselected table missing", snapshot: snapshot(func(s *CopySnapshot) { s.Relations = s.Relations[1:] }), recovery: recovery(CopyRecoveryAttach, nil), want: `relation "public.a" is missing`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkCopySnapshot(m, tc.snapshot, tc.recovery)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// recoveryAtStage runs a repair to the given stage so a failure can be injected
+// into the step that follows.
+func recoveryAtStage(t *testing.T, stage string) (*testCoord, *Migration, *recoveryTarget, *recoverySource) {
+	t.Helper()
+	tc, m, tgt, src := newRecoveryCoord(t)
+	ctx := context.Background()
+	require.NoError(t, tc.c.startCopyRecovery(ctx, m))
+	for m.CopyRecovery.Stage != stage {
+		require.NoError(t, tc.c.reconcileCopyRecovery(ctx, m))
+	}
+	src.actions, tgt.actions = nil, nil
+	return tc, m, tgt, src
+}
+
+func TestCopyRecoveryReconcileReportsFailures(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name   string
+		stage  string
+		inject func(*testCoord, *Migration, *recoveryTarget, *recoverySource)
+		want   string
+	}{
+		{"outside initial copy", CopyRecoveryDetach, func(_ *testCoord, m *Migration, _ *recoveryTarget, _ *recoverySource) { m.Phase = PhaseImporting }, "outside an initial data copy"},
+		{"snapshot", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.snapshotErr = boom }, "boom"},
+		{"identity drift", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.snapshot.SlotName = "other" }, "identity or configuration changed"},
+		{"publications changed", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) {
+			t.snapshot.Publications = []string{"x"}
+		}, "publications changed"},
+		{"source unreachable", CopyRecoveryDetach, func(tc *testCoord, _ *Migration, _ *recoveryTarget, _ *recoverySource) {
+			tc.c.newSource = func(context.Context, *backingconn.Conn) (migrationSource, error) { return nil, boom }
+		}, "boom"},
+		{"publication invalid", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, _ *recoveryTarget, s *recoverySource) { s.pubErr = boom }, "boom"},
+		{"main slot lost", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, _ *recoveryTarget, s *recoverySource) { s.slotsErr = boom }, "boom"},
+		{"detach: publication switch", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.setErr = boom }, "boom"},
+		{"detach: truncate", CopyRecoveryDetach, func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.truncateErr = boom }, "boom"},
+		{"detach: save", CopyRecoveryDetach, func(tc *testCoord, _ *Migration, _ *recoveryTarget, _ *recoverySource) { tc.store.updateErr = boom }, "save table copy recovery"},
+		{"attach: publication switch", CopyRecoveryAttach, func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.setErr = boom }, "boom"},
+		{"attach: save", CopyRecoveryAttach, func(tc *testCoord, _ *Migration, _ *recoveryTarget, _ *recoverySource) { tc.store.updateErr = boom }, "save table copy recovery"},
+		{"wait: original publication not attached", CopyRecoveryWait, func(_ *testCoord, m *Migration, t *recoveryTarget, _ *recoverySource) {
+			t.snapshot.Publications = []string{copyRecoveryPublication(m)}
+		}, "original publication is not attached"},
+		{"wait: cleanup", CopyRecoveryWait, func(_ *testCoord, _ *Migration, t *recoveryTarget, s *recoverySource) {
+			for i := range t.snapshot.Relations {
+				t.snapshot.Relations[i].State = "r"
+			}
+			s.dropPubErr = boom
+		}, "boom"},
+		{"wait: save", CopyRecoveryWait, func(tc *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) {
+			for i := range t.snapshot.Relations {
+				t.snapshot.Relations[i].State = "r"
+			}
+			tc.store.updateErr = boom
+		}, "save table copy recovery"},
+		{"unknown stage", CopyRecoveryWait, func(_ *testCoord, m *Migration, _ *recoveryTarget, _ *recoverySource) { m.CopyRecovery.Stage = "bogus" }, "unknown table copy recovery stage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, m, tgt, src := recoveryAtStage(t, tc.stage)
+			tc.inject(coord, m, tgt, src)
+			err := coord.c.reconcileCopyRecovery(context.Background(), m)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+
+	t.Run("nothing to reconcile", func(t *testing.T) {
+		coord, m, _, _ := newRecoveryCoord(t)
+		require.NoError(t, coord.c.reconcileCopyRecovery(context.Background(), m))
+	})
+}
+
+func TestCopyRecoveryDiagnosisReportsFailures(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name   string
+		inject func(*testCoord, *Migration, *recoveryTarget, *recoverySource)
+		want   string
+	}{
+		{"snapshot", func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.snapshotErr = boom }, "boom"},
+		{"source unreachable", func(tc *testCoord, _ *Migration, _ *recoveryTarget, _ *recoverySource) {
+			tc.c.newSource = func(context.Context, *backingconn.Conn) (migrationSource, error) { return nil, boom }
+		}, "boom"},
+		{"identity drift after lock", func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) {
+			cp := *t.snapshot
+			cp.SlotName = "other"
+			t.locked = &cp
+		}, "identity or configuration changed"},
+		{"publication invalid", func(_ *testCoord, _ *Migration, _ *recoveryTarget, s *recoverySource) { s.pubErr = boom }, "boom"},
+		{"lock failure", func(_ *testCoord, _ *Migration, t *recoveryTarget, _ *recoverySource) { t.lockErr = boom }, "boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, m, tgt, src := newRecoveryCoord(t)
+			tc.inject(coord, m, tgt, src)
+			err := coord.c.startCopyRecovery(context.Background(), m)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, m.CopyRecovery)
+		})
+	}
+
+	t.Run("replacing an earlier repair's publication fails", func(t *testing.T) {
+		coord, m, tgt, src := recoveryAtStage(t, CopyRecoveryWait)
+		for i := range tgt.snapshot.Relations {
+			if tgt.snapshot.Relations[i].Name == "public.stuck" {
+				tgt.snapshot.Relations[i].State = "f"
+			}
+		}
+		src.dropPubErr = boom
+		src.present = map[string]bool{}
+		err := coord.c.reconcileCopyRecovery(context.Background(), m)
+		require.ErrorIs(t, err, boom)
+		require.Equal(t, CopyRecoveryWait, m.CopyRecovery.Stage, "the repair intent is kept")
+	})
 }
