@@ -427,6 +427,53 @@ func TestGetAuthCredentials_NoWritablePrimaryReachesClientAsCannotConnectNow(t *
 	assert.NotEqual(t, mterrors.PgSSAuthFailed, diagnostic.Code)
 }
 
+func TestGetAuthCredentials_UnknownDatabaseReachesClientAsInvalidCatalogName(t *testing.T) {
+	lb := newTestLB(t, "zone1")
+	addPoolerForTest(t, lb, createTestMultipooler("primary", "zone1", constants.DefaultTableGroup, constants.DefaultShard, clustermetadatapb.PoolerType_PRIMARY))
+	withDatabaseRegistry(t, lb, constants.DefaultPostgresDatabase)
+	logger := slog.New(slog.DiscardHandler)
+	pg := &PoolerGateway{loadBalancer: lb, logger: logger}
+	credentialProvider := auth.NewPoolerCredentialProvider(pg, nil)
+
+	listener, err := pgserver.NewListener(pgserver.ListenerConfig{
+		Address:               "127.0.0.1:0",
+		Handler:               gatewayhandler.NewMultigatewayHandler(nil, logger, 0),
+		CredentialProvider:    credentialProvider,
+		AuthenticationTimeout: 5 * time.Second,
+		Logger:                logger,
+	})
+	require.NoError(t, err)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- listener.Serve() }()
+	t.Cleanup(func() {
+		require.NoError(t, listener.Close())
+		require.NoError(t, <-serveErr)
+	})
+
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	clientConn, err := pgclient.Connect(ctx, ctx, &pgclient.Config{
+		Host:     addr.IP.String(),
+		Port:     addr.Port,
+		User:     "postgres",
+		Password: "credentials-are-not-consulted",
+		Database: "no_such_db",
+		SSLMode:  pgclient.SSLModeDisable,
+	})
+	if clientConn != nil {
+		require.NoError(t, clientConn.Close())
+	}
+	require.Error(t, err)
+
+	var diagnostic *mterrors.PgDiagnostic
+	require.ErrorAs(t, err, &diagnostic)
+	assert.Equal(t, "FATAL", diagnostic.Severity)
+	assert.Equal(t, mterrors.PgSSInvalidCatalogName, diagnostic.Code)
+	assert.Equal(t, `database "no_such_db" does not exist`, diagnostic.Message)
+}
+
 // TestIsSingleQuery covers the classification that decides whether a request
 // skips proactive failover buffering. Only a request with no existing reserved
 // connection AND that will not create one is a single query. The scenarios are
