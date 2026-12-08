@@ -17,6 +17,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +38,8 @@ type copySQLTx struct {
 	tableResults       map[string]*sqltypes.Result
 	errs               map[string]error
 	rollbackContextErr error
+	rollbackErr        error
+	commitErr          error
 }
 
 func (tx *copySQLTx) Query(ctx context.Context, query string) (*sqltypes.Result, error) {
@@ -59,17 +62,31 @@ func (tx *copySQLTx) QueryArgs(_ context.Context, query string, args ...any) (*s
 
 func (tx *copySQLTx) Rollback(ctx context.Context) error {
 	tx.rollbackContextErr = ctx.Err()
-	return tx.fakeTx.Rollback(ctx)
+	if err := tx.fakeTx.Rollback(ctx); err != nil {
+		return err
+	}
+	return tx.rollbackErr
+}
+
+func (tx *copySQLTx) Commit(ctx context.Context) error {
+	if err := tx.fakeTx.Commit(ctx); err != nil {
+		return err
+	}
+	return tx.commitErr
 }
 
 type copySQLQS struct {
 	fakeQS
-	copyTx *copySQLTx
-	begun  bool
+	copyTx   *copySQLTx
+	begun    bool
+	beginErr error
 }
 
 func (qs *copySQLQS) BeginAdmin(context.Context) (executor.InternalTx, error) {
 	qs.begun = true
+	if qs.beginErr != nil {
+		return nil, qs.beginErr
+	}
 	return qs.copyTx, nil
 }
 
@@ -263,4 +280,143 @@ func TestCopyPublicationSQLSupportsPostgreSQL14(t *testing.T) {
 	require.Equal(t, copyPublicationSQL, query17)
 	_, err = copyPublicationSQLForVersion(130025)
 	require.ErrorContains(t, err, "PostgreSQL 14 or newer")
+}
+
+func TestCopySnapshotRejectsUnreadableState(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name    string
+		qs      *fakeQS
+		wantErr string
+	}{
+		{"query fails", &fakeQS{scriptedErrs: map[string]error{copySnapshotSQL: boom}}, "read table copy state"},
+		{"wrong shape", &fakeQS{scriptedResults: map[string]*sqltypes.Result{copySnapshotSQL: copySQLRow("7")}}, "decode table copy state"},
+		{"bad publications", &fakeQS{scriptedResults: map[string]*sqltypes.Result{
+			copySnapshotSQL: copySQLRow("7", "9", "not json", "main_slot", "t", "[]"),
+		}}, "decode subscription publications"},
+		{"bad relations", &fakeQS{scriptedResults: map[string]*sqltypes.Result{
+			copySnapshotSQL: copySQLRow("7", "9", "[]", "main_slot", "t", "not json"),
+		}}, "decode subscription tables"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newTarget(tc.qs).CopySnapshot(t.Context(), "migration_sub")
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestWithCopyLockReportsFailures(t *testing.T) {
+	boom := errors.New("boom")
+	callback := func(*CopySnapshot) error {
+		t.Fatal("the callback must not run when the lock or snapshot fails")
+		return nil
+	}
+
+	qs := &copySQLQS{beginErr: boom}
+	require.ErrorIs(t, newTarget(qs).WithCopyLock(t.Context(), "migration_sub", callback), boom)
+
+	tx := &copySQLTx{errs: map[string]error{"SET LOCAL lock_timeout = '1s'": boom}}
+	err := newTarget(&copySQLQS{copyTx: tx}).WithCopyLock(t.Context(), "migration_sub", callback)
+	require.ErrorIs(t, err, boom)
+	require.NotErrorIs(t, err, ErrCopyLockBusy, "only a lock timeout defers diagnosis")
+	require.True(t, tx.rolledBack)
+
+	tx = &copySQLTx{errs: map[string]error{copySnapshotSQL: boom}}
+	require.ErrorIs(t, newTarget(&copySQLQS{copyTx: tx}).WithCopyLock(t.Context(), "migration_sub", callback), boom)
+
+	tx = &copySQLTx{
+		results:     map[string]*sqltypes.Result{copySnapshotSQL: copySQLSnapshotRow()},
+		rollbackErr: boom,
+	}
+	err = newTarget(&copySQLQS{copyTx: tx}).WithCopyLock(t.Context(), "migration_sub", func(*CopySnapshot) error { return nil })
+	require.ErrorIs(t, err, boom, "a connection that cannot be released is reported")
+	require.ErrorContains(t, err, "release table copy transaction")
+}
+
+func TestIsCopyLockBusy(t *testing.T) {
+	require.True(t, isCopyLockBusy(&pgconn.PgError{Code: "55P03"}))
+	require.True(t, isCopyLockBusy(fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "55P03"})))
+	require.False(t, isCopyLockBusy(&pgconn.PgError{Code: "40001"}))
+	require.False(t, isCopyLockBusy(errors.New("plain")))
+}
+
+func TestSetSubscriptionPublicationsReportsFailures(t *testing.T) {
+	boom := errors.New("boom")
+	_, err := newTarget(&fakeQS{scriptedErrs: map[string]error{copySnapshotSQL: boom}}).CopySnapshot(t.Context(), "migration_sub")
+	require.ErrorIs(t, err, boom)
+	err = newTarget(&fakeQS{scriptedErrs: map[string]error{copySnapshotSQL: boom}}).
+		SetSubscriptionPublications(t.Context(), "migration_sub", "recovery_pub", copySQLRecovery())
+	require.ErrorIs(t, err, boom)
+
+	alter := `ALTER SUBSCRIPTION migration_sub SET PUBLICATION recovery_pub WITH (refresh = true, copy_data = true)`
+	qs := &fakeQS{
+		scriptedResults: map[string]*sqltypes.Result{copySnapshotSQL: copySQLSnapshotRow()},
+		scriptedErrs:    map[string]error{alter: boom},
+	}
+	err = newTarget(qs).SetSubscriptionPublications(t.Context(), "migration_sub", "recovery_pub", copySQLRecovery())
+	require.ErrorIs(t, err, boom)
+	require.ErrorContains(t, err, "refresh table copy subscription")
+}
+
+func TestTruncateCopyTablesReportsFailures(t *testing.T) {
+	boom := errors.New("boom")
+	statement := func(sql string) map[string]error { return map[string]error{sql: boom} }
+	for _, tc := range []struct {
+		name string
+		errs map[string]error
+		rows map[string]*sqltypes.Result
+		want string
+	}{
+		{name: "isolation", errs: statement("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")},
+		{name: "lock timeout", errs: statement("SET LOCAL lock_timeout = '1s'")},
+		{name: "durability", errs: statement("SET LOCAL synchronous_commit = on"), want: "require durable"},
+		{name: "subscription lock", errs: statement("ALTER SUBSCRIPTION migration_sub SET (synchronous_commit = on)"), want: "lock subscription"},
+		{name: "table lock", errs: statement("LOCK TABLE ONLY public.stuck IN ACCESS EXCLUSIVE MODE"), want: "lock table copy recovery tables"},
+		{name: "snapshot", errs: statement(copySnapshotSQL)},
+		{name: "guard query", errs: statement(copyTruncateTableSQL), want: "truncation guard"},
+		{name: "guard row missing", rows: map[string]*sqltypes.Result{"public.stuck": emptyResult()}, want: "truncation guard"},
+		{name: "truncate", errs: statement("TRUNCATE ONLY public.stuck CONTINUE IDENTITY RESTRICT"), want: "truncate detached table copies"},
+		{name: "commit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &copySQLTx{
+				results:      map[string]*sqltypes.Result{copySnapshotSQL: copySQLSnapshotRow()},
+				tableResults: map[string]*sqltypes.Result{"public.stuck": copySQLRow("20", "t", "f")},
+				errs:         tc.errs,
+			}
+			if tc.rows != nil {
+				tx.tableResults = tc.rows
+			}
+			if tc.name == "commit" {
+				tx.commitErr = boom
+			}
+			err := newTarget(&copySQLQS{copyTx: tx}).TruncateCopyTables(t.Context(), "migration_sub", copySQLRecovery())
+			require.Error(t, err)
+			if tc.errs != nil {
+				require.ErrorIs(t, err, boom)
+			}
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+			}
+			require.True(t, tx.rolledBack)
+		})
+	}
+
+	qs := &copySQLQS{beginErr: boom}
+	require.ErrorIs(t, newTarget(qs).TruncateCopyTables(t.Context(), "migration_sub", copySQLRecovery()), boom)
+
+	for name, tables := range map[string][]CopyRecoveryTable{
+		"unnamed":   {{Name: "", OID: 20}},
+		"no oid":    {{Name: "public.stuck", OID: 0}},
+		"duplicate": {{Name: "public.stuck", OID: 20}, {Name: "public.stuck", OID: 20}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recovery := copySQLRecovery()
+			recovery.Tables = tables
+			tx := &copySQLTx{}
+			err := newTarget(&copySQLQS{copyTx: tx}).TruncateCopyTables(t.Context(), "migration_sub", recovery)
+			require.ErrorContains(t, err, "invalid or duplicate")
+			require.False(t, tx.committed)
+		})
+	}
 }
