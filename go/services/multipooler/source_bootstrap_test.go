@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -32,9 +33,11 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/topoclient"
 	"github.com/multigres/multigres/go/common/topoclient/memorytopo"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolerservicepb "github.com/multigres/multigres/go/pb/multipoolerservice"
 )
 
@@ -53,7 +56,7 @@ type protoSource struct {
 	reply *multipoolerservicepb.BackingConnection
 }
 
-func (p protoSource) ShardConnection(context.Context, int64, string) (*backingconn.Conn, bool, error) {
+func (p protoSource) TableGroupConnection(context.Context, int64) (*backingconn.Conn, bool, error) {
 	return backingconn.FromProto(p.reply), false, nil
 }
 
@@ -64,7 +67,7 @@ func TestAReplyIsValidatedOnce(t *testing.T) {
 		Name: "src", Hosts: []string{"a.example.com", "b.example.com"}, Ports: []int32{5432}, Database: "app", User: "alice",
 		Password: "pw", SslMode: "prefer",
 	}
-	_, _, err := fetchConnection(t.Context(), protoSource{reply}, 7, "0-inf")
+	_, _, err := fetchConnection(t.Context(), protoSource{reply}, 7)
 	require.ErrorContains(t, err, "more than one server")
 	require.Equal(t, 1, strings.Count(err.Error(), "more than one server"), "validated once: %v", err)
 }
@@ -90,6 +93,52 @@ func TestRetryBootstrapWaitsAndIsCancellationAware(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "down", "the last failure is reported with the cancellation")
 	require.Equal(t, 1, attempts)
+}
+
+// An answer asking again cannot change ends the wait at once; only a failure that may pass is
+// retried.
+func TestRetryBootstrapStopsAtAPermanentFailure(t *testing.T) {
+	fastRetries(t)
+
+	permanent := map[string]error{
+		"INVALID_ARGUMENT":            status.Error(codes.InvalidArgument, "tablegroup id is required"),
+		"NOT_FOUND":                   status.Error(codes.NotFound, "tablegroup 7 not found"),
+		"FAILED_PRECONDITION":         status.Error(codes.FailedPrecondition, "tablegroup 7 is being dropped"),
+		"an invalid backing answer":   fmt.Errorf("%w: the source said nothing", errInvalidBackingConnection),
+		"an mterrors failed precond.": mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup 7 is being dropped"),
+		"wrapped":                     fmt.Errorf("default primary: %w", status.Error(codes.FailedPrecondition, "retired")),
+	}
+	for name, failure := range permanent {
+		t.Run(name, func(t *testing.T) {
+			attempts, reported := 0, 0
+			err := retryBootstrap(t.Context(), func(context.Context) error { attempts++; return failure },
+				func(int, error) { reported++ })
+			require.ErrorIs(t, err, failure)
+			require.NoError(t, t.Context().Err())
+			require.Equal(t, 1, attempts, "a permanent failure is not retried")
+			require.Zero(t, reported, "nothing is waited for, so nothing is logged as waiting")
+		})
+	}
+
+	for name, failure := range map[string]error{
+		"UNAVAILABLE":          status.Error(codes.Unavailable, "name resolver error"),
+		"DEADLINE_EXCEEDED":    status.Error(codes.DeadlineExceeded, "attempt timed out"),
+		"an unknown failure":   errors.New("connection refused"),
+		"no default primary":   errors.New("default primary unavailable"),
+		"mterrors UNAVAILABLE": mterrors.New(mtrpcpb.Code_UNAVAILABLE, "internal query service not available"),
+	} {
+		t.Run(name+" is retried", func(t *testing.T) {
+			attempts := 0
+			require.NoError(t, retryBootstrap(t.Context(), func(context.Context) error {
+				attempts++
+				if attempts < 3 {
+					return failure
+				}
+				return nil
+			}, func(int, error) {}))
+			require.Equal(t, 3, attempts)
+		})
+	}
 }
 
 // fakeDefaultPrimary serves GetBackingConnection and records the requests.
@@ -135,14 +184,14 @@ var insecureTransport = grpc.WithTransportCredentials(insecure.NewCredentials())
 
 type reply = func(*multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error)
 
-// served answers that the shard is served by a good connection.
+// served answers that the tablegroup is served by a good connection.
 func served(*multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
 	return &multipoolerservicepb.GetBackingConnectionResponse{Connection: &multipoolerservicepb.BackingConnection{
 		Name: "src", Hosts: []string{"db.example.com"}, Ports: []int32{5432}, Database: "db", User: "alice", Password: "pw", SslMode: "disable",
 	}}, nil
 }
 
-// poolerOf is a pooler of shard 0-inf of tablegroup 5 that asks the default primary of ts.
+// poolerOf is a pooler of tablegroup 5 (shard 0-inf) that asks the default primary of ts.
 func poolerOf(t *testing.T, ts topoclient.Store) *resolveFixture {
 	t.Helper()
 	f := newResolveFixture(t, nil, false, "--tablegroup-id=5")
@@ -150,10 +199,10 @@ func poolerOf(t *testing.T, ts topoclient.Store) *resolveFixture {
 	return f
 }
 
-// TestTheDefaultPrimaryIsAskedByShard: the pooler asks the default primary of its database how its
-// shard is served, by the tablegroup's id and its own shard, and the reply is a connection or that
-// the shard is managed.
-func TestTheDefaultPrimaryIsAskedByShard(t *testing.T) {
+// TestTheDefaultPrimaryIsAskedByTableGroup: the pooler asks the default primary of its database
+// how its tablegroup is served, by the tablegroup's id, and the reply is a connection or that the
+// tablegroup is managed.
+func TestTheDefaultPrimaryIsAskedByTableGroup(t *testing.T) {
 	for name, tc := range map[string]struct {
 		reply       reply
 		wantMode    clustermetadatapb.LeadershipMode
@@ -184,32 +233,29 @@ func TestTheDefaultPrimaryIsAskedByShard(t *testing.T) {
 			require.Len(t, fake.requests, 1)
 			require.Equal(t, "db", fake.requests[0].GetDatabase())
 			require.EqualValues(t, 5, fake.requests[0].GetTablegroupId())
-			require.Equal(t, "0-inf", fake.requests[0].GetShard())
 		})
 	}
 }
 
-// TestThePoolerKeepsWaitingForADefaultPrimaryThatCannotAnswer: with a default primary that says a
-// shard is unknown, or none in topology at all, the pooler keeps asking and never starts: in
-// particular it is never managed for want of an answer. Any other failure is waited out the same
-// way (TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged).
+// TestThePoolerKeepsWaitingForADefaultPrimaryThatCannotAnswer: with no default primary in topology,
+// the pooler keeps asking and never starts: in particular it is never managed for want of an
+// answer. A default primary that says the tablegroup is unknown ends the wait at once instead.
+// Any other failure is waited out (TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged).
 func TestThePoolerKeepsWaitingForADefaultPrimaryThatCannotAnswer(t *testing.T) {
 	fastRetries(t)
-	t.Run("not found", func(t *testing.T) {
+	t.Run("not found is permanent", func(t *testing.T) {
 		ts, _ := memorytopo.NewServerAndFactory(t.Context(), "zone1")
 		defer ts.Close()
 		fake := startFakeDefaultPrimary(t, ts, func(*multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
 			return nil, status.Error(codes.NotFound, "no such tablegroup")
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-		defer cancel()
-		got, err := poolerOf(t, ts).resolve(ctx)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.ErrorContains(t, err, "did not say how shard 0-inf of tablegroup 5 is served")
+		got, err := poolerOf(t, ts).resolve(t.Context())
+		require.Error(t, err)
+		require.Equal(t, codes.NotFound, status.Code(err))
 		require.Zero(t, got.mode, "no mode, and in particular not a managed one")
 		fake.mu.Lock()
 		defer fake.mu.Unlock()
-		require.Greater(t, len(fake.requests), 2, "it kept asking")
+		require.Len(t, fake.requests, 1, "it did not ask again")
 	})
 
 	t.Run("no default primary in topology", func(t *testing.T) {

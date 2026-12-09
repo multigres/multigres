@@ -16,6 +16,7 @@ package multipooler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -31,30 +32,34 @@ func checkBackingDatabase(conn *backingconn.Conn, database string) error {
 	return nil
 }
 
-// connectionSource says how a shard (tablegroup id, shard name) is served: by an external
-// PostgreSQL's connection, or managed.
+// connectionSource says how a tablegroup is served: by an external PostgreSQL's connection, or
+// managed.
 type connectionSource interface {
-	// ShardConnection returns the connection of the shard, or managed when the shard has none. A
+	// TableGroupConnection returns the connection of the tablegroup, or managed when it has none. A
 	// source that says neither has said nothing: it is never taken for managed.
-	ShardConnection(ctx context.Context, tablegroupID int64, shard string) (conn *backingconn.Conn, managed bool, err error)
+	TableGroupConnection(ctx context.Context, tablegroupID int64) (conn *backingconn.Conn, managed bool, err error)
 }
 
-// fetchConnection asks a source how a shard is served and refuses an answer that says nothing, both,
+// errInvalidBackingConnection marks an answer of a source that asking again does not change: it
+// says nothing, says both, or names a connection a pooler cannot front.
+var errInvalidBackingConnection = errors.New("invalid backing connection")
+
+// fetchConnection asks a source how a tablegroup is served and refuses an answer that says nothing, both,
 // or a connection a pooler cannot front (Conn.ForPooler).
-func fetchConnection(ctx context.Context, source connectionSource, tablegroupID int64, shard string) (conn *backingconn.Conn, managed bool, err error) {
-	conn, managed, err = source.ShardConnection(ctx, tablegroupID, shard)
+func fetchConnection(ctx context.Context, source connectionSource, tablegroupID int64) (conn *backingconn.Conn, managed bool, err error) {
+	conn, managed, err = source.TableGroupConnection(ctx, tablegroupID)
 	switch {
 	case err != nil:
 		return nil, false, err
 	case managed && conn != nil:
-		return nil, false, fmt.Errorf("invalid backing connection: shard %s of tablegroup %d: the source returned a connection for a managed shard", shard, tablegroupID)
+		return nil, false, fmt.Errorf("%w: tablegroup %d: the source returned a connection for a managed tablegroup", errInvalidBackingConnection, tablegroupID)
 	case managed:
 		return nil, true, nil
 	case conn == nil:
-		return nil, false, fmt.Errorf("invalid backing connection: shard %s of tablegroup %d: the source said neither that it is managed nor which connection serves it", shard, tablegroupID)
+		return nil, false, fmt.Errorf("%w: tablegroup %d: the source said neither that it is managed nor which connection serves it", errInvalidBackingConnection, tablegroupID)
 	}
 	if err := conn.ForPooler(); err != nil {
-		return nil, false, fmt.Errorf("invalid backing connection %q: %w", conn.Name, err)
+		return nil, false, fmt.Errorf("%w %q: %w", errInvalidBackingConnection, conn.Name, err)
 	}
 	return conn, false, nil
 }

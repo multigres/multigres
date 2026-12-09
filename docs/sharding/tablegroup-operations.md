@@ -283,14 +283,23 @@ pgctld, no multiorch and no backups.
 and its shard. At startup it decides how it is managed in this order: its own
 topology record, if one exists (the mode of a pooler name never changes);
 otherwise the catalog, read through the default primary with
-`GetBackingConnection(tablegroup_id, shard)`, which returns the connection of
-the shard's tablegroup if it is foreign or says the shard is managed; a static leader, a pooler of the
+`GetBackingConnection(tablegroup_id)`, which returns the connection of the
+tablegroup if it is foreign or says the tablegroup is managed. The lookup takes
+no shard: a foreign tablegroup is not sharded, and its connection hangs off the
+tablegroup. A static leader, a pooler of the
 default tablegroup and a pooler with no `--tablegroup-id` are managed without a
 lookup. A read that fails is retried until it answers: the pooler waits, and
-never starts as a managed pooler for want of an answer. Once it is known to be
-unmanaged, the flags of a pgctld-managed postgres (`--pg-port`,
-`--pooler-dir`, `--socket-file`, `--pgctld-addr`, the pgBackRest flags) are
-refused.
+never starts as a managed pooler for want of an answer. The wait ends at once
+with the error, and the pooler exits, on an answer that asking again does not
+change: the request is refused (`INVALID_ARGUMENT`), the tablegroup is not in
+the catalog (`NOT_FOUND`), the tablegroup cannot be served
+(`FAILED_PRECONDITION`: it is being dropped, or its stored connection is not
+one a pooler can front), or the reply says nothing. `UNAVAILABLE` and transport
+errors are waited out, as the default primary may be starting or failing over. Once
+it is known to be unmanaged, the flags of a pgctld-managed postgres
+(`--pg-port`, `--pooler-dir`, `--socket-file`, `--pgctld-addr`, the pgBackRest
+flags) are refused: at once if its topology record already says unmanaged,
+otherwise when the catalog has said so.
 
 ## Completion
 

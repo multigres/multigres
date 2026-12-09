@@ -33,8 +33,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 )
 
-// servedRow is the row the catalog gives for a shard: its tablegroup's state, an active shard,
-// and the name and conninfo of the connection of its foreign tablegroup (empty for a managed
+// servedRow is the row the catalog gives for a tablegroup: its state, and the name and conninfo of the connection of its foreign tablegroup (empty for a managed
 // tablegroup).
 // The connection is the one a libpq string names, completed as CREATE CONNECTION stores it.
 func servedRow(state, name, dsn string) *sqltypes.Result {
@@ -51,30 +50,30 @@ func servedRow(state, name, dsn string) *sqltypes.Result {
 		}
 		conninfo = string(data)
 	}
-	return shardRow(state, shardStateActive, name, conninfo)
+	return tableGroupRow(state, name, conninfo)
 }
 
-func shardRow(tableGroupState, shardState, name, conninfo string) *sqltypes.Result {
+func tableGroupRow(tableGroupState, name, conninfo string) *sqltypes.Result {
 	return mock.MakeQueryResult(
-		[]string{"state", "state", "name", "conninfo"},
-		[][]any{{tableGroupState, shardState, name, conninfo}})
+		[]string{"state", "name", "conninfo"},
+		[][]any{{tableGroupState, name, conninfo}})
 }
 
-// shardConnectionQuery is the read of one shard, keyed by its tablegroup id and name.
-var shardConnectionQuery = "^" + regexp.QuoteMeta(selectShardConnectionSQL) + "$"
+// tableGroupConnectionQuery is the read of one tablegroup, keyed by its id.
+var tableGroupConnectionQuery = "^" + regexp.QuoteMeta(selectCatalogConnectionSQL) + "$"
 
-// TestShardConnectionIsReadFromTheCatalog: how a shard is served is its row, its tablegroup's, and
-// the connection of the tablegroup's foreign_tablegroup row, read with one query, and the
-// connection's conninfo is the connection.
-func TestShardConnectionIsReadFromTheCatalog(t *testing.T) {
+// TestTableGroupConnectionIsReadFromTheCatalog: how a tablegroup is served is its row and the
+// connection of its foreign_tablegroup row, read with one query and no shard, and the connection's
+// conninfo is the connection.
+func TestTableGroupConnectionIsReadFromTheCatalog(t *testing.T) {
 	read := func(t *testing.T, row *sqltypes.Result) (*mock.QueryService, *connectionStore) {
 		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
-		qs.AddQueryPattern(shardConnectionQuery, row)
+		qs.AddQueryPattern(tableGroupConnectionQuery, row)
 		return qs, newConnectionStore(pm)
 	}
-	t.Run("a foreign tablegroup's shard", func(t *testing.T) {
+	t.Run("a foreign tablegroup", func(t *testing.T) {
 		qs, store := read(t, servedRow(tableGroupStateActive, "src", "postgres://u:p@h:5432/db"))
-		conn, found, err := store.ShardConnection(t.Context(), 7, "0-inf")
+		conn, found, err := store.TableGroupConnection(t.Context(), 7)
 		require.NoError(t, err)
 		require.True(t, found)
 		require.Equal(t, "src", conn.GetName())
@@ -83,70 +82,63 @@ func TestShardConnectionIsReadFromTheCatalog(t *testing.T) {
 		require.Equal(t, "u", conn.GetUser())
 		require.EqualValues(t, 1, qs.AdminQueryCount(), "one query, nothing created")
 	})
-	t.Run("a managed shard has no connection", func(t *testing.T) {
+	t.Run("a managed tablegroup has no connection", func(t *testing.T) {
 		_, store := read(t, servedRow(tableGroupStateCreating, "", ""))
-		conn, found, err := store.ShardConnection(t.Context(), 7, "0-inf")
+		conn, found, err := store.TableGroupConnection(t.Context(), 7)
 		require.NoError(t, err)
 		require.True(t, found)
 		require.Nil(t, conn)
 	})
-	t.Run("no such shard", func(t *testing.T) {
+	t.Run("no such tablegroup", func(t *testing.T) {
 		_, store := read(t, mock.MakeQueryResult(nil, nil))
-		conn, found, err := store.ShardConnection(t.Context(), 7, "0-inf")
+		conn, found, err := store.TableGroupConnection(t.Context(), 7)
 		require.NoError(t, err)
 		require.False(t, found)
 		require.Nil(t, conn)
 	})
 	t.Run("a tablegroup being dropped is served to no one", func(t *testing.T) {
 		_, store := read(t, servedRow(tableGroupStateDropping, "src", "postgres://u:p@h:5432/db"))
-		_, found, err := store.ShardConnection(t.Context(), 7, "0-inf")
+		_, found, err := store.TableGroupConnection(t.Context(), 7)
 		require.False(t, found)
 		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
-	})
-	t.Run("a retired shard is served to no one", func(t *testing.T) {
-		_, store := read(t, shardRow(tableGroupStateActive, shardStateRetired, "src", ""))
-		_, found, err := store.ShardConnection(t.Context(), 7, "0-inf")
-		require.False(t, found)
-		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
-		require.ErrorContains(t, err, "shard 0-inf of tablegroup 7 is retired")
 	})
 	t.Run("a failure of the read is passed on as it is", func(t *testing.T) {
 		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
-		qs.AddQueryPatternWithError(shardConnectionQuery, errors.New("some other failure"))
-		_, found, err := newConnectionStore(pm).ShardConnection(t.Context(), 7, "0-inf")
+		qs.AddQueryPatternWithError(tableGroupConnectionQuery, errors.New("some other failure"))
+		_, found, err := newConnectionStore(pm).TableGroupConnection(t.Context(), 7)
 		require.False(t, found)
 		require.ErrorContains(t, err, "some other failure")
 	})
 	t.Run("a lost connection to the database is UNAVAILABLE, which the caller retries", func(t *testing.T) {
 		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
-		qs.AddQueryPatternWithError(shardConnectionQuery,
+		qs.AddQueryPatternWithError(tableGroupConnectionQuery,
 			&mterrors.PgDiagnostic{Code: "08006", Message: "connection failure"})
-		_, found, err := newConnectionStore(pm).ShardConnection(t.Context(), 7, "0-inf")
+		_, found, err := newConnectionStore(pm).TableGroupConnection(t.Context(), 7)
 		require.False(t, found)
 		require.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
-		require.ErrorContains(t, err, "read shard 0-inf of tablegroup 7")
+		require.ErrorContains(t, err, "read tablegroup 7")
 	})
 	t.Run("no query service is UNAVAILABLE, not an unknown error", func(t *testing.T) {
 		store := &connectionStore{queryService: func() executor.InternalQueryService { return nil }}
-		_, found, err := store.ShardConnection(t.Context(), 7, "0-inf")
+		_, found, err := store.TableGroupConnection(t.Context(), 7)
 		require.False(t, found)
 		require.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
 	})
 }
 
 // A connection is served from its stored conninfo, and only the conninfo.
-func TestShardConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
+func TestTableGroupConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
 	read := func(t *testing.T, row *sqltypes.Result) (*multipoolerservicepb.BackingConnection, error) {
 		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
-		qs.AddQueryPattern(shardConnectionQuery, row)
-		conn, found, err := newConnectionStore(pm).ShardConnection(t.Context(), 7, "0-inf")
+		qs.AddQueryPattern(tableGroupConnectionQuery, row)
+		conn, found, err := newConnectionStore(pm).TableGroupConnection(t.Context(), 7)
 		if err == nil {
 			require.True(t, found)
 		}
 		return conn, err
 	}
 	stored := func(conninfo string) *sqltypes.Result {
-		return shardRow(tableGroupStateActive, shardStateActive, "src", conninfo)
+		return tableGroupRow(tableGroupStateActive, "src", conninfo)
 	}
 
 	t.Run("a conninfo", func(t *testing.T) {
@@ -161,10 +153,22 @@ func TestShardConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
 		require.Equal(t, "verify-full", conn.GetSslMode())
 		require.Equal(t, "/ca.pem", conn.GetSslRootCert())
 	})
-	t.Run("a connection a pooler cannot front is refused by the rules of the pooler", func(t *testing.T) {
-		_, err := read(t, stored(`{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"p","sslmode":"prefer","params":{"application_name":"x"}}`))
+	t.Run("a connection that is not valid is refused", func(t *testing.T) {
+		_, err := read(t, stored(`{"host":["h"],"port":[5432],"dbname":"app","user":"u","sslmode":"prefer"}`))
 		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
-		require.ErrorContains(t, err, `connection "src"`)
+		require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "named once: %v", err)
+	})
+	t.Run("a connection a pooler cannot front is refused by the rules of the pooler", func(t *testing.T) {
+		for name, conninfo := range map[string]string{
+			"a parameter it does not carry": `{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"p","sslmode":"prefer","params":{"application_name":"x"}}`,
+			"more than one server":          `{"host":["a","b"],"port":[5432],"dbname":"app","user":"u","password":"p","sslmode":"prefer"}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := read(t, stored(conninfo))
+				require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
+				require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "named once: %v", err)
+			})
+		}
 	})
 	t.Run("a conninfo this version cannot read is refused, never read as less", func(t *testing.T) {
 		_, err := read(t, stored(`{"host":["h"],"password":"s3cr3t","future":true}`))

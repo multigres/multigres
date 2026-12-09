@@ -17,16 +17,21 @@ package multipooler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/common/topoclient"
 	"github.com/multigres/multigres/go/common/topoclient/memorytopo"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/tools/telemetry"
 	"github.com/multigres/multigres/go/tools/viperutil"
 )
@@ -89,12 +94,10 @@ type fakeSource struct {
 	managed bool
 	err     error
 	asked   []int64
-	shards  []string
 }
 
-func (f *fakeSource) ShardConnection(_ context.Context, tablegroupID int64, shard string) (*backingconn.Conn, bool, error) {
+func (f *fakeSource) TableGroupConnection(_ context.Context, tablegroupID int64) (*backingconn.Conn, bool, error) {
 	f.asked = append(f.asked, tablegroupID)
-	f.shards = append(f.shards, shard)
 	return f.conn, f.managed, f.err
 }
 
@@ -103,30 +106,30 @@ func (f *fakeSource) ShardConnection(_ context.Context, tablegroupID int64, shar
 // connection a pooler cannot front is refused too (see TestAReplyIsValidatedOnce).
 func TestAnAnswerIsUsedOnlyIfTheSourceGaveAUsableOne(t *testing.T) {
 	good := endpointConn("src", "db.example.com", 5432, "app", "u")
-	got, managed, err := fetchConnection(t.Context(), &fakeSource{conn: good}, 7, "0-inf")
+	got, managed, err := fetchConnection(t.Context(), &fakeSource{conn: good}, 7)
 	require.NoError(t, err)
 	require.False(t, managed)
 	require.Same(t, good, got)
 
-	got, managed, err = fetchConnection(t.Context(), &fakeSource{managed: true}, 7, "0-inf")
+	got, managed, err = fetchConnection(t.Context(), &fakeSource{managed: true}, 7)
 	require.NoError(t, err)
 	require.True(t, managed)
 	require.Nil(t, got)
 
-	_, managed, err = fetchConnection(t.Context(), &fakeSource{}, 7, "0-inf")
+	_, managed, err = fetchConnection(t.Context(), &fakeSource{}, 7)
 	require.ErrorContains(t, err, "neither", "a source that says nothing")
 	require.False(t, managed)
 
-	_, managed, err = fetchConnection(t.Context(), &fakeSource{conn: good, managed: true}, 7, "0-inf")
-	require.ErrorContains(t, err, "returned a connection for a managed shard", "both")
+	_, managed, err = fetchConnection(t.Context(), &fakeSource{conn: good, managed: true}, 7)
+	require.ErrorContains(t, err, "returned a connection for a managed tablegroup", "both")
 	require.False(t, managed)
 
-	_, managed, err = fetchConnection(t.Context(), &fakeSource{err: errors.New("unavailable")}, 7, "0-inf")
+	_, managed, err = fetchConnection(t.Context(), &fakeSource{err: errors.New("unavailable")}, 7)
 	require.ErrorContains(t, err, "unavailable")
 	require.False(t, managed, "a failed read is not managed")
 }
 
-// resolveFixture is a pooler under test with a topology and a source of shard connections.
+// resolveFixture is a pooler under test with a topology and a source of tablegroup connections.
 type resolveFixture struct {
 	mp      *Multipooler
 	ts      topoclient.Store
@@ -175,8 +178,8 @@ func TestResolveLeadership(t *testing.T) {
 		"the default tablegroup is managed, without a lookup":          {source: &fakeSource{conn: external}, tableGroup: "default", id: "5", want: consensus},
 		"a static leader is managed, without a lookup":                 {source: &fakeSource{conn: external}, static: true, tableGroup: "migrateTG", id: "5", want: static},
 		"a tablegroup with no catalog id is managed, without a lookup": {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "0", want: consensus},
-		"a foreign tablegroup's shard is unmanaged":                    {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", want: unmanaged, wantAsked: 1},
-		"a managed tablegroup's shard is managed":                      {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", want: consensus, wantAsked: 1},
+		"a foreign tablegroup is unmanaged":                            {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", want: unmanaged, wantAsked: 1},
+		"a managed tablegroup is managed":                              {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", want: consensus, wantAsked: 1},
 		"a managed record is managed, without a lookup":                {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(consensus), want: consensus},
 		"an unmanaged record reads its connection":                     {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(unmanaged), want: unmanaged, wantAsked: 1},
 		"an unmanaged record the catalog calls managed is refused":     {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", record: new(unmanaged), wantAsked: 1, wantErr: "cannot start as"},
@@ -204,21 +207,34 @@ func TestResolveLeadership(t *testing.T) {
 			}
 			if tc.wantAsked > 0 {
 				require.Equal(t, int64(5), tc.source.asked[0], "asked by the tablegroup id")
-				require.Equal(t, "0-inf", tc.source.shards[0], "and the pooler's own shard")
 			}
 		})
 	}
 }
 
-// TestThePoolerAsksForItsOwnShard: the connection is looked up by shard, so a pooler asks by its --shard.
-func TestThePoolerAsksForItsOwnShard(t *testing.T) {
+// TestAnUnmanagedRecordRefusesManagedPostgresFlagsBeforeAskingTheCatalog: a record that says
+// unmanaged settles the mode, so a flag of a pgctld-managed postgres is refused without waiting
+// for the default primary, which may never answer.
+func TestAnUnmanagedRecordRefusesManagedPostgresFlagsBeforeAskingTheCatalog(t *testing.T) {
+	source := &fakeSource{err: errors.New("default primary unavailable")}
+	f := newResolveFixture(t, source, false, "--tablegroup-id=5", "--pg-port=5432")
+	require.NoError(t, f.ts.CreateMultipooler(t.Context(), &clustermetadatapb.Multipooler{
+		Id: f.id, LeadershipMode: clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED}))
+
+	_, err := f.resolve(t.Context())
+	require.ErrorContains(t, err, "--pg-port")
+	require.Empty(t, source.asked, "the catalog is not asked")
+}
+
+// TestThePoolerAsksByTableGroupOnly: a foreign tablegroup is not sharded, so the connection is
+// looked up by the tablegroup alone, whatever shard the pooler is started for.
+func TestThePoolerAsksByTableGroupOnly(t *testing.T) {
 	source := &fakeSource{managed: true}
 	f := newResolveFixture(t, source, false, "--tablegroup-id=5", "--shard=80-inf")
 	got, err := f.resolve(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_CONSENSUS, got.mode)
 	require.Equal(t, []int64{5}, source.asked)
-	require.Equal(t, []string{"80-inf"}, source.shards)
 }
 
 // TestAnUnreadableRecordDoesNotDecideTheMode: a pooler that cannot read its own record goes by
@@ -232,8 +248,8 @@ func TestAnUnreadableRecordDoesNotDecideTheMode(t *testing.T) {
 }
 
 // TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged: while the catalog cannot be read, the
-// pooler keeps asking, whatever is wrong with the answer; it starts as soon as the catalog
-// answers, and never as a managed pooler for want of one.
+// pooler keeps asking; it starts as soon as the catalog answers, and never as a managed pooler for
+// want of one. An answer that asking again does not change stops it at once.
 func TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged(t *testing.T) {
 	fastRetries(t)
 	external := endpointConn("src", "db.example.com", 5432, "db", "u")
@@ -246,6 +262,24 @@ func TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged(t *testing.T) {
 		require.Equal(t, clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED, got.mode)
 		require.Equal(t, 6, source.calls)
 	})
+
+	t.Run("an answer that cannot change is not waited out", func(t *testing.T) {
+		for name, failure := range map[string]error{
+			"a tablegroup being dropped":       mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup 5 is being dropped"),
+			"a refused request":                status.Error(codes.InvalidArgument, "tablegroup id is required"),
+			"a connection no pooler can front": fmt.Errorf("%w: more than one server", errInvalidBackingConnection),
+		} {
+			t.Run(name, func(t *testing.T) {
+				source := &fakeSource{err: failure}
+				f := newResolveFixture(t, source, false, "--tablegroup-id=5")
+				got, err := f.resolve(t.Context())
+				require.ErrorIs(t, err, failure)
+				require.ErrorContains(t, err, "did not say how tablegroup 5 is served")
+				require.Zero(t, got.mode, "no mode, and in particular not a managed one")
+				require.Len(t, source.asked, 1, "it asked once")
+			})
+		}
+	})
 }
 
 // flakySource fails a number of times, then answers with conn.
@@ -255,7 +289,7 @@ type flakySource struct {
 	calls    int
 }
 
-func (f *flakySource) ShardConnection(context.Context, int64, string) (*backingconn.Conn, bool, error) {
+func (f *flakySource) TableGroupConnection(context.Context, int64) (*backingconn.Conn, bool, error) {
 	f.calls++
 	if f.calls <= f.failures {
 		return nil, false, errors.New("default primary unavailable")

@@ -21,10 +21,14 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/metadataclient"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/topoclient"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolerservicepb "github.com/multigres/multigres/go/pb/multipoolerservice"
 )
 
@@ -52,8 +56,8 @@ type defaultPrimarySource struct {
 	transport grpc.DialOption
 }
 
-// ShardConnection takes the reply as it is; fetchConnection decides whether it is usable.
-func (d *defaultPrimarySource) ShardConnection(ctx context.Context, tablegroupID int64, shard string) (*backingconn.Conn, bool, error) {
+// TableGroupConnection takes the reply as it is; fetchConnection decides whether it is usable.
+func (d *defaultPrimarySource) TableGroupConnection(ctx context.Context, tablegroupID int64) (*backingconn.Conn, bool, error) {
 	var (
 		conn    *backingconn.Conn
 		managed bool
@@ -62,7 +66,6 @@ func (d *defaultPrimarySource) ShardConnection(ctx context.Context, tablegroupID
 		reply, err := client.GetBackingConnection(ctx, &multipoolerservicepb.GetBackingConnectionRequest{
 			Database:     d.database,
 			TablegroupId: tablegroupID,
-			Shard:        shard,
 		})
 		if err != nil {
 			return err
@@ -76,9 +79,31 @@ func (d *defaultPrimarySource) ShardConnection(ctx context.Context, tablegroupID
 	return conn, managed, err
 }
 
+// isPermanentBootstrapError reports an answer asking again does not change: the default primary
+// refused the request (INVALID_ARGUMENT), the tablegroup is not in the catalog (NOT_FOUND) or
+// cannot be served (FAILED_PRECONDITION: a tablegroup being dropped, a stored connection a pooler
+// cannot front), or the source's reply is unusable (errInvalidBackingConnection). Anything else
+// may pass, UNAVAILABLE and transport errors included: the default primary may be starting or
+// failing over.
+func isPermanentBootstrapError(err error) bool {
+	if errors.Is(err, errInvalidBackingConnection) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition:
+		return true
+	}
+	switch mterrors.Code(err) {
+	case mtrpcpb.Code_INVALID_ARGUMENT, mtrpcpb.Code_NOT_FOUND, mtrpcpb.Code_FAILED_PRECONDITION:
+		return true
+	}
+	return false
+}
+
 // retryBootstrap runs attempt until it succeeds or ctx ends, each try time-bounded and followed by
-// a growing pause when it fails. It fails only when ctx ends, joined with the last failure.
-// onFailure is told of each failed attempt, counted from 1.
+// a growing pause when it fails. A permanent failure (isPermanentBootstrapError) ends it at once.
+// Otherwise it fails only when ctx ends, joined with the last failure.
+// onFailure is told of each failed attempt that will be retried, counted from 1.
 func retryBootstrap(ctx context.Context, attempt func(context.Context) error, onFailure func(attempt int, err error)) error {
 	for n := 0; ; n++ {
 		if err := ctx.Err(); err != nil {
@@ -89,6 +114,9 @@ func retryBootstrap(ctx context.Context, attempt func(context.Context) error, on
 		cancel()
 		if err == nil {
 			return nil
+		}
+		if isPermanentBootstrapError(err) {
+			return err
 		}
 		onFailure(n+1, err)
 		// The shift is capped so a long wait cannot overflow it.

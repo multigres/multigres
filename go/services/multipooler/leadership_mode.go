@@ -35,8 +35,9 @@ type leadership struct {
 }
 
 // resolveLeadership decides how this pooler is managed, in the order documented in
-// docs/sharding/tablegroup-operations.md. A catalog read that fails is retried until ctx ends:
-// the pooler never starts managed for want of an answer.
+// docs/sharding/tablegroup-operations.md. A catalog read that fails is retried until ctx ends,
+// unless the failure is permanent (isPermanentBootstrapError): the pooler never starts managed
+// for want of an answer.
 func (mp *Multipooler) resolveLeadership(ctx context.Context, logger *slog.Logger, id *clustermetadatapb.ID) (leadership, error) {
 	managed := leadership{mode: clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_CONSENSUS}
 	if mp.staticLeader {
@@ -57,14 +58,24 @@ func (mp *Multipooler) resolveLeadership(ctx context.Context, logger *slog.Logge
 			topoclient.ComponentIDString(id), recorded)
 	}
 
+	if hasRecord {
+		// The record says unmanaged, so the mode is known without the catalog: refuse the flags of
+		// a pgctld-managed postgres now, not once the default primary answers (or never, if it
+		// stays unavailable). A pooler with no record learns its mode from the catalog, and Init
+		// checks the flags then.
+		if err := validateBackendFlags(true, mp.flagExplicitlySet); err != nil {
+			return leadership{}, err
+		}
+	}
+
 	backing, isManaged, err := mp.awaitConnection(ctx, logger)
 	switch {
 	case err != nil:
 		return leadership{}, err
 	case isManaged && hasRecord:
-		return leadership{}, fmt.Errorf("pooler %s is registered in the topology as %s and cannot start as %s, which the catalog says shard %s of tablegroup %d is: "+
+		return leadership{}, fmt.Errorf("pooler %s is registered in the topology as %s and cannot start as %s, which the catalog says tablegroup %d is: "+
 			"start it under a new name, or delete its topology record first",
-			topoclient.ComponentIDString(id), recorded, managed.mode, mp.shard.Get(), mp.tableGroupID.Get())
+			topoclient.ComponentIDString(id), recorded, managed.mode, mp.tableGroupID.Get())
 	case isManaged:
 		return managed, nil
 	}
@@ -101,9 +112,9 @@ func (mp *Multipooler) catalogSource(logger *slog.Logger) (connectionSource, err
 	return &defaultPrimarySource{ts: mp.ts, database: mp.database.Get(), transport: transport}, nil
 }
 
-// awaitConnection asks how the pooler's shard is served until it is answered.
+// awaitConnection asks how the pooler's tablegroup is served until it is answered.
 func (mp *Multipooler) awaitConnection(ctx context.Context, logger *slog.Logger) (*backingconn.Conn, bool, error) {
-	tablegroupID, shard := mp.tableGroupID.Get(), mp.shard.Get()
+	tablegroupID := mp.tableGroupID.Get()
 	source, err := mp.catalogSource(logger)
 	if err != nil {
 		return nil, false, err
@@ -114,18 +125,18 @@ func (mp *Multipooler) awaitConnection(ctx context.Context, logger *slog.Logger)
 	)
 	err = retryBootstrap(ctx, func(ctx context.Context) error {
 		var err error
-		conn, managed, err = fetchConnection(ctx, source, tablegroupID, shard)
+		conn, managed, err = fetchConnection(ctx, source, tablegroupID)
 		return err
 	}, func(attempt int, err error) {
 		level := slog.LevelDebug
 		if attempt <= 3 || attempt%10 == 0 {
 			level = slog.LevelWarn
 		}
-		logger.Log(ctx, level, "waiting for the catalog to say how this shard is served",
-			"tablegroup_id", tablegroupID, "shard", shard, "attempt", attempt, "error", err)
+		logger.Log(ctx, level, "waiting for the catalog to say how this tablegroup is served",
+			"tablegroup_id", tablegroupID, "attempt", attempt, "error", err)
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("the catalog did not say how shard %s of tablegroup %d is served: %w", shard, tablegroupID, err)
+		return nil, false, fmt.Errorf("the catalog did not say how tablegroup %d is served: %w", tablegroupID, err)
 	}
 	return conn, managed, nil
 }

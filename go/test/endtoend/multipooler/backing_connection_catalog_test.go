@@ -37,10 +37,10 @@ import (
 )
 
 // TestBackingConnectionsAreServedFromTheCatalog verifies, against a real catalog shard, that the
-// default primary says how a shard is served from the catalog: GetBackingConnection, asked by
-// tablegroup id and shard, returns the connection of the shard's foreign tablegroup in multigres.connections,
+// default primary says how a tablegroup is served from the catalog: GetBackingConnection, asked by
+// tablegroup id, returns the connection of a foreign tablegroup in multigres.connections,
 // the table the migrator shares, structured, whether it was written in SQL as an operator does or
-// created through the migrator, and says that a shard of a managed tablegroup is managed.
+// created through the migrator, and says that a managed tablegroup is managed.
 func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping end-to-end tests in short mode")
@@ -96,12 +96,9 @@ func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 	migratorID := create("migratortg", "migrator-src")
 	managedID := create("managedtg", "")
 
-	getShard := func(id int64, shard string) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
-		return pooler.GetBackingConnection(utils.WithShortDeadline(t),
-			&multipoolerservicepb.GetBackingConnectionRequest{Database: database, TablegroupId: id, Shard: shard})
-	}
 	get := func(id int64) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
-		return getShard(id, "0-inf")
+		return pooler.GetBackingConnection(utils.WithShortDeadline(t),
+			&multipoolerservicepb.GetBackingConnectionRequest{Database: database, TablegroupId: id})
 	}
 
 	t.Run("GetBackingConnection", func(t *testing.T) {
@@ -113,16 +110,16 @@ func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 		assert.Equal(t, []string{"db.example.com"}, got.GetHosts())
 	})
 
-	t.Run("a shard of a managed tablegroup is managed", func(t *testing.T) {
+	t.Run("a managed tablegroup is managed", func(t *testing.T) {
 		resp, err := get(managedID)
 		require.NoError(t, err)
 		assert.True(t, resp.GetManaged())
 		assert.Nil(t, resp.GetConnection())
 	})
 
-	t.Run("a shard that does not exist is not found", func(t *testing.T) {
-		_, err := getShard(backingID, "0-80")
-		assert.Equal(t, codes.NotFound, status.Code(err), "the shard is looked up by name")
+	t.Run("a tablegroup that does not exist is not found", func(t *testing.T) {
+		_, err := get(managedID + 1000)
+		assert.Equal(t, codes.NotFound, status.Code(err))
 	})
 
 	t.Run("the table is shared with the migrator", func(t *testing.T) {
@@ -360,7 +357,7 @@ func TestConnectionsStoredBeforeTheConnInfoColumnAreConvertedWhenTheCatalogIsSet
 		}, 60*time.Second, 500*time.Millisecond, "a foreign tablegroup can be created on the converted connection")
 		pooler := multipoolerservicepb.NewMultipoolerServiceClient(conn)
 		resp, err := pooler.GetBackingConnection(utils.WithShortDeadline(t),
-			&multipoolerservicepb.GetBackingConnectionRequest{Database: database, TablegroupId: created.GetTablegroupId(), Shard: "0-inf"})
+			&multipoolerservicepb.GetBackingConnectionRequest{Database: database, TablegroupId: created.GetTablegroupId()})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"legacy.example.com"}, resp.GetConnection().GetHosts())
 		assert.Equal(t, []int32{6543}, resp.GetConnection().GetPorts())

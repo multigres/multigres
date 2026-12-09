@@ -3041,17 +3041,15 @@ func (x *BackingConnection) GetSslNegotiation() string {
 	return ""
 }
 
-// GetBackingConnectionRequest asks the default primary how a shard is served.
+// GetBackingConnectionRequest asks the default primary how a tablegroup is
+// served.
 type GetBackingConnectionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// database is the database the tablegroup belongs to.
 	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
-	// tablegroup_id is the catalog id of the shard's tablegroup
+	// tablegroup_id is the catalog id of the tablegroup
 	// (Multipooler.tablegroup_id).
-	TablegroupId int64 `protobuf:"varint,3,opt,name=tablegroup_id,json=tablegroupId,proto3" json:"tablegroup_id,omitempty"`
-	// shard is the shard's name in its tablegroup (ShardRef.shard), such as
-	// "0-inf".
-	Shard         string `protobuf:"bytes,4,opt,name=shard,proto3" json:"shard,omitempty"`
+	TablegroupId  int64 `protobuf:"varint,3,opt,name=tablegroup_id,json=tablegroupId,proto3" json:"tablegroup_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3100,21 +3098,14 @@ func (x *GetBackingConnectionRequest) GetTablegroupId() int64 {
 	return 0
 }
 
-func (x *GetBackingConnectionRequest) GetShard() string {
-	if x != nil {
-		return x.Shard
-	}
-	return ""
-}
-
-// GetBackingConnectionResponse says how the shard is served. Exactly one of
+// GetBackingConnectionResponse says how the tablegroup is served. Exactly one of
 // connection and managed is set; a reply that sets neither says nothing, and a
 // caller must not take it for managed.
 type GetBackingConnectionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// connection is the external PostgreSQL that serves the shard.
+	// connection is the external PostgreSQL that serves the tablegroup.
 	Connection *BackingConnection `protobuf:"bytes,1,opt,name=connection,proto3" json:"connection,omitempty"`
-	// managed is set when the shard has no backing connection.
+	// managed is set when the tablegroup has no backing connection.
 	Managed       bool `protobuf:"varint,2,opt,name=managed,proto3" json:"managed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3575,11 +3566,10 @@ const file_multipoolerservice_proto_rawDesc = "" +
 	"\bpassword\x18\x06 \x01(\tR\bpassword\x12\x19\n" +
 	"\bssl_mode\x18\a \x01(\tR\asslMode\x12\"\n" +
 	"\rssl_root_cert\x18\b \x01(\tR\vsslRootCert\x12'\n" +
-	"\x0fssl_negotiation\x18\t \x01(\tR\x0esslNegotiation\"\x8b\x01\n" +
+	"\x0fssl_negotiation\x18\t \x01(\tR\x0esslNegotiation\"u\n" +
 	"\x1bGetBackingConnectionRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12#\n" +
-	"\rtablegroup_id\x18\x03 \x01(\x03R\ftablegroupId\x12\x14\n" +
-	"\x05shard\x18\x04 \x01(\tR\x05shardJ\x04\b\x02\x10\x03R\x0fconnection_name\"\x7f\n" +
+	"\rtablegroup_id\x18\x03 \x01(\x03R\ftablegroupIdJ\x04\b\x02\x10\x03R\x0fconnection_name\"\x7f\n" +
 	"\x1cGetBackingConnectionResponse\x12E\n" +
 	"\n" +
 	"connection\x18\x01 \x01(\v2%.multipoolerservice.BackingConnectionR\n" +

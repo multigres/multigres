@@ -26,7 +26,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 )
 
-// connectionStore reads how a shard is served from the sharding catalog on the default primary,
+// connectionStore reads how a tablegroup is served from the sharding catalog on the default primary,
 // through the admin pool.
 type connectionStore struct {
 	queryService func() executor.InternalQueryService
@@ -36,49 +36,46 @@ func newConnectionStore(pm *MultipoolerManager) *connectionStore {
 	return &connectionStore{queryService: pm.internalQueryService}
 }
 
-// selectShardConnectionSQL reads a shard ($2) of a tablegroup ($1): the tablegroup's and the
-// shard's states, and for a foreign tablegroup its connection's name and conninfo, from its
-// multigres.foreign_tablegroup row; a managed tablegroup has none.
-const selectShardConnectionSQL = "SELECT t.state, s.state, coalesce(c.name, ''), coalesce(c.conninfo::text, '') FROM multigres.shard s " +
-	"JOIN multigres.tablegroup t ON t.tablegroup_id = s.tablegroup_id " +
-	"LEFT JOIN multigres.foreign_tablegroup f ON f.tablegroup_id = s.tablegroup_id " +
+// selectCatalogConnectionSQL reads a tablegroup ($1): its state, and for a foreign tablegroup its
+// connection's name and conninfo, from its multigres.foreign_tablegroup row; a managed tablegroup
+// has none. A foreign tablegroup is not sharded, and its connection hangs off the tablegroup, so
+// the read involves no shard.
+const selectCatalogConnectionSQL = "SELECT t.state, coalesce(c.name, ''), coalesce(c.conninfo::text, '') FROM multigres.tablegroup t " +
+	"LEFT JOIN multigres.foreign_tablegroup f ON f.tablegroup_id = t.tablegroup_id " +
 	"LEFT JOIN multigres.connections c ON c.connection_id = f.connection_id " +
-	"WHERE s.tablegroup_id = $1 AND s.shard_name = $2"
+	"WHERE t.tablegroup_id = $1"
 
-// ShardConnection returns the connection that serves the shard, as the reply: the connection of its
-// tablegroup if that is a foreign tablegroup. A shard of a managed tablegroup has none; a shard of
-// a tablegroup being dropped, and a retired shard, are served to no one. A read that fails for
-// want of a query service or a database connection is UNAVAILABLE, which the caller retries; a
-// stored connection that cannot be read or used is FAILED_PRECONDITION.
-func (s *connectionStore) ShardConnection(ctx context.Context, tablegroupID int64, shard string) (*multipoolerservicepb.BackingConnection, bool, error) {
+// TableGroupConnection returns the connection that serves the tablegroup, as the reply: the
+// connection of a foreign tablegroup. A managed tablegroup has none, and a tablegroup being
+// dropped is served to no one. A read that fails for want of a query service or a database
+// connection is UNAVAILABLE, which the caller retries; a stored connection that cannot be read or
+// used is FAILED_PRECONDITION. found is false for a tablegroup the catalog does not have.
+func (s *connectionStore) TableGroupConnection(ctx context.Context, tablegroupID int64) (reply *multipoolerservicepb.BackingConnection, found bool, err error) {
 	qs := s.queryService()
 	if qs == nil {
 		return nil, false, mterrors.New(mtrpcpb.Code_UNAVAILABLE, "internal query service not available")
 	}
-	res, err := qs.QueryAdminArgs(ctx, selectShardConnectionSQL, tablegroupID, shard)
+	res, err := qs.QueryAdminArgs(ctx, selectCatalogConnectionSQL, tablegroupID)
 	switch {
 	case mterrors.IsConnectionError(err):
-		return nil, false, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "read shard %s of tablegroup %d: %v", shard, tablegroupID, err)
+		return nil, false, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "read tablegroup %d: %v", tablegroupID, err)
 	case err != nil:
 		return nil, false, err
 	}
 	if len(res.Rows) == 0 {
 		return nil, false, nil
 	}
-	var tableGroupState, shardState, name, conninfo string
-	if err := executor.ScanRow(res.Rows[0], &tableGroupState, &shardState, &name, &conninfo); err != nil {
-		return nil, false, mterrors.Wrap(err, "read shard row")
+	var tableGroupState, name, conninfo string
+	if err := executor.ScanRow(res.Rows[0], &tableGroupState, &name, &conninfo); err != nil {
+		return nil, false, mterrors.Wrap(err, "read tablegroup row")
 	}
 	if tableGroupState == tableGroupStateDropping {
 		return nil, false, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup %d is being dropped", tablegroupID)
 	}
-	if shardState == shardStateRetired {
-		return nil, false, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "shard %s of tablegroup %d is retired", shard, tablegroupID)
-	}
 	if name == "" { // the left joins found no connection: a managed tablegroup
 		return nil, true, nil
 	}
-	reply, err := backingFromColumns(name, conninfo)
+	reply, err = backingFromColumns(name, conninfo)
 	if err != nil {
 		return nil, false, err
 	}
@@ -104,7 +101,7 @@ func backingReply(conn *backingconn.Conn) (*multipoolerservicepb.BackingConnecti
 
 // backingFromColumns returns the connection of a row of multigres.connections, read by its
 // columns, as the reply. A refusal names the connection once: one that cannot be read is
-// FAILED_PRECONDITION, as ShardConnection reports it, and so is one that is not valid or that a
+// FAILED_PRECONDITION, as TableGroupConnection reports it, and so is one that is not valid or that a
 // pooler cannot front.
 func backingFromColumns(name, conninfo string) (*multipoolerservicepb.BackingConnection, error) {
 	conn, err := migration.ConnFromColumns(name, conninfo)

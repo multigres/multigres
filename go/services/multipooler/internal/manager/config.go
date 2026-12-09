@@ -107,7 +107,7 @@ type Config struct {
 	WALCommandWrappers bool
 
 	// ExternalBackend is the external PostgreSQL an unmanaged pooler fronts, resolved from its
-	// shard's backing connection: what the pooler dials, probes and validates TLS against.
+	// tablegroup's backing connection: what the pooler dials, probes and validates TLS against.
 	// Required for an unmanaged pooler, refused for a managed one.
 	ExternalBackend *ExternalBackend
 

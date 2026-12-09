@@ -46,28 +46,25 @@ func (pm *MultipoolerManager) requireDefaultPrimary(database string) error {
 	return nil
 }
 
-// GetBackingConnection says how a shard is served, from the default primary's catalog: the backing
-// connection of an external shard, or that it is managed.
+// GetBackingConnection says how a tablegroup is served, from the default primary's catalog: the
+// backing connection of a foreign tablegroup, or that it is managed.
 func (pm *MultipoolerManager) GetBackingConnection(ctx context.Context, req *multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
 	if err := pm.requireDefaultPrimary(req.GetDatabase()); err != nil {
 		return nil, err
 	}
-	return pm.shardConnection(ctx, req.GetTablegroupId(), req.GetShard())
+	return pm.tableGroupConnection(ctx, req.GetTablegroupId())
 }
 
-func (pm *MultipoolerManager) shardConnection(ctx context.Context, tablegroupID int64, shard string) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
+func (pm *MultipoolerManager) tableGroupConnection(ctx context.Context, tablegroupID int64) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
 	if tablegroupID <= 0 {
 		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "tablegroup id is required")
 	}
-	if shard == "" {
-		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "shard is required")
-	}
-	conn, found, err := newConnectionStore(pm).ShardConnection(ctx, tablegroupID, shard)
+	conn, found, err := newConnectionStore(pm).TableGroupConnection(ctx, tablegroupID)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "read shard connection")
+		return nil, mterrors.Wrap(err, "read tablegroup connection")
 	}
 	if !found {
-		return nil, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "shard %s of tablegroup %d not found", shard, tablegroupID)
+		return nil, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %d not found", tablegroupID)
 	}
 	if conn == nil {
 		return &multipoolerservicepb.GetBackingConnectionResponse{Managed: true}, nil

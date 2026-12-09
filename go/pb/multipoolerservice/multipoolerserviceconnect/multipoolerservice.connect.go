@@ -161,8 +161,8 @@ type MultipoolerServiceClient interface {
 	// session. Subscription updates and notification delivery share one stream so
 	// notifications across channels preserve PostgreSQL delivery order.
 	NotificationStream(context.Context) *connect.BidiStreamForClient[multipoolerservice.NotificationStreamRequest, multipoolerservice.NotificationStreamResponse]
-	// GetBackingConnection says how a shard is served: by an external
-	// PostgreSQL, whose connection it returns, or as a managed shard. Only the
+	// GetBackingConnection says how a tablegroup is served: by an external
+	// PostgreSQL, whose connection it returns, or as a managed tablegroup. Only the
 	// default primary pooler, which owns the catalog, serves it, to a pooler
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
@@ -424,8 +424,8 @@ type MultipoolerServiceHandler interface {
 	// session. Subscription updates and notification delivery share one stream so
 	// notifications across channels preserve PostgreSQL delivery order.
 	NotificationStream(context.Context, *connect.BidiStream[multipoolerservice.NotificationStreamRequest, multipoolerservice.NotificationStreamResponse]) error
-	// GetBackingConnection says how a shard is served: by an external
-	// PostgreSQL, whose connection it returns, or as a managed shard. Only the
+	// GetBackingConnection says how a tablegroup is served: by an external
+	// PostgreSQL, whose connection it returns, or as a managed tablegroup. Only the
 	// default primary pooler, which owns the catalog, serves it, to a pooler
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
