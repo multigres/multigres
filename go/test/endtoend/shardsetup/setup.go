@@ -38,6 +38,7 @@ import (
 
 	"github.com/multigres/multigres/go/cmd/pgctld/testutil"
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/test/endtoend/clustersetup"
 	"github.com/multigres/multigres/go/test/utils"
 	"github.com/multigres/multigres/go/tools/executil"
@@ -1779,6 +1780,120 @@ func (s *ShardSetup) ReinitializeCluster(t *testing.T) {
 	t.Logf("ReinitializeCluster: cluster reinitialized successfully")
 }
 
+// failoverSettleInterval is how often waitForCleanState re-probes the cluster
+// while a planned failover from a previous test is still in progress.
+const failoverSettleInterval = 250 * time.Millisecond
+
+// rebaselineAfterPrimaryChange re-discovers the current primary and, if it
+// moved, re-derives the per-node clean-state baselines against the new role
+// assignment.
+//
+// A previous test in this shared fixture may have triggered a leadership
+// change — e.g. crashing the primary's postgres, which now always restarts in
+// standby (recovery) mode and can be promoted elsewhere. In that case
+// s.PrimaryName (set at bootstrap) is stale, and the baselines were captured
+// against the old role assignment: the new primary carries
+// synchronous_standby_names and the demoted node carries primary_conninfo, so
+// the old baselines no longer describe the current topology.
+//
+// It uses TryFindPrimary (the non-fatal probe behind RefreshPrimary) so a
+// transient miss falls through to the clean-state check, which reports a
+// precise, actionable error.
+func (s *ShardSetup) rebaselineAfterPrimaryChange(t *testing.T) {
+	t.Helper()
+
+	prevPrimary := s.PrimaryName
+	if _, ok := s.TryFindPrimary(t); ok && s.PrimaryName != prevPrimary {
+		t.Logf("SetupTest: primary changed %s -> %s since baseline was captured; re-deriving clean-state baseline", prevPrimary, s.PrimaryName)
+		s.saveBaselineGucs(t)
+	}
+}
+
+// waitForCleanState runs ValidateCleanState, tolerating one specific condition:
+// a planned failover that a previous test in this shared fixture started and
+// that has not finished settling yet.
+//
+// The multipooler query gate rejects every new request with the typed MTF01
+// error ("planned failover in progress") while its serving status is anything
+// but SERVING, and demoteToStandbyLocked puts the outgoing primary into
+// DRAINING for exactly that window. DRAINING is explicitly transient: the
+// postgres monitor's drift reconcile completes DRAINING -> SERVING on its own
+// with no further action from any test. So a pooler answering the clean-state
+// probe with MTF01 is mid-transition, not left dirty, and the right response is
+// to wait for it rather than to declare the fixture poisoned.
+//
+// Nothing else is tolerated. A real leak — a sticky DISABLED serving status, an
+// unrestored GUC, a node in the wrong recovery mode, a paused WAL replay, a
+// pooler type that does not match its role — surfaces as a different error and
+// still fails on the first probe, so the guard keeps doing its job.
+//
+// Each retry re-runs the primary re-discovery, because the same in-flight
+// failover that produces MTF01 is also what can leave s.PrimaryName pointing at
+// the node being demoted.
+func (s *ShardSetup) waitForCleanState(t *testing.T) error {
+	t.Helper()
+
+	return awaitSettledState(t, utils.ScaleTimeout(testconst.FailoverSettleTimeout), func(retry bool) error {
+		if retry {
+			// The in-flight failover may also be what leaves s.PrimaryName
+			// pointing at the node being demoted.
+			s.rebaselineAfterPrimaryChange(t)
+		}
+		return s.ValidateCleanState()
+	})
+}
+
+// awaitSettledState calls probe until it succeeds, until it reports something
+// other than a planned failover in progress, or until timeout elapses. retry is
+// false on the first call and true on every later one, so a caller can refresh
+// whatever the earlier attempt may have read stale.
+//
+// The pause between probes ends on whichever comes first, the interval or the
+// budget, so a pending sleep cannot carry the wait past the deadline and buy
+// one more probe. Deriving the budget from t.Context also ends the wait when
+// the test itself is cancelled.
+//
+// Split out from waitForCleanState so the retry and give-up behaviour can be
+// tested without a live cluster.
+func awaitSettledState(t *testing.T, timeout time.Duration, probe func(retry bool) error) error {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+
+	for attempt := 0; ; attempt++ {
+		err := probe(attempt > 0)
+		if err == nil || !isPlannedFailoverInProgress(err) {
+			return err
+		}
+		if attempt == 0 && ctx.Err() == nil {
+			t.Logf("SetupTest: a planned failover from a previous test is still settling (%v); waiting up to %s", err, timeout)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(failoverSettleInterval):
+		}
+		if cause := ctx.Err(); cause != nil {
+			return fmt.Errorf("planned failover still in progress (settle budget %s): %w: %w", timeout, cause, err)
+		}
+	}
+}
+
+// isPlannedFailoverInProgress reports whether err is the typed MTF01
+// "planned failover in progress" error from a multipooler.
+//
+// The clean-state probe reaches the pooler over gRPC, so the diagnostic arrives
+// as a detail on a gRPC status wrapped in the fixture's own context strings.
+// FromGRPC decodes that detail back into the *PgDiagnostic the pooler built, so
+// the match is on the error code and never on message text. It is applied to
+// the raw error too, so an in-process diagnostic that never crossed gRPC is
+// recognised as well. FromGRPC is safe on an error that carries no status: it
+// returns a plain mterror, whose code does not match.
+func isPlannedFailoverInProgress(err error) bool {
+	return mterrors.IsErrorCode(err, mterrors.MTF01.ID) ||
+		mterrors.IsErrorCode(mterrors.FromGRPC(err), mterrors.MTF01.ID)
+}
+
 // SetupTest provides test isolation by validating clean state and automatically
 // restoring baseline state at test cleanup.
 //
@@ -1806,26 +1921,14 @@ func (s *ShardSetup) SetupTest(t *testing.T, opts ...SetupTestOption) {
 	// Fail fast if shared processes died
 	s.CheckSharedProcesses(t)
 
-	// Re-discover the current primary before validating clean state. A previous
-	// test in this shared fixture may have triggered a leadership change — e.g.
-	// crashing the primary's postgres, which now always restarts in standby
-	// (recovery) mode and can be promoted elsewhere. In that case s.PrimaryName
-	// (set at bootstrap) is stale, and the per-node clean-state baselines were
-	// captured against the old role assignment. TryFindPrimary updates
-	// s.PrimaryName to whoever is actually PRIMARY now; if that changed, the
-	// baselines no longer describe the current topology (the new primary carries
-	// synchronous_standby_names, the demoted node carries primary_conninfo), so
-	// re-derive them against the current primary. We use TryFindPrimary (the
-	// non-fatal probe behind RefreshPrimary) so a transient miss falls through to
-	// ValidateCleanState, which reports a precise, actionable error.
-	prevPrimary := s.PrimaryName
-	if _, ok := s.TryFindPrimary(t); ok && s.PrimaryName != prevPrimary {
-		t.Logf("SetupTest: primary changed %s -> %s since baseline was captured; re-deriving clean-state baseline", prevPrimary, s.PrimaryName)
-		s.saveBaselineGucs(t)
-	}
+	// A previous test in this shared fixture may have changed leadership, which
+	// makes both s.PrimaryName and the clean-state baselines stale.
+	s.rebaselineAfterPrimaryChange(t)
 
-	// Validate that settings are in the expected clean state (GUCs match baseline)
-	if err := s.ValidateCleanState(); err != nil {
+	// Validate that settings are in the expected clean state (GUCs match
+	// baseline). That leadership change may still be in flight, so a pooler
+	// caught mid-transition is waited out rather than reported as leaked state.
+	if err := s.waitForCleanState(t); err != nil {
 		t.Fatalf("SetupTest: %v. Previous test leaked state.", err)
 	}
 
@@ -1892,10 +1995,13 @@ func (s *ShardSetup) SetupTest(t *testing.T, opts ...SetupTestOption) {
 		// Validate cleanup worked.
 		// Use a generous timeout: GUC values written by RestoreGUCs are already
 		// waited on inside that function, so this is a final sanity check that
-		// should pass quickly. The extra headroom guards against slow CI runners.
+		// should pass quickly. The headroom covers slow CI runners and a planned
+		// failover that is still settling, which rejects the probe until the
+		// demoted pooler returns to SERVING.
+		cleanTimeout := utils.ScaleTimeout(testconst.FailoverSettleTimeout)
 		require.Eventually(t, func() bool {
 			return s.ValidateCleanState() == nil
-		}, 15*time.Second, 50*time.Millisecond, "Test cleanup failed: state did not return to clean state")
+		}, cleanTimeout, 50*time.Millisecond, "Test cleanup failed: state did not return to clean state")
 	})
 }
 
