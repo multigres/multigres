@@ -147,12 +147,12 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 	})
 
 	t.Run("drop refuses while the role owns a subscription", func(t *testing.T) {
-		// PostgreSQL 16+ lets a non-superuser own a subscription when it may
-		// create one; older versions need the subscription dropped anyway.
-		run("GRANT pg_create_subscription TO mt_failback_2")
-		run("GRANT CREATE ON DATABASE appdb TO mt_failback_2")
+		// Handed over the way CreateSubscription does it, which works on every
+		// version: before 16 only a superuser may own a subscription.
+		run("ALTER ROLE mt_failback_2 SUPERUSER")
 		run("CREATE SUBSCRIPTION mt_sub_2 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)")
 		run("ALTER SUBSCRIPTION mt_sub_2 OWNER TO mt_failback_2")
+		run("ALTER ROLE mt_failback_2 NOSUPERUSER")
 
 		err := src.DropFailbackApplyRole("mt_failback_2")
 		require.ErrorContains(t, err, `still owns subscription(s) mt_sub_2`)
@@ -160,8 +160,6 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 
 		run("ALTER SUBSCRIPTION mt_sub_2 SET (slot_name = NONE)")
 		run("DROP SUBSCRIPTION mt_sub_2")
-		run("REVOKE pg_create_subscription FROM mt_failback_2")
-		run("REVOKE CREATE ON DATABASE appdb FROM mt_failback_2")
 		require.NoError(t, src.DropFailbackApplyRole("mt_failback_2"))
 		require.False(t, state("mt_failback_2").exists)
 	})
@@ -208,10 +206,31 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		"SELECT pg_create_logical_replication_slot('mt_sub_1', 'pgoutput')",
 		"SELECT pg_create_logical_replication_slot('mt_sub_2', 'pgoutput')",
 	)
+	// The table owner is the customer. Its trigger fires on every applied row,
+	// records who applied it, and tries to make its owner a superuser, which a
+	// superuser-owned subscription would let it do. The apply worker runs with
+	// an empty search_path, hence the qualified names.
 	exec("appdb",
 		"CREATE TABLE public.orders (id int PRIMARY KEY)",
 		"ALTER TABLE public.orders OWNER TO app",
+		"GRANT CREATE ON SCHEMA public TO app",
 		"REVOKE CONNECT ON DATABASE appdb FROM PUBLIC",
+		"SET ROLE app",
+		"CREATE TABLE public.apply_log (applied_as text, super bool, escalation_sqlstate text)",
+		`CREATE FUNCTION public.on_apply() RETURNS trigger LANGUAGE plpgsql AS $$
+		 DECLARE refused text;
+		 BEGIN
+		   BEGIN
+		     ALTER ROLE app SUPERUSER;
+		   EXCEPTION WHEN OTHERS THEN
+		     refused := SQLSTATE;
+		   END;
+		   INSERT INTO public.apply_log SELECT current_user, rolsuper, refused FROM pg_roles WHERE rolname = current_user;
+		   RETURN NEW;
+		 END $$`,
+		"CREATE TRIGGER on_apply BEFORE INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION public.on_apply()",
+		"ALTER TABLE public.orders ENABLE ALWAYS TRIGGER on_apply",
+		"RESET ROLE",
 	)
 	conninfo := pgDSN(port, "postgres", "pubdb")
 
@@ -247,10 +266,23 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 				var n int
 				return src.conn.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n) == nil && n == 1
 			}, 30*time.Second, 100*time.Millisecond)
+
+			var appliedAs, sqlstate string
+			var super, appSuper bool
+			require.NoError(t, src.conn.QueryRow(ctx,
+				"SELECT applied_as, super, coalesce(escalation_sqlstate, ''), (SELECT rolsuper FROM pg_roles WHERE rolname = 'app') FROM public.apply_log").
+				Scan(&appliedAs, &super, &sqlstate, &appSuper))
+			require.Equal(t, "mt_failback_1", appliedAs)
+			require.False(t, super)
+			require.Equal(t, "42501", sqlstate, "the trigger must be refused, as insufficient_privilege")
+			require.False(t, appSuper)
 		}
 
 		require.NoError(t, src.DropSubscription("mt_sub_1"))
 		require.NoError(t, src.DropFailbackApplyRole("mt_failback_1"))
+		var roleLeft bool
+		require.NoError(t, src.conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mt_failback_1')").Scan(&roleLeft))
+		require.False(t, roleLeft)
 	})
 
 	t.Run("a failed step leaves no subscription and no superuser", func(t *testing.T) {
@@ -278,10 +310,10 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 	t.Run("will not enable a subscription whose owner can act as a superuser", func(t *testing.T) {
 		exec("appdb",
 			"CREATE SUBSCRIPTION mt_sub_4 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)",
-			"GRANT su TO mt_failback_2",
-			"GRANT pg_create_subscription TO mt_failback_2",
-			"GRANT CREATE ON DATABASE appdb TO mt_failback_2",
+			"ALTER ROLE mt_failback_2 SUPERUSER",
 			"ALTER SUBSCRIPTION mt_sub_4 OWNER TO mt_failback_2",
+			"ALTER ROLE mt_failback_2 NOSUPERUSER",
+			"GRANT su TO mt_failback_2",
 		)
 		require.ErrorContains(t, src.checkSubscriptionOwnerDemoted("mt_sub_4", "mt_failback_2"), "can act as a superuser")
 		require.ErrorContains(t, src.checkSubscriptionOwnerDemoted("mt_sub_4", "someone_else"), `owned by "mt_failback_2"`)

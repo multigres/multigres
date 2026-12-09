@@ -493,6 +493,11 @@ type fakeSource struct {
 	failbackOwnerErr error
 	ensureRoleErr    error
 	dropRoleErr      error
+	// subOwner, subOwnerSuper and subOwnerErr are what SubscriptionOwner
+	// returns.
+	subOwner      string
+	subOwnerSuper bool
+	subOwnerErr   error
 
 	walPositions    *WALPositions
 	walPositionsErr error
@@ -625,6 +630,11 @@ func (s *fakeSource) EnsureFailbackApplyRole(string, []string) error {
 func (s *fakeSource) DropFailbackApplyRole(string) error {
 	s.record("DropFailbackApplyRole")
 	return s.dropRoleErr
+}
+
+func (s *fakeSource) SubscriptionOwner(string) (string, bool, error) {
+	s.record("SubscriptionOwner")
+	return s.subOwner, s.subOwnerSuper, s.subOwnerErr
 }
 
 func (s *fakeSource) SetReadOnly(ro bool) error {

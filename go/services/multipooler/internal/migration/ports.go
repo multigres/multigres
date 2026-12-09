@@ -90,6 +90,7 @@ type migrationSource interface {
 	FailbackTableOwner(tables []string) (string, error)
 	EnsureFailbackApplyRole(role string, tables []string) error
 	DropFailbackApplyRole(role string) error
+	SubscriptionOwner(name string) (owner string, canActAsSuperuser bool, err error)
 	SetReadOnly(ro bool) error
 	setSessionReadOnly(ro bool) error
 	TerminateClientBackends() error

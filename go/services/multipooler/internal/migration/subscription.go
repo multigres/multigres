@@ -279,14 +279,22 @@ SELECT r.rolname::text,
  WHERE s.subname = $1
    AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())`
 
+// SubscriptionOwner returns the owner of the subscription, and whether that
+// owner is a superuser or can act as one through a role it belongs to.
+func (s *source) SubscriptionOwner(name string) (owner string, canActAsSuperuser bool, err error) {
+	if err := s.conn.QueryRow(s.ctx, subscriptionOwnerSQL, name).Scan(&owner, &canActAsSuperuser); err != nil {
+		return "", false, fmt.Errorf("read owner of subscription %q on source: %w", name, err)
+	}
+	return owner, canActAsSuperuser, nil
+}
+
 // checkSubscriptionOwnerDemoted refuses to go on unless the subscription is
 // owned by applyRole and applyRole cannot act as a superuser, the condition
 // for enabling it. The subscription is left disabled when this fails.
 func (s *source) checkSubscriptionOwnerDemoted(name, applyRole string) error {
-	var owner string
-	var super bool
-	if err := s.conn.QueryRow(s.ctx, subscriptionOwnerSQL, name).Scan(&owner, &super); err != nil {
-		return fmt.Errorf("read owner of subscription %q on source: %w", name, err)
+	owner, super, err := s.SubscriptionOwner(name)
+	if err != nil {
+		return err
 	}
 	if owner != applyRole {
 		return fmt.Errorf("subscription %q on source is owned by %q, not the fail-back apply role %q; it was left disabled", name, owner, applyRole)
