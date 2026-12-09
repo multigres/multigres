@@ -1708,7 +1708,7 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 		return err
 	}
 	defer src.close()
-	sub, pub := m.SubscriptionName(), m.PublicationName()
+	sub := m.SubscriptionName()
 
 	subExists, err := src.SubscriptionExists(sub)
 	if err != nil {
@@ -1743,7 +1743,34 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 	if err := unquiesceForReverseSubscription(src); err != nil {
 		return err
 	}
-	return src.CreateSubscription(sub, conninfo, pub, m.ReverseLinkError == reverseLinkReseedMarker, sub)
+	return createReverseSubscription(src, m, conninfo, m.ReverseLinkError == reverseLinkReseedMarker)
+}
+
+// failbackApplyRoleBelowVersion is the server_version_num from which the
+// reverse subscription no longer needs the fail-back apply role: PostgreSQL
+// 16 applies each change as the table's owner rather than the subscription's.
+const failbackApplyRoleBelowVersion = 160000
+
+// createReverseSubscription creates the EXPORT reverse subscription on the
+// source, attached to the pre-created slot of the same name. Before
+// PostgreSQL 16, apply runs every change as the subscription's owner, which
+// only a superuser can be when the subscription is created; so the
+// subscription is handed to the fail-back apply role, which is not one (see
+// EnsureFailbackApplyRole). On PostgreSQL 16+ the DSN role keeps it.
+func createReverseSubscription(src migrationSource, m *Migration, conninfo string, copyData bool) error {
+	info, err := src.Info()
+	if err != nil {
+		return err
+	}
+	applyRole := ""
+	if info.ServerVersionNum < failbackApplyRoleBelowVersion {
+		applyRole = m.FailbackApplyRoleName()
+		if err := src.EnsureFailbackApplyRole(applyRole, m.Tables); err != nil {
+			return err
+		}
+	}
+	sub := m.SubscriptionName()
+	return src.CreateSubscription(sub, conninfo, m.PublicationName(), copyData, sub, applyRole)
 }
 
 // markReverseLinkDegraded records that the EXPORT reverse link is unusable and
@@ -1813,7 +1840,7 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 		return nil, err
 	}
 	defer src.close()
-	sub, pub := m.SubscriptionName(), m.PublicationName()
+	sub := m.SubscriptionName()
 
 	subExists, err := src.SubscriptionExists(sub)
 	if err != nil {
@@ -1871,7 +1898,7 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 	if err := unquiesceForReverseSubscription(src); err != nil {
 		return nil, err
 	}
-	if err := src.CreateSubscription(sub, conninfo, pub, true, sub); err != nil {
+	if err := createReverseSubscription(src, m, conninfo, true); err != nil {
 		return nil, err
 	}
 	c.journal(ctx, m, JournalEventReseed, "operator-triggered reseed of the reverse export link")
@@ -2063,6 +2090,12 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 	if err := src.DropSubscription(sub); err != nil {
 		return "", err
 	}
+	// The fail-back apply role only existed to own that subscription. Failing
+	// to drop it must not hold up handing writes back to the source; teardown
+	// tries again.
+	if err := src.DropFailbackApplyRole(m.FailbackApplyRoleName()); err != nil {
+		c.logger.WarnContext(ctx, "drop fail-back apply role", "migration", m.ID, "error", err)
+	}
 	if err := c.target.DropPublication(ctx, pub); err != nil {
 		return "", err
 	}
@@ -2140,12 +2173,15 @@ func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction)
 			// ACTIVATE fully succeeds. The helper only restores a recorded quiesce.
 			c.restoreSourceConnect(ctx, m, src)
 			logErr("drop source publication", src.DropPublication(m.PublicationName()))
+			// Left behind if a switch back to IMPORT could not drop it.
+			logErr("drop fail-back apply role", src.DropFailbackApplyRole(m.FailbackApplyRoleName()))
 		}
 		return
 	}
 	// EXPORT: subscription (apply) on the source, publication (capture) on the target.
 	if src != nil {
 		logErr("drop source subscription", src.DropSubscription(m.SubscriptionName()))
+		logErr("drop fail-back apply role", src.DropFailbackApplyRole(m.FailbackApplyRoleName()))
 		// The ACTIVATE cutover revoked CONNECT from the app roles; the migration is
 		// being torn down, so restore their access to the now-standalone source.
 		c.restoreSourceConnect(ctx, m, src)

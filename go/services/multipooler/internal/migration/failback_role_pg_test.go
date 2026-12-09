@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -174,5 +175,115 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 		require.Error(t, err)
 		require.Error(t, dead.EnsureFailbackApplyRole("mt_failback_9", appTables))
 		require.Error(t, dead.DropFailbackApplyRole("mt_failback_9"))
+	})
+}
+
+// The subscription is created, handed to the apply role and the role demoted
+// in one transaction, and only then enabled, so apply never starts as a
+// superuser. The publisher here is another database on the same server.
+func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
+	port := startTestPostgres(t, "wal_level = logical")
+	ctx := context.Background()
+
+	boot, err := pgx.Connect(ctx, pgDSN(port, "postgres", "postgres"))
+	require.NoError(t, err)
+	for _, sql := range []string{"CREATE DATABASE pubdb", "CREATE DATABASE appdb", "CREATE ROLE app NOLOGIN", "CREATE ROLE su SUPERUSER NOLOGIN"} {
+		_, err = boot.Exec(ctx, sql)
+		require.NoError(t, err, sql)
+	}
+	require.NoError(t, boot.Close(ctx))
+	exec := func(db string, sqls ...string) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, pgDSN(port, "postgres", db))
+		require.NoError(t, err)
+		defer func() { _ = c.Close(ctx) }()
+		for _, sql := range sqls {
+			_, err := c.Exec(ctx, sql)
+			require.NoError(t, err, sql)
+		}
+	}
+	exec("pubdb",
+		"CREATE TABLE public.orders (id int PRIMARY KEY)",
+		"CREATE PUBLICATION mt_pub_1 FOR TABLE public.orders",
+		"SELECT pg_create_logical_replication_slot('mt_sub_1', 'pgoutput')",
+		"SELECT pg_create_logical_replication_slot('mt_sub_2', 'pgoutput')",
+	)
+	exec("appdb",
+		"CREATE TABLE public.orders (id int PRIMARY KEY)",
+		"ALTER TABLE public.orders OWNER TO app",
+		"REVOKE CONNECT ON DATABASE appdb FROM PUBLIC",
+	)
+	conninfo := pgDSN(port, "postgres", "pubdb")
+
+	src, err := newSource(ctx, infoOf(pgDSN(port, "postgres", "appdb")))
+	require.NoError(t, err)
+	t.Cleanup(src.close)
+	owner := func(sub string) (name string, super, enabled bool) {
+		t.Helper()
+		require.NoError(t, src.conn.QueryRow(ctx,
+			`SELECT r.rolname::text, r.rolsuper, s.subenabled FROM pg_subscription s JOIN pg_roles r ON r.oid = s.subowner WHERE s.subname = $1`,
+			sub).Scan(&name, &super, &enabled))
+		return name, super, enabled
+	}
+
+	t.Run("hands the subscription to the demoted apply role and enables it", func(t *testing.T) {
+		require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_1", []string{"public.orders"}))
+		require.NoError(t, src.CreateSubscription("mt_sub_1", conninfo, "mt_pub_1", false, "mt_sub_1", "mt_failback_1"))
+
+		name, super, enabled := owner("mt_sub_1")
+		require.Equal(t, "mt_failback_1", name)
+		require.False(t, super)
+		require.True(t, enabled)
+
+		// Changes on the publisher are applied. From PostgreSQL 16 a subscription
+		// owned by a role that is not a superuser must authenticate with a
+		// password, which this trust-auth server never asks for; the demoted owner
+		// is only used before 16.
+		var version int
+		require.NoError(t, src.conn.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
+		if version < failbackApplyRoleBelowVersion {
+			exec("pubdb", "INSERT INTO public.orders VALUES (1)")
+			require.Eventually(t, func() bool {
+				var n int
+				return src.conn.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n) == nil && n == 1
+			}, 30*time.Second, 100*time.Millisecond)
+		}
+
+		require.NoError(t, src.DropSubscription("mt_sub_1"))
+		require.NoError(t, src.DropFailbackApplyRole("mt_failback_1"))
+	})
+
+	t.Run("a failed step leaves no subscription and no superuser", func(t *testing.T) {
+		require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_2", []string{"public.orders"}))
+		// The role is already a superuser inside the transaction when CREATE
+		// SUBSCRIPTION fails to reach the publisher.
+		unreachable := "host=127.0.0.1 port=1 user=postgres dbname=pubdb connect_timeout=2"
+		err := src.CreateSubscription("mt_sub_2", unreachable, "mt_pub_1", false, "mt_sub_2", "mt_failback_2")
+		require.ErrorContains(t, err, "create subscription on source")
+		require.NotContains(t, err.Error(), "port=1", "the error must not carry the conninfo")
+
+		var exists, super bool
+		require.NoError(t, src.conn.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_subscription WHERE subname = 'mt_sub_2'), (SELECT rolsuper FROM pg_roles WHERE rolname = 'mt_failback_2')").
+			Scan(&exists, &super))
+		require.False(t, exists)
+		require.False(t, super)
+	})
+
+	t.Run("refuses a subscription that creates its own slot", func(t *testing.T) {
+		err := src.CreateSubscription("mt_sub_3", conninfo, "mt_pub_1", false, "", "mt_failback_2")
+		require.ErrorContains(t, err, "must attach to a pre-created slot")
+	})
+
+	t.Run("will not enable a subscription whose owner can act as a superuser", func(t *testing.T) {
+		exec("appdb",
+			"CREATE SUBSCRIPTION mt_sub_4 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)",
+			"GRANT su TO mt_failback_2",
+			"GRANT pg_create_subscription TO mt_failback_2",
+			"GRANT CREATE ON DATABASE appdb TO mt_failback_2",
+			"ALTER SUBSCRIPTION mt_sub_4 OWNER TO mt_failback_2",
+		)
+		require.ErrorContains(t, src.checkSubscriptionOwnerDemoted("mt_sub_4", "mt_failback_2"), "can act as a superuser")
+		require.ErrorContains(t, src.checkSubscriptionOwnerDemoted("mt_sub_4", "someone_else"), `owned by "mt_failback_2"`)
 	})
 }

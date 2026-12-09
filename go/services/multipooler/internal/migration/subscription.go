@@ -16,6 +16,7 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/multigres/multigres/go/common/parser/ast"
@@ -106,13 +107,17 @@ func (s *source) SubscriptionStatus(name string) (*SubscriptionStatus, error) {
 // logged. When slotName is non-empty, the subscription attaches to a
 // pre-existing slot (create_slot = false) instead of creating its own — used
 // by the EXPORT reverse subscription, whose slot is pre-created on the target
-// during the switch so it captures every post-switch write.
-func createSubscriptionSQL(name, conninfo, publication string, copyData bool, slotName string) string {
+// during the switch so it captures every post-switch write. disabled creates
+// the subscription with no apply worker running (enabled = false).
+func createSubscriptionSQL(name, conninfo, publication string, copyData bool, slotName string, disabled bool) string {
 	// PostgreSQL defaults subscriptions to asynchronous commits, which bypass
 	// the configured physical replication quorum.
 	opts := fmt.Sprintf("copy_data = %t, synchronous_commit = on", copyData)
 	if slotName != "" {
 		opts += ", create_slot = false, slot_name = " + ast.QuoteIdentifier(slotName)
+	}
+	if disabled {
+		opts += ", enabled = false"
 	}
 	return fmt.Sprintf(
 		"CREATE SUBSCRIPTION %s CONNECTION %s PUBLICATION %s WITH (%s)",
@@ -135,7 +140,7 @@ func (t *target) CreateSubscription(ctx context.Context, name, conninfo, publica
 	// the EXPORT->IMPORT reverse subscription both make their own slot on the
 	// external source they dial. Only the IMPORT->EXPORT reverse subscription,
 	// which dials the target through the gateway, attaches to a pre-created slot.
-	if _, err := t.qs.QueryAdminNoQueryText(ctx, createSubscriptionSQL(name, conninfo, publication, copyData, "")); err != nil {
+	if _, err := t.qs.QueryAdminNoQueryText(ctx, createSubscriptionSQL(name, conninfo, publication, copyData, "", false)); err != nil {
 		return fmt.Errorf("create subscription: %w", err)
 	}
 	return nil
@@ -196,13 +201,98 @@ func (t *target) SubscriptionExists(ctx context.Context, name string) (bool, err
 
 // CreateSubscription creates a subscription on the source (EXPORT direction:
 // the source is the subscriber, replicating from the target). Requires a
-// superuser DSN. slotName is non-empty for the IMPORT->EXPORT reverse
-// subscription, which attaches (create_slot=false) to a slot pre-created on
-// the target during the switch, so no target write is missed between serving
-// turning on and this subscription attaching.
-func (s *source) CreateSubscription(name, conninfo, publication string, copyData bool, slotName string) error {
-	if _, err := s.conn.Exec(s.ctx, createSubscriptionSQL(name, conninfo, publication, copyData, slotName)); err != nil {
+// superuser DSN, or on PostgreSQL 16+ pg_create_subscription. slotName is
+// non-empty for the IMPORT->EXPORT reverse subscription, which attaches
+// (create_slot=false) to a slot pre-created on the target during the switch,
+// so no target write is missed between serving turning on and this
+// subscription attaching.
+//
+// A non-empty applyRole hands the subscription to that role, which must be
+// the fail-back apply role (see EnsureFailbackApplyRole), so apply runs as a
+// role that is not a superuser. Use it before PostgreSQL 16, where apply runs
+// every change as the subscription's owner. It needs slotName, a superuser
+// DSN, and at most one subscription name at a time per role.
+func (s *source) CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error {
+	if applyRole != "" {
+		return s.createDemotedSubscription(name, conninfo, publication, copyData, slotName, applyRole)
+	}
+	if _, err := s.conn.Exec(s.ctx, createSubscriptionSQL(name, conninfo, publication, copyData, slotName, false)); err != nil {
 		return fmt.Errorf("create subscription on source: %w", err)
+	}
+	return nil
+}
+
+// createDemotedSubscription creates the subscription owned by applyRole.
+// Before PostgreSQL 16 only a superuser may own a subscription, so in one
+// transaction it makes applyRole a superuser, creates the subscription
+// disabled, hands it to applyRole, and takes the superuser attribute away
+// again. No other session ever sees applyRole as a superuser: the attribute
+// is only set inside the transaction.
+//
+// The subscription is created disabled and only enabled once its owner is no
+// longer a superuser. An apply worker keeps the identity it started with, so
+// one started before the demotion would go on applying as a superuser.
+// Creating the subscription inside a transaction is only allowed when it does
+// not create its own slot, so slotName must be set.
+func (s *source) createDemotedSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error {
+	if slotName == "" {
+		return errors.New("create subscription on source: a subscription owned by the fail-back apply role must attach to a pre-created slot")
+	}
+	sub, role := ast.QuoteIdentifier(name), ast.QuoteIdentifier(applyRole)
+	tx, err := s.conn.Begin(s.ctx)
+	if err != nil {
+		return fmt.Errorf("begin subscription creation on source: %w", err)
+	}
+	defer func() { _ = tx.Rollback(s.ctx) }()
+	steps := []struct{ what, sql string }{
+		{"make the fail-back apply role a superuser", "ALTER ROLE " + role + " SUPERUSER"},
+		{"create subscription on source", createSubscriptionSQL(name, conninfo, publication, copyData, slotName, true)},
+		{"hand the subscription to the fail-back apply role", "ALTER SUBSCRIPTION " + sub + " OWNER TO " + role},
+		{"take superuser from the fail-back apply role", "ALTER ROLE " + role + " NOSUPERUSER"},
+	}
+	for _, step := range steps {
+		// The error never repeats the statement, so the conninfo stays out of it.
+		if _, err := tx.Exec(s.ctx, step.sql); err != nil {
+			return fmt.Errorf("%s: %w", step.what, err)
+		}
+	}
+	if err := tx.Commit(s.ctx); err != nil {
+		return fmt.Errorf("commit subscription creation on source: %w", err)
+	}
+	if err := s.checkSubscriptionOwnerDemoted(name, applyRole); err != nil {
+		return err
+	}
+	if _, err := s.conn.Exec(s.ctx, "ALTER SUBSCRIPTION "+sub+" ENABLE"); err != nil {
+		return fmt.Errorf("enable subscription on source: %w", err)
+	}
+	return nil
+}
+
+// subscriptionOwnerSQL reads the owner of subscription $1 in the current
+// database, and whether it is a superuser or holds a superuser's privileges
+// through membership (a member of a superuser role can SET ROLE to it).
+const subscriptionOwnerSQL = `
+SELECT r.rolname::text,
+       r.rolsuper OR EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolsuper AND g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+  FROM pg_subscription s
+  JOIN pg_roles r ON r.oid = s.subowner
+ WHERE s.subname = $1
+   AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())`
+
+// checkSubscriptionOwnerDemoted refuses to go on unless the subscription is
+// owned by applyRole and applyRole cannot act as a superuser, the condition
+// for enabling it. The subscription is left disabled when this fails.
+func (s *source) checkSubscriptionOwnerDemoted(name, applyRole string) error {
+	var owner string
+	var super bool
+	if err := s.conn.QueryRow(s.ctx, subscriptionOwnerSQL, name).Scan(&owner, &super); err != nil {
+		return fmt.Errorf("read owner of subscription %q on source: %w", name, err)
+	}
+	if owner != applyRole {
+		return fmt.Errorf("subscription %q on source is owned by %q, not the fail-back apply role %q; it was left disabled", name, owner, applyRole)
+	}
+	if super {
+		return fmt.Errorf("the owner of subscription %q on source, %q, can act as a superuser; it was left disabled", name, owner)
 	}
 	return nil
 }

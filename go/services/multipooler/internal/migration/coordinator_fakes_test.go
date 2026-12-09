@@ -479,11 +479,14 @@ type fakeSource struct {
 	// CreateSubscription call, so tests can assert the coordinator chose the
 	// correct full-copy-vs-resume behavior.
 	createSubCopyData bool
-	dropSubErr        error
-	setROErr          error
-	setSessionROErr   error
-	currentLSNErr     error
-	currentLSN        string
+	// createSubApplyRole captures the applyRole argument of the last
+	// CreateSubscription call.
+	createSubApplyRole string
+	dropSubErr         error
+	setROErr           error
+	setSessionROErr    error
+	currentLSNErr      error
+	currentLSN         string
 
 	// failbackOwnerErr, ensureRoleErr and dropRoleErr are what the fail-back
 	// apply role methods return.
@@ -597,9 +600,10 @@ func (s *fakeSource) DropPublication(string) error {
 	return s.dropPubErr
 }
 
-func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _ string) error {
+func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _, applyRole string) error {
 	s.record("CreateSubscription")
 	s.createSubCopyData = copyData
+	s.createSubApplyRole = applyRole
 	return s.createSubErr
 }
 
