@@ -485,6 +485,12 @@ type fakeSource struct {
 	currentLSNErr     error
 	currentLSN        string
 
+	// failbackOwnerErr, ensureRoleErr and dropRoleErr are what the fail-back
+	// apply role methods return.
+	failbackOwnerErr error
+	ensureRoleErr    error
+	dropRoleErr      error
+
 	walPositions    *WALPositions
 	walPositionsErr error
 	slotProgress    *SlotProgress
@@ -600,6 +606,21 @@ func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _ string)
 func (s *fakeSource) DropSubscription(string) error {
 	s.record("DropSubscription")
 	return s.dropSubErr
+}
+
+func (s *fakeSource) FailbackTableOwner([]string) (string, error) {
+	s.record("FailbackTableOwner")
+	return "owner", s.failbackOwnerErr
+}
+
+func (s *fakeSource) EnsureFailbackApplyRole(string, []string) error {
+	s.record("EnsureFailbackApplyRole")
+	return s.ensureRoleErr
+}
+
+func (s *fakeSource) DropFailbackApplyRole(string) error {
+	s.record("DropFailbackApplyRole")
+	return s.dropRoleErr
 }
 
 func (s *fakeSource) SetReadOnly(ro bool) error {
