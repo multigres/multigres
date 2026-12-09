@@ -47,7 +47,12 @@ Clients that start directly with TLS skip the SSLRequest/S exchange. If the prox
 
 ## Configuration
 
-`--pg-trusted-proxy-cidrs` lists the TCP peers that may send a PROXY header. It accepts a comma-separated list of networks in CIDR notation, which describes an IP address range. Multigateway tests the immediate TCP peer against these ranges before it reads a header. By default the list is empty and no peer is trusted: a connection that starts with a PROXY header is closed. Any accepted peer can claim another client address, so list only the addresses of your proxies.
+`--pg-trusted-proxy-cidrs` lists the TCP peers that may send a PROXY header. It
+accepts a comma-separated list of networks in CIDR notation, which describes an
+IP address range. Multigateway tests the immediate TCP peer against these ranges
+before it reads a header. By default the list is empty and no peer is trusted: a
+connection that starts with a PROXY header is closed. Any accepted peer can
+claim another client address, so list only the addresses of your proxies.
 
 ```sh
 multigateway \
@@ -59,7 +64,12 @@ multigateway \
 
 To trust every peer, for example when network access controls already limit who can reach Multigateway, set the list to `0.0.0.0/0,::/0` explicitly.
 
-`--pg-tls-offload` permits TLS without ALPN, the protocol name in the TLS handshake, after a trusted header supplies a client address. Use it when a proxy answers SSLRequest and forwards the TLS bytes directly. The flag requires TLS certificates and `--pg-trusted-proxy-cidrs`, and Multigateway refuses to start without them. TLS offload is disabled by default. A conflicting ALPN value remains invalid.
+`--pg-tls-offload` permits TLS without ALPN, the protocol name in the TLS
+handshake, after a trusted header supplies a client address. Use it when a proxy
+answers SSLRequest and forwards the TLS bytes directly. The flag requires TLS
+certificates and `--pg-trusted-proxy-cidrs`, and Multigateway refuses to start
+without them. TLS offload is disabled by default. A conflicting ALPN value
+remains invalid.
 
 PROXY v2 does not say whether a proxy answered SSLRequest. The exception therefore covers both direct and negotiated clients forwarded by a trusted proxy. Keep this mode on an endpoint dedicated to PostgreSQL traffic.
 
