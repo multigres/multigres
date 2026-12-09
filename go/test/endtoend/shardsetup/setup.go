@@ -1848,27 +1848,34 @@ func (s *ShardSetup) waitForCleanState(t *testing.T) error {
 // false on the first call and true on every later one, so a caller can refresh
 // whatever the earlier attempt may have read stale.
 //
+// The pause between probes ends on whichever comes first, the interval or the
+// budget, so a pending sleep cannot carry the wait past the deadline and buy
+// one more probe. Deriving the budget from t.Context also ends the wait when
+// the test itself is cancelled.
+//
 // Split out from waitForCleanState so the retry and give-up behaviour can be
 // tested without a live cluster.
 func awaitSettledState(t *testing.T, timeout time.Duration, probe func(retry bool) error) error {
 	t.Helper()
 
-	deadline := time.Now().Add(timeout)
-	logged := false
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
 
 	for attempt := 0; ; attempt++ {
 		err := probe(attempt > 0)
 		if err == nil || !isPlannedFailoverInProgress(err) {
 			return err
 		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("planned failover still in progress after %s: %w", timeout, err)
-		}
-		if !logged {
+		if attempt == 0 && ctx.Err() == nil {
 			t.Logf("SetupTest: a planned failover from a previous test is still settling (%v); waiting up to %s", err, timeout)
-			logged = true
 		}
-		time.Sleep(failoverSettleInterval)
+		select {
+		case <-ctx.Done():
+		case <-time.After(failoverSettleInterval):
+		}
+		if cause := ctx.Err(); cause != nil {
+			return fmt.Errorf("planned failover still in progress (settle budget %s): %w: %w", timeout, cause, err)
+		}
 	}
 }
 

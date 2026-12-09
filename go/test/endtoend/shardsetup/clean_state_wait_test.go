@@ -15,6 +15,7 @@
 package shardsetup
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -144,6 +145,27 @@ func TestAwaitSettledState(t *testing.T) {
 		assert.ErrorIs(t, err, mtf01, "the give-up error must still carry the cause")
 		assert.Contains(t, err.Error(), "still in progress")
 		assert.Equal(t, 1, probes)
+	})
+
+	// A budget shorter than the re-probe interval must expire during the pause,
+	// not after it: a sleep that runs to completion would overshoot the budget
+	// and buy the wait one more probe it was not entitled to.
+	t.Run("the pause cannot outlive the budget", func(t *testing.T) {
+		budget := failoverSettleInterval / 5
+
+		var probes int
+		start := time.Now()
+		err := awaitSettledState(t, budget, func(retry bool) error {
+			probes++
+			return mtf01
+		})
+		elapsed := time.Since(start)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, mtf01, "the give-up error must still carry the cause")
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "and say the budget is what ran out")
+		assert.Equal(t, 1, probes, "the expired budget must not buy another probe")
+		assert.Less(t, elapsed, failoverSettleInterval, "the wait must end with the budget, not with the pause")
 	})
 
 	t.Run("passes through success on the first probe", func(t *testing.T) {
