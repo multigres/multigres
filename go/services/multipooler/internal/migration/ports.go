@@ -57,6 +57,7 @@ type migrationTarget interface {
 	DropSchemas(ctx context.Context, schemas []string) error
 	HasObject(ctx context.Context, typ string, names, args []string) (bool, error)
 	MissingRolesAndExtensions(ctx context.Context, roles, extensions []string) (missingRoles, missingExtensions []string, err error)
+	RoleRights(ctx context.Context, names []string) ([]RoleRights, error)
 	CheckConnectionOwnership(ctx context.Context, callerRole, ownerRole string) error
 	DeniedConnectionOwners(ctx context.Context, callerRole string, ownerRoles []string) (map[string]bool, error)
 	CreatePublication(ctx context.Context, name string, tables []string) error
@@ -92,6 +93,7 @@ type migrationSource interface {
 	DumpSchemas(schemas, create []string) (string, error)
 	SchemasWithoutUsage(schemas []string) ([]string, error)
 	SchemaDependencies(schemas []string) (roles, extensions []string, err error)
+	OwnerRights(schemas []string) ([]RoleRights, error)
 	ExtensionTablesWithRows(schemas []string) ([]string, error)
 	OutsideReferences(schemas []string) ([]OutsideReference, error)
 	CreatePublication(name string, tables []string) error

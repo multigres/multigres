@@ -127,7 +127,9 @@ func checkSchemaUsage(src migrationSource, schemas []string) error {
 // extensions the target does not have: a migration copies neither, and the
 // copy would fail on the first one missing. It also refuses one whose schemas
 // hold an extension's configuration table with rows a user added, which
-// pg_dump --schema-only leaves out and the migration does not copy.
+// pg_dump --schema-only leaves out and the migration does not copy. And it
+// refuses one whose objects' owners have more rights on the target than on
+// the source (see checkOwnerRights).
 func (c *Coordinator) checkRolesAndExtensions(ctx context.Context, src migrationSource, schemas []string) error {
 	roles, extensions, err := src.SchemaDependencies(schemas)
 	if err != nil {
@@ -151,6 +153,9 @@ func (c *Coordinator) checkRolesAndExtensions(ctx context.Context, src migration
 		diag.Hint = "A migration copies no roles or extensions: create them in the default tablegroup first."
 		return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 	}
+	if err := c.checkOwnerRights(ctx, src, schemas); err != nil {
+		return err
+	}
 	withRows, err := src.ExtensionTablesWithRows(schemas)
 	if err != nil || len(withRows) == 0 {
 		return err
@@ -159,6 +164,54 @@ func (c *Coordinator) checkRolesAndExtensions(ctx context.Context, src migration
 		"extension configuration tables in the schemas the migration copies hold rows a user added: "+strings.Join(withRows, ", "), "")
 	diag.Detail = "A migration copies the rows of the tables it publishes, and an extension's tables are not among them."
 	diag.Hint = "Move those rows out of the extension's tables on the source, or the extension out of the schemas the migration copies."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// checkOwnerRights refuses an import whose objects are owned by a role that
+// is a superuser, or bypasses row-level security, on the target but not on
+// the source. The copy keeps owners, so that role's SECURITY DEFINER
+// functions, views and triggers would run with rights they did not have.
+func (c *Coordinator) checkOwnerRights(ctx context.Context, src migrationSource, schemas []string) error {
+	owners, err := src.OwnerRights(schemas)
+	if err != nil || len(owners) == 0 {
+		return err
+	}
+	names := make([]string, len(owners))
+	for i, o := range owners {
+		names[i] = o.Name
+	}
+	onTarget, err := c.target.RoleRights(ctx, names)
+	if err != nil {
+		return err
+	}
+	byName := make(map[string]RoleRights, len(onTarget))
+	for _, r := range onTarget {
+		byName[r.Name] = r
+	}
+	var gained []string
+	for _, o := range owners {
+		t, ok := byName[o.Name]
+		if !ok {
+			continue // checkRolesAndExtensions refuses a missing role
+		}
+		var rights []string
+		if t.Superuser && !o.Superuser {
+			rights = append(rights, "SUPERUSER")
+		}
+		if t.BypassRLS && !o.BypassRLS {
+			rights = append(rights, "BYPASSRLS")
+		}
+		if len(rights) > 0 {
+			gained = append(gained, quoteNames([]string{o.Name})+" has "+strings.Join(rights, " and ")+" in the default tablegroup and not on the source.")
+		}
+	}
+	if len(gained) == 0 {
+		return nil
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		"roles that own objects in the schemas the migration copies have more rights in the default tablegroup than on the source", "")
+	diag.Detail = strings.Join(gained, " ")
+	diag.Hint = "A migration keeps owners. Give those roles the same SUPERUSER and BYPASSRLS attributes on both, or give the objects another owner on the source."
 	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 

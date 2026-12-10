@@ -136,6 +136,29 @@ func TestImportCopiesWholeSchemas(t *testing.T) {
 		require.Equal(t, "Roles: only_on_source. Extensions: citext.", diag.Detail)
 	})
 
+	t.Run("an owner with more rights on the target is refused", func(t *testing.T) {
+		for _, stmt := range []string{
+			"CREATE ROLE app_owner",
+			"CREATE FUNCTION app.owned() RETURNS int LANGUAGE sql RETURN 1",
+			"ALTER FUNCTION app.owned() OWNER TO app_owner",
+		} {
+			_, err := src.Query(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+		exec(admin, "CREATE ROLE app_owner SUPERUSER")
+		defer func() {
+			for _, stmt := range []string{"DROP FUNCTION app.owned()", "DROP ROLE app_owner"} {
+				_, err := src.Query(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+			exec(admin, "DROP ROLE app_owner")
+		}()
+		_, err := create()
+		diag := refused(err)
+		require.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+		require.Equal(t, "app_owner has SUPERUSER in the default tablegroup and not on the source.", diag.Detail)
+	})
+
 	t.Run("a reference outside the schemas needs the object on the target", func(t *testing.T) {
 		for _, stmt := range []string{
 			"CREATE SCHEMA auth",

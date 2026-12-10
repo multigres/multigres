@@ -256,6 +256,42 @@ func TestImport_RequiresRolesAndExtensions(t *testing.T) {
 	})
 }
 
+// An owner may not have rights on the target it lacks on the source: the
+// copy keeps owners, so its code would run with them.
+func TestImport_RefusesOwnersWithMoreRightsOnTheTarget(t *testing.T) {
+	t.Run("more rights on the target", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.owners = []RoleRights{{Name: "app"}, {Name: "postgres"}, {Name: "Reporter"}, {Name: "root", Superuser: true}}
+		tc.tgt.roleRights = []RoleRights{{Name: "app"}, {Name: "postgres", Superuser: true, BypassRLS: true}, {Name: "Reporter", BypassRLS: true}, {Name: "root", Superuser: true}}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, `postgres has SUPERUSER and BYPASSRLS in the default tablegroup and not on the source. "Reporter" has BYPASSRLS in the default tablegroup and not on the source.`, diag.Detail)
+		assert.Contains(t, diag.Hint, "keeps owners")
+		assert.NotContains(t, tc.log, "source.DumpSchemas", "refused before the trial run")
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("the same rights", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.owners = []RoleRights{{Name: "app"}, {Name: "root", Superuser: true, BypassRLS: true}}
+		tc.tgt.roleRights = []RoleRights{{Name: "app"}, {Name: "root", Superuser: true, BypassRLS: true}}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+	})
+	t.Run("checked again before the drain", func(t *testing.T) {
+		tc := importCoord(t)
+		ctx := context.Background()
+		p, err := tc.c.CreateMigration(ctx, importParams())
+		require.NoError(t, err)
+		tc.src.owners = []RoleRights{{Name: "app"}}
+		tc.tgt.roleRights = []RoleRights{{Name: "app", Superuser: true}}
+		drained := 0
+		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Zero(t, drained, "the shard is not drained")
+	})
+}
+
 // An object that depends on one outside the schemas the import copies is
 // refused unless the target has that object.
 func TestImport_RefusesReferencesOutsideTheSchemas(t *testing.T) {

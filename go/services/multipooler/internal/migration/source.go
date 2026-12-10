@@ -479,13 +479,10 @@ func (s *source) SchemasWithoutUsage(schemas []string) ([]string, error) {
 	return out, nil
 }
 
-// schemaDependenciesSQL lists the roles and extensions the definitions of
-// the schemas $1 use, as (kind, name) rows: the roles that own the objects
-// pg_dump dumps, that their privileges name as grantee or grantor, that their
-// policies name, and that the schemas' default privileges name; and the
-// extensions installed in the schemas, or one of whose members an object in
-// them depends on. pg_dump leaves out extension members, and so does this.
-const schemaDependenciesSQL = `WITH s AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = ANY ($1::text[])),
+// dumpedObjectsCTE names, as the CTE "dumped", the objects in the schemas $1
+// that pg_dump dumps: (classid, oid, owner, acl), leaving out extension
+// members. s is the schemas' oids.
+const dumpedObjectsCTE = `s AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = ANY ($1::text[])),
 objs AS (
   SELECT 'pg_catalog.pg_class'::regclass AS classid, oid, relowner AS owner, relacl AS acl FROM pg_catalog.pg_class WHERE relnamespace IN (SELECT oid FROM s)
   UNION ALL SELECT 'pg_catalog.pg_proc'::regclass, oid, proowner, proacl FROM pg_catalog.pg_proc WHERE pronamespace IN (SELECT oid FROM s)
@@ -503,7 +500,15 @@ objs AS (
 dumped AS (
   SELECT * FROM objs o WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
     WHERE d.classid = o.classid AND d.objid = o.oid AND d.objsubid = 0 AND d.deptype = 'e')
-),
+)`
+
+// schemaDependenciesSQL lists the roles and extensions the definitions of
+// the schemas $1 use, as (kind, name) rows: the roles that own the objects
+// pg_dump dumps, that their privileges name as grantee or grantor, that their
+// policies name, and that the schemas' default privileges name; and the
+// extensions installed in the schemas, or one of whose members an object in
+// them depends on. pg_dump leaves out extension members, and so does this.
+const schemaDependenciesSQL = `WITH ` + dumpedObjectsCTE + `,
 roles AS (
   SELECT owner AS r FROM dumped
   UNION SELECT (pg_catalog.aclexplode(acl)).grantee FROM dumped WHERE acl IS NOT NULL
@@ -546,6 +551,44 @@ func (s *source) SchemaDependencies(schemas []string) (roles, extensions []strin
 		return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
 	}
 	return roles, extensions, nil
+}
+
+// ownerRightsSQL lists the roles that own the objects in the schemas $1 that
+// pg_dump dumps, with their SUPERUSER and BYPASSRLS attributes.
+const ownerRightsSQL = `WITH ` + dumpedObjectsCTE + `
+SELECT r.rolname::text, r.rolsuper, r.rolbypassrls
+  FROM (SELECT DISTINCT owner FROM dumped) o
+  JOIN pg_catalog.pg_roles r ON r.oid = o.owner
+ ORDER BY 1`
+
+// RoleRights are the attributes of a role that let its objects' code bypass
+// privileges or row-level security.
+type RoleRights struct {
+	Name      string
+	Superuser bool
+	BypassRLS bool
+}
+
+// OwnerRights returns the roles that own the objects pg_dump dumps from
+// schemas, with their rights on the source, sorted by name.
+func (s *source) OwnerRights(schemas []string) ([]RoleRights, error) {
+	rows, err := s.conn.Query(s.ctx, ownerRightsSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read the owners of the schemas' objects: %w", err)
+	}
+	defer rows.Close()
+	var out []RoleRights
+	for rows.Next() {
+		var r RoleRights
+		if err := rows.Scan(&r.Name, &r.Superuser, &r.BypassRLS); err != nil {
+			return nil, fmt.Errorf("read the owners of the schemas' objects: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the owners of the schemas' objects: %w", err)
+	}
+	return out, nil
 }
 
 // OutsideReference is an object in the schemas an import copies that

@@ -520,6 +520,25 @@ func (t *target) MissingRolesAndExtensions(ctx context.Context, roles, extension
 	return missingRoles, missingExtensions, nil
 }
 
+// RoleRights returns the SUPERUSER and BYPASSRLS attributes of those of
+// names the target has, sorted by name.
+func (t *target) RoleRights(ctx context.Context, names []string) ([]RoleRights, error) {
+	res, err := t.qs.QueryAdminArgs(ctx, `SELECT rolname::text, rolsuper, rolbypassrls FROM pg_catalog.pg_roles
+		WHERE rolname = ANY ($1::text[]) ORDER BY 1`, names)
+	if err != nil {
+		return nil, fmt.Errorf("read the target's role attributes: %w", err)
+	}
+	out := make([]RoleRights, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		var r RoleRights
+		if err := executor.ScanRow(row, &r.Name, &r.Superuser, &r.BypassRLS); err != nil {
+			return nil, fmt.Errorf("read the target's role attributes: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 // HasObject reports whether the target has the object at the address typ,
 // names, args, as pg_identify_object_as_address gives it.
 func (t *target) HasObject(ctx context.Context, typ string, names, args []string) (bool, error) {
