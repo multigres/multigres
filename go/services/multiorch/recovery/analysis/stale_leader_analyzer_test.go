@@ -25,6 +25,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiorchdatapb "github.com/multigres/multigres/go/pb/multiorchdata"
 	"github.com/multigres/multigres/go/services/multiorch/internal/snapshot"
+	"github.com/multigres/multigres/go/services/multiorch/recovery/analysis/internal/analysistest"
 	"github.com/multigres/multigres/go/services/multiorch/recovery/types"
 )
 
@@ -57,7 +58,7 @@ func primaryRuleStatus(id *clustermetadatapb.ID, term int64) *clustermetadatapb.
 }
 
 func TestStaleLeaderAnalyzer_Analyze(t *testing.T) {
-	factory := newTestActionFactory()
+	factory := analysistest.ActionFactory{}
 	now := time.Now()
 	availabilityPolicy := DefaultAvailabilityPolicy()
 
