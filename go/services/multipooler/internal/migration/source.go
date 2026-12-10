@@ -479,6 +479,127 @@ func (s *source) SchemasWithoutUsage(schemas []string) ([]string, error) {
 	return out, nil
 }
 
+// schemaDependenciesSQL lists the roles and extensions the definitions of
+// the schemas $1 use, as (kind, name) rows: the roles that own the objects
+// pg_dump dumps, that their privileges name as grantee or grantor, that their
+// policies name, and that the schemas' default privileges name; and the
+// extensions installed in the schemas, or one of whose members an object in
+// them depends on. pg_dump leaves out extension members, and so does this.
+const schemaDependenciesSQL = `WITH s AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = ANY ($1::text[])),
+objs AS (
+  SELECT 'pg_catalog.pg_class'::regclass AS classid, oid, relowner AS owner, relacl AS acl FROM pg_catalog.pg_class WHERE relnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_proc'::regclass, oid, proowner, proacl FROM pg_catalog.pg_proc WHERE pronamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_type'::regclass, oid, typowner, typacl FROM pg_catalog.pg_type WHERE typnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_namespace'::regclass, oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE oid IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_collation'::regclass, oid, collowner, NULL FROM pg_catalog.pg_collation WHERE collnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_conversion'::regclass, oid, conowner, NULL FROM pg_catalog.pg_conversion WHERE connamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_operator'::regclass, oid, oprowner, NULL FROM pg_catalog.pg_operator WHERE oprnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_opclass'::regclass, oid, opcowner, NULL FROM pg_catalog.pg_opclass WHERE opcnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_opfamily'::regclass, oid, opfowner, NULL FROM pg_catalog.pg_opfamily WHERE opfnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_statistic_ext'::regclass, oid, stxowner, NULL FROM pg_catalog.pg_statistic_ext WHERE stxnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_ts_config'::regclass, oid, cfgowner, NULL FROM pg_catalog.pg_ts_config WHERE cfgnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_ts_dict'::regclass, oid, dictowner, NULL FROM pg_catalog.pg_ts_dict WHERE dictnamespace IN (SELECT oid FROM s)
+),
+dumped AS (
+  SELECT * FROM objs o WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+    WHERE d.classid = o.classid AND d.objid = o.oid AND d.objsubid = 0 AND d.deptype = 'e')
+),
+roles AS (
+  SELECT owner AS r FROM dumped
+  UNION SELECT (pg_catalog.aclexplode(acl)).grantee FROM dumped WHERE acl IS NOT NULL
+  UNION SELECT (pg_catalog.aclexplode(acl)).grantor FROM dumped WHERE acl IS NOT NULL
+  UNION SELECT (pg_catalog.aclexplode(a.attacl)).grantee FROM pg_catalog.pg_attribute a JOIN dumped o ON o.classid = 'pg_catalog.pg_class'::regclass AND a.attrelid = o.oid WHERE a.attacl IS NOT NULL
+  UNION SELECT (pg_catalog.aclexplode(a.attacl)).grantor FROM pg_catalog.pg_attribute a JOIN dumped o ON o.classid = 'pg_catalog.pg_class'::regclass AND a.attrelid = o.oid WHERE a.attacl IS NOT NULL
+  UNION SELECT unnest(p.polroles) FROM pg_catalog.pg_policy p JOIN dumped o ON o.classid = 'pg_catalog.pg_class'::regclass AND p.polrelid = o.oid
+  UNION SELECT defaclrole FROM pg_catalog.pg_default_acl WHERE defaclnamespace IN (SELECT oid FROM s)
+  UNION SELECT (pg_catalog.aclexplode(defaclacl)).grantee FROM pg_catalog.pg_default_acl WHERE defaclnamespace IN (SELECT oid FROM s)
+)
+SELECT 'role', rolname::text FROM roles JOIN pg_catalog.pg_roles ON pg_roles.oid = roles.r
+UNION
+SELECT 'extension', e.extname::text FROM pg_catalog.pg_extension e
+ WHERE e.extnamespace IN (SELECT oid FROM s)
+    OR EXISTS (SELECT 1 FROM dumped o JOIN pg_catalog.pg_depend d ON d.classid = o.classid AND d.objid = o.oid
+               JOIN pg_catalog.pg_depend m ON m.classid = d.refclassid AND m.objid = d.refobjid AND m.deptype = 'e'
+                AND m.refclassid = 'pg_catalog.pg_extension'::regclass AND m.refobjid = e.oid)
+ORDER BY 1, 2`
+
+// SchemaDependencies returns the roles and extensions the definitions of
+// schemas use (see schemaDependenciesSQL), each sorted.
+func (s *source) SchemaDependencies(schemas []string) (roles, extensions []string, err error) {
+	rows, err := s.conn.Query(s.ctx, schemaDependenciesSQL, schemas)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, name string
+		if err := rows.Scan(&kind, &name); err != nil {
+			return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
+		}
+		if kind == "role" {
+			roles = append(roles, name)
+		} else {
+			extensions = append(extensions, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
+	}
+	return roles, extensions, nil
+}
+
+// extensionConfigTablesSQL lists the configuration tables of extensions in
+// the schemas $1 (pg_extension.extconfig), with the condition that selects
+// the rows a user added (extcondition, a WHERE clause, or empty for all).
+const extensionConfigTablesSQL = `SELECT pg_catalog.format('%I.%I', n.nspname, c.relname), COALESCE(e.extcondition[u.i], '')
+  FROM pg_catalog.pg_extension e
+  CROSS JOIN LATERAL pg_catalog.unnest(e.extconfig) WITH ORDINALITY AS u(cfg, i)
+  JOIN pg_catalog.pg_class c ON c.oid = u.cfg
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = ANY ($1::text[]) AND c.relkind = 'r'
+ ORDER BY 1`
+
+// ExtensionTablesWithRows returns the configuration tables of extensions in
+// schemas that hold rows a user added, by their condition, sorted. The
+// checks run in a read-only transaction, since the conditions come from the
+// source's catalog.
+func (s *source) ExtensionTablesWithRows(schemas []string) ([]string, error) {
+	tx, err := s.conn.BeginTx(s.ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("read extension configuration tables: %w", err)
+	}
+	defer func() { _ = tx.Rollback(s.ctx) }()
+	rows, err := tx.Query(s.ctx, extensionConfigTablesSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read extension configuration tables: %w", err)
+	}
+	type configTable struct{ name, condition string }
+	var tables []configTable
+	for rows.Next() {
+		var t configTable
+		if err := rows.Scan(&t.name, &t.condition); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read extension configuration tables: %w", err)
+		}
+		tables = append(tables, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read extension configuration tables: %w", err)
+	}
+	var withRows []string
+	for _, t := range tables {
+		var has bool
+		if err := tx.QueryRow(s.ctx, "SELECT EXISTS (SELECT 1 FROM "+t.name+" "+t.condition+")").Scan(&has); err != nil {
+			return nil, fmt.Errorf("read extension configuration table %s: %w", t.name, err)
+		}
+		if has {
+			withRows = append(withRows, t.name)
+		}
+	}
+	return withRows, nil
+}
+
 // readTableMetadata resolves the "*" (allTables) and "schema.*" (schemas)
 // wildcards together with the explicit table names in a single query and reads
 // each matched table's validation metadata. It returns the concrete table list

@@ -116,15 +116,59 @@ func checkSchemaUsage(src migrationSource, schemas []string) error {
 	if err != nil || len(missing) == 0 {
 		return err
 	}
-	quoted := make([]string, len(missing))
-	for i, s := range missing {
-		quoted[i] = ast.QuoteIdentifier(s)
-	}
 	diag := mterrors.NewPgError("ERROR", mterrors.PgSSInsufficientPrivilege,
-		"the connection's role has no USAGE on schemas the migration copies: "+strings.Join(quoted, ", "), "")
+		"the connection's role has no USAGE on schemas the migration copies: "+quoteNames(missing), "")
 	diag.Detail = "pg_dump reads every object in the schemas a migration copies."
 	diag.Hint = "Grant the connection's role USAGE on those schemas on the source."
 	return mterrors.WithCode(diag, mtrpcpb.Code_PERMISSION_DENIED)
+}
+
+// checkRolesAndExtensions refuses an import whose schemas use roles or
+// extensions the target does not have: a migration copies neither, and the
+// copy would fail on the first one missing. It also refuses one whose schemas
+// hold an extension's configuration table with rows a user added, which
+// pg_dump --schema-only leaves out and the migration does not copy.
+func (c *Coordinator) checkRolesAndExtensions(ctx context.Context, src migrationSource, schemas []string) error {
+	roles, extensions, err := src.SchemaDependencies(schemas)
+	if err != nil {
+		return err
+	}
+	missingRoles, missingExtensions, err := c.target.MissingRolesAndExtensions(ctx, roles, extensions)
+	if err != nil {
+		return err
+	}
+	if len(missingRoles) > 0 || len(missingExtensions) > 0 {
+		var detail []string
+		if len(missingRoles) > 0 {
+			detail = append(detail, "Roles: "+quoteNames(missingRoles)+".")
+		}
+		if len(missingExtensions) > 0 {
+			detail = append(detail, "Extensions: "+quoteNames(missingExtensions)+".")
+		}
+		diag := mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedObject,
+			"the default tablegroup does not have roles or extensions the schemas the migration copies use", "")
+		diag.Detail = strings.Join(detail, " ")
+		diag.Hint = "A migration copies no roles or extensions: create them in the default tablegroup first."
+		return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+	}
+	withRows, err := src.ExtensionTablesWithRows(schemas)
+	if err != nil || len(withRows) == 0 {
+		return err
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		"extension configuration tables in the schemas the migration copies hold rows a user added: "+strings.Join(withRows, ", "), "")
+	diag.Detail = "A migration copies the rows of the tables it publishes, and an extension's tables are not among them."
+	diag.Hint = "Move those rows out of the extension's tables on the source, or the extension out of the schemas the migration copies."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// quoteNames joins names, each quoted as an identifier where it needs to be.
+func quoteNames(names []string) string {
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		quoted[i] = ast.QuoteIdentifier(n)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // dryRunImport dumps the schemas an import copies, and applies the dump to

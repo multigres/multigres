@@ -259,6 +259,11 @@ type fakeTarget struct {
 	dropSchemasErr error
 	// appliedSchema is the script of the last ApplySchema call.
 	appliedSchema string
+	// missingRoles and missingExtensions are what MissingRolesAndExtensions
+	// reports; checkedRoles and checkedExtensions record its last call.
+	missingRoles, missingExtensions []string
+	checkedRoles, checkedExtensions []string
+	missingErr                      error
 	// dryRunSchema is the script of the last DryRunSchema call.
 	dryRunSchema string
 	dryRunErr    error
@@ -313,6 +318,12 @@ func (t *fakeTarget) ApplySchema(_ context.Context, script string) error {
 	t.record("ApplySchema")
 	t.appliedSchema = script
 	return t.applySchemaErr
+}
+
+func (t *fakeTarget) MissingRolesAndExtensions(_ context.Context, roles, extensions []string) ([]string, []string, error) {
+	t.record("MissingRolesAndExtensions")
+	t.checkedRoles, t.checkedExtensions = slices.Clone(roles), slices.Clone(extensions)
+	return t.missingRoles, t.missingExtensions, t.missingErr
 }
 
 func (t *fakeTarget) DryRunSchema(_ context.Context, script string) error {
@@ -532,6 +543,12 @@ type fakeSource struct {
 	// noUsage are the schemas SchemasWithoutUsage reports.
 	noUsage    []string
 	noUsageErr error
+	// depRoles and depExtensions are what SchemaDependencies reports;
+	// extRows, what ExtensionTablesWithRows reports.
+	depRoles, depExtensions []string
+	depErr                  error
+	extRows                 []string
+	extRowsErr              error
 
 	createPubErr error
 	dropPubErr   error
@@ -670,6 +687,16 @@ func (s *fakeSource) DumpSchemas(schemas, create []string) (string, error) {
 func (s *fakeSource) SchemasWithoutUsage([]string) ([]string, error) {
 	s.record("SchemasWithoutUsage")
 	return s.noUsage, s.noUsageErr
+}
+
+func (s *fakeSource) SchemaDependencies([]string) ([]string, []string, error) {
+	s.record("SchemaDependencies")
+	return s.depRoles, s.depExtensions, s.depErr
+}
+
+func (s *fakeSource) ExtensionTablesWithRows([]string) ([]string, error) {
+	s.record("ExtensionTablesWithRows")
+	return s.extRows, s.extRowsErr
 }
 
 func (s *fakeSource) CreatePublication(string, []string) error {

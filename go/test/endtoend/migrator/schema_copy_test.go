@@ -32,8 +32,9 @@ import (
 )
 
 // TestImportCopiesWholeSchemas covers the schema copy of an import: each
-// schema it copies must be absent on the target or empty there; CREATE
-// MIGRATION tries the copy and rolls it back; the copy creates the absent
+// schema it copies must be absent on the target or empty there, and the roles
+// and extensions it uses present; CREATE MIGRATION tries the copy and rolls it
+// back; the copy creates the absent
 // schemas with every object in them, and DROP MIGRATION ... FORCE drops those
 // schemas again.
 func TestImportCopiesWholeSchemas(t *testing.T) {
@@ -110,19 +111,48 @@ func TestImportCopiesWholeSchemas(t *testing.T) {
 		require.Equal(t, "public holds table public.orders.", diag.Detail)
 	})
 
+	t.Run("roles and extensions missing on the target are refused", func(t *testing.T) {
+		for _, stmt := range []string{
+			"CREATE ROLE only_on_source",
+			"GRANT SELECT ON app.items TO only_on_source",
+			"CREATE EXTENSION citext SCHEMA public",
+		} {
+			_, err := src.Query(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+		defer func() {
+			for _, stmt := range []string{
+				"DROP EXTENSION citext",
+				"REVOKE SELECT ON app.items FROM only_on_source",
+				"DROP ROLE only_on_source",
+			} {
+				_, err := src.Query(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+		}()
+		_, err := create()
+		diag := refused(err)
+		require.Equal(t, mterrors.PgSSUndefinedObject, diag.Code)
+		require.Equal(t, "Roles: only_on_source. Extensions: citext.", diag.Detail)
+	})
+
 	t.Run("a dump the target cannot apply is refused, and rolled back", func(t *testing.T) {
-		_, err := src.Query(ctx, "CREATE ROLE only_on_source")
+		// A tablespace exists only where it was created: the index's
+		// definition names one the target does not have.
+		_, err := src.Query(ctx, "CREATE TABLESPACE only_on_source LOCATION '"+t.TempDir()+"'")
 		require.NoError(t, err)
-		_, err = src.Query(ctx, "GRANT SELECT ON app.items TO only_on_source")
+		_, err = src.Query(ctx, "CREATE INDEX items_m ON app.items (m) TABLESPACE only_on_source")
 		require.NoError(t, err)
 		defer func() {
-			_, _ = src.Query(ctx, "REVOKE SELECT ON app.items FROM only_on_source")
-			_, _ = src.Query(ctx, "DROP ROLE only_on_source")
+			_, err := src.Query(ctx, "DROP INDEX app.items_m")
+			require.NoError(t, err)
+			_, err = src.Query(ctx, "DROP TABLESPACE only_on_source")
+			require.NoError(t, err)
 		}()
 		_, err = create()
 		diag := refused(err)
 		require.Contains(t, diag.Message, "cannot create the definitions of the schemas")
-		require.Contains(t, diag.Detail, `role "only_on_source" does not exist`)
+		require.Equal(t, `22023: invalid value for parameter "default_tablespace": "only_on_source"`, diag.Detail)
 		require.False(t, schemaExists(t, ctx, admin, "app"), "the trial run is rolled back")
 	})
 

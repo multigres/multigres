@@ -873,6 +873,32 @@ func (t *target) SchemaObjects(ctx context.Context, schemas []string) (map[strin
 	return out, nil
 }
 
+// MissingRolesAndExtensions returns those of roles and extensions the
+// target does not have, each sorted.
+func (t *target) MissingRolesAndExtensions(ctx context.Context, roles, extensions []string) (missingRoles, missingExtensions []string, err error) {
+	res, err := t.qs.QueryAdminArgs(ctx, `SELECT 'role', r FROM unnest($1::text[]) AS r
+		  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r)
+		UNION ALL
+		SELECT 'extension', e FROM unnest($2::text[]) AS e
+		  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = e)
+		ORDER BY 1, 2`, roles, extensions)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the target's roles and extensions: %w", err)
+	}
+	for _, row := range res.Rows {
+		var kind, name string
+		if err := executor.ScanRow(row, &kind, &name); err != nil {
+			return nil, nil, fmt.Errorf("read the target's roles and extensions: %w", err)
+		}
+		if kind == "role" {
+			missingRoles = append(missingRoles, name)
+		} else {
+			missingExtensions = append(missingExtensions, name)
+		}
+	}
+	return missingRoles, missingExtensions, nil
+}
+
 // DropSchemas drops schemas, and everything in them, on the target. A schema
 // that does not exist is skipped.
 func (t *target) DropSchemas(ctx context.Context, schemas []string) error {

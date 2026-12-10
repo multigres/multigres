@@ -221,6 +221,50 @@ func TestImport_RefusesSchemasWithoutUsage(t *testing.T) {
 	})
 }
 
+// The roles and extensions the schemas use must exist on the target, and no
+// extension configuration table in them may hold rows a user added.
+func TestImport_RequiresRolesAndExtensions(t *testing.T) {
+	t.Run("missing roles and extensions", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.depRoles, tc.src.depExtensions = []string{"alice", "App Owner"}, []string{"hstore"}
+		tc.tgt.missingRoles, tc.tgt.missingExtensions = []string{"App Owner"}, []string{"hstore"}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSUndefinedObject)
+		assert.Equal(t, `Roles: "App Owner". Extensions: hstore.`, diag.Detail)
+		assert.Contains(t, diag.Hint, "create them in the default tablegroup")
+		assert.Equal(t, []string{"alice", "App Owner"}, tc.tgt.checkedRoles, "every role the schemas use is looked up")
+		assert.NotContains(t, tc.log, "source.DumpSchemas", "refused before the trial run")
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("only missing extensions", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.missingExtensions = []string{"citext"}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSUndefinedObject)
+		assert.Equal(t, "Extensions: citext.", diag.Detail)
+	})
+	t.Run("an extension table with rows a user added", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.extRows = []string{"app.settings"}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, "extension configuration tables in the schemas the migration copies hold rows a user added: app.settings", diag.Message)
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("checked again before the drain", func(t *testing.T) {
+		tc := importCoord(t)
+		ctx := context.Background()
+		p, err := tc.c.CreateMigration(ctx, importParams())
+		require.NoError(t, err)
+		tc.tgt.missingRoles = []string{"alice"}
+		drained := 0
+		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSUndefinedObject)
+		assert.Zero(t, drained, "the shard is not drained")
+	})
+}
+
 // startImport creates the import and starts its setup.
 func startImport(t *testing.T, tc *testCoord) (*Migration, error) {
 	t.Helper()
