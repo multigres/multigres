@@ -439,6 +439,42 @@ func TestDiff_RefusesToDropOrCreateAFunctionATableCalls(t *testing.T) {
 	assert.Empty(t, changes)
 }
 
+func TestDiff_UnmodeledRefusesARebuildOrACreate(t *testing.T) {
+	tbl := func(typ string) *Table { return table("t", []*Column{{Name: "a", Type: typ}}, nil, nil) }
+	granted := view("v", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"})
+	granted.Unmodeled = "grants"
+	from := withObjects(schema(tbl("integer")), []*View{granted}, nil)
+
+	// Left alone, as an extra or unchanged, it keeps what it has.
+	changes, err := Diff(from, withObjects(schema(tbl("integer")), nil, nil), Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+	changes, err = Diff(from, from, Options{})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+
+	// Dropped for good, it has nothing to keep.
+	changes, err = Diff(from, withObjects(schema(tbl("integer")), nil, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"DROP VIEW v"}, sqls(changes))
+
+	// Rebuilt, it would lose its grants.
+	_, err = Diff(from, withObjects(schema(tbl("bigint")), []*View{granted}, nil), Options{})
+	require.ErrorContains(t, err, "view v has grants, which the diff would lose by dropping it to create it again")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+
+	// Created, it would come without them.
+	_, err = Diff(schema(tbl("integer")), from, Options{})
+	require.ErrorContains(t, err, "view v has grants, which schemadiff cannot create")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+
+	// Rebuilt from a view without them, it would come without them too.
+	plain := view("v", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"})
+	_, err = Diff(withObjects(schema(tbl("integer")), []*View{plain}, nil), withObjects(schema(tbl("bigint")), []*View{granted}, nil), Options{})
+	require.ErrorContains(t, err, "view v has grants, which schemadiff cannot create")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+}
+
 func TestDiff_PublicExecuteAloneIsAGrantOrRevoke(t *testing.T) {
 	from := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", true)})
 	to := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", false)})

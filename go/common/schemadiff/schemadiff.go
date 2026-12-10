@@ -38,10 +38,12 @@
 // indexes and triggers call. It does not cover sequences, types, table or
 // view options, ownership, other privileges, comments, row security,
 // triggers, or partitioning. Introspect fails on what it cannot model
-// faithfully: a partitioned table, a materialized view, a view with options,
-// column grants, rules or triggers, a view or function with grants or a
-// comment, a view or function that depends on a constraint, an aggregate or
-// window function. Diff fails on a serial column it would have to create, and
+// faithfully: a partitioned table, a materialized view, a view with options, a
+// view or function that depends on a constraint, an aggregate or window
+// function. What a view or function has that dropping it would lose (grants,
+// column grants, rules, triggers, comments) Introspect records as Unmodeled,
+// and Diff fails when it would drop such an object to create it again, or
+// create one. Diff also fails on a serial column it would have to create, and
 // on a function it would have to drop or create while a table calls it.
 package schemadiff
 
@@ -66,6 +68,9 @@ type View struct {
 	Query string
 	// Uses are what the view's query reads in the schema (see Use).
 	Uses []Use
+	// Unmodeled is what the view has that the model does not hold and a DROP
+	// VIEW would lose, such as "grants, rules"; empty for nothing.
+	Unmodeled string
 }
 
 // Function is one function or procedure.
@@ -82,9 +87,12 @@ type Function struct {
 	// PublicExecute reports whether PUBLIC may execute the function, as it may
 	// unless EXECUTE was revoked from it.
 	PublicExecute bool
-	// Uses are what the function's body depends on in the schema, which only
-	// a SQL function with a BEGIN ATOMIC body records (see Use).
+	// Uses are what the function's signature and body depend on in the
+	// schema (see Use). Of a body, only a BEGIN ATOMIC one records them.
 	Uses []Use
+	// Unmodeled is what the function has that the model does not hold and a
+	// DROP FUNCTION would lose, such as "grants"; empty for nothing.
+	Unmodeled string
 }
 
 // routine returns FUNCTION or PROCEDURE, as DDL names f's kind.
