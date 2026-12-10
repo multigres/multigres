@@ -150,6 +150,11 @@ const (
 	// separate policy. It clears when the promotion finishes, or when the grace
 	// lapses and normal detection applies.
 	ProblemLeaderPromotionInProgress ProblemCode = "LeaderPromotionInProgress"
+
+	// ProblemShardRuleStateInvalid: poolers report rules no correct run of the
+	// consensus protocol produces, such as two different rules with the same
+	// number. Alert-only: a human must look before anything is trusted.
+	ProblemShardRuleStateInvalid ProblemCode = "ShardRuleStateInvalid"
 )
 
 // Category groups checks by what they monitor.
