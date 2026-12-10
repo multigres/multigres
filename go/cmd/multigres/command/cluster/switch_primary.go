@@ -26,18 +26,20 @@ import (
 
 	"github.com/multigres/multigres/go/cmd/multigres/command/admin"
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	"github.com/multigres/multigres/go/tools/viperutil"
 )
 
 type switchPrimaryCmd struct {
-	database   viperutil.Value[string]
-	tableGroup viperutil.Value[string]
-	shard      viperutil.Value[string]
-	reason     viperutil.Value[string]
-	yes        viperutil.Value[bool]
-	timeout    viperutil.Value[time.Duration]
+	database    viperutil.Value[string]
+	tableGroup  viperutil.Value[string]
+	shard       viperutil.Value[string]
+	reason      viperutil.Value[string]
+	avoidLeader viperutil.Value[string]
+	yes         viperutil.Value[bool]
+	timeout     viperutil.Value[time.Duration]
 }
 
 // AddSwitchPrimaryCommand registers the switch-primary subcommand.
@@ -56,6 +58,9 @@ func AddSwitchPrimaryCommand(clusterCmd *cobra.Command) {
 		reason: viperutil.Configure(reg, "reason", viperutil.Options[string]{
 			Default: "", FlagName: "reason",
 		}),
+		avoidLeader: viperutil.Configure(reg, "avoid-leader", viperutil.Options[string]{
+			Default: "", FlagName: "avoid-leader",
+		}),
 		yes: viperutil.Configure(reg, "yes", viperutil.Options[bool]{
 			Default: false, FlagName: "yes",
 		}),
@@ -71,22 +76,30 @@ func AddSwitchPrimaryCommand(clusterCmd *cobra.Command) {
 
 New queries for the current primary are rejected with MTF01 so the
 gateway can buffer and retry. The current primary is then restarted as
-a standby and publishes REQUESTING_DEMOTION. Multiorch's recovery engine
+a standby that prefers not to lead. Multiorch's recovery engine
 picks the most-advanced standby and promotes it via the normal
 Recruit/Promote consensus flow.
 
 No pg_rewind is required because the old primary and the new primary
 diverge at the same WAL position.
 
-The command returns as soon as the old primary has been quiesced and
-restarted as a standby. Use "multigres cluster status" to watch for the
-new primary to appear.
+The command waits until a new leader is decided and prints it. It fails
+if the old primary is chosen again, or if no new leader is decided within
+60 seconds.
+
+Pass --avoid-leader with the current primary (cell_name) to make the
+command safe to retry: if another pooler already leads, it reports that
+pooler without resigning anyone.
 
 Examples:
 
   # Graceful switchover
   multigres cluster switch-primary \
-    --database=postgres --reason="maintenance"`,
+    --database=postgres --reason="maintenance"
+
+  # Safe to retry: only moves leadership off zone1_pooler-1
+  multigres cluster switch-primary \
+    --database=postgres --avoid-leader=zone1_pooler-1`,
 		RunE: pf.run,
 	}
 
@@ -94,13 +107,14 @@ Examples:
 	cmd.Flags().String("table-group", pf.tableGroup.Default(), "Table group name")
 	cmd.Flags().String("shard", pf.shard.Default(), "Shard name")
 	cmd.Flags().String("reason", pf.reason.Default(), "Free-text reason for the failover (recorded for audit)")
+	cmd.Flags().String("avoid-leader", pf.avoidLeader.Default(), "Only move leadership off this pooler (cell_name); succeed without resigning if another pooler already leads")
 	cmd.Flags().Bool("yes", pf.yes.Default(), "Skip the interactive confirmation prompt")
 	cmd.Flags().Duration("timeout", pf.timeout.Default(), "Overall RPC timeout")
 	cmd.Flags().String("admin-server", "", "host:port of the multiadmin server (overrides config)")
 
 	viperutil.BindFlags(cmd.Flags(),
 		pf.database, pf.tableGroup, pf.shard,
-		pf.reason, pf.yes, pf.timeout)
+		pf.reason, pf.avoidLeader, pf.yes, pf.timeout)
 
 	clusterCmd.AddCommand(cmd)
 }
@@ -135,7 +149,9 @@ func (pf *switchPrimaryCmd) run(cmd *cobra.Command, _ []string) error {
 	cmd.Printf("Old leader: %s/%s\n",
 		resp.GetOldLeaderId().GetCell(),
 		resp.GetOldLeaderId().GetName())
-	cmd.Printf("Multiorch will elect a new leader. Run \"multigres cluster status\" to monitor.\n")
+	cmd.Printf("New leader: %s/%s\n",
+		resp.GetNewLeaderId().GetCell(),
+		resp.GetNewLeaderId().GetName())
 	return nil
 }
 
@@ -147,6 +163,13 @@ func (pf *switchPrimaryCmd) buildRequest() (*multiadminpb.SwitchPrimaryRequest, 
 			Shard:      pf.shard.Get(),
 		},
 		Reason: pf.reason.Get(),
+	}
+	if avoid := pf.avoidLeader.Get(); avoid != "" {
+		cell, name, err := topoclient.SplitClusterID(avoid)
+		if err != nil {
+			return nil, fmt.Errorf("--avoid-leader: %w", err)
+		}
+		req.AvoidLeaderId = &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: cell, Name: name}
 	}
 
 	return req, nil
