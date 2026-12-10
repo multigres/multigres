@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
@@ -81,9 +80,9 @@ func TestTargetFailoverDuringMigration(t *testing.T) {
 	mt, mtClose := migrationClient(t, primary)
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)

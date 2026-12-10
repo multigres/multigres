@@ -27,7 +27,6 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -42,6 +41,7 @@ import (
 // the real-Postgres complement to the coordinator orchestration unit tests, which
 // assert the call sequencing but cannot exercise the actual PostgreSQL fence.
 func TestActivateHardQuiesceCutsOffSourceWriter(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator quiesce e2e in short mode")
 	}
@@ -84,9 +84,9 @@ func TestActivateHardQuiesceCutsOffSourceWriter(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 		QuiesceRoles: []string{appRole},
 	})
@@ -191,9 +191,9 @@ func TestCreateMigration_RejectsSuperuserQuiesceRole(t *testing.T) {
 
 	_, err = mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 		QuiesceRoles: []string{superRole},
 	})
@@ -232,9 +232,9 @@ func TestCreateMigration_RejectsMissingQuiesceRole(t *testing.T) {
 
 	_, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 		QuiesceRoles: []string{"no-such-role"},
 	})
@@ -275,9 +275,9 @@ func TestCreateMigration_RejectsOwnRoleAsQuiesceRole(t *testing.T) {
 	// quiesce role must be rejected as the DSN's own role.
 	_, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 		QuiesceRoles: []string{"postgres"},
 	})

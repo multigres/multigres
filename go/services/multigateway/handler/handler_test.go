@@ -1043,7 +1043,7 @@ func TestNotePipelinedExecute_TableGroupDDLLeavesTheFlag(t *testing.T) {
 
 func TestNotePipelinedExecute_MigrationDDLLeavesTheFlag(t *testing.T) {
 	for _, sql := range []string{
-		"CREATE MIGRATION m CONNECTION c FOR ALL TABLES",
+		"CREATE MIGRATION m FROM c INTO default FOR ALL TABLES",
 		"ALTER MIGRATION m PHASE IMPORT",
 		"DROP MIGRATION IF EXISTS m",
 		"CREATE CONNECTION c OPTIONS (host 'h')",

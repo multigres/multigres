@@ -20,7 +20,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -62,9 +61,9 @@ func TestSchemaCopyDropsExistingTargetTable(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 		// copy_data defaults true; schema copy is NOT skipped, so it must drop first.
 	})

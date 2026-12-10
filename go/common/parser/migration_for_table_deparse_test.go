@@ -31,20 +31,20 @@ func TestCreateMigrationForTableDeparse(t *testing.T) {
 		want string
 	}{
 		{
-			in:   "CREATE MIGRATION m CONNECTION src FOR TABLE t1",
-			want: "CREATE MIGRATION m CONNECTION src FOR TABLE t1",
+			in:   "CREATE MIGRATION m FROM src INTO default FOR TABLE t1",
+			want: "CREATE MIGRATION m FROM src INTO default FOR TABLE t1",
 		},
 		{
-			in:   "CREATE MIGRATION m CONNECTION src FOR TABLE t1, TABLE public.t2",
-			want: "CREATE MIGRATION m CONNECTION src FOR TABLE t1, public.t2",
+			in:   "CREATE MIGRATION m FROM src INTO default FOR TABLE t1, TABLE public.t2",
+			want: "CREATE MIGRATION m FROM src INTO default FOR TABLE t1, public.t2",
 		},
 		{
-			in:   "CREATE MIGRATION m CONNECTION src FOR TABLES IN SCHEMA s1",
-			want: "CREATE MIGRATION m CONNECTION src FOR TABLES IN SCHEMA s1",
+			in:   "CREATE MIGRATION m FROM src INTO default FOR TABLES IN SCHEMA s1",
+			want: "CREATE MIGRATION m FROM src INTO default FOR TABLES IN SCHEMA s1",
 		},
 		{
-			in:   "CREATE MIGRATION m CONNECTION src FOR ALL TABLES",
-			want: "CREATE MIGRATION m CONNECTION src FOR ALL TABLES",
+			in:   "CREATE MIGRATION m FROM src INTO default FOR ALL TABLES",
+			want: "CREATE MIGRATION m FROM src INTO default FOR ALL TABLES",
 		},
 	}
 	for _, tt := range tests {

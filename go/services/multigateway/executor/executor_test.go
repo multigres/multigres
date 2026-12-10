@@ -1043,7 +1043,7 @@ func TestMigrationDDL_NeverReachesTheBackendForParseOrDescribe(t *testing.T) {
 	state := handler.NewMultigatewayConnectionState()
 
 	for _, sql := range []string{
-		"CREATE MIGRATION m CONNECTION c FOR ALL TABLES",
+		"CREATE MIGRATION m FROM c INTO default FOR ALL TABLES",
 		"ALTER MIGRATION m PHASE IMPORT",
 		"DROP MIGRATION IF EXISTS m",
 		"CREATE CONNECTION c OPTIONS (host 'h')",
@@ -1172,7 +1172,7 @@ func TestMigrationDDL_RejectsBinaryResultFormat(t *testing.T) {
 		mock := &mockExec{}
 		exec := newMigrationConfiguredExecutor(mock)
 		defer exec.planCache.Close()
-		sql := "CREATE MIGRATION m CONNECTION c FOR ALL TABLES"
+		sql := "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES"
 
 		desc, err := exec.Describe(ctx, testConn(), state, makePortalInfoWithResultFormats(t, sql, []int32{1}), nil)
 		require.NoError(t, err)

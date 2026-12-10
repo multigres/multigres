@@ -25,6 +25,7 @@ import (
 // See: https://www.postgresql.org/docs/current/errcodes-appendix.html
 const (
 	PgSSSuccessfulCompletion      = "00000" // successful_completion (used by NOTICE messages)
+	PgSSDeprecatedFeature         = "01P01" // deprecated_feature
 	PgSSProtocolViolation         = "08P01" // protocol_violation
 	PgSSConnectionFailure         = "08006" // connection_failure
 	PgSSFeatureNotSupported       = "0A000" // feature_not_supported

@@ -131,7 +131,10 @@ CREATE TABLE multigres.migration (
 	last_error                text    NOT NULL DEFAULT '',
 	reverse_link_error        text    NOT NULL DEFAULT '',
 	streaming_since           timestamptz,
-	copy_recovery             jsonb
+	copy_recovery             jsonb,
+	operation_id              uuid,
+	source_tablegroup         text    NOT NULL DEFAULT '',
+	source_shard              text    NOT NULL DEFAULT ''
 );
 
 -- migration.MigrationNameUniqueIndexSQL. Partial, so that any number of

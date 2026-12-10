@@ -22,7 +22,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -74,6 +73,7 @@ func containsInOrder(got, want []string) bool {
 // LSNs, and that the journal is retained (still readable) after the DROP removes
 // the migration row.
 func TestMigrationJournalLifecycle(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator journal e2e in short mode")
 	}
@@ -103,10 +103,10 @@ func TestMigrationJournalLifecycle(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			Name:           "ledger",
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			Name:             "ledger",
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)

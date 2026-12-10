@@ -122,7 +122,7 @@ func TestMigrationDDL_PortalStreamExecute(t *testing.T) {
 // --- backend / client error paths ---
 
 func TestMigrationDDL_BackendConfigErrors(t *testing.T) {
-	stmt, _ := parser.ParseSQL("CREATE MIGRATION m CONNECTION c FOR ALL TABLES")
+	stmt, _ := parser.ParseSQL("CREATE MIGRATION m FROM c INTO default FOR ALL TABLES")
 
 	// Client unset: helpers that need the migrator fail.
 	noClient := &MigrationBackend{}
@@ -165,7 +165,7 @@ func TestMigrationDDL_RPCErrors(t *testing.T) {
 	backend := newTestBackend(failMigrator{})
 
 	for _, sql := range []string{
-		"CREATE MIGRATION m CONNECTION c FOR ALL TABLES",
+		"CREATE MIGRATION m FROM c INTO default FOR ALL TABLES",
 		"ALTER MIGRATION m PHASE IMPORT",
 		"ALTER MIGRATION m PHASE EXPORT",
 		"SELECT * FROM multigres.stat_migration WHERE migration_name = 'm'",
@@ -254,22 +254,22 @@ func TestMigrationDDL_CreateMigrationOptionErrors(t *testing.T) {
 	backend := newTestBackend(fake)
 
 	// Unknown WITH option.
-	_, err := runSQL(t, backend, "CREATE MIGRATION m CONNECTION c FOR ALL TABLES WITH (bogus = 1)")
+	_, err := runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (bogus = 1)")
 	assert.ErrorContains(t, err, "bogus")
 
 	// Non-integer sequence_margin.
-	_, err = runSQL(t, backend, "CREATE MIGRATION m CONNECTION c FOR ALL TABLES WITH (sequence_margin = nope)")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (sequence_margin = nope)")
 	assert.ErrorContains(t, err, "integer")
 
 	// All the accepted options in one go.
-	_, err = runSQL(t, backend, "CREATE MIGRATION m CONNECTION c FOR ALL TABLES WITH (copy_data = false, skip_schema_copy = true, sequence_margin = 7)")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (copy_data = false, skip_schema_copy = true, sequence_margin = 7)")
 	require.NoError(t, err)
 
 	// The two options the backend never implemented are gone from the wire
 	// entirely now, so they are rejected like any other unknown option.
-	_, err = runSQL(t, backend, "CREATE MIGRATION m CONNECTION c FOR ALL TABLES WITH (source_publication = pub)")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (source_publication = pub)")
 	assert.ErrorContains(t, err, "source_publication")
-	_, err = runSQL(t, backend, "CREATE MIGRATION m CONNECTION c FOR ALL TABLES WITH (publish_via_partition_root = true)")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (publish_via_partition_root = true)")
 	assert.ErrorContains(t, err, "publish_via_partition_root")
 }
 
@@ -357,71 +357,6 @@ func TestMigrationDDLHelpers_nameList(t *testing.T) {
 	assert.Nil(t, nameList(nil))
 	list := ast.NewNodeList(ast.NewString("a"), ast.NewInteger(1), ast.NewString("b"))
 	assert.Equal(t, []string{"a", "b"}, nameList(list), "non-String entries are skipped")
-}
-
-func TestMigrationDDLHelpers_rangeVarName(t *testing.T) {
-	assert.Equal(t, "", rangeVarName(nil))
-	assert.Equal(t, "orders", rangeVarName(ast.NewRangeVar("orders", "", "")))
-	assert.Equal(t, "public.orders", rangeVarName(ast.NewRangeVar("orders", "public", "")))
-}
-
-func TestMigrationDDLHelpers_selectionObjects(t *testing.T) {
-	nilObj, err := selectionObjects(nil)
-	require.NoError(t, err)
-	assert.Nil(t, nilObj)
-
-	// Multiple plain table entries fold into one TableSpec.
-	rel1 := ast.NewRangeVar("orders", "public", "")
-	rel1.Inh = true
-	tbl1 := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE, ast.NewPublicationTable(rel1, nil, nil))
-	rel2 := ast.NewRangeVar("items", "public", "")
-	rel2.Inh = true
-	tbl2 := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE, ast.NewPublicationTable(rel2, nil, nil))
-	obj, err := selectionObjects(ast.NewNodeList(tbl1, ast.NewString("skip"), tbl2))
-	require.NoError(t, err)
-	assert.Equal(t, []string{"public.orders", "public.items"}, obj.GetTable().GetQualifiedNames())
-
-	// Multiple schema entries fold into one SchemaSpec.
-	schema1 := ast.NewPublicationObjSpecName(ast.PUBLICATIONOBJ_TABLES_IN_SCHEMA, "sales")
-	schema2 := ast.NewPublicationObjSpecName(ast.PUBLICATIONOBJ_TABLES_IN_SCHEMA, "reporting")
-	obj, err = selectionObjects(ast.NewNodeList(schema1, schema2))
-	require.NoError(t, err)
-	assert.Equal(t, []string{"sales", "reporting"}, obj.GetSchema().GetSchemata())
-
-	// Mixing a table and a schema entry is rejected — a migration's FOR clause is
-	// one form or the other, mirroring CREATE PUBLICATION.
-	_, err = selectionObjects(ast.NewNodeList(tbl1, schema1))
-	assert.ErrorContains(t, err, "cannot mix")
-
-	// A column list, WHERE filter, and ONLY are all accepted on the wire (the
-	// wire surface used to carry them) but not backed, so each must fail with a
-	// typed feature_not_supported error (SQLSTATE 0A000) rather than silently
-	// dropping the clause.
-	relOnly := ast.NewRangeVar("orders", "public", "")
-	relOnly.Inh = false
-	only := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE, ast.NewPublicationTable(relOnly, nil, nil))
-	_, err = selectionObjects(ast.NewNodeList(only))
-	assert.ErrorContains(t, err, "ONLY")
-	assert.Equal(t, "0A000", mterrors.ExtractSQLSTATE(err))
-
-	withColumns := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE,
-		ast.NewPublicationTable(rel1, nil, ast.NewNodeList(ast.NewString("id"))))
-	_, err = selectionObjects(ast.NewNodeList(withColumns))
-	assert.ErrorContains(t, err, "column")
-	assert.Equal(t, "0A000", mterrors.ExtractSQLSTATE(err))
-
-	withWhere := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE,
-		ast.NewPublicationTable(rel1, ast.NewString("id > 0"), nil))
-	_, err = selectionObjects(ast.NewNodeList(withWhere))
-	assert.ErrorContains(t, err, "WHERE")
-	assert.Equal(t, "0A000", mterrors.ExtractSQLSTATE(err))
-
-	// An unsupported object type (CURRENT_SCHEMA) is rejected with the same
-	// typed feature_not_supported error as the other not-yet-backed forms above.
-	cur := ast.NewPublicationObjSpec(ast.PUBLICATIONOBJ_TABLES_IN_CUR_SCHEMA)
-	_, err = selectionObjects(ast.NewNodeList(cur))
-	assert.ErrorContains(t, err, "CURRENT_SCHEMA")
-	assert.Equal(t, "0A000", mterrors.ExtractSQLSTATE(err))
 }
 
 func TestMigrationDDLHelpers_applyMigrationOptions(t *testing.T) {

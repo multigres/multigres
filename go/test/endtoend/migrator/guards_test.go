@@ -30,6 +30,7 @@ import (
 // IMPORT-only "start" verb anymore), and calling it again with EXPORT (the
 // current direction) is a no-op.
 func TestMigrationDirectionIdempotence(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
 	}
@@ -54,7 +55,7 @@ func TestMigrationDirectionIdempotence(t *testing.T) {
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
 
-	id := activatedMigration(t, ctx, mt, srcPort, targetDB)
+	id := activatedMigration(t, ctx, setup, mt, srcPort, targetDB)
 
 	// Setting EXPORT again on an already-EXPORTING migration is a no-op.
 	noopResp, err := mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT})

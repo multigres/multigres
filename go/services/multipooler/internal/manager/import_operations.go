@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
+	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 )
 
 // ============================================================================
@@ -41,6 +43,10 @@ import (
 // can, because the import's target is the default tablegroup, whose primary
 // is the catalog primary: the migration rows and the catalog rows are in one
 // database.
+//
+// An import's tables are the foreign tablegroup's tables, which ALTER FOREIGN
+// TABLEGROUP ... ADD TABLES IN SCHEMA registered. They stay members of the
+// source while the import runs.
 //
 // Where the gateway sends traffic while an import runs is not written here:
 // the import does not change it. The switch to the target, and anything after
@@ -87,6 +93,15 @@ FROM multigres.tablegroup t
 LEFT JOIN multigres.foreign_tablegroup f ON f.tablegroup_id = t.tablegroup_id
 LEFT JOIN multigres.connections c ON c.connection_id = f.connection_id
 WHERE t.name = $1`
+
+	// selectImportSourceTablesSQL reads the tables of a tablegroup ($1).
+	selectImportSourceTablesSQL = `SELECT schema_name, table_name FROM multigres.tablegroup_table
+WHERE tablegroup_id = $1 ORDER BY schema_name, table_name`
+
+	// selectImportSourceSelectorsSQL reads a foreign tablegroup's ($1)
+	// selectors, in the order they were stored, a NULL name as empty.
+	selectImportSourceSelectorsSQL = `SELECT kind, coalesce(schema_name, ''), coalesce(table_name, '')
+FROM multigres.foreign_tablegroup_selector WHERE tablegroup_id = $1 ORDER BY selector_id`
 
 	// selectImportSourceShardsSQL reads every shard of a tablegroup ($1).
 	selectImportSourceShardsSQL = `SELECT shard_name, state FROM multigres.shard WHERE tablegroup_id = $1 ORDER BY shard_name`
@@ -163,6 +178,66 @@ func readImportSource(ctx context.Context, tx executor.InternalTx, name string) 
 	return src, nil
 }
 
+// readImportSourceTables reads the tables of the import source src, as
+// "schema.table", sorted.
+func readImportSourceTables(ctx context.Context, tx executor.InternalTx, src importSource) ([]string, error) {
+	result, err := tx.QueryArgs(ctx, selectImportSourceTablesSQL, src.tablegroupID)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the migration source's tables")
+	}
+	tables := make([]string, 0, len(result.Rows))
+	for _, row := range result.Rows {
+		var schema, name string
+		if err := executor.ScanRow(row, &schema, &name); err != nil {
+			return nil, mterrors.Wrap(err, "failed to read the migration source's tables")
+		}
+		tables = append(tables, schema+"."+name)
+	}
+	return tables, nil
+}
+
+// readImportSourceSelectors reads the selectors of the import source src, in
+// the order ADD stored them, refusing one this binary does not understand.
+func readImportSourceSelectors(ctx context.Context, tx executor.InternalTx, src importSource) ([]migration.TableSelector, error) {
+	result, err := tx.QueryArgs(ctx, selectImportSourceSelectorsSQL, src.tablegroupID)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the migration source's table selectors")
+	}
+	selectors := make([]migration.TableSelector, 0, len(result.Rows))
+	for _, row := range result.Rows {
+		var kind, schema, table string
+		if err := executor.ScanRow(row, &kind, &schema, &table); err != nil {
+			return nil, mterrors.Wrap(err, "failed to read the migration source's table selectors")
+		}
+		sel := migration.TableSelector{Kind: migration.TableSelectorKind(kind), Schema: schema, Table: table}
+		if err := sel.Validate(); err != nil {
+			return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "foreign tablegroup %q has an invalid table selector: %v", src.name, err)
+		}
+		selectors = append(selectors, sel)
+	}
+	return selectors, nil
+}
+
+// checkImportTablesUnchanged refuses an import whose tables are not exactly
+// the tables of its source src, members: the migrator resolved its tables
+// from the source's tables, and ALTER FOREIGN TABLEGROUP changed them since.
+// Both lists are sorted here: members come in the database collation's order,
+// which need not be Go's byte order.
+func checkImportTablesUnchanged(src importSource, tables, members []string) error {
+	want := slices.Clone(tables)
+	slices.Sort(want)
+	want = slices.Compact(want)
+	have := slices.Clone(members)
+	slices.Sort(have)
+	if slices.Equal(want, have) {
+		return nil
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the tables of foreign tablegroup %q changed while the migration was being created", src.name), "")
+	diag.Hint = "Run CREATE MIGRATION again."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
 // notReadyImportSource is the error for a foreign tablegroup that cannot be
 // imported from yet, or no longer can.
 func notReadyImportSource(message string) error {
@@ -170,33 +245,50 @@ func notReadyImportSource(message string) error {
 		mtrpcpb.Code_FAILED_PRECONDITION)
 }
 
-// ResolveImportSource returns the name of the connection that serves the
-// foreign tablegroup source, checking that an import can read from it (see
-// readImportSource). It reads the catalog and writes nothing. Only the catalog
+// ResolveImportSource returns the connection that serves the foreign
+// tablegroup source and its tables, checking that an import can read from it
+// (see readImportSource). It reads the catalog and writes nothing;
+// CreateImport checks the source and its tables again. Only the catalog
 // primary answers, so the answer is never older than a write the caller made.
-func (pm *MultipoolerManager) ResolveImportSource(ctx context.Context, source string) (string, error) {
+func (pm *MultipoolerManager) ResolveImportSource(ctx context.Context, source string) (migration.ImportSource, error) {
 	if err := pm.checkCatalogShard(); err != nil {
-		return "", err
+		return migration.ImportSource{}, err
 	}
 	if err := pm.checkCatalogPrimary(ctx); err != nil {
-		return "", mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
+		return migration.ImportSource{}, mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
 	}
 	qs, err := pm.catalogQueryService()
 	if err != nil {
-		return "", err
+		return migration.ImportSource{}, err
 	}
 	execCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
 	defer cancel()
+	generation := pm.catalog.beginRead()
 	tx, err := qs.BeginAdmin(execCtx)
 	if err != nil {
-		return "", mterrors.Wrap(err, "failed to begin catalog transaction")
+		return migration.ImportSource{}, mterrors.Wrap(err, "failed to begin catalog transaction")
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	src, err := readImportSource(execCtx, tx, source)
 	if err != nil {
-		return "", err
+		return migration.ImportSource{}, err
 	}
-	return src.connectionName, nil
+	tables, err := readImportSourceTables(execCtx, tx, src)
+	if err != nil {
+		return migration.ImportSource{}, err
+	}
+	selectors, err := readImportSourceSelectors(execCtx, tx, src)
+	if err != nil {
+		return migration.ImportSource{}, err
+	}
+	// The caller reads the source because of this answer, so it is given only
+	// durable state (see catalogStore). The read is done, so end the
+	// transaction rather than hold its connection through the wait.
+	_ = tx.Rollback(ctx)
+	if _, err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
+		return migration.ImportSource{}, err
+	}
+	return migration.ImportSource{ConnectionName: src.connectionName, Tables: tables, Selectors: selectors}, nil
 }
 
 // importCreation is a request to create an import operation.
@@ -209,6 +301,10 @@ type importCreation struct {
 	connectionID int64
 	// migrationID is the migrator's migration row that drives the import.
 	migrationID int64
+	// tables are the tables the import imports, as "schema.table": the
+	// migrator's own list, which it stores with its migration row. The write
+	// fails unless they are still exactly the source's tables.
+	tables []string
 }
 
 // CreateImport creates, in one catalog write, the import operation
@@ -220,8 +316,8 @@ type importCreation struct {
 // ResolveImportSource); the write fails if source is no longer an import
 // source served by it. It is refused while another unfinished operation acts
 // on either tablegroup (see checkImportTableGroupsUnused).
-func (pm *MultipoolerManager) CreateImport(ctx context.Context, operationID, source string, connectionID, migrationID int64, write func(context.Context, executor.InternalTx) error) error {
-	creation := importCreation{operationID: operationID, source: source, connectionID: connectionID, migrationID: migrationID}
+func (pm *MultipoolerManager) CreateImport(ctx context.Context, operationID, source string, connectionID, migrationID int64, tables []string, write func(context.Context, executor.InternalTx) error) error {
+	creation := importCreation{operationID: operationID, source: source, connectionID: connectionID, migrationID: migrationID, tables: tables}
 	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		change, err := createImportOperation(ctx, tx, creation)
 		if err != nil {
@@ -257,6 +353,13 @@ func createImportOperation(ctx context.Context, tx executor.InternalTx, c import
 			"foreign tablegroup %q is now served by connection %q, not the one the migration resolved it to", c.source, src.connectionName))
 	}
 	if err := checkImportTableGroupsUnused(ctx, tx, src); err != nil {
+		return catalogNoSnapshotChange, err
+	}
+	members, err := readImportSourceTables(ctx, tx, src)
+	if err != nil {
+		return catalogNoSnapshotChange, err
+	}
+	if err := checkImportTablesUnchanged(src, c.tables, members); err != nil {
 		return catalogNoSnapshotChange, err
 	}
 

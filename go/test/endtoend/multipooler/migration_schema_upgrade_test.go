@@ -34,10 +34,12 @@ import (
 )
 
 // migrationUpgradeColumns are the multigres.migration columns that shards
-// bootstrapped before the fence-and-quiesce change lack.
+// bootstrapped before the fence-and-quiesce change, or before migrations ran
+// as operations, lack.
 var migrationUpgradeColumns = []string{
 	"owner_role", "quiesce_roles", "public_had_connect",
 	"quiesce_applied", "quiesce_role_conn_limits", "quiesce_roles_had_connect",
+	"operation_id", "source_tablegroup", "source_shard",
 }
 
 func migrationColumns(t *testing.T, db *sql.DB) []string {

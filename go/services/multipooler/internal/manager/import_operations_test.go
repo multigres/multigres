@@ -20,7 +20,9 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,20 +40,32 @@ const testImportConnectionID = int64(40)
 
 // importSourceResults returns the reads of an import from srctg (catalog id 2)
 // as an active foreign tablegroup served by connection 40, with its one active
-// shard 0-inf, into the default tablegroup (catalog id 1). No operation uses
-// either tablegroup.
+// shard 0-inf and its one table public.orders, into the default tablegroup
+// (catalog id 1). No operation uses either tablegroup.
 func importSourceResults() map[string]*sqltypes.Result {
 	return map[string]*sqltypes.Result{
 		selectImportSourceSQL: mock.MakeQueryResult([]string{"tablegroup_id", "state", "connection_id", "name"},
 			[][]any{{2, "active", testImportConnectionID, "v2conn"}}),
 		selectImportSourceShardsSQL: mock.MakeQueryResult([]string{"shard_name", "state"},
 			[][]any{{"0-inf", "active"}}),
-		selectTableGroupIDSQL: mock.MakeQueryResult([]string{"tablegroup_id"}, [][]any{{1}}),
+		selectTableGroupIDSQL:       mock.MakeQueryResult([]string{"tablegroup_id"}, [][]any{{1}}),
+		selectImportSourceTablesSQL: importSourceTablesResult("public.orders"),
 	}
 }
 
+// importSourceTablesResult is selectImportSourceTablesSQL's read of tables
+// ("schema.table").
+func importSourceTablesResult(tables ...string) *sqltypes.Result {
+	rows := make([][]any, 0, len(tables))
+	for _, t := range tables {
+		schema, name, _ := strings.Cut(t, ".")
+		rows = append(rows, []any{schema, name})
+	}
+	return mock.MakeQueryResult([]string{"schema_name", "table_name"}, rows)
+}
+
 // importReads are the statements an import creation reads with.
-var importReads = []string{selectImportSourceSQL, selectImportSourceShardsSQL, selectTableGroupIDSQL, selectTableGroupOperationSQL}
+var importReads = []string{selectImportSourceSQL, selectImportSourceShardsSQL, selectTableGroupIDSQL, selectTableGroupOperationSQL, selectImportSourceTablesSQL}
 
 // importWrites returns the statements tx recorded, without the reads.
 func importWrites(tx *fakeCatalogTx) []fakeCatalogCall {
@@ -65,7 +79,7 @@ func importWrites(tx *fakeCatalogTx) []fakeCatalogCall {
 }
 
 func testImportCreation() importCreation {
-	return importCreation{operationID: importOp, source: "srctg", connectionID: testImportConnectionID, migrationID: 77}
+	return importCreation{operationID: importOp, source: "srctg", connectionID: testImportConnectionID, migrationID: 77, tables: []string{"public.orders"}}
 }
 
 func TestCreateImportOperation(t *testing.T) {
@@ -75,7 +89,7 @@ func TestCreateImportOperation(t *testing.T) {
 	assert.Equal(t, catalogNoSnapshotChange, change, "an import changes nothing a routing snapshot holds")
 
 	writes := importWrites(tx)
-	require.Len(t, writes, 1)
+	require.Len(t, writes, 1, "the operation is the only write: the tables stay members of the source")
 	assert.Equal(t, insertImportOperationSQL, writes[0].sql)
 	assert.Equal(t, []any{importOp, importOperationKind, importStatePreparing}, writes[0].args[:3])
 	var request importOperationRequest
@@ -90,6 +104,36 @@ func TestCreateImportOperation(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []any{int64(2), int64(1)}, checked, "no other operation may use the source or default")
+}
+
+func TestCreateImportOperation_RefusesChangedTables(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		members []string
+		tables  []string
+	}{
+		{name: "a table added", members: []string{"public.items", "public.orders"}, tables: []string{"public.orders"}},
+		{name: "a table removed", members: []string{"public.orders"}, tables: []string{"public.items", "public.orders"}},
+		{name: "all tables removed", tables: []string{"public.orders"}},
+		{name: "a table replaced", members: []string{"public.items"}, tables: []string{"public.orders"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			results := importSourceResults()
+			results[selectImportSourceTablesSQL] = importSourceTablesResult(tt.members...)
+			tx := &fakeCatalogTx{results: results}
+			c := testImportCreation()
+			c.tables = tt.tables
+			_, err := createImportOperation(context.Background(), tx, c)
+			require.Error(t, err)
+			assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+			var diag *mterrors.PgDiagnostic
+			require.ErrorAs(t, err, &diag)
+			assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+			assert.Equal(t, `the tables of foreign tablegroup "srctg" changed while the migration was being created`, diag.Message)
+			assert.Equal(t, "Run CREATE MIGRATION again.", diag.Hint)
+			assert.Empty(t, importWrites(tx), "nothing is written")
+		})
+	}
 }
 
 func TestCreateImportOperation_CanonicalOperationID(t *testing.T) {
@@ -309,7 +353,7 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		expectImport(env)
 		var ran bool
-		err := env.pm.CreateImport(t.Context(), importOp, "srctg", testImportConnectionID, 77, func(ctx context.Context, tx executor.InternalTx) error {
+		err := env.pm.CreateImport(t.Context(), importOp, "srctg", testImportConnectionID, 77, []string{"public.orders"}, func(ctx context.Context, tx executor.InternalTx) error {
 			ran = true
 			assert.NotEmpty(t, env.queriesMatching("INSERT INTO multigres.operation"), "the operation is written first")
 			return nil
@@ -322,7 +366,7 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	t.Run("the caller's failure rolls back", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		expectImport(env)
-		err := env.pm.CreateImport(t.Context(), importOp, "srctg", testImportConnectionID, 77, func(context.Context, executor.InternalTx) error {
+		err := env.pm.CreateImport(t.Context(), importOp, "srctg", testImportConnectionID, 77, []string{"public.orders"}, func(context.Context, executor.InternalTx) error {
 			return errors.New("insert migration failed")
 		})
 		require.ErrorContains(t, err, "insert migration failed")
@@ -333,7 +377,7 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		results := importSourceResults()
 		results[selectImportSourceSQL] = mock.MakeQueryResult([]string{"tablegroup_id", "state", "connection_id", "name"}, nil)
 		env.expectCatalogWrite(results)
-		err := env.pm.CreateImport(t.Context(), importOp, "srctg", testImportConnectionID, 77, func(context.Context, executor.InternalTx) error {
+		err := env.pm.CreateImport(t.Context(), importOp, "srctg", testImportConnectionID, 77, []string{"public.orders"}, func(context.Context, executor.InternalTx) error {
 			t.Fatal("the caller's write ran")
 			return nil
 		})
@@ -360,4 +404,44 @@ func TestCancelImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ran)
 	assert.Equal(t, "COMMIT", env.queries[len(env.queries)-1])
+}
+
+// The catalog lists a tablegroup's tables in the database collation's order,
+// which can differ from Go's byte order: with a linguistic collation,
+// public.accounts sorts before public.Users.
+func TestCheckImportTablesUnchanged_IgnoresTheCollationOrder(t *testing.T) {
+	src := importSource{name: "v2"}
+	tables := []string{"public.Users", "public.accounts"}
+	require.NoError(t, checkImportTablesUnchanged(src, tables, []string{"public.accounts", "public.Users"}))
+	require.NoError(t, checkImportTablesUnchanged(src, tables, []string{"public.Users", "public.accounts"}))
+
+	err := checkImportTablesUnchanged(src, tables, []string{"public.accounts"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "changed while the migration was being created")
+}
+
+// The migrator connects to the source because of this answer, so it is refused
+// until the cohort holds what the read saw.
+func TestResolveImportSource_AnswersOnlyWithDurableState(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.env.expectPrimary()
+	st.env.expectPrimary()
+	expect := func(sql string, columns []string, row ...any) {
+		st.env.expect("^"+regexp.QuoteMeta(sql)+"$", columns, [][]any{row})
+	}
+	expect(selectImportSourceSQL, []string{"tablegroup_id", "state", "connection_id", "name"}, int64(7), "active", int64(3), "src")
+	expect(selectImportSourceShardsSQL, []string{"shard_name", "state"}, "0-inf", "active")
+	expect(selectImportSourceTablesSQL, []string{"schema_name", "table_name"}, "public", "orders")
+	expect(selectImportSourceSelectorsSQL, []string{"kind", "schema_name", "table_name"}, "schema", "public", "")
+	st.set("0/100", "0/50")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, err := st.env.pm.ResolveImportSource(ctx, "legacy")
+	require.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
+
+	st.set("0/100", "0/100")
+	src, err := st.env.pm.ResolveImportSource(t.Context(), "legacy")
+	require.NoError(t, err)
+	require.Equal(t, []string{"public.orders"}, src.Tables)
 }

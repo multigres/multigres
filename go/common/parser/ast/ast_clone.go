@@ -1749,6 +1749,8 @@ func CloneRefOfCreateMigrationStmt(n *CreateMigrationStmt) *CreateMigrationStmt 
 	}
 	out := *n
 	out.BaseNode = CloneBaseNode(n.BaseNode)
+	out.SourceShards = CloneRefOfNodeList(n.SourceShards)
+	out.TargetShards = CloneRefOfNodeList(n.TargetShards)
 	out.Objects = CloneRefOfNodeList(n.Objects)
 	out.Options = CloneRefOfNodeList(n.Options)
 	return &out

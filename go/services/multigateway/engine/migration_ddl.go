@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
@@ -51,6 +52,15 @@ type MigrationBackend struct {
 
 	TargetDatabase   string
 	TargetTableGroup string
+}
+
+// targetTableGroup is the tablegroup new migrations go into: the default
+// tablegroup when the backend does not name one.
+func (b *MigrationBackend) targetTableGroup() string {
+	if b == nil || b.TargetTableGroup == "" {
+		return constants.DefaultTableGroup
+	}
+	return b.TargetTableGroup
 }
 
 func (b *MigrationBackend) client() (migratorpb.MigratorClient, error) {
@@ -257,6 +267,43 @@ func (m *MigrationDDL) execute(ctx context.Context, includeFields bool, callerRo
 }
 
 func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrationStmt, callerRole string) (*sqltypes.Result, error) {
+	if s.Connection != "" {
+		return m.createMigrationFromConnection(ctx, s, callerRole)
+	}
+	if err := checkSupportedMigration(s, m.backend.targetTableGroup()); err != nil {
+		return nil, err
+	}
+	client, err := m.backend.client()
+	if err != nil {
+		return nil, err
+	}
+	req := &migratorpb.CreateMigrationRequest{
+		Migration: &migratorpb.MigrationRecord{
+			Name:             s.Name,
+			SourceTablegroup: s.Source,
+			Target: &clustermetadatapb.ShardRef{
+				Database:   m.backend.TargetDatabase,
+				TableGroup: m.backend.TargetTableGroup,
+			},
+			Objects: &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_All{All: true}},
+		},
+		Options:    &migratorpb.MigrationOptions{},
+		CallerRole: callerRole,
+	}
+	if err := applyMigrationOptions(req, s.Options); err != nil {
+		return nil, err
+	}
+	if _, err := client.CreateMigration(ctx, req); err != nil {
+		return nil, err
+	}
+	return commandTag("CREATE MIGRATION"), nil
+}
+
+// createMigrationFromConnection runs the deprecated CREATE MIGRATION ...
+// CONNECTION form: a migration from a connection, of the tables its FOR list
+// names, into the backend's target. It has no catalog operation. It succeeds
+// with a deprecation notice.
+func (m *MigrationDDL) createMigrationFromConnection(ctx context.Context, s *ast.CreateMigrationStmt, callerRole string) (*sqltypes.Result, error) {
 	client, err := m.backend.client()
 	if err != nil {
 		return nil, err
@@ -267,7 +314,7 @@ func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrati
 			ConnectionName: s.Connection,
 			Target: &clustermetadatapb.ShardRef{
 				Database:   m.backend.TargetDatabase,
-				TableGroup: m.backend.TargetTableGroup,
+				TableGroup: m.backend.targetTableGroup(),
 			},
 		},
 		Options:    &migratorpb.MigrationOptions{},
@@ -288,7 +335,43 @@ func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrati
 	if _, err := client.CreateMigration(ctx, req); err != nil {
 		return nil, err
 	}
-	return commandTag("CREATE MIGRATION"), nil
+	result := commandTag("CREATE MIGRATION")
+	result.Notices = []*mterrors.PgDiagnostic{connectionMigrationDeprecatedNotice()}
+	return result, nil
+}
+
+// connectionMigrationDeprecatedNotice is the notice of the deprecated CREATE
+// MIGRATION ... CONNECTION form.
+func connectionMigrationDeprecatedNotice() *mterrors.PgDiagnostic {
+	notice := mterrors.NewPgNotice("NOTICE", mterrors.PgSSDeprecatedFeature,
+		"CREATE MIGRATION ... CONNECTION is deprecated", "")
+	notice.Hint = "Use CREATE FOREIGN TABLEGROUP, ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA and CREATE MIGRATION ... FROM ... INTO ... instead."
+	return notice
+}
+
+// checkSupportedMigration refuses, with feature_not_supported, every CREATE
+// MIGRATION form but the one this release runs: a whole database imported
+// from a foreign tablegroup into the target tablegroup, the default one.
+// The gateway plans every statement against the default tablegroup, so the
+// migration must take all tables and the target must be that tablegroup.
+// Whether the source is a foreign tablegroup, and an active one, is the
+// migrator's check: it reads the catalog.
+func checkSupportedMigration(s *ast.CreateMigrationStmt, target string) error {
+	switch {
+	case s.Target == "":
+		return mterrors.NewFeatureNotSupported(fmt.Sprintf(
+			"CREATE MIGRATION ... INTO SHARDS is not supported: tablegroup %q cannot be resharded by a migration yet", s.Source))
+	case s.SourceShards != nil || s.TargetShards != nil:
+		return mterrors.NewFeatureNotSupported(
+			"CREATE MIGRATION ... SHARDS is not supported: a migration moves every shard of its source")
+	case s.Target != target:
+		return mterrors.NewFeatureNotSupported(fmt.Sprintf(
+			"CREATE MIGRATION ... INTO %s is not supported: a migration must be INTO %s", s.Target, target))
+	case !s.ForAllTables:
+		return mterrors.NewFeatureNotSupported(
+			"CREATE MIGRATION ... FOR <objects> is not supported: a migration takes all tables (FOR ALL TABLES, the default)")
+	}
+	return nil
 }
 
 // refByName addresses a migration by its unique name, for the DDL primitive's
@@ -959,12 +1042,13 @@ func connectionDSN(list *ast.NodeList) (string, error) {
 	return pgutil.ConnInfoString(kv), nil
 }
 
-// selectionObjects converts a pub_obj_list from the FOR clause into a single
-// migrator SelectionObject: a table list or a schema list, never a mix,
-// mirroring Postgres's own restriction that CREATE PUBLICATION's FOR clause is
-// one form or the other. Per-table column lists, WHERE filters, and ONLY
-// exclusions are not carried on the wire, so a caller that specifies any of
-// them gets an explicit error rather than a silently dropped clause.
+// selectionObjects converts a pub_obj_list from the CONNECTION form's FOR
+// clause into a single migrator SelectionObject: a table list or a schema
+// list, never a mix, mirroring Postgres's own restriction that CREATE
+// PUBLICATION's FOR clause is one form or the other. Per-table column lists,
+// WHERE filters, and ONLY exclusions are not carried on the wire, so a caller
+// that specifies any of them gets an explicit error rather than a silently
+// dropped clause.
 func selectionObjects(list *ast.NodeList) (*migratorpb.SelectionObject, error) {
 	if list == nil {
 		return nil, nil

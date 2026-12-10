@@ -128,10 +128,13 @@ barrier, and never on saving and restoring slot state.
    leader-election signals rather than pinning to a backend.
 3. **The source is always reached by a DSN, stored in a separate, named Connection.** A `Connection`
    (`multigres.connections` on the catalog shard — created with `CREATE CONNECTION <name> ...` over gateway SQL, or
-   `CreateConnectionRequest` over gRPC) holds the source DSN; a migration references one by name
-   (`connection_name`/`--connection`) rather than supplying source details itself, so the same Connection is reusable
-   across migrations. Connections are immutable, and a migration's connection is fixed when it is created. For a
-   **multigres-shard source** the stored DSN targets that shard's **gateway**,
+   `CreateConnectionRequest` over gRPC) holds the source DSN, and a foreign tablegroup (`CREATE FOREIGN TABLEGROUP
+   <name> CONNECTION <connection>`) wraps it. A migration names that tablegroup (`FROM <name>` /
+   `source_tablegroup`/`--from`) rather than supplying source details itself, takes the tablegroup's registered tables,
+   and reads its DSN from the connection that serves it (reported back as `connection_name`). The deprecated
+   `CREATE MIGRATION … CONNECTION <connection>` form (`connection_name` in the request) still names the connection
+   directly and the tables to migrate, with no catalog operation. Connections are immutable, and a migration's
+   connection is fixed when it is created. For a **multigres-shard source** the stored DSN targets that shard's **gateway**,
    which routes to the current source primary and re-pins across a source-primary failover; for an **on-prem/standalone
    Postgres** (no shard/pooler) the DSN connects directly (incl. TLS) — the "logical replication between non-multinode
    instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
@@ -434,9 +437,11 @@ sequenceDiagram
     end
     participant TGT as Target PG
     Note over POOL: pooler SERVING
-    OP->>GW: CREATE MIGRATION accounts ...
+    OP->>GW: CREATE MIGRATION accounts FROM v2 INTO default
     GW->>MIG: forward to migrator (MODE_WRITABLE)
-    MIG->>TGT: INSERT multigres.migration (phase=CREATED)
+    MIG->>MGR: resolve v2's connection (catalog)
+    MIG->>MGR: create the import, with the migration row
+    MGR->>TGT: one catalog transaction: INSERT multigres.operation (import),<br/>multigres.migration (phase=CREATED)
     MIG-->>OP: phase=CREATED
     Note over MGR,POOL: serving hold — postgres-monitor tick (~5s), async
     MGR->>TGT: read multigres.migration (a non-EXPORTING migration exists)
@@ -450,6 +455,14 @@ it. The flip is monitor-driven (within one tick); the first `SetMigrationDirecti
 synchronous drain barrier before its destructive setup, and if create is followed immediately by it that barrier
 guarantees non-serving before any table is dropped. `CREATE MIGRATION` is also drivable via `mg` / multiadmin (the RPC
 front door, which works at every phase).
+
+A migration is an import from a foreign tablegroup into the default tablegroup, the catalog shard, so the migration
+row lives in the same database as the catalog. The coordinator creates it inside the catalog write that creates the
+import's operation (`ImportCatalog` in `ports.go`, served by the manager): the two commit or roll back together.
+`DROP MIGRATION … FORCE` tears the replication link down first, then deletes the row in the catalog write that moves
+the operation to `failed`; if the pooler fails between the two, the row stays and the drop can be run again. The
+import does not change where the gateway sends traffic. Switching an import (`PHASE EXPORT`) is not implemented yet;
+until it is, `PHASE EXPORT` and a drop without `FORCE` are refused for an import.
 
 ### SetMigrationDirection
 
@@ -1123,10 +1136,10 @@ switch](#failover-during-a-direction-switch-crash-safe-switch)_ for the crash-sa
 
 ### Options (for `create-migration`)
 
-- `--connection <name>` — the stored Connection (its DSN, full libpq options incl. TLS) this migration reads its
-  source from; create one first with gateway SQL `CREATE CONNECTION <name> ...` (there is no CLI command for this
-  yet). Whether that DSN targets a multigres shard's gateway or a plain on-prem/standalone Postgres directly is just
-  a property of the DSN string itself — the coordinator does not distinguish the two.
+- `--from <tablegroup>` — the foreign tablegroup this migration imports from; it must be active. The migration reads
+  its source from the stored Connection that serves it (its DSN, full libpq options incl. TLS). Create both first
+  with gateway SQL, `CREATE CONNECTION <name> ...` and `CREATE FOREIGN TABLEGROUP <name> CONNECTION <connection>`
+  (there are no CLI commands for these yet).
 - `--target-database <name>`, `--target-table-group <name>` (optional; only the default tablegroup). There is no shard
   flag: the migration takes its shard from the tablegroup.
 - `--name <name>` — optional, unique per target database; addresses the migration in place of the generated id.
@@ -1150,9 +1163,10 @@ forwards to the catalog shard's current primary, which reads its own local rows.
 
 Each command forwards to the multiadmin RPC in parentheses; the trailing arrow is the phase transition it causes.
 
-- **`create-migration`** — record config only (no DB changes); see Options for source addressing. The Connection it
-  reads from (`--connection`) must already exist — there is no CLI command to create one yet; create it first with
-  gateway SQL `CREATE CONNECTION`. (`CreateMigration`) → `CREATED`.
+- **`create-migration`** — record config, and create the import's catalog operation (no changes to
+  either database's data); see Options for source addressing. The foreign tablegroup it imports from (`--from`) must
+  already exist and be active — there is no CLI command to create one yet; create it first with gateway SQL
+  `CREATE FOREIGN TABLEGROUP`. (`CreateMigration`) → `CREATED`.
 - **`set-migration-direction --direction=import`** — on a not-yet-started migration, begin it: validate → schema
   copy → publication → subscription → catch-up, landing in `IMPORTING`, **not serving**; on an `EXPORTING`
   migration, the rollback (see below). (`SetMigrationDirection`) `CREATED` → `IMPORTING`, or `EXPORTING` →
@@ -1207,7 +1221,8 @@ GetConnectionResponse`, `ListConnections(ListConnectionsRequest) → ListConnect
   `DropConnection(DropConnectionRequest) → DropConnectionResponse` — manage the stored, named source Connections
   migrations reference (see _[Design decisions](#design-decisions)_, item 3). No CLI commands wrap these yet; they are
   reachable over gRPC/multiadmin and over gateway SQL (`CREATE`/`DROP`/`SHOW CONNECTION[S]`).
-- Every RPC's response carries both the migration's static `MigrationRecord` (id, name, `connection_name`, target,
+- Every RPC's response carries both the migration's static `MigrationRecord` (id, name, `source_tablegroup`,
+  `operation_id`, `connection_name`, target,
   table selection, `sequence_margin`) and its live `MigrationStatus` (phase, `active_direction`, lag, `caught_up`,
   per-table copy progress, `last_error`); `serving` is not itself a field — it follows `active_direction`/phase (see
   _[Serving gate](#serving-gate)_) and `SetMigrationDirection` is the one operator verb that drives it.

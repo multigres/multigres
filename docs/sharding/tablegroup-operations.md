@@ -282,6 +282,11 @@ tablegroup uses it: the migrator's `DropConnection` refuses it as in use
 the connection: when the drop completes, or when a cancelled creation that no
 provisioner claimed is deleted.
 
+`CREATE MIGRATION` imports a foreign tablegroup's tables, its members. They
+stay its members until the import's cutover: the catalog write that creates
+the import's operation moves no table, and neither does cancelling the import.
+Membership is plain placement, which no operation owns.
+
 A tablegroup is either foreign or managed, and `CreateTableGroup` never creates
 a foreign one. The default tablegroup is never foreign. A foreign tablegroup's shard
 cannot be split: no operation changes a tablegroup's shards after creation yet
@@ -332,8 +337,9 @@ writes them; with `DROP` and `all_tables` it deletes them. Any other request
 `ADD` also records what it was asked for in
 `multigres.foreign_tablegroup_selector`: one row per selector, with a `kind`
 and the names it carries. The members are the resolution; the selectors are
-the intent, which can be resolved again later. A member does not point at the
-selector that produced it. `kind` is validated in Go (`migration.TableSelector`), not in SQL, so a new
+the intent, which a later check re-resolves (`migration.DiffSourceTables`) and
+a future refresh will. A member does not point at the selector that produced
+it. `kind` is validated in Go (`migration.TableSelector`), not in SQL, so a new
 form needs no catalog format change: `all_tables` names no schema or table,
 `schema` a schema, and `table` a schema and a table. Only `schema` is written
 today, once per distinct schema. The selectors are deleted with the members by
@@ -405,6 +411,12 @@ Refusals, by status and SQLSTATE:
 
 `DropForeignTableGroup` refuses a foreign tablegroup that has tables, with a
 hint to remove them with `ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES`.
+
+`migration.DiffSourceTables` compares the members with a fresh resolution of
+the stored selectors: the tables the external database has that are not
+members, and the members it no longer has. `CREATE MIGRATION` refuses an
+import from a foreign tablegroup when either list is not empty, naming the
+tables.
 
 ## Completion
 

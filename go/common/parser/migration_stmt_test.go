@@ -111,34 +111,139 @@ func TestParseAlterConnectionIsGone(t *testing.T) {
 }
 
 func TestParseCreateMigration(t *testing.T) {
-	all := parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES")
-	cm, ok := all.(*ast.CreateMigrationStmt)
-	require.True(t, ok, "got %T", all)
-	assert.Equal(t, "m", cm.Name)
-	assert.Equal(t, "onprem", cm.Connection)
+	shards := func(l *ast.NodeList) []string {
+		if l == nil {
+			return nil
+		}
+		var out []string
+		for _, it := range l.Items {
+			out = append(out, it.(*ast.String).SVal)
+		}
+		return out
+	}
+
+	// The V1 form: FOR defaults to ALL TABLES.
+	cm := parseOne(t, "CREATE MIGRATION v2_in FROM v2 INTO default").(*ast.CreateMigrationStmt)
+	assert.Equal(t, "v2_in", cm.Name)
+	assert.Equal(t, "v2", cm.Source)
+	assert.Equal(t, "default", cm.Target)
+	assert.Nil(t, cm.SourceShards)
+	assert.Nil(t, cm.TargetShards)
 	assert.True(t, cm.ForAllTables)
 	assert.Nil(t, cm.Objects)
+	assert.False(t, cm.IfNotExists)
 
-	tables := parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR TABLE orders, customers WITH (copy_data = true, sequence_margin = 1000)")
-	cm2 := tables.(*ast.CreateMigrationStmt)
-	assert.False(t, cm2.ForAllTables)
-	require.NotNil(t, cm2.Objects)
-	assert.Len(t, cm2.Objects.Items, 2)
-	require.NotNil(t, cm2.Options)
-	assert.Len(t, cm2.Options.Items, 2)
+	cm = parseOne(t, "CREATE MIGRATION IF NOT EXISTS v2_in FROM v2 INTO default FOR ALL TABLES WITH (copy_data = true)").(*ast.CreateMigrationStmt)
+	assert.True(t, cm.IfNotExists)
+	assert.True(t, cm.ForAllTables)
+	require.NotNil(t, cm.Options)
+	assert.Len(t, cm.Options.Items, 1)
 
-	schema := parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR TABLES IN SCHEMA public")
-	cm3 := schema.(*ast.CreateMigrationStmt)
-	require.NotNil(t, cm3.Objects)
-	assert.Len(t, cm3.Objects.Items, 1)
+	// A move of some tables.
+	cm = parseOne(t, "CREATE MIGRATION tpcc_out FROM default INTO tpcc FOR TABLES IN SCHEMA tpcc").(*ast.CreateMigrationStmt)
+	assert.Equal(t, "default", cm.Source)
+	assert.Equal(t, "tpcc", cm.Target)
+	assert.False(t, cm.ForAllTables)
+	require.NotNil(t, cm.Objects)
+	assert.Len(t, cm.Objects.Items, 1)
 
-	ine := parseOne(t, "CREATE MIGRATION IF NOT EXISTS m CONNECTION onprem FOR ALL TABLES")
-	assert.True(t, ine.(*ast.CreateMigrationStmt).IfNotExists)
+	cm = parseOne(t, "CREATE MIGRATION m FROM a INTO b FOR TABLE orders, customers WITH (copy_data = true, sequence_margin = 1000)").(*ast.CreateMigrationStmt)
+	require.NotNil(t, cm.Objects)
+	assert.Len(t, cm.Objects.Items, 2)
+	assert.Len(t, cm.Options.Items, 2)
 
-	qualified := parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR TABLE sales.orders (id, total) WHERE (total > 0)")
-	cm4 := qualified.(*ast.CreateMigrationStmt)
-	require.NotNil(t, cm4.Objects)
-	assert.Len(t, cm4.Objects.Items, 1)
+	cm = parseOne(t, "CREATE MIGRATION m FROM a INTO b FOR TABLE sales.orders (id, total) WHERE (total > 0)").(*ast.CreateMigrationStmt)
+	assert.Len(t, cm.Objects.Items, 1)
+
+	// Reshards: new shards of the source, with or without the source's
+	// shards named.
+	cm = parseOne(t, "CREATE MIGRATION tpcc_split FROM tpcc INTO SHARDS ('0-80', '80-inf')").(*ast.CreateMigrationStmt)
+	assert.Equal(t, "tpcc", cm.Source)
+	assert.Empty(t, cm.Target)
+	assert.Equal(t, []string{"0-80", "80-inf"}, shards(cm.TargetShards))
+
+	cm = parseOne(t, "CREATE MIGRATION s FROM tpcc SHARDS ('0-80') INTO SHARDS ('0-40', '40-80')").(*ast.CreateMigrationStmt)
+	assert.Equal(t, []string{"0-80"}, shards(cm.SourceShards))
+	assert.Equal(t, []string{"0-40", "40-80"}, shards(cm.TargetShards))
+
+	// Shards on both sides of a move.
+	cm = parseOne(t, "CREATE MIGRATION m FROM ext SHARDS ('0-inf') INTO app SHARDS ('0-80', '80-inf') FOR TABLE t").(*ast.CreateMigrationStmt)
+	assert.Equal(t, "ext", cm.Source)
+	assert.Equal(t, []string{"0-inf"}, shards(cm.SourceShards))
+	assert.Equal(t, "app", cm.Target)
+	assert.Equal(t, []string{"0-80", "80-inf"}, shards(cm.TargetShards))
+
+	// "shards" is an unreserved keyword, so it still names a tablegroup.
+	cm = parseOne(t, "CREATE MIGRATION m FROM shards INTO shards SHARDS ('0-inf')").(*ast.CreateMigrationStmt)
+	assert.Equal(t, "shards", cm.Source)
+	assert.Equal(t, "shards", cm.Target)
+	assert.Equal(t, []string{"0-inf"}, shards(cm.TargetShards))
+}
+
+// TestParseCreateMigrationConnection covers the deprecated CONNECTION form,
+// which names a connection instead of the tablegroups.
+func TestParseCreateMigrationConnection(t *testing.T) {
+	cm := parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES").(*ast.CreateMigrationStmt)
+	assert.Equal(t, "m", cm.Name)
+	assert.Equal(t, "onprem", cm.Connection)
+	assert.Empty(t, cm.Source)
+	assert.Empty(t, cm.Target)
+	assert.True(t, cm.ForAllTables)
+	assert.False(t, cm.IfNotExists)
+
+	cm = parseOne(t, "CREATE MIGRATION IF NOT EXISTS m CONNECTION onprem FOR TABLE public.orders WITH (copy_data = false)").(*ast.CreateMigrationStmt)
+	assert.True(t, cm.IfNotExists)
+	assert.Equal(t, "onprem", cm.Connection)
+	assert.False(t, cm.ForAllTables)
+	require.NotNil(t, cm.Objects)
+	assert.Len(t, cm.Objects.Items, 1)
+	require.NotNil(t, cm.Options)
+	assert.Len(t, cm.Options.Items, 1)
+}
+
+// TestParseCreateMigrationRejects covers forms the grammar refuses.
+func TestParseCreateMigrationRejects(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE MIGRATION m CONNECTION onprem",
+		"CREATE MIGRATION m CONNECTION onprem FROM v2 INTO default",
+		"CREATE MIGRATION m FROM v2",
+		"CREATE MIGRATION m INTO default",
+		"CREATE MIGRATION m FROM v2 INTO",
+		"CREATE MIGRATION m FROM v2 INTO default FOR",
+		"CREATE MIGRATION m FROM v2 SHARDS () INTO default",
+		"CREATE MIGRATION m FROM v2 INTO default SHARDS ('0-inf') SHARDS ('0-inf')",
+	} {
+		_, err := ParseSQL(sql)
+		assert.Error(t, err, sql)
+	}
+}
+
+// TestCreateMigrationRoundTrip checks that SqlString re-parses to the same
+// statement for every form.
+func TestCreateMigrationRoundTrip(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE MIGRATION v2_in FROM v2 INTO default",
+		"CREATE MIGRATION IF NOT EXISTS v2_in FROM v2 INTO default WITH (copy_data = false)",
+		"CREATE MIGRATION m FROM default INTO tpcc FOR TABLES IN SCHEMA tpcc",
+		"CREATE MIGRATION m FROM a INTO b FOR TABLE sales.orders, public.items",
+		"CREATE MIGRATION s FROM tpcc SHARDS ('0-80') INTO SHARDS ('0-40', '40-80')",
+		"CREATE MIGRATION m FROM ext SHARDS ('0-inf') INTO app SHARDS ('0-80', '80-inf')",
+		"CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES",
+		"CREATE MIGRATION IF NOT EXISTS m CONNECTION onprem FOR TABLE public.orders WITH (copy_data = false)",
+	} {
+		first := parseOne(t, sql).(*ast.CreateMigrationStmt)
+		rendered := first.SqlString()
+		second := parseOne(t, rendered).(*ast.CreateMigrationStmt)
+		assert.Equal(t, rendered, second.SqlString(), "%s renders stably", sql)
+		assert.Equal(t, first.Connection, second.Connection, sql)
+		assert.Equal(t, first.Source, second.Source, sql)
+		assert.Equal(t, first.Target, second.Target, sql)
+		assert.Equal(t, first.ForAllTables, second.ForAllTables, sql)
+	}
+	assert.Equal(t, "CREATE MIGRATION v2_in FROM v2 INTO default FOR ALL TABLES",
+		parseOne(t, "CREATE MIGRATION v2_in FROM v2 INTO default").SqlString())
+	assert.Equal(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES",
+		parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES").SqlString())
 }
 
 func TestParseAlterMigration(t *testing.T) {
@@ -268,7 +373,7 @@ func TestParseDropMigration(t *testing.T) {
 func TestParseMigrationFactoredForms(t *testing.T) {
 	// Mixed FOR list: tables and a schema interleaved (pub_obj_list with
 	// CONTINUATION resolution).
-	mixed := parseOne(t, "CREATE MIGRATION m CONNECTION c FOR TABLE a, TABLES IN SCHEMA s, TABLE b").(*ast.CreateMigrationStmt)
+	mixed := parseOne(t, "CREATE MIGRATION m FROM c INTO default FOR TABLE a, TABLES IN SCHEMA s, TABLE b").(*ast.CreateMigrationStmt)
 	assert.False(t, mixed.ForAllTables)
 	require.NotNil(t, mixed.Objects)
 	assert.Len(t, mixed.Objects.Items, 3)

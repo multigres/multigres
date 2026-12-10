@@ -20,7 +20,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -61,7 +60,9 @@ func seedResolutionSource(t *testing.T, ctx context.Context, port int) {
 // TestCreateMigrationTableResolution drives create-migration (validation only, no
 // replication) across the table-selection matrix and asserts the resolved table
 // list, wildcard/explicit dedup, and the create-time errors for missing schemas,
-// missing tables, and unusable replica identities.
+// missing tables, and unusable replica identities. A migration from a foreign
+// tablegroup takes the tablegroup's tables, so the matrix uses the deprecated
+// connection form, which still takes the tables it names.
 func TestCreateMigrationTableResolution(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -103,7 +104,7 @@ func TestCreateMigrationTableResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 				Migration: &migratorpb.MigrationRecord{
-					Target:         &clustermetadatapb.ShardRef{Database: targetDB},
+					Target:         importTarget(targetDB),
 					ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
 					Objects:        sel(tc.tables...),
 				},

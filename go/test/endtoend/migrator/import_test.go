@@ -23,17 +23,16 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
 )
 
-// TestImportHappyPathAndDrop drives a full IMPORT through the multipooler-hosted
-// Migrator service: create -> start -> catch up -> stream -> drop (default
-// drain), verifying rows land, streaming works, teardown removes the
-// subscription, and the target's identity sequence is advanced so the
-// standalone target can take writes without a PK collision.
+// TestImportHappyPathAndDrop drives an IMPORT through the multipooler-hosted
+// Migrator service: create -> start -> catch up -> stream -> drop, verifying
+// rows land, streaming works, and teardown removes the subscription. An import
+// cannot complete before it switches to its target, so the drop is a FORCE
+// cancellation.
 func TestImportHappyPathAndDrop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -57,9 +56,9 @@ func TestImportHappyPathAndDrop(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)
@@ -98,9 +97,14 @@ func TestImportHappyPathAndDrop(t *testing.T) {
 		return ok && n == 4
 	}, 30*time.Second, 500*time.Millisecond, "streamed insert must reach the target")
 
-	// Drop with the default drain: quiesce source, drain, advance target
-	// sequences, tear down.
+	// An import completes by switching to its target first, which is still to
+	// come, so it cannot be dropped gracefully yet. FORCE cancels it and tears
+	// the link down.
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id)})
+	require.Error(t, err)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Contains(t, err.Error(), "has not switched to its target")
+	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
 	require.NoError(t, err)
 
 	// The subscription must be gone on the target.
@@ -111,14 +115,6 @@ func TestImportHappyPathAndDrop(t *testing.T) {
 		}
 		return string(res[0].Rows[0].Values[0]) == "0"
 	}, 30*time.Second, 500*time.Millisecond, "subscription must be dropped")
-
-	// The target retains all data and its identity sequence was advanced past
-	// the copied max, so a fresh insert does not collide on the primary key.
-	_, err = tc.Query(ctx, "INSERT INTO public.orders (v) VALUES ('e')")
-	require.NoError(t, err, "target must be write-safe after drop (sequence advanced)")
-	n, ok := countRows(t, ctx, tc, "public.orders")
-	require.True(t, ok)
-	require.Equal(t, 5, n, "target retains migrated data plus the new row")
 }
 
 // TestDropForceVsDefault verifies drop's guardrails: the default refuses a
@@ -146,9 +142,9 @@ func TestDropForceVsDefault(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)

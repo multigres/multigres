@@ -17,6 +17,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -73,22 +74,13 @@ type fakeMigrator struct {
 	nextConnID int64
 }
 
-// checkConnectionExists simulates the real coordinator's CreateMigration
-// validation: a non-empty connection_name must name a connection already
-// created via CreateConnection (or seeded into f.conns).
-func (f *fakeMigrator) checkConnectionExists(name string) error {
-	if name == "" {
-		return nil
-	}
-	if _, ok := f.conns[name]; !ok {
-		return status.Errorf(codes.NotFound, "connection %q does not exist", name)
-	}
-	return nil
-}
+// missingSourceTableGroup is the source tablegroup fakeMigrator reports
+// does not exist, as the real migrator does for a tablegroup the catalog lacks.
+const missingSourceTableGroup = "nope"
 
 func (f *fakeMigrator) CreateMigration(_ context.Context, in *migratorpb.CreateMigrationRequest, _ ...grpc.CallOption) (*migratorpb.CreateMigrationResponse, error) {
-	if err := f.checkConnectionExists(in.GetMigration().GetConnectionName()); err != nil {
-		return nil, err
+	if in.GetMigration().GetSourceTablegroup() == missingSourceTableGroup {
+		return nil, status.Errorf(codes.NotFound, "tablegroup %q does not exist", missingSourceTableGroup)
 	}
 	f.create = in
 	return &migratorpb.CreateMigrationResponse{}, nil
@@ -172,8 +164,9 @@ func (f *fakeMigrator) DropConnection(_ context.Context, in *migratorpb.DropConn
 
 func newTestBackend(fake migratorpb.MigratorClient) *MigrationBackend {
 	return &MigrationBackend{
-		Client:         func() migratorpb.MigratorClient { return fake },
-		TargetDatabase: "appdb",
+		Client:           func() migratorpb.MigratorClient { return fake },
+		TargetDatabase:   "appdb",
+		TargetTableGroup: "default",
 	}
 }
 
@@ -399,32 +392,161 @@ func TestMigrationDDL_ConnectionOptionsAreSentAsWritten(t *testing.T) {
 }
 
 func TestMigrationDDL_CreateMigration(t *testing.T) {
-	fake := &fakeMigrator{conns: map[string]*migratorpb.Connection{"onprem": {Id: 1, Name: "onprem", Dsn: "host=src dbname=app"}}}
+	fake := &fakeMigrator{}
 	backend := newTestBackend(fake)
 
-	_, err := runSQL(t, backend, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES")
+	_, err := runSQL(t, backend, "CREATE MIGRATION v2_in FROM v2 INTO default")
 	require.NoError(t, err)
 	require.NotNil(t, fake.create)
-	assert.Equal(t, "m", fake.create.GetMigration().GetName())
-	assert.Equal(t, "onprem", fake.create.GetMigration().GetConnectionName())
-	assert.Equal(t, "appdb", fake.create.GetMigration().GetTarget().GetDatabase())
-	assert.Empty(t, fake.create.GetMigration().GetTarget().GetShard(), "a migration takes its shard from its tablegroup")
-	assert.True(t, fake.create.GetMigration().GetObjects().GetAll())
+	mig := fake.create.GetMigration()
+	assert.Equal(t, "v2_in", mig.GetName())
+	assert.Equal(t, "v2", mig.GetSourceTablegroup())
+	assert.Empty(t, mig.GetConnectionName(), "the migrator resolves the source's connection")
+	assert.Equal(t, "appdb", mig.GetTarget().GetDatabase())
+	assert.Equal(t, "default", mig.GetTarget().GetTableGroup())
+	assert.Empty(t, mig.GetTarget().GetShard(), "a migration takes its shard from its tablegroup")
+	assert.True(t, mig.GetObjects().GetAll(), "FOR defaults to ALL TABLES")
 
-	_, err = runSQL(t, backend, "CREATE MIGRATION m2 CONNECTION onprem FOR TABLE orders, customers WITH (copy_data = false, sequence_margin = 5)")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m2 FROM v2 INTO default FOR ALL TABLES WITH (copy_data = false, sequence_margin = 5)")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"orders", "customers"}, fake.create.GetMigration().GetObjects().GetTable().GetQualifiedNames())
+	assert.True(t, fake.create.GetMigration().GetObjects().GetAll())
 	assert.True(t, fake.create.GetOptions().GetSkipCopyData())
 	assert.Equal(t, int64(5), fake.create.GetMigration().GetSequenceMargin())
 
-	// schema selection
+	// The migrator's refusal reaches the client.
+	_, err = runSQL(t, backend, "CREATE MIGRATION bad FROM "+missingSourceTableGroup+" INTO default")
+	assert.ErrorContains(t, err, missingSourceTableGroup)
+}
+
+// TestMigrationDDL_CreateMigrationFromConnection covers the deprecated CONNECTION
+// form: it sends the connection and the FOR list to the migrator, as before
+// the FROM form, and succeeds with a deprecation notice.
+func TestMigrationDDL_CreateMigrationFromConnection(t *testing.T) {
+	fake := &fakeMigrator{}
+	backend := newTestBackend(fake)
+
+	res, err := runSQL(t, backend, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES")
+	require.NoError(t, err)
+	require.NotNil(t, fake.create)
+	mig := fake.create.GetMigration()
+	assert.Equal(t, "m", mig.GetName())
+	assert.Equal(t, "onprem", mig.GetConnectionName())
+	assert.Empty(t, mig.GetSourceTablegroup())
+	assert.Equal(t, "appdb", mig.GetTarget().GetDatabase())
+	assert.Equal(t, "default", mig.GetTarget().GetTableGroup())
+	assert.Empty(t, mig.GetTarget().GetShard(), "a migration names no shard")
+	assert.True(t, mig.GetObjects().GetAll())
+	assert.Equal(t, "CREATE MIGRATION", res.CommandTag)
+	require.Len(t, res.Notices, 1)
+	notice := res.Notices[0]
+	assert.Equal(t, byte('N'), notice.MessageType)
+	assert.Equal(t, "NOTICE", notice.Severity)
+	assert.Equal(t, mterrors.PgSSDeprecatedFeature, notice.Code)
+	assert.Equal(t, "CREATE MIGRATION ... CONNECTION is deprecated", notice.Message)
+	assert.Equal(t, "Use CREATE FOREIGN TABLEGROUP, ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA and CREATE MIGRATION ... FROM ... INTO ... instead.", notice.Hint)
+
+	_, err = runSQL(t, backend, "CREATE MIGRATION m2 CONNECTION onprem FOR TABLE orders, public.customers WITH (copy_data = false, sequence_margin = 5)")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"orders", "public.customers"}, fake.create.GetMigration().GetObjects().GetTable().GetQualifiedNames())
+	assert.True(t, fake.create.GetOptions().GetSkipCopyData())
+	assert.Equal(t, int64(5), fake.create.GetMigration().GetSequenceMargin())
+
 	_, err = runSQL(t, backend, "CREATE MIGRATION m3 CONNECTION onprem FOR TABLES IN SCHEMA public")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"public"}, fake.create.GetMigration().GetObjects().GetSchema().GetSchemata())
 
-	// unknown connection
-	_, err = runSQL(t, backend, "CREATE MIGRATION bad CONNECTION nope FOR ALL TABLES")
-	assert.ErrorContains(t, err, "nope")
+	fake.create = nil
+	_, err = runSQL(t, backend, "CREATE MIGRATION m4 CONNECTION onprem FOR TABLE ONLY orders")
+	require.Error(t, err)
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, mterrors.ExtractSQLSTATE(err))
+	assert.Nil(t, fake.create, "the migrator is not called")
+}
+
+func TestMigrationDDLHelpers_rangeVarName(t *testing.T) {
+	assert.Equal(t, "", rangeVarName(nil))
+	assert.Equal(t, "orders", rangeVarName(ast.NewRangeVar("orders", "", "")))
+	assert.Equal(t, "public.orders", rangeVarName(ast.NewRangeVar("orders", "public", "")))
+}
+
+func TestMigrationDDLHelpers_selectionObjects(t *testing.T) {
+	nilObj, err := selectionObjects(nil)
+	require.NoError(t, err)
+	assert.Nil(t, nilObj)
+
+	// Multiple plain table entries fold into one TableSpec.
+	rel1 := ast.NewRangeVar("orders", "public", "")
+	rel1.Inh = true
+	tbl1 := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE, ast.NewPublicationTable(rel1, nil, nil))
+	rel2 := ast.NewRangeVar("items", "public", "")
+	rel2.Inh = true
+	tbl2 := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE, ast.NewPublicationTable(rel2, nil, nil))
+	obj, err := selectionObjects(ast.NewNodeList(tbl1, ast.NewString("skip"), tbl2))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"public.orders", "public.items"}, obj.GetTable().GetQualifiedNames())
+
+	// Multiple schema entries fold into one SchemaSpec.
+	schema1 := ast.NewPublicationObjSpecName(ast.PUBLICATIONOBJ_TABLES_IN_SCHEMA, "sales")
+	schema2 := ast.NewPublicationObjSpecName(ast.PUBLICATIONOBJ_TABLES_IN_SCHEMA, "reporting")
+	obj, err = selectionObjects(ast.NewNodeList(schema1, schema2))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sales", "reporting"}, obj.GetSchema().GetSchemata())
+
+	// Mixing a table and a schema entry is rejected, as CREATE PUBLICATION
+	// rejects it.
+	_, err = selectionObjects(ast.NewNodeList(tbl1, schema1))
+	assert.ErrorContains(t, err, "cannot mix")
+
+	// A column list, a WHERE filter and ONLY are not carried on the wire, so
+	// each fails with feature_not_supported rather than being dropped.
+	relOnly := ast.NewRangeVar("orders", "public", "")
+	relOnly.Inh = false
+	only := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE, ast.NewPublicationTable(relOnly, nil, nil))
+	_, err = selectionObjects(ast.NewNodeList(only))
+	assert.ErrorContains(t, err, "ONLY")
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, mterrors.ExtractSQLSTATE(err))
+
+	withColumns := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE,
+		ast.NewPublicationTable(rel1, nil, ast.NewNodeList(ast.NewString("id"))))
+	_, err = selectionObjects(ast.NewNodeList(withColumns))
+	assert.ErrorContains(t, err, "column")
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, mterrors.ExtractSQLSTATE(err))
+
+	withWhere := ast.NewPublicationObjSpecTable(ast.PUBLICATIONOBJ_TABLE,
+		ast.NewPublicationTable(rel1, ast.NewString("id > 0"), nil))
+	_, err = selectionObjects(ast.NewNodeList(withWhere))
+	assert.ErrorContains(t, err, "WHERE")
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, mterrors.ExtractSQLSTATE(err))
+
+	cur := ast.NewPublicationObjSpec(ast.PUBLICATIONOBJ_TABLES_IN_CUR_SCHEMA)
+	_, err = selectionObjects(ast.NewNodeList(cur))
+	assert.ErrorContains(t, err, "CURRENT_SCHEMA")
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, mterrors.ExtractSQLSTATE(err))
+}
+
+// TestMigrationDDL_CreateMigrationRefusesWhatV1DoesNot covers every CREATE
+// MIGRATION form the grammar takes but this release does not run: each is
+// refused with feature_not_supported before the migrator is called.
+func TestMigrationDDL_CreateMigrationRefusesWhatV1DoesNot(t *testing.T) {
+	for _, tt := range []struct{ sql, contains string }{
+		{"CREATE MIGRATION m FROM v2 INTO tpcc", "INTO tpcc is not supported"},
+		{"CREATE MIGRATION m FROM default INTO tpcc FOR TABLES IN SCHEMA tpcc", "INTO tpcc is not supported"},
+		{"CREATE MIGRATION m FROM tpcc INTO SHARDS ('0-80', '80-inf')", "INTO SHARDS is not supported"},
+		{"CREATE MIGRATION m FROM v2 SHARDS ('0-inf') INTO default", "SHARDS is not supported"},
+		{"CREATE MIGRATION m FROM v2 INTO default SHARDS ('0-inf')", "SHARDS is not supported"},
+		{"CREATE MIGRATION m FROM v2 INTO default FOR TABLE orders", "FOR <objects> is not supported"},
+		{"CREATE MIGRATION m FROM v2 INTO default FOR TABLES IN SCHEMA public", "FOR <objects> is not supported"},
+	} {
+		t.Run(tt.sql, func(t *testing.T) {
+			fake := &fakeMigrator{}
+			_, err := runSQL(t, newTestBackend(fake), tt.sql)
+			require.Error(t, err)
+			var diag *mterrors.PgDiagnostic
+			require.True(t, errors.As(err, &diag), "a PostgreSQL error: %v", err)
+			assert.Equal(t, mterrors.PgSSFeatureNotSupported, diag.Code)
+			assert.Contains(t, diag.Message, tt.contains)
+			assert.Nil(t, fake.create, "the migrator is not called")
+		})
+	}
 }
 
 // TestMigrationDDL_PhaseImportSetsCallerRole is the regression test for the
@@ -592,7 +714,7 @@ func TestMigrationDDL_StringRedactsConnectionPassword(t *testing.T) {
 		assert.Contains(t, s, "src", "the connection name is still useful to keep for debugging")
 	})
 	t.Run("other migration statements are logged in full", func(t *testing.T) {
-		stmts, err := parser.ParseSQL("CREATE MIGRATION m CONNECTION src FOR ALL TABLES")
+		stmts, err := parser.ParseSQL("CREATE MIGRATION m FROM src INTO default FOR ALL TABLES")
 		require.NoError(t, err)
 		p := NewMigrationDDL(stmts[0].SqlString(), stmts[0], nil)
 		assert.Contains(t, p.String(), "CREATE MIGRATION")

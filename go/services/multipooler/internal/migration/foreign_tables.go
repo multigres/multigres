@@ -30,10 +30,11 @@ import (
 // A foreign tablegroup's members are the external database's tables its
 // selectors name: ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA stores a
 // selector per schema and registers what they resolve to. ResolveSourceTables
-// is that resolution: the ordinary and partitioned tables the connection's
-// role owns, in the selected schemas, without partitions. A partition is not a
-// table of its own to a foreign tablegroup; its rows belong to its parent. The
-// resolution reports the partitions it left out, so that a caller can refuse a set whose
+// is that resolution, and DiffSourceTables compares it with the members later:
+// the ordinary and partitioned tables the connection's role owns, in the
+// selected schemas, without partitions. A partition is not a table of its own
+// to a foreign tablegroup; its rows belong to its parent. The resolution
+// reports the partitions it left out, so that a caller can refuse a set whose
 // partitions' parents are not in it. A table that belongs to an extension is
 // the extension's, not the application's: the resolution leaves it out and
 // reports it. An unlogged table is reported too, since logical replication
@@ -284,6 +285,46 @@ func ResolveSourceTables(ctx context.Context, conn *backingconn.Conn, selectors 
 
 // emptySearchPathSQL empties the session's search_path.
 const emptySearchPathSQL = `SELECT pg_catalog.set_config('search_path', '', false)`
+
+// DiffSourceTables resolves the tables selectors name as ResolveSourceTables
+// does, and compares them with members, a foreign tablegroup's qualified
+// table names. missing are the tables the source has that are not members;
+// extra are the members the source no longer has (or that the role no longer
+// owns). Both are sorted. A selected schema the source no longer has
+// contributes no table, so its members are extra. It only reads.
+func DiffSourceTables(ctx context.Context, conn *backingconn.Conn, selectors []TableSelector, members []string) (missing, extra []string, err error) {
+	resolved, err := ResolveSourceTables(ctx, conn, selectors)
+	if err != nil {
+		return nil, nil, err
+	}
+	missing, extra = diffTables(resolved.Tables, members)
+	return missing, extra, nil
+}
+
+// diffTables compares the tables a resolution found with members: missing are
+// the tables that are not members, extra the members that were not found.
+// Both are sorted and unique.
+func diffTables(found []SourceTable, members []string) (missing, extra []string) {
+	current := make(map[string]bool, len(found))
+	for _, t := range found {
+		current[t.QualifiedName()] = true
+	}
+	memberSet := make(map[string]bool, len(members))
+	for _, m := range members {
+		memberSet[m] = true
+		if !current[m] {
+			extra = append(extra, m)
+		}
+	}
+	for name := range current {
+		if !memberSet[name] {
+			missing = append(missing, name)
+		}
+	}
+	slices.Sort(missing)
+	slices.Sort(extra)
+	return missing, slices.Compact(extra)
+}
 
 // resolveTables is ResolveSourceTables on an open source, for schemas.
 func (s *source) resolveTables(schemas []string) (*SourceTables, error) {

@@ -108,7 +108,7 @@ func AddCreateMigrationCommand() *cobra.Command {
 		Short: "Create a table migration from a Postgres source into a Multigres target",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f := cmd.Flags()
-			connection, _ := f.GetString("connection")
+			source, _ := f.GetString("from")
 			targetDB, _ := f.GetString("target-database")
 			targetTableGroup, _ := f.GetString("target-table-group")
 			name, _ := f.GetString("name")
@@ -132,9 +132,9 @@ func AddCreateMigrationCommand() *cobra.Command {
 						Database:   targetDB,
 						TableGroup: targetTableGroup,
 					},
-					Name:           name,
-					ConnectionName: connection,
-					Objects:        objects,
+					Name:             name,
+					SourceTablegroup: source,
+					Objects:          objects,
 				},
 				Options: &migratorpb.MigrationOptions{
 					SkipSchemaCopy: skipSchemaCopy,
@@ -155,7 +155,7 @@ func AddCreateMigrationCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
-	cmd.Flags().String("connection", "", "name of a stored Connection to read the source from (create one first via gateway SQL CREATE CONNECTION)")
+	cmd.Flags().String("from", "", "the foreign tablegroup to import from (create it first via gateway SQL CREATE FOREIGN TABLEGROUP ... CONNECTION)")
 	cmd.Flags().String("target-database", "", "target multigres database")
 	cmd.Flags().String("target-table-group", "", "target table group (optional; only the default tablegroup is supported). The migration takes its shard from it")
 	cmd.Flags().String("name", "", "optional migration name, unique per target database (addresses the migration in place of its id)")

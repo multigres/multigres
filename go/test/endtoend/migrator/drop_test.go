@@ -41,6 +41,7 @@ import (
 // restores serving, and tears down the EXPORT-side objects (proving it took the
 // correct, export, direction rather than the import one).
 func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator drop e2e in short mode")
 	}
@@ -66,7 +67,7 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
 
-	id := activatedMigration(t, ctx, mt, srcPort, targetDB)
+	id := activatedMigration(t, ctx, setup, mt, srcPort, targetDB)
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
 		"activate (EXPORT) must make the target serve")
 
@@ -107,6 +108,7 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 // non-serving). The phase is rolled back to its streaming state so the shard keeps
 // serving, and a later drop — once the link recovers — completes normally.
 func TestGracefulDropDrainFailurePreservesServing(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator drop e2e in short mode")
 	}
@@ -132,7 +134,7 @@ func TestGracefulDropDrainFailurePreservesServing(t *testing.T) {
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
 
-	id := activatedMigration(t, ctx, mt, srcPort, targetDB)
+	id := activatedMigration(t, ctx, setup, mt, srcPort, targetDB)
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
 		"activate (EXPORT) must make the target serve")
 
@@ -181,13 +183,13 @@ func TestGracefulDropDrainFailurePreservesServing(t *testing.T) {
 
 // activatedMigration creates, starts, and activates a one-table IMPORT migration,
 // returning its id once it is EXPORTING (live). Shared setup for the drop tests.
-func activatedMigration(t *testing.T, ctx context.Context, mt migratorpb.MigratorClient, srcPort int, targetDB string) int64 {
+func activatedMigration(t *testing.T, ctx context.Context, setup *shardsetup.ShardSetup, mt migratorpb.MigratorClient, srcPort int, targetDB string) int64 {
 	t.Helper()
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)

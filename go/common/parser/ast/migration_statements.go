@@ -187,21 +187,53 @@ type MigrationTables struct {
 	Objects      *NodeList // *PublicationObjSpec list; nil when ForAllTables
 }
 
+// MigrationEndpoint is one side of a CREATE MIGRATION: FROM's tablegroup and
+// shards, or INTO's. Not an AST Node; a grammar-only value type.
+type MigrationEndpoint struct {
+	// TableGroup is empty for INTO SHARDS (...), new shards of the source.
+	TableGroup string
+	// Shards is the SHARDS ('range', ...) list, *String items; nil when
+	// omitted.
+	Shards *NodeList
+}
+
 // CreateMigrationStmt represents
-// `CREATE MIGRATION name CONNECTION conn { FOR ALL TABLES | FOR obj [, ...] } [WITH (...)]`.
+//
+//	CREATE MIGRATION [IF NOT EXISTS] name
+//	    FROM source [SHARDS ('range', ...)]
+//	    INTO { target [SHARDS ('range', ...)] | SHARDS ('range', ...) }
+//	    [FOR { ALL TABLES | obj [, ...] }] [WITH (...)]
+//
+// An omitted FOR is FOR ALL TABLES. It also represents the deprecated form
+//
+//	CREATE MIGRATION [IF NOT EXISTS] name CONNECTION conn
+//	    FOR { ALL TABLES | obj [, ...] } [WITH (...)]
+//
+// which names a connection instead of the tablegroups: Connection is set, and
+// Source, Target and their shards are empty.
 type CreateMigrationStmt struct {
 	BaseNode
 	Name         string
-	Connection   string
+	Connection   string    // the deprecated CONNECTION form's connection
+	Source       string    // FROM's tablegroup
+	SourceShards *NodeList // FROM's SHARDS list, *String items; nil when omitted
+	Target       string    // INTO's tablegroup; empty for INTO SHARDS (...)
+	TargetShards *NodeList // INTO's SHARDS list, *String items; nil when omitted
 	ForAllTables bool
 	Objects      *NodeList // *PublicationObjSpec list; nil when ForAllTables
 	Options      *NodeList // WITH options, a DefElem list; may be nil
 	IfNotExists  bool
 }
 
-func NewCreateMigrationStmt(name, connection string, tables *MigrationTables, options *NodeList, ifNotExists bool) *CreateMigrationStmt {
+func NewCreateMigrationStmt(name string, source, target *MigrationEndpoint, tables *MigrationTables, options *NodeList, ifNotExists bool) *CreateMigrationStmt {
+	if source == nil {
+		source = &MigrationEndpoint{}
+	}
+	if target == nil {
+		target = &MigrationEndpoint{}
+	}
 	if tables == nil {
-		tables = &MigrationTables{}
+		tables = &MigrationTables{ForAllTables: true}
 	}
 	// Resolve the CONTINUATION entries the grammar emits for the ambiguous
 	// bare-name forms in the FOR list, exactly as CREATE PUBLICATION does.
@@ -211,12 +243,23 @@ func NewCreateMigrationStmt(name, connection string, tables *MigrationTables, op
 	return &CreateMigrationStmt{
 		BaseNode:     BaseNode{Tag: T_CreateMigrationStmt},
 		Name:         name,
-		Connection:   connection,
+		Source:       source.TableGroup,
+		SourceShards: source.Shards,
+		Target:       target.TableGroup,
+		TargetShards: target.Shards,
 		ForAllTables: tables.ForAllTables,
 		Objects:      tables.Objects,
 		Options:      options,
 		IfNotExists:  ifNotExists,
 	}
+}
+
+// NewCreateMigrationConnectionStmt builds the deprecated CREATE MIGRATION ...
+// CONNECTION form.
+func NewCreateMigrationConnectionStmt(name, connection string, tables *MigrationTables, options *NodeList, ifNotExists bool) *CreateMigrationStmt {
+	n := NewCreateMigrationStmt(name, nil, nil, tables, options, ifNotExists)
+	n.Connection = connection
+	return n
 }
 
 func (n *CreateMigrationStmt) String() string {
@@ -232,31 +275,56 @@ func (n *CreateMigrationStmt) SqlString() string {
 		b.WriteString("IF NOT EXISTS ")
 	}
 	b.WriteString(QuoteIdentifier(n.Name))
-	b.WriteString(" CONNECTION ")
-	b.WriteString(QuoteIdentifier(n.Connection))
-	if n.ForAllTables {
-		b.WriteString(" FOR ALL TABLES")
+	if n.Connection != "" {
+		b.WriteString(" CONNECTION ")
+		b.WriteString(QuoteIdentifier(n.Connection))
 	} else {
-		// Reuse the CREATE PUBLICATION object-list renderer since PublicationObjSpec
-		// has no SqlString of its own; calling it directly panics. FOR is mandatory
-		// in the grammar, so a nil/empty Objects here only happens when the
-		// statement was built directly rather than parsed; fall back to the
-		// syntax that still re-parses rather than silently omitting FOR.
-		list := ""
-		if n.Objects != nil {
-			list = formatPubObjList(n.Objects)
+		b.WriteString(" FROM ")
+		b.WriteString(migrationTableGroupSQL(n.Source))
+		if n.SourceShards != nil {
+			b.WriteString(" SHARDS ")
+			b.WriteString(shardRangeListSql(n.SourceShards))
 		}
-		if list == "" {
-			list = "ALL TABLES"
+		b.WriteString(" INTO ")
+		if n.Target != "" {
+			b.WriteString(migrationTableGroupSQL(n.Target))
+			if n.TargetShards != nil {
+				b.WriteString(" ")
+			}
 		}
-		b.WriteString(" FOR ")
-		b.WriteString(list)
+		if n.TargetShards != nil || n.Target == "" {
+			b.WriteString("SHARDS ")
+			b.WriteString(shardRangeListSql(n.TargetShards))
+		}
 	}
+	// Reuse the CREATE PUBLICATION object-list renderer since PublicationObjSpec
+	// has no SqlString of its own; calling it directly panics. An empty list,
+	// only possible for a statement built directly rather than parsed, renders
+	// as the default, ALL TABLES.
+	list := ""
+	if !n.ForAllTables && n.Objects != nil {
+		list = formatPubObjList(n.Objects)
+	}
+	if list == "" {
+		list = "ALL TABLES"
+	}
+	b.WriteString(" FOR ")
+	b.WriteString(list)
 	if n.Options != nil && len(n.Options.Items) > 0 {
 		b.WriteString(" WITH ")
 		b.WriteString(optionListSQL(n.Options))
 	}
 	return b.String()
+}
+
+// migrationTableGroupSQL renders a migration's tablegroup name. The default
+// tablegroup's name is a reserved keyword, which the grammar takes bare as a
+// migration's tablegroup, so it is rendered bare too.
+func migrationTableGroupSQL(name string) string {
+	if name == "default" {
+		return "default"
+	}
+	return QuoteIdentifier(name)
 }
 
 // MigrationDirection is the replication direction a PHASE action sets. The

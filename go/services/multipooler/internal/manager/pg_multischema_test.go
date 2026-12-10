@@ -175,6 +175,9 @@ var currentMigrationColumns = [][]any{
 	{"quiesce_role_conn_limits"},
 	{"quiesce_roles_had_connect"},
 	{"copy_recovery"},
+	{"operation_id"},
+	{"source_tablegroup"},
+	{"source_shard"},
 }
 
 // A tenure checks for missing objects without comparing view definitions.

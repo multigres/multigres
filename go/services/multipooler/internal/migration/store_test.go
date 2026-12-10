@@ -191,6 +191,41 @@ func TestStoreInsert(t *testing.T) {
 	require.Nil(t, s.cache, "Insert invalidates the cache")
 }
 
+// InsertIn and DeleteIn write in the caller's transaction, which they never
+// commit or roll back, and record the import's operation and source.
+func TestStoreInsertInAndDeleteIn(t *testing.T) {
+	s := NewStore(&fakeQS{})
+	tx := &fakeTx{}
+	ctx := context.Background()
+
+	s.cache = map[int64]*Migration{7: {ID: 7}}
+	m := &Migration{
+		ID: 1, Phase: PhaseCreated, ConnectionID: 42, TargetDatabase: "d",
+		Tables:           []string{"public.orders"},
+		SourceTableGroup: "v2", SourceShard: "0-inf", OperationID: "11111111-1111-1111-1111-111111111111",
+	}
+	require.NoError(t, s.InsertIn(ctx, tx, m))
+	require.False(t, tx.committed)
+	require.False(t, tx.rolledBack)
+	require.Nil(t, s.cache, "InsertIn drops the cache")
+	require.Equal(t, insertMigrationSQL, tx.calls[0].sql)
+	args := tx.calls[0].args
+	require.Equal(t, []any{"11111111-1111-1111-1111-111111111111", "v2", "0-inf"}, args[len(args)-3:])
+	require.Contains(t, tx.calls[1].sql, "migration_tables")
+
+	s.cache = map[int64]*Migration{1: m}
+	require.NoError(t, s.DeleteIn(ctx, tx, 1))
+	require.Equal(t, qsArgCall{sql: deleteMigrationSQL, args: []any{int64(1)}}, tx.calls[2])
+	require.False(t, tx.committed)
+	require.Nil(t, s.cache, "DeleteIn drops the cache")
+
+	// A migration without an operation stores a NULL operation and no source.
+	tx = &fakeTx{}
+	require.NoError(t, s.InsertIn(ctx, tx, &Migration{ID: 2, Phase: PhaseCreated, ConnectionID: 42}))
+	args = tx.calls[0].args
+	require.Equal(t, []any{nil, "", ""}, args[len(args)-3:])
+}
+
 func TestStoreInsertRejectsBadTableName(t *testing.T) {
 	qs := &fakeQS{}
 	s := NewStore(qs)
@@ -244,6 +279,9 @@ func selectRow(id int64, name, createdAt string) *sqltypes.Row {
 		sqltypes.Value(createdAt),                 // created_at
 		nil,                                       // streaming_since (NULL)
 		sqltypes.Value(""),                        // owner_role
+		sqltypes.Value(""),                        // operation_id (COALESCE '')
+		sqltypes.Value(""),                        // source_tablegroup
+		sqltypes.Value(""),                        // source_shard
 		sqltypes.Value(`["public.orders"]`),       // tables
 		nil,                                       // copy_recovery (NULL)
 	}}
@@ -990,7 +1028,12 @@ var originalMigrationColumns = []string{
 
 // upgradeOnlyColumns are columns added after CreateMigrationSQL was frozen (see
 // TestMigrationSchemaGolden). They exist only through migrationUpgradeColumns.
-var upgradeOnlyColumns = map[string]string{"copy_recovery": "JSONB NULL"}
+var upgradeOnlyColumns = map[string]string{
+	"copy_recovery":     "JSONB NULL",
+	"operation_id":      "UUID NULL",
+	"source_tablegroup": "TEXT NOT NULL DEFAULT ''",
+	"source_shard":      "TEXT NOT NULL DEFAULT ''",
+}
 
 // createMigrationColumns returns the columns of CreateMigrationSQL, with their definitions.
 func createMigrationColumns(t *testing.T) map[string]string {
@@ -1008,7 +1051,8 @@ func createMigrationColumns(t *testing.T) map[string]string {
 // TestUpgradeColumnsAreTheColumnsAddedAfterTheOriginalTable keeps three things in step so
 // no shard's table can lack a column the store reads: every column CreateMigrationSQL has
 // beyond the original table is upgraded, with the same definition, and every column the
-// store's SELECT names is one CreateMigrationSQL creates.
+// store's SELECT names is one CreateMigrationSQL creates or an upgrade adds. CreateMigrationSQL
+// is frozen (TestMigrationSchemaGolden), so a column added since exists only as an upgrade.
 func TestUpgradeColumnsAreTheColumnsAddedAfterTheOriginalTable(t *testing.T) {
 	created := createMigrationColumns(t)
 

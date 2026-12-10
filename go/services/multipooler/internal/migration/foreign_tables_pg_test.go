@@ -83,6 +83,12 @@ func TestResolveSourceTables_RealPostgres(t *testing.T) {
 	assert.Equal(t, []string{"app.ext_tab"}, resolved.ExtensionOwned, "the role's table that is an extension's")
 	assert.Equal(t, []string{"app_empty"}, resolved.EmptySchemas())
 
+	missing, extra, err := DiffSourceTables(ctx, infoOf(pgDSN(port, "ext", "postgres")),
+		SchemaSelectors([]string{"app"}), []string{"app.orders", "app.items", "app.gone"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"app.events", "app.scratch"}, missing)
+	assert.Equal(t, []string{"app.gone"}, extra)
+
 	_, err = ResolveSourceTables(ctx, infoOf(pgDSN(port, "ext", "postgres")), SchemaSelectors([]string{"odd"}))
 	var diag *mterrors.PgDiagnostic
 	require.ErrorAs(t, err, &diag, "a table whose name has a dot cannot be carried")
