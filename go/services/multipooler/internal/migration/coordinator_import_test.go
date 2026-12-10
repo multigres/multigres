@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -281,4 +282,33 @@ func TestDropMigration_WithoutAnOperation(t *testing.T) {
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Force: true})
 	require.NoError(t, err)
 	assert.Empty(t, tc.store.migs)
+}
+
+// Ending an import leaves the source's tables and data in place: teardown
+// removes only what the import added to the source for replication.
+func TestDropMigration_ImportLeavesTheSourceTables(t *testing.T) {
+	tc := newTestCoord(t)
+	tc.src.resolved = []string{"public.orders"}
+	ctx := context.Background()
+	p, err := tc.c.CreateMigration(ctx, importParams())
+	require.NoError(t, err)
+	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+	require.NoError(t, err)
+
+	tc.log = nil
+	_, err = tc.c.DropMigration(ctx, Ref{ID: p.ID}, DropOptions{Force: true})
+	require.NoError(t, err)
+	var sourceCalls []string
+	for _, call := range tc.log {
+		if strings.HasPrefix(call, "source.") {
+			sourceCalls = append(sourceCalls, call)
+		}
+	}
+	require.NotEmpty(t, sourceCalls, "teardown reaches the source")
+	for _, call := range sourceCalls {
+		assert.True(t, strings.HasPrefix(call, "source.DropPublication") ||
+			strings.HasPrefix(call, "source.DropFailbackApplyRole") ||
+			strings.HasPrefix(call, "source.SetReadOnly(false)"),
+			"teardown must only undo replication on the source, got %s", call)
+	}
 }

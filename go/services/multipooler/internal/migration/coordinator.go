@@ -2584,6 +2584,9 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 // and safe to re-run (the reconcile poller finishes an interrupted drop this way).
 // Source-side failures are best-effort — the source may be unreachable during an
 // abort — so they are logged, never returned.
+//
+// Teardown never drops, truncates or alters the source's tables: an import that
+// ends leaves the source data in place, and removing it is the operator's call.
 func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction) {
 	logErr := func(step string, err error) {
 		if err != nil {
