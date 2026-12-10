@@ -136,6 +136,33 @@ func TestImportCopiesWholeSchemas(t *testing.T) {
 		require.Equal(t, "Roles: only_on_source. Extensions: citext.", diag.Detail)
 	})
 
+	t.Run("a reference outside the schemas needs the object on the target", func(t *testing.T) {
+		for _, stmt := range []string{
+			"CREATE SCHEMA auth",
+			"CREATE TYPE auth.level AS ENUM ('member', 'admin')",
+			"CREATE FUNCTION app.is_admin(l auth.level) RETURNS boolean LANGUAGE sql IMMUTABLE RETURN l = 'admin'",
+		} {
+			_, err := src.Query(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+		defer func() {
+			_, err := src.Query(ctx, "DROP SCHEMA auth CASCADE")
+			require.NoError(t, err)
+		}()
+		_, err := create()
+		diag := refused(err)
+		require.Equal(t, "function app.is_admin(auth.level) references type auth.level.", diag.Detail)
+
+		// With the type on the target, the import may go ahead.
+		exec(admin, "CREATE SCHEMA auth")
+		exec(admin, "CREATE TYPE auth.level AS ENUM ('member', 'admin')")
+		defer exec(admin, "DROP SCHEMA auth CASCADE")
+		resp, err := create()
+		require.NoError(t, err)
+		_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(resp.GetMigration().GetId()), Force: true})
+		require.NoError(t, err)
+	})
+
 	t.Run("a dump the target cannot apply is refused, and rolled back", func(t *testing.T) {
 		// A tablespace exists only where it was created: the index's
 		// definition names one the target does not have.

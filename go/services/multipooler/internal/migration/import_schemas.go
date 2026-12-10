@@ -162,6 +162,48 @@ func (c *Coordinator) checkRolesAndExtensions(ctx context.Context, src migration
 	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 
+// maxNamedReferences is how many references outside the schemas an import's
+// refusal names.
+const maxNamedReferences = 20
+
+// checkOutsideReferences refuses an import whose objects depend on objects
+// outside the schemas it copies that the target does not have: the copy
+// would fail on them, or, for a reference pg_dump does not check, leave it
+// dangling.
+func (c *Coordinator) checkOutsideReferences(ctx context.Context, src migrationSource, schemas []string) error {
+	refs, err := src.OutsideReferences(schemas)
+	if err != nil {
+		return err
+	}
+	present := make(map[string]bool)
+	var absent []string
+	for _, r := range refs {
+		key := r.Type + "\x00" + strings.Join(r.Names, "\x00") + "\x00\x00" + strings.Join(r.Args, "\x00")
+		has, seen := present[key]
+		if !seen {
+			if has, err = c.target.HasObject(ctx, r.Type, r.Names, r.Args); err != nil {
+				return err
+			}
+			present[key] = has
+		}
+		if !has {
+			absent = append(absent, r.Object+" references "+r.Referenced)
+		}
+	}
+	if len(absent) == 0 {
+		return nil
+	}
+	detail := strings.Join(absent[:min(len(absent), maxNamedReferences)], "; ")
+	if len(absent) > maxNamedReferences {
+		detail += fmt.Sprintf("; and %d more", len(absent)-maxNamedReferences)
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		"objects in the schemas the migration copies depend on objects outside them that the default tablegroup does not have", "")
+	diag.Detail = detail + "."
+	diag.Hint = "Create those objects in the default tablegroup first, or, if their schemas hold tables, add the schemas to the source tablegroup with ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
 // quoteNames joins names, each quoted as an identifier where it needs to be.
 func quoteNames(names []string) string {
 	quoted := make([]string, len(names))

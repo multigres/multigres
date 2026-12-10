@@ -548,6 +548,79 @@ func (s *source) SchemaDependencies(schemas []string) (roles, extensions []strin
 	return roles, extensions, nil
 }
 
+// OutsideReference is an object in the schemas an import copies that
+// depends on an object outside them.
+type OutsideReference struct {
+	// Object and Referenced name the two objects, as pg_identify_object
+	// does: "table constraint fk on app.items", "table auth.users".
+	Object, Referenced string
+	// Type, Names and Args are the referenced object's address, as
+	// pg_identify_object_as_address gives it, for pg_get_object_address.
+	Type        string
+	Names, Args []string
+}
+
+// outsideReferencesSQL lists the dependencies (pg_depend deptype 'n' or 'a')
+// of the objects in the schemas $1 on objects in other schemas, other than
+// the system's and extension members (see SchemaDependencies). A default,
+// rule, trigger or policy is in its table's schema. A reference to an index
+// goes with one to its table, so it is left out. Function bodies are not
+// parsed, and what they use is not listed.
+const outsideReferencesSQL = `WITH sel AS (SELECT unnest($1::text[]) AS nspname),
+d AS (
+  SELECT DISTINCT d.classid, d.objid, d.refclassid, d.refobjid
+    FROM pg_catalog.pg_depend d
+   WHERE d.deptype IN ('n', 'a')
+     AND d.refclassid <> 'pg_catalog.pg_namespace'::regclass
+),
+pairs AS (
+  SELECT o.type || ' ' || o.identity AS object, r.type AS ref_type, r.identity AS ref_identity,
+         d.refclassid, d.refobjid
+    FROM d
+   CROSS JOIN LATERAL pg_catalog.pg_identify_object(d.classid, d.objid, 0) o
+   CROSS JOIN LATERAL pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0) r
+   WHERE COALESCE(o.schema, (
+           SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.oid = CASE d.classid
+              WHEN 'pg_catalog.pg_attrdef'::regclass THEN (SELECT adrelid FROM pg_catalog.pg_attrdef WHERE oid = d.objid)
+              WHEN 'pg_catalog.pg_rewrite'::regclass THEN (SELECT ev_class FROM pg_catalog.pg_rewrite WHERE oid = d.objid)
+              WHEN 'pg_catalog.pg_trigger'::regclass THEN (SELECT tgrelid FROM pg_catalog.pg_trigger WHERE oid = d.objid)
+              WHEN 'pg_catalog.pg_policy'::regclass THEN (SELECT polrelid FROM pg_catalog.pg_policy WHERE oid = d.objid)
+            END)) IN (SELECT nspname FROM sel)
+     AND r.schema IS NOT NULL
+     AND r.type <> 'index'
+     AND r.schema NOT IN (SELECT nspname FROM sel)
+     AND r.schema NOT IN ('pg_catalog', 'information_schema')
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e
+                      WHERE e.classid = d.refclassid AND e.objid = d.refobjid AND e.deptype = 'e')
+)
+SELECT p.object, p.ref_type || ' ' || p.ref_identity, a.type, a.object_names::text[], a.object_args::text[]
+  FROM pairs p
+ CROSS JOIN LATERAL pg_catalog.pg_identify_object_as_address(p.refclassid, p.refobjid, 0) a
+ ORDER BY 1, 2`
+
+// OutsideReferences returns the dependencies of objects in schemas on
+// objects outside them (see outsideReferencesSQL), sorted.
+func (s *source) OutsideReferences(schemas []string) ([]OutsideReference, error) {
+	rows, err := s.conn.Query(s.ctx, outsideReferencesSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read references outside the schemas: %w", err)
+	}
+	defer rows.Close()
+	var out []OutsideReference
+	for rows.Next() {
+		var r OutsideReference
+		if err := rows.Scan(&r.Object, &r.Referenced, &r.Type, &r.Names, &r.Args); err != nil {
+			return nil, fmt.Errorf("read references outside the schemas: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read references outside the schemas: %w", err)
+	}
+	return out, nil
+}
+
 // extensionConfigTablesSQL lists the configuration tables of extensions in
 // the schemas $1 (pg_extension.extconfig), with the condition that selects
 // the rows a user added (extcondition, a WHERE clause, or empty for all).

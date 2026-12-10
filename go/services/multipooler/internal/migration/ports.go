@@ -55,6 +55,7 @@ type migrationTarget interface {
 	DryRunSchema(ctx context.Context, schemaSQL string) error
 	SchemaObjects(ctx context.Context, schemas []string) (map[string][]string, error)
 	DropSchemas(ctx context.Context, schemas []string) error
+	HasObject(ctx context.Context, typ string, names, args []string) (bool, error)
 	MissingRolesAndExtensions(ctx context.Context, roles, extensions []string) (missingRoles, missingExtensions []string, err error)
 	DisableUserTriggers(ctx context.Context, tables []string) error
 	DropUserCheckConstraints(ctx context.Context, tables []string) error
@@ -101,6 +102,7 @@ type migrationSource interface {
 	SchemasWithoutUsage(schemas []string) ([]string, error)
 	SchemaDependencies(schemas []string) (roles, extensions []string, err error)
 	ExtensionTablesWithRows(schemas []string) ([]string, error)
+	OutsideReferences(schemas []string) ([]OutsideReference, error)
 	CreatePublication(name string, tables []string) error
 	DropPublication(name string) error
 	CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error

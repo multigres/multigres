@@ -264,6 +264,10 @@ type fakeTarget struct {
 	missingRoles, missingExtensions []string
 	checkedRoles, checkedExtensions []string
 	missingErr                      error
+	// hasObjects are the objects HasObject finds, by their first name
+	// joined with "."; lookedUp counts its calls.
+	hasObjects map[string]bool
+	lookedUp   int
 	// dryRunSchema is the script of the last DryRunSchema call.
 	dryRunSchema string
 	dryRunErr    error
@@ -324,6 +328,12 @@ func (t *fakeTarget) MissingRolesAndExtensions(_ context.Context, roles, extensi
 	t.record("MissingRolesAndExtensions")
 	t.checkedRoles, t.checkedExtensions = slices.Clone(roles), slices.Clone(extensions)
 	return t.missingRoles, t.missingExtensions, t.missingErr
+}
+
+func (t *fakeTarget) HasObject(_ context.Context, _ string, names, _ []string) (bool, error) {
+	t.record("HasObject")
+	t.lookedUp++
+	return t.hasObjects[strings.Join(names, ".")], nil
 }
 
 func (t *fakeTarget) DryRunSchema(_ context.Context, script string) error {
@@ -549,6 +559,9 @@ type fakeSource struct {
 	depErr                  error
 	extRows                 []string
 	extRowsErr              error
+	// outside is what OutsideReferences reports.
+	outside    []OutsideReference
+	outsideErr error
 
 	createPubErr error
 	dropPubErr   error
@@ -697,6 +710,11 @@ func (s *fakeSource) SchemaDependencies([]string) ([]string, []string, error) {
 func (s *fakeSource) ExtensionTablesWithRows([]string) ([]string, error) {
 	s.record("ExtensionTablesWithRows")
 	return s.extRows, s.extRowsErr
+}
+
+func (s *fakeSource) OutsideReferences([]string) ([]OutsideReference, error) {
+	s.record("OutsideReferences")
+	return s.outside, s.outsideErr
 }
 
 func (s *fakeSource) CreatePublication(string, []string) error {

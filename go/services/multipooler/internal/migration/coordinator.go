@@ -604,6 +604,9 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		if err := c.checkRolesAndExtensions(ctx, src, importSchemas(selection)); err != nil {
 			return nil, err
 		}
+		if err := c.checkOutsideReferences(ctx, src, importSchemas(selection)); err != nil {
+			return nil, err
+		}
 		if err := c.dryRunImport(ctx, src, importSchemas(selection), absentSchemas); err != nil {
 			return nil, err
 		}
@@ -734,7 +737,8 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 		c.logger.WarnContext(ctx, "migration source validation warning", "migration", m.ID, "warning", w)
 	}
 	// An import checks again what CREATE MIGRATION checked of its schemas,
-	// their privileges, roles and extensions, and pg_dump, before the drain, so a failing check never drains the
+	// their privileges, roles, extensions and references, and pg_dump, before
+	// the drain, so a failing check never drains the
 	// shard. create are the schemas it creates.
 	var create []string
 	if isImport {
@@ -745,6 +749,9 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 			return err
 		}
 		if err := c.checkRolesAndExtensions(ctx, src, importSchemas(m.Tables)); err != nil {
+			return err
+		}
+		if err := c.checkOutsideReferences(ctx, src, importSchemas(m.Tables)); err != nil {
 			return err
 		}
 		if create, err = c.checkTargetSchemas(ctx, importSchemas(m.Tables)); err != nil {

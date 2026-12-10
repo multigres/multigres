@@ -899,6 +899,19 @@ func (t *target) MissingRolesAndExtensions(ctx context.Context, roles, extension
 	return missingRoles, missingExtensions, nil
 }
 
+// HasObject reports whether the target has the object at the address typ,
+// names, args, as pg_identify_object_as_address gives it.
+func (t *target) HasObject(ctx context.Context, typ string, names, args []string) (bool, error) {
+	_, err := t.qs.QueryAdminArgs(ctx, `SELECT pg_catalog.pg_get_object_address($1, $2::text[], $3::text[])`, typ, names, args)
+	switch mterrors.ExtractSQLSTATE(err) {
+	case "":
+		return true, nil
+	case mterrors.PgSSInvalidSchemaName, mterrors.PgSSUndefinedObject, mterrors.PgSSUndefinedTable, mterrors.PgSSUndefinedFunction:
+		return false, nil
+	}
+	return false, fmt.Errorf("look up %s %s on the target: %w", typ, strings.Join(names, "."), err)
+}
+
 // DropSchemas drops schemas, and everything in them, on the target. A schema
 // that does not exist is skipped.
 func (t *target) DropSchemas(ctx context.Context, schemas []string) error {

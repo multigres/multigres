@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -261,6 +262,56 @@ func TestImport_RequiresRolesAndExtensions(t *testing.T) {
 		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSUndefinedObject)
+		assert.Zero(t, drained, "the shard is not drained")
+	})
+}
+
+// An object that depends on one outside the schemas the import copies is
+// refused unless the target has that object.
+func TestImport_RefusesReferencesOutsideTheSchemas(t *testing.T) {
+	users := OutsideReference{Referenced: "table auth.users", Type: "table", Names: []string{"auth", "users"}}
+	fk, view := users, users
+	fk.Object = "table constraint profiles_id_fkey on app.profiles"
+	view.Object = `rule "_RETURN" on app.v`
+	level := OutsideReference{Object: "table app.profiles", Referenced: "type auth.level", Type: "type", Names: []string{"auth.level"}}
+
+	t.Run("absent on the target", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.outside = []OutsideReference{fk, view, level}
+		tc.tgt.hasObjects = map[string]bool{"auth.level": true}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, `table constraint profiles_id_fkey on app.profiles references table auth.users; rule "_RETURN" on app.v references table auth.users.`, diag.Detail)
+		assert.Equal(t, 2, tc.tgt.lookedUp, "each referenced object is looked up once")
+		assert.NotContains(t, tc.log, "source.DumpSchemas", "refused before the trial run")
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("present on the target", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.outside = []OutsideReference{fk, level}
+		tc.tgt.hasObjects = map[string]bool{"auth.users": true, "auth.level": true}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+	})
+	t.Run("many", func(t *testing.T) {
+		tc := importCoord(t)
+		for range maxNamedReferences + 3 {
+			tc.src.outside = append(tc.src.outside, fk)
+		}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.True(t, strings.HasSuffix(diag.Detail, "; and 3 more."), diag.Detail)
+	})
+	t.Run("checked again before the drain", func(t *testing.T) {
+		tc := importCoord(t)
+		ctx := context.Background()
+		p, err := tc.c.CreateMigration(ctx, importParams())
+		require.NoError(t, err)
+		tc.src.outside = []OutsideReference{fk}
+		drained := 0
+		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
 		assert.Zero(t, drained, "the shard is not drained")
 	})
 }
