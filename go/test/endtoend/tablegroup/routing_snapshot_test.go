@@ -250,6 +250,13 @@ func TestRoutingSnapshot(t *testing.T) {
 		resp = getRoutingSnapshot(t, primary.Manager, &ruleVersion, firstRule)
 		assert.Empty(t, resp.GetSnapshot().GetRoutingRules())
 		createdVersion = resp.GetRoutingVersion()
+
+		// The gateway applies the rules, and they split default, so default's
+		// traffic fails until the gateway installs the snapshot without them.
+		require.Eventually(t, func() bool {
+			v, _, _, shardRules, ok := readGatewayCatalogAt(t, setup)
+			return ok && v == createdVersion && shardRules["default"] == 0
+		}, catalogPickupTimeout, 200*time.Millisecond, "the gateway never dropped the routing rules")
 	})
 
 	// CREATE FOREIGN TABLEGROUP waits for its creation to end, as CREATE

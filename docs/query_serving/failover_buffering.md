@@ -213,11 +213,12 @@ statement is planned. So the executor retries a fenced statement in every
 mode:
 
 1. Wait until the sharding catalog cache's snapshot no longer has an admission
-   fence on the target that refused it, on its shard or its whole tablegroup
-   (`shardingcatalogcache.Cache.WaitForUnfenced`). It always triggers a
-   fetch but doesn't wait for it: a gateway whose snapshot predates the fence
-   retries against the refusing pooler, with the backoff, until the fetch
-   installs a snapshot that shows the fence, and then waits.
+   fence on the shard that serves the target that refused it (the target of a
+   shard rule that covers it, if there is one), on that shard or its whole
+   tablegroup (`shardingcatalogcache.Cache.WaitForUnfenced`). It always
+   triggers a fetch but doesn't wait for it: a gateway whose snapshot predates
+   the fence retries against the refusing pooler, with the backoff, until the
+   fetch installs a snapshot that shows the fence, and then waits.
 2. Plan the statement again.
 3. Run it again: the first retry at once, each later one after a backoff that
    starts at 10ms and doubles up to 250ms.
