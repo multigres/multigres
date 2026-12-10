@@ -19,7 +19,6 @@ import (
 	"errors"
 	"net"
 	"strconv"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,15 +70,14 @@ func reachable(t *testing.T, g *GrpcServer) error {
 	return nil
 }
 
-func stopRun(t *testing.T, sv *ServEnv, done <-chan error) {
+// startForTest starts sv and stops it again when the test ends. Start does not
+// block, so a test can drive startup on its own goroutine and read what the
+// hooks recorded as soon as it returns: Hooks.Fire waits for every hook it
+// launched, so their writes have happened by then.
+func startForTest(t *testing.T, sv *ServEnv, g *GrpcServer) error {
 	t.Helper()
-	sv.InitiateShutdown()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(20 * time.Second):
-		t.Fatal("Run did not return after the shutdown")
-	}
+	t.Cleanup(sv.Stop)
+	return sv.Start("127.0.0.1", 0, g)
 }
 
 // TestRun_ServingHooksFireOnceTheGrpcServerServes: the serving hooks are for what makes the
@@ -89,26 +87,20 @@ func TestRun_ServingHooksFireOnceTheGrpcServerServes(t *testing.T) {
 	g, sv := newRunnableGRPCServerForTest(t)
 
 	var order []string
-	var fired atomic.Int32
-	reachableFromHook := make(chan error, 1)
+	fired := 0
+	var reachableFromHook error
 	sv.OnRun(func() { order = append(order, "run") })
 	sv.OnServing(func() {
-		fired.Add(1)
+		fired++
 		order = append(order, "serving")
-		reachableFromHook <- reachable(t, g)
+		reachableFromHook = reachable(t, g)
 	})
-	done := make(chan error, 1)
-	go func() { done <- sv.Run("127.0.0.1", 0, g) }()
 
-	select {
-	case err := <-reachableFromHook:
-		require.NoError(t, err, "a serving hook found the gRPC port unreachable")
-	case <-time.After(10 * time.Second):
-		t.Fatal("the serving hook never ran")
-	}
-	stopRun(t, sv, done)
+	require.NoError(t, startForTest(t, sv, g))
+
+	require.NoError(t, reachableFromHook, "a serving hook found the gRPC port unreachable")
 	require.Equal(t, []string{"run", "serving"}, order, "run hooks fire before serving hooks")
-	require.EqualValues(t, 1, fired.Load(), "a serving hook fires once")
+	require.Equal(t, 1, fired, "a serving hook fires once")
 }
 
 // TestRun_RunHooksFireBeforeTheGrpcServerServes pins what the serving hooks exist for: the gRPC
@@ -116,37 +108,33 @@ func TestRun_ServingHooksFireOnceTheGrpcServerServes(t *testing.T) {
 // a serving hook succeeds (see above).
 func TestRun_RunHooksFireBeforeTheGrpcServerServes(t *testing.T) {
 	g, sv := newRunnableGRPCServerForTest(t)
-	fromRunHook := make(chan error, 1)
+	var fromRunHook error
+	ranRunHook := false
 	sv.OnRun(func() {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(g.Port())), time.Second)
 		if conn != nil {
 			_ = conn.Close()
 		}
-		fromRunHook <- err
+		fromRunHook, ranRunHook = err, true
 	})
-	done := make(chan error, 1)
-	go func() { done <- sv.Run("127.0.0.1", 0, g) }()
 
-	select {
-	case err := <-fromRunHook:
-		require.Error(t, err, "the gRPC port accepts during the run hooks: serving hooks are no longer needed")
-	case <-time.After(10 * time.Second):
-		t.Fatal("the run hook never ran")
-	}
-	stopRun(t, sv, done)
+	require.NoError(t, startForTest(t, sv, g))
+
+	require.True(t, ranRunHook, "the run hook never ran")
+	require.Error(t, fromRunHook, "the gRPC port accepts during the run hooks: serving hooks are no longer needed")
 }
 
 // TestRun_ServingHooksDoNotFireWhenTheServerCannotServe: a port in use stops startup, and the
 // process was never reachable, so what would announce it does not run.
 func TestRun_ServingHooksDoNotFireWhenTheServerCannotServe(t *testing.T) {
 	g, sv := newRunnableGRPCServerForTest(t)
-	busy, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(g.Port())))
-	require.NoError(t, err)
-	defer busy.Close()
+	occupyGrpcPort(t, g)
 
-	var fired atomic.Bool
-	sv.OnServing(func() { fired.Store(true) })
-	err = sv.Run("127.0.0.1", 0, g)
+	fired := false
+	sv.OnServing(func() { fired = true })
+
+	err := startForTest(t, sv, g)
+
 	require.ErrorContains(t, err, "cannot listen on grpc port")
-	require.False(t, fired.Load())
+	require.False(t, fired)
 }
