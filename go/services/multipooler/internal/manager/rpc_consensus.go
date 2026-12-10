@@ -925,7 +925,7 @@ func (pm *MultipoolerManager) setPrimaryLocked(ctx context.Context, req *consens
 			"incoming_position", incomingPosition,
 			"postgres_mode", pgMode.String())
 		// restartAsStandbyLocked sets primary_conninfo to leader on success,
-		// so we don't need a separate setPrimaryConnInfoLocked call here.
+		// so we don't need a separate setPrimaryConnInfoEventuallyLocked call here.
 		if _, err := pm.restartAsStandbyLocked(ctx, leader.GetHost(), port); err != nil {
 			return nil, err
 		}
@@ -940,10 +940,9 @@ func (pm *MultipoolerManager) setPrimaryLocked(ctx context.Context, req *consens
 		pm.logger.InfoContext(ctx, "SetPrimary: updating standby primary_conninfo", //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			"new_leader", leader.GetId().GetName(),
 			"incoming_position", incomingPosition)
-		// Already a standby with an active stream; pause replay, swap
-		// conninfo, resume on the new primary.
-		if err := pm.setPrimaryConnInfoLocked(ctx, leader.GetHost(), port,
-			true /* stopReplicationBefore */, true /* startReplicationAfter */); err != nil {
+		// Already a standby with an active stream; swap conninfo so the WAL
+		// receiver reconnects to the new primary.
+		if err := pm.setPrimaryConnInfoEventuallyLocked(ctx, leader.GetHost(), port); err != nil {
 			return nil, err
 		}
 	}

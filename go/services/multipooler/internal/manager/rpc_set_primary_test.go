@@ -235,15 +235,10 @@ func TestSetPrimary_NoOpReconcilesDriftedConnInfo(t *testing.T) {
 	mockQueryService.AddQueryPatternOnce("SELECT current_setting\\('primary_conninfo'",
 		mock.MakeQueryResult([]string{"current_setting"}, [][]any{{nil}}))
 
-	// reconcilePrimaryConnInfoToRecorded -> setPrimaryConnInfoLocked's own
-	// guardrail + pause/apply/resume sequence.
+	// reconcilePrimaryConnInfoToRecorded -> setPrimaryConnInfoEventuallyLocked's own
+	// guardrail and conninfo write.
 	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_pause",
-		mock.MakeQueryResult(nil, nil))
-	replayStateCols := []string{"replay_lsn", "is_paused"}
-	mockQueryService.AddQueryPattern("^SELECT pg_last_wal_replay_lsn",
-		mock.MakeQueryResult(replayStateCols, [][]any{{"0/100", true}}))
 
 	var capturedConnInfoSQL string
 	mockQueryService.AddQueryPatternWithCallback(
@@ -252,9 +247,6 @@ func TestSetPrimary_NoOpReconcilesDriftedConnInfo(t *testing.T) {
 		func(sql string) { capturedConnInfoSQL = sql },
 	)
 	expectReloadConfig(mockQueryService)
-	mockQueryService.AddQueryPattern("^SELECT 1$", mock.MakeQueryResult(nil, nil))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_resume",
-		mock.MakeQueryResult(nil, nil))
 
 	pm, _ := setupManagerWithMockDB(t, mockQueryService, &fakeRuleStore{pos: makeRulePosition(7)})
 
@@ -283,7 +275,7 @@ func TestSetPrimary_NoOpReconcilesDriftedConnInfo(t *testing.T) {
 // process restart (before any fresh Promote/SetPrimary this lifetime
 // repopulated the ReplicationPrimary cache with self as leader) could reach
 // primaryConnInfoDiffersFromRecorded and needlessly attempt a reconcile that
-// setPrimaryConnInfoLocked's own guardrail would then have to reject. Only
+// setPrimaryConnInfoEventuallyLocked's own guardrail would then have to reject. Only
 // the single postgres-mode query should be issued — proven by there being no
 // mock for current_setting('primary_conninfo') or ALTER SYSTEM at all.
 func TestSetPrimary_NoOpSkipsDriftCheckWhenPrimary(t *testing.T) {
@@ -313,8 +305,7 @@ func TestSetPrimary_NoOpSkipsDriftCheckWhenPrimary(t *testing.T) {
 
 // TestSetPrimary_StandbyAppliesNewPrimary verifies the standby branch: when the
 // receiver is in recovery and the incoming position is higher, SetPrimary issues
-// the same setPrimaryConnInfo work (stop replication -> ALTER SYSTEM SET
-// primary_conninfo -> reload -> start replication).
+// the same setPrimaryConnInfo work (ALTER SYSTEM SET primary_conninfo -> reload).
 func TestSetPrimary_StandbyAppliesNewPrimary(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 
@@ -322,16 +313,9 @@ func TestSetPrimary_StandbyAppliesNewPrimary(t *testing.T) {
 	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
 
-	// setPrimaryConnInfoLocked's own isPrimary guardrail.
+	// setPrimaryConnInfoEventuallyLocked's own isPrimary guardrail.
 	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-
-	// pauseReplication(REPLAY_ONLY): pg_wal_replay_pause + verify paused.
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_pause",
-		mock.MakeQueryResult(nil, nil))
-	replayStateCols := []string{"replay_lsn", "is_paused"}
-	mockQueryService.AddQueryPattern("^SELECT pg_last_wal_replay_lsn",
-		mock.MakeQueryResult(replayStateCols, [][]any{{"0/100", true}}))
 
 	// Capture the rendered primary_conninfo so we can assert host=primary-host.
 	var capturedConnInfoSQL string
@@ -341,11 +325,6 @@ func TestSetPrimary_StandbyAppliesNewPrimary(t *testing.T) {
 		func(sql string) { capturedConnInfoSQL = sql },
 	)
 	expectReloadConfig(mockQueryService)
-
-	// startReplicationAfter=true: waitForDatabaseConnection + pg_wal_replay_resume.
-	mockQueryService.AddQueryPattern("^SELECT 1$", mock.MakeQueryResult(nil, nil))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_resume",
-		mock.MakeQueryResult(nil, nil))
 
 	pm, _ := setupManagerWithMockDB(t, mockQueryService, &fakeRuleStore{pos: makeRulePosition(3)})
 
@@ -387,16 +366,9 @@ func TestSetPrimary_StandbyAppliesNewPrimary_SlotCleanupNonFatal(t *testing.T) {
 	// pg_is_in_recovery as a repeatable pattern (slot-based replication adds calls).
 	mockQueryService.AddQueryPattern("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_pause",
-		mock.MakeQueryResult(nil, nil))
-	mockQueryService.AddQueryPattern("^SELECT pg_last_wal_replay_lsn",
-		mock.MakeQueryResult([]string{"replay_lsn", "is_paused"}, [][]any{{"0/100", true}}))
 	mockQueryService.AddQueryPattern("ALTER SYSTEM SET primary_conninfo",
 		mock.MakeQueryResult(nil, nil))
 	expectReloadConfig(mockQueryService)
-	mockQueryService.AddQueryPattern("^SELECT 1$", mock.MakeQueryResult(nil, nil))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_resume",
-		mock.MakeQueryResult(nil, nil))
 
 	// Slot-based replication on. dropManagedPhysicalSlots (starts_with) succeeds;
 	// dropOrphanedFailoverSlots (the "synced" query) fails. The remaining standby
@@ -437,7 +409,7 @@ func TestSetPrimary_StalePrimaryDemotes(t *testing.T) {
 
 	// Registered first so its one-shot reload pattern is consumed by the
 	// pre-pg_rewind position-measurement reload, not step 4's
-	// setPrimaryConnInfoLocked reload below — see
+	// setPrimaryConnInfoEventuallyLocked reload below — see
 	// expectRewindPositionFloorMocks's doc comment.
 	expectRewindPositionFloorMocks(mockQueryService)
 
@@ -446,7 +418,7 @@ func TestSetPrimary_StalePrimaryDemotes(t *testing.T) {
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"f"}}))
 
 	// 2. After restart, every subsequent pg_is_in_recovery must report standby.
-	// Covers postgresMode (verify after restart) and setPrimaryConnInfoLocked's
+	// Covers postgresMode (verify after restart) and setPrimaryConnInfoEventuallyLocked's
 	// guardrail. The post-demotion sync clear goes through the (fake) rule store's
 	// ClearSyncStandby, asserted below, so it issues no SQL here.
 	mockQueryService.AddQueryPattern("SELECT pg_is_in_recovery",
@@ -455,7 +427,7 @@ func TestSetPrimary_StalePrimaryDemotes(t *testing.T) {
 	// 3. waitForDatabaseConnection polls SELECT 1 after the standby restart.
 	mockQueryService.AddQueryPattern("^SELECT 1$", mock.MakeQueryResult(nil, nil))
 
-	// 4. setPrimaryConnInfoLocked(false, false): rewrite primary_conninfo + reload.
+	// 4. setPrimaryConnInfoEventuallyLocked(false, false): rewrite primary_conninfo + reload.
 	var capturedConnInfoSQL string
 	mockQueryService.AddQueryPatternWithCallback(
 		"ALTER SYSTEM SET primary_conninfo",
@@ -727,7 +699,7 @@ func TestSetPrimary_RejectsWhileWalReceiverManuallyStopped(t *testing.T) {
 
 // TestSetPrimary_ApplyPathErrors covers the post-revocation-check error
 // paths in SetPrimary: ObservePosition, isPrimary, and the standby branch's
-// setPrimaryConnInfoLocked. Each case drives the handler past validation and
+// setPrimaryConnInfoEventuallyLocked. Each case drives the handler past validation and
 // the revocation gate, then injects a failure at a single downstream step
 // and asserts the error is propagated (wrapped) to the caller.
 //
@@ -769,7 +741,7 @@ func TestSetPrimary_ApplyPathErrors(t *testing.T) {
 			expectErrMatch: "failed to check recovery status",
 		},
 		{
-			// setPrimaryConnInfoLocked fails in the standby branch: postgres
+			// setPrimaryConnInfoEventuallyLocked fails in the standby branch: postgres
 			// reload errors are surfaced rather than swallowed.
 			name:      "SetPrimaryConnInfoFails",
 			ruleStore: &fakeRuleStore{pos: makeRulePosition(3)},
@@ -777,14 +749,9 @@ func TestSetPrimary_ApplyPathErrors(t *testing.T) {
 				// Route to the standby branch: isPrimary -> "t" (in recovery).
 				m.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 					mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-				// setPrimaryConnInfoLocked's own isPrimary guardrail.
+				// setPrimaryConnInfoEventuallyLocked's own isPrimary guardrail.
 				m.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 					mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-				// pauseReplication: pg_wal_replay_pause + verify paused.
-				m.AddQueryPatternOnce("SELECT pg_wal_replay_pause",
-					mock.MakeQueryResult(nil, nil))
-				m.AddQueryPattern("^SELECT pg_last_wal_replay_lsn",
-					mock.MakeQueryResult([]string{"replay_lsn", "is_paused"}, [][]any{{"0/100", true}}))
 				// ALTER SYSTEM SET primary_conninfo fails.
 				m.AddQueryPatternOnceWithError("ALTER SYSTEM SET primary_conninfo",
 					errors.New("disk full"))
@@ -814,6 +781,34 @@ func TestSetPrimary_ApplyPathErrors(t *testing.T) {
 	}
 }
 
+// A failed primary_conninfo change must not leave WAL replay paused: the standby
+// would stop applying WAL (and stall a later Recruit's replay wait) until
+// multiorch notices. SetPrimary never pauses replay, so there is nothing to strand.
+func TestSetPrimary_FailedConnInfoWriteDoesNotPauseReplay(t *testing.T) {
+	mockQueryService := mock.NewQueryService()
+	// Route to the standby branch, then setPrimaryConnInfoEventuallyLocked's own guardrail.
+	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
+		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
+	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
+		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
+	mockQueryService.AddQueryPatternOnceWithError("ALTER SYSTEM SET primary_conninfo", errors.New("disk full"))
+	paused := false
+	mockQueryService.AddQueryPatternWithCallback("pg_wal_replay_pause", mock.MakeQueryResult(nil, nil),
+		func(string) { paused = true })
+	pm, _ := setupManagerWithMockDB(t, mockQueryService, &fakeRuleStore{pos: makeRulePosition(3)})
+
+	leader := newLeaderAddress("new-primary", "primary-host", 5432)
+	_, err := pm.SetPrimary(t.Context(), &consensusdatapb.SetPrimaryRequest{
+		ReplicationPrimary: &clustermetadatapb.ReplicationPrimary{
+			Position: &clustermetadatapb.RulePosition{Decision: ruleAtTermForLeader(leader, 10)},
+			Primary:  leader,
+		},
+	})
+
+	require.ErrorContains(t, err, "disk full")
+	assert.False(t, paused, "SetPrimary paused WAL replay while swapping primary_conninfo")
+}
+
 // TestSetPrimary_ClearsRestoreCommandForCohortMember verifies that when the
 // incoming rule names this pooler as a cohort member, SetPrimary clears
 // restore_command (and asks pgctld to confirm/stop any in-flight invocation)
@@ -826,16 +821,9 @@ func TestSetPrimary_ClearsRestoreCommandForCohortMember(t *testing.T) {
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
 	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_pause",
-		mock.MakeQueryResult(nil, nil))
-	mockQueryService.AddQueryPattern("^SELECT pg_last_wal_replay_lsn",
-		mock.MakeQueryResult([]string{"replay_lsn", "is_paused"}, [][]any{{"0/100", true}}))
 	mockQueryService.AddQueryPatternOnce("ALTER SYSTEM SET primary_conninfo",
 		mock.MakeQueryResult(nil, nil))
 	expectReloadConfig(mockQueryService)
-	mockQueryService.AddQueryPattern("^SELECT 1$", mock.MakeQueryResult(nil, nil))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_wal_replay_resume",
-		mock.MakeQueryResult(nil, nil))
 
 	// SetPrimary reads restore_command first and only clears it when set, so
 	// return a non-empty value to drive the clear.

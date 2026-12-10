@@ -1892,7 +1892,7 @@ func TestPrimaryConnInfoDiffersFromRecorded(t *testing.T) {
 		{
 			// StopReplication-set manual-stop flag preempts drift detection
 			// so the monitor doesn't fire a reconciliation action that
-			// setPrimaryConnInfoLocked would refuse with FAILED_PRECONDITION
+			// setPrimaryConnInfoEventuallyLocked would refuse with FAILED_PRECONDITION
 			// (once per 5s tick, noisily).
 			name: "ManualStopFlagSet",
 			seedRP: &clustermetadatapb.ReplicationPrimary{
