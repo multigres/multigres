@@ -21,10 +21,13 @@ description: >-
   Converts `go test -json` output to JUnit XML when an existing JUnit file is
   not supplied.
 
-  Trunk accepts uploads only from multigres/multigres. In any other
-  repository, for example a private mirror, the action skips the upload and
-  fails when the test step did not succeed. Trunk quarantine does not apply
-  there.
+  The Trunk collection comes from the test-collection-id input, or from the
+  environment variable TRUNK_TEST_COLLECTION_ID, which the workflows set from
+  the repository variable of the same name. When both are empty,
+  multigres/multigres uses its own collection. Any other repository, for
+  example a private mirror or a fork, has no collection then, so the action
+  skips the upload there and fails when the test step did not succeed. Trunk
+  quarantine does not apply then.
 
 inputs:
   junit-paths:
@@ -67,9 +70,12 @@ inputs:
   test-collection-id:
     description: >-
       Trunk test collection ID. Non-secret; safe to commit. The collection must
-      accept uploads from forked pull requests.
+      accept uploads from forked pull requests. When empty, the environment
+      variable TRUNK_TEST_COLLECTION_ID is used. When that is empty too, the
+      collection of multigres/multigres is used in that repository, and no
+      upload is made in any other repository.
     required: false
-    default: 2Dmylbxi
+    default: ""
 
 runs:
   using: composite
@@ -83,27 +89,41 @@ runs:
         PREV_OUTCOME: ${{ inputs.previous-step-outcome }}
       run: "$GITHUB_ACTION_PATH/prepare-junit.sh"
 
+    - name: Select the Trunk collection
+      id: collection
+      shell: bash
+      env:
+        INPUT_ID: ${{ inputs.test-collection-id || env.TRUNK_TEST_COLLECTION_ID }}
+        REPOSITORY: ${{ github.repository }}
+        DEFAULT_ID: 2Dmylbxi
+      run: |
+        id="$INPUT_ID"
+        if [[ -z "$id" && "$REPOSITORY" == "multigres/multigres" ]]; then
+          id="$DEFAULT_ID"
+        fi
+        echo "id=$id" >> "$GITHUB_OUTPUT"
+
     - name: Upload to Trunk
-      if: ${{ github.repository == 'multigres/multigres' }}
+      if: ${{ steps.collection.outputs.id != '' }}
       uses: trunk-io/analytics-uploader@a86313c7029d22e6ea2d5c346060a224d90053dc # v2.1.6
       with:
         junit-paths: ${{ steps.prepare.outputs.junit-paths }}
         org-slug: ${{ inputs.org-slug }}
-        test-collection-id: ${{ inputs.test-collection-id }}
+        test-collection-id: ${{ steps.collection.outputs.id }}
         allow-forked-pr-uploads: "true"
         quarantine: ${{ inputs.allow-quarantine }}
         variant: ${{ inputs.variant }}
         previous-step-outcome: ${{ steps.prepare.outputs.previous-step-outcome }}
 
     # The Trunk upload step is the gate for the job when it quarantines
-    # failures. Outside multigres/multigres that step is skipped, so this step
-    # keeps the gate: the job fails unless the test step succeeded. An empty
-    # outcome is already changed to "failure" by the prepare step.
+    # failures. Without a collection that step is skipped, so this step keeps
+    # the gate: the job fails unless the test step succeeded. An empty outcome
+    # is already changed to "failure" by the prepare step.
     - name: Fail when tests did not pass without Trunk
-      if: ${{ github.repository != 'multigres/multigres' && steps.prepare.outputs.previous-step-outcome != 'success' }}
+      if: ${{ steps.collection.outputs.id == '' && steps.prepare.outputs.previous-step-outcome != 'success' }}
       shell: bash
       env:
         PREV_OUTCOME: ${{ steps.prepare.outputs.previous-step-outcome }}
       run: |
-        echo "::error::The test step outcome was '${PREV_OUTCOME}'. Trunk upload is skipped outside multigres/multigres, so the job fails."
+        echo "::error::The test step outcome was '${PREV_OUTCOME}'. No Trunk collection is set, so the upload is skipped and the job fails."
         exit 1
