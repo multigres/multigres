@@ -248,6 +248,10 @@ type MultipoolerClient interface {
 	// is drained for each fence.
 	AckFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.AckFencesRequest) (*multipoolermanagerdatapb.AckFencesResponse, error)
 
+	// RegisterShardPrimary records on the catalog primary pooler that the
+	// sender is its shard's primary under a consensus rule.
+	RegisterShardPrimary(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error)
+
 	//
 	// Manager Service Methods - Tablegroup operations (catalog primary only)
 	//

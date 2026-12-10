@@ -146,9 +146,12 @@ service MultipoolerManager {
   //     every shard in scope, in parallel, and waits until each such shard
   //     has acknowledged its fence (AckFences). A tablegroup fence needs an
   //     ack from every shard of the tablegroup that is preparing or active,
-  //     read when the acks are checked; a retired shard needs none. Shards
-  //     still missing an ack are refreshed again with backoff, finding their
-  //     primary again each time.
+  //     read when the acks are checked; a retired shard needs none. An ack
+  //     counts only if it was sent under the consensus rule the shard's
+  //     primary registered (RegisterShardPrimary), or a newer one, so a
+  //     primary deposed before a newer one registered cannot ack for the
+  //     shard. Shards still missing an ack are refreshed again with backoff,
+  //     finding their primary again each time.
   //  3. One catalog write moves every fence of the call to FENCED, at one new
   //     routing version, which the call returns.
   //
@@ -258,6 +261,19 @@ service MultipoolerManager {
   // fence's scope fails the call with FAILED_PRECONDITION.
   rpc AckFences(multipoolermanagerdata.AckFencesRequest)
       returns (multipoolermanagerdata.AckFencesResponse);
+
+  // RegisterShardPrimary records in the catalog that the sender is its
+  // shard's primary under consensus_rule. The catalog keeps one registration
+  // per shard, the one under the newest rule: a registration under an older
+  // rule than the recorded one changes nothing, so the row names the newest
+  // primary that has registered, which after a failover is the old one until
+  // the new one registers. A shard the catalog does not hold records nothing.
+  // A routing primary registers when it becomes primary, and reads its fences
+  // only once it has (RefreshFences). Served only by the catalog primary, as
+  // AckFences; a catalog primary on which the catalog was never created
+  // answers NOT_FOUND.
+  rpc RegisterShardPrimary(multipoolermanagerdata.RegisterShardPrimaryRequest)
+      returns (multipoolermanagerdata.RegisterShardPrimaryResponse);
 
   //
   // PostgreSQL Configuration Reload

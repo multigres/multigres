@@ -285,6 +285,10 @@ type MultipoolerManager struct {
 	// fenceAcks is what this pooler has acknowledged in its current fence
 	// gate epoch (fence_refresh.go).
 	fenceAcks fenceAckSet
+	// shardPrimary is this pooler's registration as its shard's primary in
+	// the catalog, made whenever it is routing primary; its fence reads wait
+	// for it (shard_primary.go).
+	shardPrimary shardPrimaryRegistration
 
 	// migrationImportHold is the migration serving gate, stored as a
 	// migrationHoldState: held when an active migration on this shard is in
@@ -2085,8 +2089,7 @@ func (pm *MultipoolerManager) startPostgresMonitorPollerLocked() {
 // surfaced to operators. Idempotent: only the first call takes effect.
 func (pm *MultipoolerManager) StartTopoRegistration(alarm func(string)) {
 	pm.record.Register(pm.shutdownCtx, alarm)
-	// The fence reader waits for the registration to land before it reads
-	// the catalog (see runFenceReads).
+	pm.startShardPrimaryRegistration()
 	pm.startFenceReads()
 }
 
