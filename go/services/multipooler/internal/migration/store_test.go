@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -244,6 +245,7 @@ func selectRow(id int64, name, createdAt string) *sqltypes.Row {
 		nil,                                       // streaming_since (NULL)
 		sqltypes.Value(""),                        // owner_role
 		sqltypes.Value(`["public.orders"]`),       // tables
+		nil,                                       // copy_recovery (NULL)
 	}}
 }
 
@@ -986,6 +988,10 @@ var originalMigrationColumns = []string{
 	"last_error", "reverse_link_error", "streaming_since",
 }
 
+// upgradeOnlyColumns are columns added after CreateMigrationSQL was frozen (see
+// TestMigrationSchemaGolden). They exist only through migrationUpgradeColumns.
+var upgradeOnlyColumns = map[string]string{"copy_recovery": "JSONB NULL"}
+
 // createMigrationColumns returns the columns of CreateMigrationSQL, with their definitions.
 func createMigrationColumns(t *testing.T) map[string]string {
 	t.Helper()
@@ -1016,11 +1022,13 @@ func TestUpgradeColumnsAreTheColumnsAddedAfterTheOriginalTable(t *testing.T) {
 	for _, c := range migrationUpgradeColumns {
 		upgraded[c.Name] = c.Type
 	}
+	maps.Copy(added, upgradeOnlyColumns)
 	require.Equal(t, added, upgraded,
-		"migrationUpgradeColumns must list exactly the columns CreateMigrationSQL has beyond the original table, as it defines them")
+		"migrationUpgradeColumns must list exactly the columns CreateMigrationSQL has beyond the original table, as it defines them, plus upgradeOnlyColumns")
 
 	for _, m := range regexp.MustCompile(`\bm\.([a-z_]+)`).FindAllStringSubmatch(selectMigrationSQL, -1) {
-		require.Contains(t, created, m[1], "selectMigrationSQL names %s, which CreateMigrationSQL does not create", m[1])
+		_, upgradeOnly := upgradeOnlyColumns[m[1]]
+		require.True(t, upgradeOnly || created[m[1]] != "", "selectMigrationSQL names %s, which CreateMigrationSQL does not create", m[1])
 	}
 }
 
@@ -1034,4 +1042,119 @@ func TestSchemaSQLChangesWithTheUpgradeColumns(t *testing.T) {
 	migrationUpgradeColumns = append(slices.Clone(original), tableschema.Column{Name: "extra", Type: "TEXT"})
 
 	require.NotEqual(t, before, strings.Join(SchemaSQL(), "\n"))
+}
+
+func validCopyRecovery(stage string) *CopyRecovery {
+	return &CopyRecovery{
+		Stage: stage, SubscriptionOID: 1234, SystemID: "7702590315057866946",
+		Tables: []CopyRecoveryTable{{Name: "public.orders", OID: 5678}},
+	}
+}
+
+func TestStoreCopyRecoveryRoundTrip(t *testing.T) {
+	for _, stage := range []string{CopyRecoveryDetach, CopyRecoveryAttach, CopyRecoveryWait} {
+		t.Run(stage, func(t *testing.T) {
+			qs := &fakeQS{}
+			m := &Migration{
+				ID: 1, Phase: PhaseCopying, ConnectionID: 42,
+				Tables: []string{"public.orders"}, CopyRecovery: validCopyRecovery(stage),
+			}
+			require.NoError(t, NewStore(qs).Update(t.Context(), m))
+			require.True(t, qs.tx.committed)
+			persisted := qs.tx.calls[0]
+			require.Equal(t, updateMigrationSQL, persisted.sql)
+			require.Len(t, persisted.args, 13)
+			recoveryJSON, ok := persisted.args[12].(string)
+			require.True(t, ok, "JSON is passed as text with an explicit jsonb cast")
+			row := selectRow(1, "", "2026-03-04T05:06:07Z")
+			row.Values[len(row.Values)-1] = sqltypes.Value(recoveryJSON)
+			loaded, err := scanMigration(row)
+			require.NoError(t, err)
+			require.Equal(t, m.CopyRecovery, loaded.CopyRecovery)
+		})
+	}
+}
+
+func TestStoreCopyRecoveryCanBeCleared(t *testing.T) {
+	qs := &fakeQS{}
+	s := NewStore(qs)
+	s.cache = map[int64]*Migration{1: {ID: 1, CopyRecovery: validCopyRecovery(CopyRecoveryWait)}}
+	require.NoError(t, s.Update(t.Context(), &Migration{ID: 1, Phase: PhaseCopying, ConnectionID: 42}))
+	require.Nil(t, qs.tx.calls[0].args[12], "clearing repair intent writes SQL NULL")
+	loaded, err := s.Get(t.Context(), 1)
+	require.NoError(t, err)
+	require.Nil(t, loaded.CopyRecovery)
+
+	loaded, err = scanMigration(selectRow(1, "", "2026-03-04T05:06:07Z"))
+	require.NoError(t, err)
+	require.Nil(t, loaded.CopyRecovery, "old rows have no repair intent")
+}
+
+func TestStoreCopyRecoveryCacheIsIndependent(t *testing.T) {
+	qs := &fakeQS{}
+	s := NewStore(qs)
+	s.cache = map[int64]*Migration{1: {ID: 1}}
+	m := &Migration{
+		ID: 1, Phase: PhaseCopying, ConnectionID: 42,
+		Tables: []string{"public.orders"}, CopyRecovery: validCopyRecovery(CopyRecoveryDetach),
+	}
+	require.NoError(t, s.Update(t.Context(), m))
+	m.Tables[0] = "public.changed"
+	m.CopyRecovery.Stage = CopyRecoveryWait
+	m.CopyRecovery.Tables[0].Name = "public.changed"
+	m.CopyRecovery.Tables = append(m.CopyRecovery.Tables, CopyRecoveryTable{Name: "public.extra", OID: 9999})
+	loaded, err := s.Get(t.Context(), 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"public.orders"}, loaded.Tables)
+	require.Equal(t, validCopyRecovery(CopyRecoveryDetach), loaded.CopyRecovery)
+	require.NotSame(t, m.CopyRecovery, loaded.CopyRecovery)
+}
+
+func TestStoreCopyRecoveryUpdateFailureKeepsCache(t *testing.T) {
+	failure := errors.New("write failed")
+	qs := &fakeQS{tx: &fakeTx{scriptedErrs: map[string]error{updateMigrationSQL: failure}}}
+	s := NewStore(qs)
+	s.cache = map[int64]*Migration{1: {ID: 1, CopyRecovery: validCopyRecovery(CopyRecoveryDetach)}}
+	m := &Migration{ID: 1, Phase: PhaseCopying, ConnectionID: 42, CopyRecovery: validCopyRecovery(CopyRecoveryAttach)}
+	require.ErrorIs(t, s.Update(t.Context(), m), failure)
+	require.False(t, qs.tx.committed)
+	require.True(t, qs.tx.rolledBack)
+	loaded, err := s.Get(t.Context(), 1)
+	require.NoError(t, err)
+	require.Equal(t, CopyRecoveryDetach, loaded.CopyRecovery.Stage)
+}
+
+func TestStoreCopyRecoveryRejectsInvalidUpdate(t *testing.T) {
+	qs := &fakeQS{}
+	m := &Migration{ID: 1, Phase: PhaseCopying, CopyRecovery: validCopyRecovery("unknown")}
+	err := NewStore(qs).Update(t.Context(), m)
+	require.ErrorContains(t, err, "invalid copy recovery stage")
+	require.Nil(t, qs.tx, "invalid intent must not reach the database")
+}
+
+func TestScanMigrationRejectsMalformedCopyRecovery(t *testing.T) {
+	for name, value := range map[string]string{
+		"invalid JSON":      `{"stage":`,
+		"JSON null":         `null`,
+		"array":             `[]`,
+		"empty object":      `{}`,
+		"unknown stage":     `{"stage":"unknown","subscription_oid":1234,"system_id":"7702590315057866946","tables":[{"name":"public.orders","oid":5678}]}`,
+		"missing identity":  `{"stage":"detach","tables":[{"name":"public.orders","oid":5678}]}`,
+		"missing tables":    `{"stage":"detach","subscription_oid":1234,"system_id":"7702590315057866946"}`,
+		"unqualified table": `{"stage":"detach","subscription_oid":1234,"system_id":"7702590315057866946","tables":[{"name":"orders","oid":5678}]}`,
+		"duplicate table":   `{"stage":"detach","subscription_oid":1234,"system_id":"7702590315057866946","tables":[{"name":"public.orders","oid":5678},{"name":"public.orders","oid":5679}]}`,
+		"duplicate OID":     `{"stage":"detach","subscription_oid":1234,"system_id":"7702590315057866946","tables":[{"name":"public.orders","oid":5678},{"name":"public.items","oid":5678}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			row := selectRow(1, "", "2026-03-04T05:06:07Z")
+			row.Values[len(row.Values)-1] = sqltypes.Value(value)
+			_, err := scanMigration(row)
+			require.ErrorContains(t, err, "unmarshal copy recovery")
+		})
+	}
+}
+
+func TestMigrationUpgradeColumnsIncludeCopyRecovery(t *testing.T) {
+	require.Contains(t, migrationUpgradeColumns, tableschema.Column{Name: "copy_recovery", Type: "JSONB NULL"},
+		"a table created by an older release gains the column before the coordinator reads it")
 }
