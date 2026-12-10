@@ -17,11 +17,13 @@ package ast
 import "strings"
 
 // Multigres tablegroup DDL: CREATE TABLEGROUP, ALTER TABLEGROUP and DROP
-// TABLEGROUP (the last is a DropStmt with OBJECT_TABLEGROUP), and CREATE and
-// DROP FOREIGN TABLEGROUP (a DropStmt with OBJECT_FOREIGN_TABLEGROUP). See
+// TABLEGROUP (the last is a DropStmt with OBJECT_TABLEGROUP), and CREATE,
+// ALTER and DROP FOREIGN TABLEGROUP (a DropStmt with
+// OBJECT_FOREIGN_TABLEGROUP). See
 // docs/sharding/ddl.md for the syntax. These statements are parsed and
-// deparsed here; the gateway executes the CREATE and DROP statements itself
-// and never forwards any of them to postgres (IsTableGroupDDL below).
+// deparsed here; the gateway executes the CREATE and DROP statements and ALTER
+// FOREIGN TABLEGROUP itself and never forwards any of them to postgres
+// (IsTableGroupDDL below).
 
 // CreateTableGroupStmt is CREATE TABLEGROUP [IF NOT EXISTS] name
 // [SHARDS ('range', ...)]. Shards is nil when the clause is omitted: a
@@ -74,6 +76,58 @@ func (c *CreateForeignTableGroupStmt) SqlString() string {
 		s += "IF NOT EXISTS "
 	}
 	return s + QuoteIdentifier(c.Name) + " CONNECTION " + QuoteIdentifier(c.Connection)
+}
+
+// AlterForeignTableGroupAction selects the ALTER FOREIGN TABLEGROUP form.
+type AlterForeignTableGroupAction int
+
+const (
+	AlterForeignTableGroupAddTables AlterForeignTableGroupAction = iota
+	AlterForeignTableGroupDropTables
+)
+
+// AlterForeignTableGroupStmt is ALTER FOREIGN TABLEGROUP name {ADD | DROP}
+// {ALL TABLES | object [, ...]}: it changes which of the external database's
+// tables are members of the foreign tablegroup. The object list takes CREATE
+// PUBLICATION's forms (TABLE name, TABLES IN SCHEMA name).
+type AlterForeignTableGroupStmt struct {
+	BaseNode
+	Name      string
+	Action    AlterForeignTableGroupAction
+	AllTables bool
+	Objects   *NodeList // *PublicationObjSpec list; nil when AllTables
+}
+
+func NewAlterForeignTableGroupTables(name string, action AlterForeignTableGroupAction, allTables bool, objects *NodeList) *AlterForeignTableGroupStmt {
+	// Resolve the CONTINUATION entries the grammar emits for the bare-name
+	// forms in the list, as CREATE PUBLICATION does.
+	if objects != nil {
+		preprocessPubObjList(objects)
+	}
+	return &AlterForeignTableGroupStmt{
+		BaseNode: BaseNode{Tag: T_AlterForeignTableGroupStmt},
+		Name:     name, Action: action, AllTables: allTables, Objects: objects,
+	}
+}
+
+func (a *AlterForeignTableGroupStmt) StatementType() string { return "ALTER FOREIGN TABLEGROUP" }
+
+func (a *AlterForeignTableGroupStmt) SqlString() string {
+	s := "ALTER FOREIGN TABLEGROUP " + QuoteIdentifier(a.Name)
+	if a.Action == AlterForeignTableGroupDropTables {
+		s += " DROP "
+	} else {
+		s += " ADD "
+	}
+	list := ""
+	if !a.AllTables && a.Objects != nil {
+		list = formatPubObjList(a.Objects)
+	}
+	if list == "" {
+		// Built directly with no list: fall back to the form that re-parses.
+		list = "ALL TABLES"
+	}
+	return s + list
 }
 
 // AlterTableGroupAction selects the ALTER TABLEGROUP form.
@@ -129,13 +183,13 @@ func shardRangeListSql(l *NodeList) string {
 }
 
 // IsTableGroupDDL reports whether stmt is a CREATE, ALTER or DROP TABLEGROUP,
-// or a CREATE or DROP FOREIGN TABLEGROUP.
+// or a CREATE, ALTER or DROP FOREIGN TABLEGROUP.
 // None of them is PostgreSQL syntax, so the gateway handles every one itself
 // rather than forwarding it to postgres, where it would fail with a syntax
 // error.
 func IsTableGroupDDL(stmt Stmt) bool {
 	switch s := stmt.(type) {
-	case *CreateTableGroupStmt, *CreateForeignTableGroupStmt, *AlterTableGroupStmt:
+	case *CreateTableGroupStmt, *CreateForeignTableGroupStmt, *AlterTableGroupStmt, *AlterForeignTableGroupStmt:
 		return true
 	case *DropStmt:
 		return s.RemoveType == OBJECT_TABLEGROUP || s.RemoveType == OBJECT_FOREIGN_TABLEGROUP

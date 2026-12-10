@@ -419,6 +419,9 @@ func (p *Planner) Plan(
 	case ast.T_CreateForeignTableGroupStmt:
 		return p.planCreateForeignTableGroup(sql, stmt.(*ast.CreateForeignTableGroupStmt))
 
+	case ast.T_AlterForeignTableGroupStmt:
+		return p.planAlterForeignTableGroup(sql, stmt.(*ast.AlterForeignTableGroupStmt))
+
 	case ast.T_DropStmt:
 		if ds := stmt.(*ast.DropStmt); ds.RemoveType == ast.OBJECT_TABLEGROUP || ds.RemoveType == ast.OBJECT_FOREIGN_TABLEGROUP {
 			return p.planDropTableGroup(sql, ds)
@@ -788,7 +791,7 @@ func primitiveName(p engine.Primitive) string {
 		return engine.PlanTypeListenNotify
 	case *engine.Sequence:
 		return engine.PlanTypeSequence
-	case *engine.TableGroupDDL:
+	case *engine.TableGroupDDL, *engine.ForeignTableGroupTables:
 		return engine.PlanTypeTableGroupDDL
 	default:
 		return engine.PlanTypeUnknown

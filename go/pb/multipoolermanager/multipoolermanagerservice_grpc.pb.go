@@ -34,33 +34,34 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MultipoolerManager_WaitForLSN_FullMethodName                 = "/multipoolermanager.MultipoolerManager/WaitForLSN"
-	MultipoolerManager_StartReplication_FullMethodName           = "/multipoolermanager.MultipoolerManager/StartReplication"
-	MultipoolerManager_StopReplication_FullMethodName            = "/multipoolermanager.MultipoolerManager/StopReplication"
-	MultipoolerManager_Status_FullMethodName                     = "/multipoolermanager.MultipoolerManager/Status"
-	MultipoolerManager_Backup_FullMethodName                     = "/multipoolermanager.MultipoolerManager/Backup"
-	MultipoolerManager_GetBackups_FullMethodName                 = "/multipoolermanager.MultipoolerManager/GetBackups"
-	MultipoolerManager_GetBackupByJobId_FullMethodName           = "/multipoolermanager.MultipoolerManager/GetBackupByJobId"
-	MultipoolerManager_ExpireBackups_FullMethodName              = "/multipoolermanager.MultipoolerManager/ExpireBackups"
-	MultipoolerManager_VerifyBackups_FullMethodName              = "/multipoolermanager.MultipoolerManager/VerifyBackups"
-	MultipoolerManager_ResignLeadership_FullMethodName           = "/multipoolermanager.MultipoolerManager/ResignLeadership"
-	MultipoolerManager_SetPostgresRestartsEnabled_FullMethodName = "/multipoolermanager.MultipoolerManager/SetPostgresRestartsEnabled"
-	MultipoolerManager_ReconcileFollowers_FullMethodName         = "/multipoolermanager.MultipoolerManager/ReconcileFollowers"
-	MultipoolerManager_SetRoutingRules_FullMethodName            = "/multipoolermanager.MultipoolerManager/SetRoutingRules"
-	MultipoolerManager_DeleteRoutingRules_FullMethodName         = "/multipoolermanager.MultipoolerManager/DeleteRoutingRules"
-	MultipoolerManager_FenceScopes_FullMethodName                = "/multipoolermanager.MultipoolerManager/FenceScopes"
-	MultipoolerManager_UnfenceScopes_FullMethodName              = "/multipoolermanager.MultipoolerManager/UnfenceScopes"
-	MultipoolerManager_RefreshFences_FullMethodName              = "/multipoolermanager.MultipoolerManager/RefreshFences"
-	MultipoolerManager_AckFences_FullMethodName                  = "/multipoolermanager.MultipoolerManager/AckFences"
-	MultipoolerManager_ReloadConfig_FullMethodName               = "/multipoolermanager.MultipoolerManager/ReloadConfig"
-	MultipoolerManager_CreateTableGroup_FullMethodName           = "/multipoolermanager.MultipoolerManager/CreateTableGroup"
-	MultipoolerManager_CreateForeignTableGroup_FullMethodName    = "/multipoolermanager.MultipoolerManager/CreateForeignTableGroup"
-	MultipoolerManager_GetOperation_FullMethodName               = "/multipoolermanager.MultipoolerManager/GetOperation"
-	MultipoolerManager_DropTableGroup_FullMethodName             = "/multipoolermanager.MultipoolerManager/DropTableGroup"
-	MultipoolerManager_DropForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
-	MultipoolerManager_ListTableGroups_FullMethodName            = "/multipoolermanager.MultipoolerManager/ListTableGroups"
-	MultipoolerManager_GetRoutingSnapshot_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
-	MultipoolerManager_ManagerHealthStream_FullMethodName        = "/multipoolermanager.MultipoolerManager/ManagerHealthStream"
+	MultipoolerManager_WaitForLSN_FullMethodName                   = "/multipoolermanager.MultipoolerManager/WaitForLSN"
+	MultipoolerManager_StartReplication_FullMethodName             = "/multipoolermanager.MultipoolerManager/StartReplication"
+	MultipoolerManager_StopReplication_FullMethodName              = "/multipoolermanager.MultipoolerManager/StopReplication"
+	MultipoolerManager_Status_FullMethodName                       = "/multipoolermanager.MultipoolerManager/Status"
+	MultipoolerManager_Backup_FullMethodName                       = "/multipoolermanager.MultipoolerManager/Backup"
+	MultipoolerManager_GetBackups_FullMethodName                   = "/multipoolermanager.MultipoolerManager/GetBackups"
+	MultipoolerManager_GetBackupByJobId_FullMethodName             = "/multipoolermanager.MultipoolerManager/GetBackupByJobId"
+	MultipoolerManager_ExpireBackups_FullMethodName                = "/multipoolermanager.MultipoolerManager/ExpireBackups"
+	MultipoolerManager_VerifyBackups_FullMethodName                = "/multipoolermanager.MultipoolerManager/VerifyBackups"
+	MultipoolerManager_ResignLeadership_FullMethodName             = "/multipoolermanager.MultipoolerManager/ResignLeadership"
+	MultipoolerManager_SetPostgresRestartsEnabled_FullMethodName   = "/multipoolermanager.MultipoolerManager/SetPostgresRestartsEnabled"
+	MultipoolerManager_ReconcileFollowers_FullMethodName           = "/multipoolermanager.MultipoolerManager/ReconcileFollowers"
+	MultipoolerManager_SetRoutingRules_FullMethodName              = "/multipoolermanager.MultipoolerManager/SetRoutingRules"
+	MultipoolerManager_DeleteRoutingRules_FullMethodName           = "/multipoolermanager.MultipoolerManager/DeleteRoutingRules"
+	MultipoolerManager_FenceScopes_FullMethodName                  = "/multipoolermanager.MultipoolerManager/FenceScopes"
+	MultipoolerManager_UnfenceScopes_FullMethodName                = "/multipoolermanager.MultipoolerManager/UnfenceScopes"
+	MultipoolerManager_RefreshFences_FullMethodName                = "/multipoolermanager.MultipoolerManager/RefreshFences"
+	MultipoolerManager_AckFences_FullMethodName                    = "/multipoolermanager.MultipoolerManager/AckFences"
+	MultipoolerManager_ReloadConfig_FullMethodName                 = "/multipoolermanager.MultipoolerManager/ReloadConfig"
+	MultipoolerManager_CreateTableGroup_FullMethodName             = "/multipoolermanager.MultipoolerManager/CreateTableGroup"
+	MultipoolerManager_CreateForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/CreateForeignTableGroup"
+	MultipoolerManager_GetOperation_FullMethodName                 = "/multipoolermanager.MultipoolerManager/GetOperation"
+	MultipoolerManager_DropTableGroup_FullMethodName               = "/multipoolermanager.MultipoolerManager/DropTableGroup"
+	MultipoolerManager_DropForeignTableGroup_FullMethodName        = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
+	MultipoolerManager_AlterForeignTableGroupTables_FullMethodName = "/multipoolermanager.MultipoolerManager/AlterForeignTableGroupTables"
+	MultipoolerManager_ListTableGroups_FullMethodName              = "/multipoolermanager.MultipoolerManager/ListTableGroups"
+	MultipoolerManager_GetRoutingSnapshot_FullMethodName           = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+	MultipoolerManager_ManagerHealthStream_FullMethodName          = "/multipoolermanager.MultipoolerManager/ManagerHealthStream"
 )
 
 // MultipoolerManagerClient is the client API for MultipoolerManager service.
@@ -287,6 +288,13 @@ type MultipoolerManagerClient interface {
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(ctx context.Context, in *multipoolermanagerdata.DropForeignTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DropForeignTableGroupResponse, error)
+	// AlterForeignTableGroupTables changes a foreign tablegroup's members: ADD
+	// resolves the external database's tables over the tablegroup's connection
+	// and registers them in multigres.tablegroup_table, DROP deregisters them.
+	// Membership is all or nothing: ADD needs a tablegroup with no members, and
+	// both are refused while a routing rule or an unfinished operation uses the
+	// tablegroup. Neither touches the external database's tables.
+	AlterForeignTableGroupTables(ctx context.Context, in *multipoolermanagerdata.AlterForeignTableGroupTablesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.AlterForeignTableGroupTablesResponse, error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -565,6 +573,16 @@ func (c *multipoolerManagerClient) DropForeignTableGroup(ctx context.Context, in
 	return out, nil
 }
 
+func (c *multipoolerManagerClient) AlterForeignTableGroupTables(ctx context.Context, in *multipoolermanagerdata.AlterForeignTableGroupTablesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.AlterForeignTableGroupTablesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.AlterForeignTableGroupTablesResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_AlterForeignTableGroupTables_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerManagerClient) ListTableGroups(ctx context.Context, in *multipoolermanagerdata.ListTableGroupsRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.ListTableGroupsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.ListTableGroupsResponse)
@@ -822,6 +840,13 @@ type MultipoolerManagerServer interface {
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(context.Context, *multipoolermanagerdata.DropForeignTableGroupRequest) (*multipoolermanagerdata.DropForeignTableGroupResponse, error)
+	// AlterForeignTableGroupTables changes a foreign tablegroup's members: ADD
+	// resolves the external database's tables over the tablegroup's connection
+	// and registers them in multigres.tablegroup_table, DROP deregisters them.
+	// Membership is all or nothing: ADD needs a tablegroup with no members, and
+	// both are refused while a routing rule or an unfinished operation uses the
+	// tablegroup. Neither touches the external database's tables.
+	AlterForeignTableGroupTables(context.Context, *multipoolermanagerdata.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdata.AlterForeignTableGroupTablesResponse, error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -931,6 +956,9 @@ func (UnimplementedMultipoolerManagerServer) DropTableGroup(context.Context, *mu
 }
 func (UnimplementedMultipoolerManagerServer) DropForeignTableGroup(context.Context, *multipoolermanagerdata.DropForeignTableGroupRequest) (*multipoolermanagerdata.DropForeignTableGroupResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DropForeignTableGroup not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) AlterForeignTableGroupTables(context.Context, *multipoolermanagerdata.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdata.AlterForeignTableGroupTablesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AlterForeignTableGroupTables not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) ListTableGroups(context.Context, *multipoolermanagerdata.ListTableGroupsRequest) (*multipoolermanagerdata.ListTableGroupsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListTableGroups not implemented")
@@ -1394,6 +1422,24 @@ func _MultipoolerManager_DropForeignTableGroup_Handler(srv interface{}, ctx cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerManager_AlterForeignTableGroupTables_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.AlterForeignTableGroupTablesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).AlterForeignTableGroupTables(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_AlterForeignTableGroupTables_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).AlterForeignTableGroupTables(ctx, req.(*multipoolermanagerdata.AlterForeignTableGroupTablesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerManager_ListTableGroups_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(multipoolermanagerdata.ListTableGroupsRequest)
 	if err := dec(in); err != nil {
@@ -1539,6 +1585,10 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DropForeignTableGroup",
 			Handler:    _MultipoolerManager_DropForeignTableGroup_Handler,
+		},
+		{
+			MethodName: "AlterForeignTableGroupTables",
+			Handler:    _MultipoolerManager_AlterForeignTableGroupTables_Handler,
 		},
 		{
 			MethodName: "ListTableGroups",

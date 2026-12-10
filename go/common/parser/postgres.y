@@ -351,6 +351,7 @@ type ImportQual struct {
 %type <stmt>         InsertStmt UpdateStmt DeleteStmt MergeStmt CopyStmt
 %type <stmt>         CreateStmt IndexStmt AlterTableStmt DropStmt RenameStmt CreateAsStmt CreateAssertionStmt RuleStmt
 %type <stmt>         CreateTableGroupStmt CreateForeignTableGroupStmt AlterTableGroupStmt
+%type <stmt>         AlterForeignTableGroupStmt
 %type <list>         opt_tablegroup_shards shard_range_list
 %type <stmt>         ClusterStmt ReindexStmt CheckPointStmt DiscardStmt
 %type <stmt>         DeclareCursorStmt FetchStmt ClosePortalStmt PrepareStmt ExecuteStmt DeallocateStmt
@@ -671,6 +672,7 @@ stmt:
 		|	AlterTableGroupStmt						{ $$ = $1 }
 		|	CreateTableGroupStmt					{ $$ = $1 }
 		|	CreateForeignTableGroupStmt				{ $$ = $1 }
+		|	AlterForeignTableGroupStmt				{ $$ = $1 }
 		|	DropStmt								{ $$ = $1 }
 		|	RenameStmt								{ $$ = $1 }
 		|	CreateFunctionStmt						{ $$ = $1 }
@@ -7729,6 +7731,7 @@ OptTableSpace:
  *		CREATE FOREIGN TABLEGROUP [IF NOT EXISTS] name CONNECTION name
  *		ALTER TABLEGROUP name RENAME TO name
  *		ALTER TABLEGROUP name RESHARD ('range', ...) INTO ('range', ...)
+ *		ALTER FOREIGN TABLEGROUP name { ADD | DROP } { ALL TABLES | pub_obj_list }
  *		DROP [FOREIGN] TABLEGROUP is an alternative of DropStmt.
  *
  *****************************************************************************/
@@ -7768,6 +7771,30 @@ AlterTableGroupStmt:
 		|	ALTER TABLEGROUP name RESHARD '(' shard_range_list ')' INTO '(' shard_range_list ')'
 				{
 					$$ = ast.NewAlterTableGroupReshard($3, $6, $10)
+				}
+		;
+
+/*
+ * The table list takes CREATE PUBLICATION's object forms (TABLE ..., TABLES IN
+ * SCHEMA ...); which of them a foreign tablegroup accepts is the
+ * implementation's to decide.
+ */
+AlterForeignTableGroupStmt:
+			ALTER FOREIGN TABLEGROUP name ADD_P ALL TABLES
+				{
+					$$ = ast.NewAlterForeignTableGroupTables($4, ast.AlterForeignTableGroupAddTables, true, nil)
+				}
+		|	ALTER FOREIGN TABLEGROUP name ADD_P pub_obj_list
+				{
+					$$ = ast.NewAlterForeignTableGroupTables($4, ast.AlterForeignTableGroupAddTables, false, $6)
+				}
+		|	ALTER FOREIGN TABLEGROUP name DROP ALL TABLES
+				{
+					$$ = ast.NewAlterForeignTableGroupTables($4, ast.AlterForeignTableGroupDropTables, true, nil)
+				}
+		|	ALTER FOREIGN TABLEGROUP name DROP pub_obj_list
+				{
+					$$ = ast.NewAlterForeignTableGroupTables($4, ast.AlterForeignTableGroupDropTables, false, $6)
 				}
 		;
 

@@ -54,6 +54,7 @@ type TableGroupAdmin interface {
 	CreateForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.CreateForeignTableGroupRequest) (*multipoolermanagerdatapb.CreateForeignTableGroupResponse, error)
 	DropTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error)
 	DropForeignTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.DropForeignTableGroupRequest) (*multipoolermanagerdatapb.DropForeignTableGroupResponse, error)
+	AlterForeignTableGroupTables(ctx context.Context, database string, req *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse, error)
 	GetOperation(ctx context.Context, database, operationID string) (*multipoolermanagerdatapb.Operation, error)
 }
 
@@ -182,10 +183,22 @@ func (t *TableGroupDDL) PortalStreamExecute(
 }
 
 // checkSession refuses the statement where PostgreSQL refuses CREATE
-// DATABASE, in PostgreSQL's order: a read-only session, then a transaction
-// block, then a pipeline, then a caller without the privilege. The read-only
-// and privilege answers come from tableGroupPrivilegeSQL on the catalog shard.
+// DATABASE (see checkTableGroupSession).
 func (t *TableGroupDDL) checkSession(ctx context.Context, exec IExecute, conn *server.Conn, state *handler.MultigatewayConnectionState) error {
+	verb := "create"
+	if t.drop {
+		verb = "drop"
+	}
+	return checkTableGroupSession(ctx, exec, conn, state, t.statementName(), verb, t.objectName())
+}
+
+// checkTableGroupSession refuses a tablegroup statement where PostgreSQL
+// refuses CREATE DATABASE, in PostgreSQL's order: a read-only session, then a
+// transaction block, then a pipeline, then a caller without the privilege.
+// The read-only and privilege answers come from tableGroupPrivilegeSQL on the
+// catalog shard. verb and object word the privilege error: "permission
+// denied to <verb> <object>".
+func checkTableGroupSession(ctx context.Context, exec IExecute, conn *server.Conn, state *handler.MultigatewayConnectionState, statement, verb, object string) error {
 	answered, readOnly, allowed := false, false, false
 	capture := func(_ context.Context, result *sqltypes.Result) error {
 		if len(result.Rows) > 0 && len(result.Rows[0].Values) > 1 {
@@ -200,23 +213,19 @@ func (t *TableGroupDDL) checkSession(ctx context.Context, exec IExecute, conn *s
 		return err
 	}
 	if !answered {
-		return unansweredPrivilegeCheckError(t.statementName())
+		return unansweredPrivilegeCheckError(statement)
 	}
 	if readOnly {
-		return readOnlyTransactionError(t.statementName())
+		return readOnlyTransactionError(statement)
 	}
 	if conn != nil && conn.IsInTransaction() {
-		return mterrors.NewInTransactionBlock(t.statementName())
+		return mterrors.NewInTransactionBlock(statement)
 	}
 	if state != nil && state.Pipelining() {
-		return mterrors.NewInPipeline(t.statementName())
+		return mterrors.NewInPipeline(statement)
 	}
 	if !allowed {
-		verb := "create"
-		if t.drop {
-			verb = "drop"
-		}
-		return insufficientPrivilegeError(verb, t.objectName())
+		return insufficientPrivilegeError(verb, object)
 	}
 	return nil
 }
@@ -424,8 +433,8 @@ func unansweredPrivilegeCheckError(statement string) *mterrors.PgDiagnostic {
 }
 
 // insufficientPrivilegeError rejects a caller that is not a superuser, worded
-// as PostgreSQL rejects CREATE EVENT TRIGGER. verb is "create" or "drop";
-// object is "tablegroup" or "foreign tablegroup".
+// as PostgreSQL rejects CREATE EVENT TRIGGER. verb is "create", "drop" or
+// "alter"; object is "tablegroup" or "foreign tablegroup".
 func insufficientPrivilegeError(verb, object string) *mterrors.PgDiagnostic {
 	d := mterrors.NewPgError("ERROR", mterrors.PgSSInsufficientPrivilege, "permission denied to "+verb+" "+object, "")
 	d.Hint = "Must be superuser to " + verb + " a " + object + "."

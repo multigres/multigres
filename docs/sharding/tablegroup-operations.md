@@ -61,7 +61,7 @@ session that wants the statement to wait out provisioning sets
 
 **Catalog primary pooler.** The multipooler that is primary for the catalog
 shard is the only writer of the catalog tables, through its admin connection.
-It serves six RPCs on the pooler manager service:
+It serves seven RPCs on the pooler manager service:
 
 - `CreateTableGroup(name, shards, if_not_exists)` records the intent in one
   transaction: a `multigres.tablegroup` row in state `creating`, one
@@ -80,6 +80,10 @@ It serves six RPCs on the pooler manager service:
   the tablegroup has none, which is the case after a failed creation.
 - `DropForeignTableGroup(name, if_exists)` does the same for a foreign
   tablegroup.
+- `AlterForeignTableGroupTables(name, action, all_tables, caller_role)`
+  registers or removes an active foreign tablegroup's
+  [tables](#foreign-tablegroup-tables). It records no operation: the change
+  is complete when the RPC returns.
 - `GetOperation(id)` returns the operation's state. Progress is read from
   topology at call time: `shards_serving` for a creation,
   `poolers_registered` for a drop.
@@ -88,7 +92,7 @@ It serves six RPCs on the pooler manager service:
   `connection`: `creating` and `active`
   ones for the provisioner to provision, `dropping` ones for it to remove.
 
-All six need the elected primary of the catalog shard: postgres out of
+All seven need the elected primary of the catalog shard: postgres out of
 recovery and the pooler the active consensus leader, which is its routing
 role `PRIMARY`. Out of recovery is not enough on its own: a standby promoted
 before its rule is committed and a former primary not yet demoted are both out
@@ -273,6 +277,64 @@ cannot be split: no operation changes a tablegroup's shards after creation yet
 (the gateway refuses `ALTER TABLEGROUP`), and the one that does must refuse a
 foreign tablegroup, whose connection names a single external database for the
 whole key range.
+
+### Foreign tablegroup tables
+
+A foreign tablegroup's tables are rows of `multigres.tablegroup_table`, as any
+tablegroup's are. `AlterForeignTableGroupTables` with `ADD` and `all_tables`
+writes them; with `DROP` it deletes them. Only `all_tables` is implemented; a
+request naming schemas or tables is `UNIMPLEMENTED`.
+
+`ADD` first reads the tablegroup, its member count and its connection without
+locks, and checks that the tablegroup is foreign and active, that
+`caller_role` may use the connection (with `migration.ConnectionUseDeniedSQL`,
+as `CreateForeignTableGroup` does), and that it has no tables. It then dials
+the external
+database with the connection, as the connection's role, and resolves the
+tables that role owns in the schemas of its default `search_path`, without
+partitions, which it reports separately (`migration.ResolveSourceTables`),
+with a 60-second limit. This resolution has a query of its own: the
+migrator's resolution of `*` keeps partitions. Holding no catalog
+lock while it talks to another server is the point of resolving first. Then,
+in one catalog transaction under the catalog_state lock, it locks the
+tablegroup row `FOR UPDATE`, checks that it is the same tablegroup (a drop and
+re-create in between is `ABORTED`), still active and still empty, and that no
+routing rule names it and no unfinished operation refers to it, checks that no
+other tablegroup has any of the tables, inserts them and invalidates cached
+plans. `DROP` takes the same lock, checks under it that `caller_role` may use
+the connection and that nothing uses the tablegroup, then deletes the rows;
+deleting none changes nothing, not even the routing version. Neither reads the
+connection `FOR KEY SHARE` as `CreateForeignTableGroup` does: there the lock
+keeps a concurrent `DropConnection` from deleting the row before the insert
+that references it, and here the tablegroup already references it, so
+`DropConnection` refuses it. Unlike `CreateForeignTableGroup`, which reports a
+connection the caller may not use as not existing, these name the tablegroup
+and refuse with `PERMISSION_DENIED`, without naming the connection.
+
+Refusals, by status and SQLSTATE:
+
+| Case | gRPC status | SQLSTATE at the gateway |
+| --- | --- | --- |
+| No tablegroup of the name | `NOT_FOUND` | `undefined_object` |
+| A managed tablegroup | `INVALID_ARGUMENT` | `wrong_object_type` |
+| Not active | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| `ADD` on a tablegroup that has tables | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| The caller may not use the connection | `PERMISSION_DENIED` | `insufficient_privilege` |
+| The external database cannot be reached or read | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| The resolution finds no tables | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| A partitioned table | `UNIMPLEMENTED` | `feature_not_supported` |
+| A partition whose parent the resolution does not find | `UNIMPLEMENTED` | `feature_not_supported` |
+| More than 10,000 tables | `RESOURCE_EXHAUSTED` | `program_limit_exceeded` |
+| A table another tablegroup has | `ALREADY_EXISTS` | `duplicate_object` |
+| A routing rule or an unfinished operation uses it | `FAILED_PRECONDITION` | `object_in_use` |
+
+`DropForeignTableGroup` refuses a foreign tablegroup that has tables, with a
+hint to remove them with `ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES`.
+
+`migration.DiffSourceTables` compares the members with a fresh resolution:
+the tables the external database has that are not members, and the members it
+no longer has. Nothing calls it yet; it is for checks that the members still
+cover the external database.
 
 ## Completion
 

@@ -461,6 +461,15 @@ func (s *managerService) DropForeignTableGroup(ctx context.Context, req *multipo
 	return resp, nil
 }
 
+// AlterForeignTableGroupTables changes a foreign tablegroup's members.
+func (s *managerService) AlterForeignTableGroupTables(ctx context.Context, req *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse, error) {
+	resp, err := s.manager.AlterForeignTableGroupTables(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // DropTableGroup records the intent to drop a tablegroup.
 func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	resp, err := s.manager.DropTableGroup(ctx, req)
