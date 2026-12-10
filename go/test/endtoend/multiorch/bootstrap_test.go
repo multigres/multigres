@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonbackup "github.com/multigres/multigres/go/common/backup"
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -54,6 +55,7 @@ func TestBootstrapInitialization(t *testing.T) {
 		shardsetup.WithMultipoolerCount(3),
 		shardsetup.WithoutInitialization(),
 		shardsetup.WithDurabilityPolicy("AT_LEAST_2"),
+		shardsetup.WithMultipoolerExtraArgs("--wal-command-wrappers"),
 	)
 	defer cleanup()
 
@@ -394,7 +396,6 @@ func TestBootstrapInitialization(t *testing.T) {
 	})
 
 	t.Run("verify archive_command config on all nodes", func(t *testing.T) {
-		// Verify each pooler has archive_command pointing to its own local pgbackrest.conf
 		for name, inst := range setup.Multipoolers {
 			// Read postgresql.auto.conf
 			autoConfPath := filepath.Join(inst.Pgctld.PoolerDir, "pg_data", "postgresql.auto.conf")
@@ -407,10 +408,8 @@ func TestBootstrapInitialization(t *testing.T) {
 			assert.Contains(t, autoConfStr, "archive_mode = 'on'",
 				"Node %s should have archive_mode enabled", name)
 
-			// Verify archive_command points to this pooler's local pgbackrest.conf
-			expectedConfigPath := filepath.Join(inst.Pgctld.PoolerDir, "pgbackrest", "pgbackrest.conf")
-			assert.Contains(t, autoConfStr, "--config="+expectedConfigPath,
-				"Node %s should have archive_command pointing to local pgbackrest.conf at %s", name, expectedConfigPath)
+			assert.Contains(t, autoConfStr, "archive_command = '"+commonbackup.ArchiveWALCommand+"'",
+				"Node %s should use the WAL archive wrapper", name)
 		}
 	})
 }
