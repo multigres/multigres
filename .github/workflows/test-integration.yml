@@ -124,6 +124,8 @@ jobs:
       - name: Upload results and apply Trunk quarantine
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' }}
         uses: ./.github/actions/upload-test-results
+        env:
+          TRUNK_TEST_COLLECTION_ID: ${{ vars.TRUNK_TEST_COLLECTION_ID }}
         with:
           junit-paths: integration-test-results.xml
           previous-step-outcome: ${{ steps.integration-tests.outcome }}
