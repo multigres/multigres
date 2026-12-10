@@ -743,16 +743,19 @@ owner. On 16 and later the subscription stays with the source DSN's role.
 Before 16, Multigres hands the subscription to a dedicated apply role, `mt_failback_<migration id>`:
 
 1. Before a switch to EXPORT quiesces the source, and before a reseed drops the old link, Multigres checks the migrated
-   tables. They must all have one owner, and that owner must not be a superuser. Otherwise the request is refused and
-   nothing changes.
+   tables. They must all have one owner. That owner must not be a superuser or belong to one, directly or through other
+   roles. On PostgreSQL 15 no table may force row-level security: the apply role is then subject to the table's
+   policies, and 15 refuses to copy or apply into it. Otherwise the request is refused and nothing changes.
 2. It creates the apply role, or resets an existing one: `LOGIN`, `NOSUPERUSER`, no other attributes, no password, and a
    member of the table owner only. It grants the role `CONNECT` on the source database directly, because the quiesce
    revokes it from `PUBLIC`.
 3. In one transaction it makes the role a superuser, creates the subscription disabled, hands it to the role, and
-   removes the superuser attribute. No other session ever sees the role as a superuser.
-4. It checks that the role owns the subscription and cannot act as a superuser, including through a role it belongs to.
-   Only then does it enable the subscription. An apply worker keeps the identity it started with, so a worker started
-   before the demotion would apply as a superuser.
+   removes the superuser attribute. It then checks that the role owns the subscription and cannot act as a superuser,
+   including through a role it belongs to, and enables the subscription. If the check fails, the transaction rolls back
+   and nothing is created. No other session ever sees the role as a superuser.
+4. The apply worker starts at commit, so it starts as the demoted role. A worker keeps the identity it started with.
+   Because the subscription is enabled in the same transaction, a crash leaves either a running subscription or none,
+   and the reconcile creates a missing one again.
 
 Apply then runs as a member of the table owner, so a trigger on a migrated table can do what the table owner can do and
 no more.

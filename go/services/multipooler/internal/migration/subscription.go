@@ -225,15 +225,16 @@ func (s *source) CreateSubscription(name, conninfo, publication string, copyData
 // createDemotedSubscription creates the subscription owned by applyRole.
 // Before PostgreSQL 16 only a superuser may own a subscription, so in one
 // transaction it makes applyRole a superuser, creates the subscription
-// disabled, hands it to applyRole, and takes the superuser attribute away
-// again. No other session ever sees applyRole as a superuser: the attribute
-// is only set inside the transaction.
+// disabled, hands it to applyRole, takes the superuser attribute away again,
+// checks the owner, and enables the subscription. No other session ever sees
+// applyRole as a superuser: the attribute is only set inside the transaction.
 //
-// The subscription is created disabled and only enabled once its owner is no
-// longer a superuser. An apply worker keeps the identity it started with, so
-// one started before the demotion would go on applying as a superuser.
-// Creating the subscription inside a transaction is only allowed when it does
-// not create its own slot, so slotName must be set.
+// The apply worker starts at commit, so it starts as the demoted owner; a
+// worker keeps the identity it started with. Enabling in the same transaction
+// also means the subscription never exists disabled: a crash after commit
+// leaves a running subscription, and a crash before it leaves none, which the
+// reconcile creates again. Creating the subscription inside a transaction is
+// only allowed when it does not create its own slot, so slotName must be set.
 func (s *source) createDemotedSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error {
 	if slotName == "" {
 		return errors.New("create subscription on source: a subscription owned by the fail-back apply role must attach to a pre-created slot")
@@ -256,24 +257,27 @@ func (s *source) createDemotedSubscription(name, conninfo, publication string, c
 			return fmt.Errorf("%s: %w", step.what, err)
 		}
 	}
-	if err := tx.Commit(s.ctx); err != nil {
-		return fmt.Errorf("commit subscription creation on source: %w", err)
-	}
-	if err := s.checkSubscriptionOwnerDemoted(name, applyRole); err != nil {
+	if err := checkSubscriptionOwnerDemoted(s.ctx, tx, name, applyRole); err != nil {
 		return err
 	}
-	if _, err := s.conn.Exec(s.ctx, "ALTER SUBSCRIPTION "+sub+" ENABLE"); err != nil {
+	if _, err := tx.Exec(s.ctx, "ALTER SUBSCRIPTION "+sub+" ENABLE"); err != nil {
 		return fmt.Errorf("enable subscription on source: %w", err)
+	}
+	if err := tx.Commit(s.ctx); err != nil {
+		return fmt.Errorf("commit subscription creation on source: %w", err)
 	}
 	return nil
 }
 
+// canActAsSuperuserSQL is true when the pg_roles row aliased r is a superuser
+// or belongs, directly or not, to one. A member of a superuser role can SET
+// ROLE to it.
+const canActAsSuperuserSQL = `(r.rolsuper OR EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolsuper AND g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER')))`
+
 // subscriptionOwnerSQL reads the owner of subscription $1 in the current
-// database, and whether it is a superuser or holds a superuser's privileges
-// through membership (a member of a superuser role can SET ROLE to it).
+// database, and whether it can act as a superuser.
 const subscriptionOwnerSQL = `
-SELECT r.rolname::text,
-       r.rolsuper OR EXISTS (SELECT 1 FROM pg_roles g WHERE g.rolsuper AND g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER'))
+SELECT r.rolname::text, ` + canActAsSuperuserSQL + `
   FROM pg_subscription s
   JOIN pg_roles r ON r.oid = s.subowner
  WHERE s.subname = $1
@@ -282,7 +286,11 @@ SELECT r.rolname::text,
 // SubscriptionOwner returns the owner of the subscription, and whether that
 // owner is a superuser or can act as one through a role it belongs to.
 func (s *source) SubscriptionOwner(name string) (owner string, canActAsSuperuser bool, err error) {
-	if err := s.conn.QueryRow(s.ctx, subscriptionOwnerSQL, name).Scan(&owner, &canActAsSuperuser); err != nil {
+	return subscriptionOwner(s.ctx, s.conn, name)
+}
+
+func subscriptionOwner(ctx context.Context, q queryer, name string) (owner string, canActAsSuperuser bool, err error) {
+	if err := q.QueryRow(ctx, subscriptionOwnerSQL, name).Scan(&owner, &canActAsSuperuser); err != nil {
 		return "", false, fmt.Errorf("read owner of subscription %q on source: %w", name, err)
 	}
 	return owner, canActAsSuperuser, nil
@@ -290,17 +298,18 @@ func (s *source) SubscriptionOwner(name string) (owner string, canActAsSuperuser
 
 // checkSubscriptionOwnerDemoted refuses to go on unless the subscription is
 // owned by applyRole and applyRole cannot act as a superuser, the condition
-// for enabling it. The subscription is left disabled when this fails.
-func (s *source) checkSubscriptionOwnerDemoted(name, applyRole string) error {
-	owner, super, err := s.SubscriptionOwner(name)
+// for enabling it. It reads through the creating transaction, which the
+// caller rolls back when this fails, so the subscription is never created.
+func checkSubscriptionOwnerDemoted(ctx context.Context, q queryer, name, applyRole string) error {
+	owner, super, err := subscriptionOwner(ctx, q, name)
 	if err != nil {
 		return err
 	}
 	if owner != applyRole {
-		return fmt.Errorf("subscription %q on source is owned by %q, not the fail-back apply role %q; it was left disabled", name, owner, applyRole)
+		return fmt.Errorf("subscription %q on source is owned by %q, not the fail-back apply role %q; it was not created", name, owner, applyRole)
 	}
 	if super {
-		return fmt.Errorf("the owner of subscription %q on source, %q, can act as a superuser; it was left disabled", name, owner)
+		return fmt.Errorf("the owner of subscription %q on source, %q, can act as a superuser; it was not created", name, owner)
 	}
 	return nil
 }

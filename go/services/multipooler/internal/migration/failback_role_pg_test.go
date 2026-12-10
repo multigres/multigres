@@ -54,6 +54,19 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 		"ALTER TABLE public.items OWNER TO app",
 		`ALTER TABLE public."Mixed Case" OWNER TO app`,
 		"ALTER TABLE public.theirs OWNER TO other",
+		// climber's owner reaches a superuser through mid.
+		"CREATE ROLE boss SUPERUSER NOLOGIN",
+		"CREATE ROLE mid NOLOGIN IN ROLE boss",
+		"CREATE ROLE climber NOLOGIN IN ROLE mid",
+		"CREATE TABLE public.climbs (id int PRIMARY KEY)",
+		"ALTER TABLE public.climbs OWNER TO climber",
+		"CREATE TABLE public.rls (id int PRIMARY KEY)",
+		"ALTER TABLE public.rls OWNER TO app",
+		"ALTER TABLE public.rls ENABLE ROW LEVEL SECURITY",
+		"CREATE TABLE public.forced (id int PRIMARY KEY)",
+		"ALTER TABLE public.forced OWNER TO app",
+		"ALTER TABLE public.forced ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE public.forced FORCE ROW LEVEL SECURITY",
 		// The quiesce leaves PUBLIC without CONNECT; the role must not need it.
 		"REVOKE CONNECT ON DATABASE appdb FROM PUBLIC",
 	} {
@@ -117,9 +130,31 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 
 	t.Run("refuses a superuser-owned table", func(t *testing.T) {
 		_, err := src.FailbackTableOwner([]string{"public.orders", "public.admins"})
-		require.ErrorContains(t, err, "cannot apply to tables owned by a superuser: public.admins (owned by postgres)")
+		require.ErrorContains(t, err, "cannot apply to tables owned by a superuser or a member of one: public.admins (owned by postgres)")
 		require.Error(t, src.EnsureFailbackApplyRole("mt_failback_3", []string{"public.admins"}))
 		require.False(t, state("mt_failback_3").exists)
+	})
+
+	t.Run("refuses a table whose owner belongs to a superuser role", func(t *testing.T) {
+		_, err := src.FailbackTableOwner([]string{"public.climbs"})
+		require.ErrorContains(t, err, "owned by a superuser or a member of one: public.climbs (owned by climber)")
+	})
+
+	t.Run("refuses forced row-level security on PostgreSQL 15 only", func(t *testing.T) {
+		// Row-level security that is enabled but not forced does not apply to
+		// a member of the owner.
+		owner, err := src.FailbackTableOwner([]string{"public.orders", "public.rls"})
+		require.NoError(t, err)
+		require.Equal(t, "app", owner)
+
+		var version int
+		require.NoError(t, admin.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
+		_, err = src.FailbackTableOwner([]string{"public.orders", "public.forced"})
+		if version/10000 == 15 {
+			require.ErrorContains(t, err, "cannot apply to tables that force row-level security: public.forced")
+		} else {
+			require.NoError(t, err)
+		}
 	})
 
 	t.Run("refuses a missing table", func(t *testing.T) {
@@ -245,7 +280,7 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		return name, super, enabled
 	}
 
-	t.Run("hands the subscription to the demoted apply role and enables it", func(t *testing.T) {
+	t.Run("hands the subscription to the demoted apply role, enabled", func(t *testing.T) {
 		require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_1", []string{"public.orders"}))
 		require.NoError(t, src.CreateSubscription("mt_sub_1", conninfo, "mt_pub_1", false, "mt_sub_1", "mt_failback_1"))
 
@@ -307,15 +342,23 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		require.ErrorContains(t, err, "must attach to a pre-created slot")
 	})
 
-	t.Run("will not enable a subscription whose owner can act as a superuser", func(t *testing.T) {
-		exec("appdb",
-			"CREATE SUBSCRIPTION mt_sub_4 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)",
-			"ALTER ROLE mt_failback_2 SUPERUSER",
-			"ALTER SUBSCRIPTION mt_sub_4 OWNER TO mt_failback_2",
-			"ALTER ROLE mt_failback_2 NOSUPERUSER",
-			"GRANT su TO mt_failback_2",
-		)
-		require.ErrorContains(t, src.checkSubscriptionOwnerDemoted("mt_sub_4", "mt_failback_2"), "can act as a superuser")
-		require.ErrorContains(t, src.checkSubscriptionOwnerDemoted("mt_sub_4", "someone_else"), `owned by "mt_failback_2"`)
+	t.Run("creates nothing when the owner can act as a superuser", func(t *testing.T) {
+		// mt_failback_2 reaches su through mid, so the demotion does not take.
+		exec("appdb", "CREATE ROLE mid NOLOGIN IN ROLE su", "GRANT mid TO mt_failback_2")
+		err := src.CreateSubscription("mt_sub_2", conninfo, "mt_pub_1", false, "mt_sub_2", "mt_failback_2")
+		require.ErrorContains(t, err, `the owner of subscription "mt_sub_2" on source, "mt_failback_2", can act as a superuser; it was not created`)
+
+		var exists, super bool
+		require.NoError(t, src.conn.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_subscription WHERE subname = 'mt_sub_2'), (SELECT rolsuper FROM pg_roles WHERE rolname = 'mt_failback_2')").
+			Scan(&exists, &super))
+		require.False(t, exists)
+		require.False(t, super)
+	})
+
+	t.Run("refuses a subscription another role owns", func(t *testing.T) {
+		exec("appdb", "CREATE SUBSCRIPTION mt_sub_4 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)")
+		err := checkSubscriptionOwnerDemoted(ctx, src.conn, "mt_sub_4", "mt_failback_2")
+		require.ErrorContains(t, err, `owned by "postgres", not the fail-back apply role "mt_failback_2"`)
 	})
 }
