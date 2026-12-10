@@ -63,7 +63,11 @@ type Coordinator struct {
 	// diffSourceTables compares a foreign tablegroup's tables with what its
 	// external database has now (see DiffSourceTables). A field for the same
 	// reason as newSource.
-	diffSourceTables func(ctx context.Context, src *backingconn.Conn, selectors []TableSelector, members []string) (missing, extra []string, err error)
+	diffSourceTables func(ctx context.Context, src *backingconn.Conn, selectors []TableSelector, members []string) (*TableDiff, error)
+
+	// pgDumpVersion is this pooler's pg_dump version, as server_version_num
+	// reads (see checkPgDump). A field for the same reason as newSource.
+	pgDumpVersion func(ctx context.Context) (int, error)
 
 	// targetConnInfo builds a libpq conninfo the external source can use to reach
 	// this (target) Postgres, for the reverse subscription in EXPORT direction.
@@ -113,6 +117,7 @@ func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, catal
 		target:           newTarget(qs),
 		newSource:        func(ctx context.Context, src *backingconn.Conn) (migrationSource, error) { return newSource(ctx, src) },
 		diffSourceTables: DiffSourceTables,
+		pgDumpVersion:    pgDumpVersionNum,
 		logger:           logger,
 		tableGroupShards: tableGroupShards,
 		targetConnInfo:   targetConnInfo,
@@ -494,6 +499,11 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 				"migrating some tables of foreign tablegroup %q is not supported: a migration takes all its tables (FOR ALL TABLES)",
 				p.SourceTableGroup))
 		}
+		// An import copies its schemas whole into schemas that are absent or
+		// empty, so there is no schema seeded out of band to keep.
+		if p.SkipSchemaCopy {
+			return nil, unsupportedMigration("skip_schema_copy is not supported for a migration from a foreign tablegroup: it copies the schemas of its tables")
+		}
 		// The source tablegroup's connection and tables.
 		source, err := c.catalog.ResolveImportSource(ctx, p.SourceTableGroup)
 		if err != nil {
@@ -545,16 +555,27 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		return nil, err
 	}
 
+	// absentSchemas are the schemas an import copies that the target does
+	// not have.
+	var absentSchemas []string
 	if isImport {
 		// The tablegroup's tables must still be every table its selectors
 		// resolve to now: a table the source has gained would not be
 		// migrated, and one it has lost cannot be.
-		missing, extra, err := c.diffSourceTables(ctx, srcConn, selectors, selection)
+		diff, err := c.diffSourceTables(ctx, srcConn, selectors, selection)
 		if err != nil {
 			return nil, err
 		}
-		if len(missing) > 0 || len(extra) > 0 {
-			return nil, staleImportTables(p.SourceTableGroup, selectors, missing, extra)
+		if len(diff.Missing) > 0 || len(diff.Extra) > 0 {
+			return nil, staleImportTables(p.SourceTableGroup, selectors, diff.Missing, diff.Extra)
+		}
+		if err := checkImportTables(p.SourceTableGroup, diff); err != nil {
+			return nil, err
+		}
+		// The import copies the tablegroup's schemas whole, into schemas the
+		// default tablegroup does not have, or has empty.
+		if absentSchemas, err = c.checkTargetSchemas(ctx, importSchemas(selection)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -572,6 +593,14 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	}
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "warning", w)
+	}
+	if isImport {
+		if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
+			return nil, err
+		}
+		if err := c.dryRunImport(ctx, src, importSchemas(selection), absentSchemas); err != nil {
+			return nil, err
+		}
 	}
 	// Validate quiesce roles up front so a bad role fails at create time
 	// rather than mid-cutover.
@@ -662,28 +691,53 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 
 // runSetup runs VALIDATING -> SCHEMA_COPY -> CREATE_PUBLICATION -> COPYING.
 // callerRole is ActivateOptions.CallerRole, threaded through to gate DropTables.
+// An import copies its schemas whole (copyImportSchemas); a migration from a
+// connection copies its tables' definitions.
 func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole string) error {
 	srcConn, err := c.resolveSourceConn(ctx, m)
 	if err != nil {
 		return err
 	}
 	// One source connection drives the whole setup (validate, publication);
-	// DumpSchema still shells out to pg_dump separately.
+	// DumpSchema and DumpSchemas still shell out to pg_dump separately.
 	src, err := c.newSource(ctx, srcConn)
 	if err != nil {
 		return err
 	}
 	defer src.close()
 
+	// An import whose setup stopped after it recorded the schemas it creates
+	// may have created them. Its setup is not run again: the schemas would no
+	// longer be empty.
+	isImport := m.OperationID != ""
+	if isImport && len(m.CreatedSchemas) > 0 {
+		diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("the setup of migration %q stopped while it copied the schemas and cannot be resumed", m.displayName()), "")
+		diag.Hint = "DROP MIGRATION ... FORCE cancels it and drops the schemas it created; then create it again."
+		return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+	}
+
 	if err := c.advancePhase(ctx, m, PhaseValidating); err != nil {
 		return err
 	}
-	_, _, warnings, err := src.Validate(m.Tables)
+	info, _, warnings, err := src.Validate(m.Tables)
 	if err != nil {
 		return err
 	}
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "migration", m.ID, "warning", w)
+	}
+	// An import checks again what CREATE MIGRATION checked of its schemas
+	// and pg_dump, before the drain, so a failing check never drains the
+	// shard. create are the schemas it creates.
+	var create []string
+	if isImport {
+		if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
+			return err
+		}
+		if create, err = c.checkTargetSchemas(ctx, importSchemas(m.Tables)); err != nil {
+			return err
+		}
 	}
 
 	// Serving barrier: make this pooler non-serving and drain in-flight writes
@@ -702,84 +756,90 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 	if err := c.advancePhase(ctx, m, PhaseSchemaCopy); err != nil {
 		return err
 	}
-	// A caller that merely passed the gateway's CanCreateMigration gate
-	// (database CREATE + pg_create_subscription) does not necessarily own
-	// these target tables; verify DROP privilege before the admin pool does
-	// anything on their behalf. This must run unconditionally, not just under
-	// schema copy: even with SkipSchemaCopy, the subscription created below
-	// streams source writes into these tables through the superuser admin
-	// pool, so a caller who doesn't own a pre-existing target table could
-	// otherwise have it written to without authorization. See
-	// CheckDropPrivilege and ActivateOptions.CallerRole's doc comments.
-	if err := c.target.CheckDropPrivilege(ctx, m.Tables, callerRole); err != nil {
-		return err
-	}
-	// SkipSchemaCopy: the target schema already exists (seeded out-of-band), so
-	// bypass the pg_dump --schema-only + apply. The phase still advances so the
-	// resume path and progress reporting stay monotonic.
-	if !m.SkipSchemaCopy {
-		// Drop the migrated tables on the target first, so a pre-existing table (a
-		// re-run after a partial migration, or a target that already had them) does
-		// not fail the schema apply with "relation already exists".
-		if err := c.target.DropTables(ctx, m.Tables); err != nil {
+	if isImport {
+		if err := c.copyImportSchemas(ctx, m, src, create); err != nil {
 			return err
 		}
-		schemaSQL, err := src.DumpSchema(m.Tables)
-		if err != nil {
+	} else {
+		// A caller that merely passed the gateway's CanCreateMigration gate
+		// (database CREATE + pg_create_subscription) does not necessarily own
+		// these target tables; verify DROP privilege before the admin pool does
+		// anything on their behalf. This must run unconditionally, not just under
+		// schema copy: even with SkipSchemaCopy, the subscription created below
+		// streams source writes into these tables through the superuser admin
+		// pool, so a caller who doesn't own a pre-existing target table could
+		// otherwise have it written to without authorization. See
+		// CheckDropPrivilege and ActivateOptions.CallerRole's doc comments.
+		if err := c.target.CheckDropPrivilege(ctx, m.Tables, callerRole); err != nil {
 			return err
 		}
-		if err := c.target.ApplySchema(ctx, schemaSQL); err != nil {
+		// SkipSchemaCopy: the target schema already exists (seeded out-of-band), so
+		// bypass the pg_dump --schema-only + apply. The phase still advances so the
+		// resume path and progress reporting stay monotonic.
+		if !m.SkipSchemaCopy {
+			// Drop the migrated tables on the target first, so a pre-existing table (a
+			// re-run after a partial migration, or a target that already had them) does
+			// not fail the schema apply with "relation already exists".
+			if err := c.target.DropTables(ctx, m.Tables); err != nil {
+				return err
+			}
+			schemaSQL, err := src.DumpSchema(m.Tables)
+			if err != nil {
+				return err
+			}
+			if err := c.target.ApplySchema(ctx, schemaSQL); err != nil {
+				return err
+			}
+		}
+		// The sanitizers below must run unconditionally, not just under schema
+		// copy, the same reasoning as CheckDropPrivilege above: the subscription
+		// created below applies through the admin pool regardless of whether this
+		// migration dumped the schema, and the apply worker runs as that same
+		// admin/superuser role — so a pre-existing trigger, CHECK constraint,
+		// rewrite rule, or expression/partial index on a SkipSchemaCopy target
+		// table fires with that elevated privilege once replicated rows arrive,
+		// even though its owner (not ApplySchema) created it.
+		//
+		// Disable every user trigger before anything can fire it — not just the
+		// subscription below (apply worker, session_replication_role=replica) but
+		// ordinary application DML once the migration completes, since (when
+		// schema copy ran) the trigger function itself is now owned by the target
+		// admin regardless of fire mode. See DisableUserTriggers's doc comment for
+		// the attack this closes.
+		if err := c.target.DisableUserTriggers(ctx, m.Tables); err != nil {
 			return err
 		}
-	}
-	// The sanitizers below must run unconditionally, not just under schema
-	// copy, the same reasoning as CheckDropPrivilege above: the subscription
-	// created below applies through the admin pool regardless of whether this
-	// migration dumped the schema, and the apply worker runs as that same
-	// admin/superuser role — so a pre-existing trigger, CHECK constraint,
-	// rewrite rule, or expression/partial index on a SkipSchemaCopy target
-	// table fires with that elevated privilege once replicated rows arrive,
-	// even though its owner (not ApplySchema) created it.
-	//
-	// Disable every user trigger before anything can fire it — not just the
-	// subscription below (apply worker, session_replication_role=replica) but
-	// ordinary application DML once the migration completes, since (when
-	// schema copy ran) the trigger function itself is now owned by the target
-	// admin regardless of fire mode. See DisableUserTriggers's doc comment for
-	// the attack this closes.
-	if err := c.target.DisableUserTriggers(ctx, m.Tables); err != nil {
-		return err
-	}
-	// CHECK constraints have no DISABLE equivalent and evaluate
-	// unconditionally on every write, including replicated ones — see
-	// DropUserCheckConstraints's doc comment for the same SECURITY DEFINER
-	// vector this closes for constraints instead of triggers.
-	if err := c.target.DropUserCheckConstraints(ctx, m.Tables); err != nil {
-		return err
-	}
-	// A domain's CHECK constraint is invisible to the table-scoped query
-	// above (see DropUserDomainChecks's doc comment) but evaluates on every
-	// write to a column of that domain type, same vector again.
-	if err := c.target.DropUserDomainChecks(ctx, m.Tables); err != nil {
-		return err
-	}
-	// A rewrite rule's action is arbitrary DML, same SECURITY DEFINER vector
-	// again — see DisableUserRewriteRules's doc comment for why DISABLE RULE
-	// (unlike a CHECK constraint) is unconditional, same as a trigger.
-	if err := c.target.DisableUserRewriteRules(ctx, m.Tables); err != nil {
-		return err
-	}
-	// An expression or partial index's function runs on every write too —
-	// see DropUserExpressionIndexes's doc comment for why IMMUTABLE does not
-	// make this safe.
-	if err := c.target.DropUserExpressionIndexes(ctx, m.Tables); err != nil {
-		return err
-	}
-	// A generated column's expression runs on every replicated write too,
-	// since logical replication recomputes it locally instead of
-	// transmitting its value — see DropUserGeneratedColumns's doc comment.
-	if err := c.target.DropUserGeneratedColumns(ctx, m.Tables); err != nil {
-		return err
+		// CHECK constraints have no DISABLE equivalent and evaluate
+		// unconditionally on every write, including replicated ones — see
+		// DropUserCheckConstraints's doc comment for the same SECURITY DEFINER
+		// vector this closes for constraints instead of triggers.
+		if err := c.target.DropUserCheckConstraints(ctx, m.Tables); err != nil {
+			return err
+		}
+		// A domain's CHECK constraint is invisible to the table-scoped query
+		// above (see DropUserDomainChecks's doc comment) but evaluates on every
+		// write to a column of that domain type, same vector again.
+		if err := c.target.DropUserDomainChecks(ctx, m.Tables); err != nil {
+			return err
+		}
+		// A rewrite rule's action is arbitrary DML, same SECURITY DEFINER vector
+		// again — see DisableUserRewriteRules's doc comment for why DISABLE RULE
+		// (unlike a CHECK constraint) is unconditional, same as a trigger.
+		if err := c.target.DisableUserRewriteRules(ctx, m.Tables); err != nil {
+			return err
+		}
+		// An expression or partial index's function runs on every write too —
+		// see DropUserExpressionIndexes's doc comment for why IMMUTABLE does not
+		// make this safe.
+		if err := c.target.DropUserExpressionIndexes(ctx, m.Tables); err != nil {
+			return err
+		}
+		// A generated column's expression runs on every replicated write too,
+		// since logical replication recomputes it locally instead of
+		// transmitting its value — see DropUserGeneratedColumns's doc comment.
+		if err := c.target.DropUserGeneratedColumns(ctx, m.Tables); err != nil {
+			return err
+		}
 	}
 
 	if err := c.advancePhase(ctx, m, PhaseCreatePublication); err != nil {
@@ -798,6 +858,30 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 		return err
 	}
 	return c.advancePhase(ctx, m, PhaseCopying)
+}
+
+// copyImportSchemas copies an import's schemas whole: it records the schemas
+// in create, which the target does not have, then applies the source's
+// definitions of every object in the schemas, owners and privileges included.
+// The definitions apply in one transaction, so a failure leaves nothing
+// behind. The target applies them as they are: nothing runs as the admin
+// role on the import's behalf after the copy, since the subscription applies
+// each table's rows as its owner.
+func (c *Coordinator) copyImportSchemas(ctx context.Context, m *Migration, src migrationSource, create []string) error {
+	if len(create) > 0 {
+		// Recorded before the schemas exist, so a crash in between leaves a
+		// record that DROP MIGRATION ... FORCE acts on, rather than a schema
+		// it does not know it created.
+		m.CreatedSchemas = create
+		if err := c.store.Update(ctx, m); err != nil {
+			return err
+		}
+	}
+	script, err := src.DumpSchemas(importSchemas(m.Tables), create)
+	if err != nil {
+		return err
+	}
+	return c.target.ApplySchema(ctx, script)
 }
 
 // GetMigration returns the projection for one migration.
@@ -1021,6 +1105,14 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	}
 
 	c.teardown(ctx, m, dir)
+	// A cancelled import drops the schemas it created, and only those, so that
+	// the same import can be created again. A failure keeps the row, and the
+	// drop can be run again.
+	if len(m.CreatedSchemas) > 0 {
+		if err := c.target.DropSchemas(ctx, m.CreatedSchemas); err != nil {
+			return nil, err
+		}
+	}
 	// DROP journal entry, best-effort (audit only). from_lsn carries a graceful
 	// drop's drained-to LSN (the final quiesce position); empty for a forced drop.
 	if err := c.store.InsertJournal(ctx, &JournalEntry{

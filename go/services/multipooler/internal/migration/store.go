@@ -258,7 +258,8 @@ const (
 	updateMigrationSQL = `UPDATE multigres.migration SET
 	migration_phase=$2, connection_id=$3,
 	sequence_margin=$4, last_error=$5, streaming_since=$6, direction=$7, public_had_connect=$8,
-	quiesce_role_conn_limits=$9, reverse_link_error=$10, quiesce_applied=$11, quiesce_roles_had_connect=$12, copy_recovery=$13::jsonb
+	quiesce_role_conn_limits=$9, reverse_link_error=$10, quiesce_applied=$11, quiesce_roles_had_connect=$12, copy_recovery=$13::jsonb,
+	created_schemas=$14
 	WHERE migration_id=$1`
 
 	deleteMigrationTablesSQL = `DELETE FROM multigres.migration_tables WHERE migration_id=$1`
@@ -294,6 +295,7 @@ func (s *Store) Update(ctx context.Context, m *Migration) error {
 		m.ID, string(m.Phase), m.ConnectionID,
 		m.SequenceMargin, m.LastError, streamingSince, string(m.effectiveDirection()), m.PublicHadConnect,
 		connLimitsJSON, m.ReverseLinkError, m.QuiesceApplied, hadConnectJSON, copyRecoveryJSON,
+		marshalQuiesceColumn(m.CreatedSchemas, "[]"),
 	); err != nil {
 		return fmt.Errorf("update migration: %w", err)
 	}
@@ -417,7 +419,7 @@ const selectMigrationSQL = `SELECT m.migration_id, m.migration_phase, COALESCE(m
 	m.copy_data, m.skip_schema_copy, m.direction, m.quiesce_roles, m.public_had_connect,
 	m.quiesce_applied, m.quiesce_role_conn_limits, m.quiesce_roles_had_connect, m.last_error, m.reverse_link_error,
 	m.created_at, m.streaming_since, m.owner_role,
-	COALESCE(m.operation_id::text, ''), m.source_tablegroup, m.source_shard,
+	COALESCE(m.operation_id::text, ''), m.source_tablegroup, m.source_shard, m.created_schemas,
 	CASE WHEN count(t.table_name) = 0 THEN '[]'
 	     ELSE json_agg(t.schema_name || '.' || t.table_name)::text
 	END AS tables,
@@ -488,6 +490,7 @@ func (s *Store) cacheStore(m *Migration) {
 	cp := *m
 	cp.Tables = append([]string(nil), m.Tables...)
 	cp.QuiesceRoles = append([]string(nil), m.QuiesceRoles...)
+	cp.CreatedSchemas = append([]string(nil), m.CreatedSchemas...)
 	cp.QuiesceRoleConnLimits = maps.Clone(m.QuiesceRoleConnLimits)
 	cp.QuiesceRolesHadConnect = maps.Clone(m.QuiesceRolesHadConnect)
 	if m.StreamingSince != nil {
@@ -786,8 +789,9 @@ func scanMigration(row *sqltypes.Row) (*Migration, error) {
 		streaming        *time.Time
 		tablesJSON       string
 		recoveryJSON     *string
+		createdJSON      string
 	)
-	err := executor.ScanRow(row, &m.ID, &phase, &m.Name, &m.ConnectionID, &m.TargetDatabase, &m.TargetShard, &m.TargetTableGroup, &m.SequenceMargin, &m.CopyData, &m.SkipSchemaCopy, &direction, &quiesceRolesJSON, &m.PublicHadConnect, &m.QuiesceApplied, &connLimitsJSON, &hadConnectJSON, &m.LastError, &m.ReverseLinkError, &m.CreatedAt, &streaming, &m.OwnerRole, &m.OperationID, &m.SourceTableGroup, &m.SourceShard, &tablesJSON, &recoveryJSON)
+	err := executor.ScanRow(row, &m.ID, &phase, &m.Name, &m.ConnectionID, &m.TargetDatabase, &m.TargetShard, &m.TargetTableGroup, &m.SequenceMargin, &m.CopyData, &m.SkipSchemaCopy, &direction, &quiesceRolesJSON, &m.PublicHadConnect, &m.QuiesceApplied, &connLimitsJSON, &hadConnectJSON, &m.LastError, &m.ReverseLinkError, &m.CreatedAt, &streaming, &m.OwnerRole, &m.OperationID, &m.SourceTableGroup, &m.SourceShard, &createdJSON, &tablesJSON, &recoveryJSON)
 	if err != nil {
 		return nil, fmt.Errorf("scan migration: %w", err)
 	}
@@ -807,6 +811,11 @@ func scanMigration(row *sqltypes.Row) (*Migration, error) {
 	if hadConnectJSON != "" && hadConnectJSON != "{}" {
 		if err := json.Unmarshal([]byte(hadConnectJSON), &m.QuiesceRolesHadConnect); err != nil {
 			return nil, fmt.Errorf("unmarshal quiesce_roles_had_connect: %w", err)
+		}
+	}
+	if createdJSON != "" && createdJSON != "[]" {
+		if err := json.Unmarshal([]byte(createdJSON), &m.CreatedSchemas); err != nil {
+			return nil, fmt.Errorf("unmarshal created_schemas: %w", err)
 		}
 	}
 	if quiesceRolesJSON != "" {

@@ -232,11 +232,19 @@ stateDiagram-v2
   verb — setting IMPORT on a migration still short of `COPYING` is what runs the setup pipeline): source/target
   reachable, tables exist, source `wal_level=logical`, and each table has a usable replica identity — reject a table
   with no PK/unique index and no explicit replica identity; warn on `REPLICA IDENTITY FULL`.
-- **`SCHEMA_COPY`** — ensure target tables exist: first **drop the migrated tables on the target** (`DROP TABLE IF
-EXISTS … CASCADE`) so a pre-existing table (a re-run after a partial migration, or a target that already had them)
-  does not fail the apply with "relation already exists"; then `pg_dump --schema-only` of the named tables from the
-  source, applied on the target (psql backslash meta-lines stripped). Skippable (`--skip-schema-copy`), which also skips
-  the drop — that path keeps a target seeded out-of-band.
+- **`SCHEMA_COPY`** — for an import from a foreign tablegroup, copy the schemas its tables are in, whole:
+  `pg_dump --schema-only --schema=…` of those schemas, owners and privileges included, rewritten statement by
+  statement (`dump_rewrite.go`: psql meta-commands go; a schema that exists on the target keeps its own `CREATE
+  SCHEMA`, owner, comment and privileges; the `pg_attver` column option that some minor releases record, and that a
+  server that does not know it refuses, is removed), then applied on the target as one transaction, followed by `RESET
+  ALL` so the dump's session settings do not stay on the pooled connection. The schemas must be absent on the target
+  or empty but for extension members and objects PostgreSQL made alongside another one (`pg_depend` `e` and `i`);
+  `CREATE MIGRATION` checks that and applies the dump in a transaction it rolls back, and the setup checks the schemas
+  again before the drain. The schemas the import creates are recorded (`created_schemas`) before the apply, and `DROP
+  MIGRATION … FORCE` drops them; a setup that stopped after recording them is not resumed. The copy drops no table and
+  changes nothing in the definitions. A migration from a connection (deprecated) still drops the named tables on the
+  target (`DROP TABLE IF EXISTS … CASCADE`) and applies `pg_dump --schema-only` of the named tables; skippable
+  (`--skip-schema-copy`), which also skips the drop.
 - **`CREATE_PUBLICATION`** — `CREATE PUBLICATION` on the source `FOR TABLE <tables>` (plus optional `WHERE`/column
   list). Skipped if publication pre-created.
 - **`COPYING`** — `CREATE SUBSCRIPTION` on the target. `copy_data` optional: `true` = stock tablesync initial `COPY`;

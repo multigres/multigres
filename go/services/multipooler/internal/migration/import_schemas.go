@@ -1,0 +1,158 @@
+// Copyright 2026 Supabase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package migration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/parser/ast"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
+)
+
+// An import copies its source tablegroup's schemas whole: pg_dump dumps the
+// definitions of every object in them, with owners and privileges, and the
+// default tablegroup's primary applies them. Each schema must therefore be
+// absent there, or present with nothing in it but the members of an
+// extension. The import creates the absent schemas, records them first
+// (Migration.CreatedSchemas), and DROP MIGRATION ... FORCE drops them again.
+// A schema that was there before is left as it is.
+
+// ReservedSchemaError refuses the multigres schema as one an import or a
+// foreign tablegroup selects: on a source it holds what Multigres installs
+// there, and on the target, the catalog.
+func ReservedSchemaError() error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSReservedName,
+		fmt.Sprintf("schema %q is reserved for Multigres's own objects", constants.MultigresSchema), "")
+	return mterrors.WithCode(diag, mtrpcpb.Code_INVALID_ARGUMENT)
+}
+
+// importSchemas returns the schemas of tables, qualified names, without
+// repeats and sorted. Every schema an import selects has a table (ADD refuses
+// one without), so these are its schemas.
+func importSchemas(tables []string) []string {
+	var schemas []string
+	for _, t := range tables {
+		schema, _, _ := strings.Cut(t, ".")
+		if !slices.Contains(schemas, schema) {
+			schemas = append(schemas, schema)
+		}
+	}
+	slices.Sort(schemas)
+	return schemas
+}
+
+// checkTargetSchemas refuses an import whose schemas are not each absent on
+// the target or empty there, and returns the absent ones, which the import
+// creates.
+func (c *Coordinator) checkTargetSchemas(ctx context.Context, schemas []string) (absent []string, err error) {
+	if slices.Contains(schemas, constants.MultigresSchema) {
+		return nil, ReservedSchemaError()
+	}
+	objects, err := c.target.SchemaObjects(ctx, schemas)
+	if err != nil {
+		return nil, err
+	}
+	var full []string
+	for _, s := range schemas {
+		held, ok := objects[s]
+		switch {
+		case !ok:
+			absent = append(absent, s)
+		case len(held) > 0:
+			named := strings.Join(held[:min(len(held), maxNamedSchemaObjects)], ", ")
+			if len(held) > maxNamedSchemaObjects {
+				named += ", and more"
+			}
+			full = append(full, fmt.Sprintf("%s holds %s", ast.QuoteIdentifier(s), named))
+		}
+	}
+	if len(full) == 0 {
+		return absent, nil
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		"a migration copies whole schemas, and the schemas it would copy into the default tablegroup are not empty", "")
+	diag.Detail = strings.Join(full, "; ") + "."
+	diag.Hint = "Drop or empty those schemas in the default tablegroup, or move them out of the source tablegroup with ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES and ADD TABLES IN SCHEMA."
+	return nil, mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// checkPgDump refuses an import this pooler's pg_dump cannot run: one older
+// than the source's major version, which pg_dump refuses to dump. The minor
+// versions need not match; rewriteDump handles the known differences.
+func (c *Coordinator) checkPgDump(ctx context.Context, sourceVersionNum int) error {
+	v, err := c.pgDumpVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if v/10000 < sourceVersionNum/10000 {
+		return unsupportedMigration(fmt.Sprintf("the source runs PostgreSQL %d, newer than this pooler's pg_dump %s",
+			sourceVersionNum/10000, versionString(v)))
+	}
+	return nil
+}
+
+// dryRunImport dumps the schemas an import copies, and applies the dump to
+// the target in a transaction it rolls back: a dump the target cannot apply
+// is refused before anything is recorded. create are the schemas absent on
+// the target.
+func (c *Coordinator) dryRunImport(ctx context.Context, src migrationSource, schemas, create []string) error {
+	script, err := src.DumpSchemas(schemas, create)
+	if err != nil {
+		return err
+	}
+	err = c.target.DryRunSchema(ctx, script)
+	if err == nil {
+		return nil
+	}
+	detail := err.Error()
+	var pg *mterrors.PgDiagnostic
+	if errors.As(err, &pg) {
+		detail = fmt.Sprintf("%s: %s", pg.Code, pg.Message)
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		"the default tablegroup cannot create the definitions of the schemas the migration would copy", "")
+	diag.Detail = detail
+	diag.Hint = "A trial run of the schema copy failed and was rolled back; nothing was changed."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// versionString renders a server_version_num-style version as "17.12".
+func versionString(v int) string { return fmt.Sprintf("%d.%d", v/10000, v%10000) }
+
+// checkImportTables refuses an import whose schemas hold tables it would not
+// copy the rows of: tables the connection's role does not own, which it
+// cannot publish, and unlogged tables, which logical replication does not
+// carry. Their definitions would arrive with the schema, empty.
+func checkImportTables(source string, diff *TableDiff) error {
+	if len(diff.NotOwned) > 0 {
+		diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("the schemas of foreign tablegroup %q hold tables the connection's role does not own: %s",
+				source, namedTables(diff.NotOwned)), "")
+		diag.Detail = "A migration copies whole schemas, and copies the rows only of tables the role owns."
+		diag.Hint = "Make the connection's role the owner of those tables, or move them out of the schemas."
+		return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+	}
+	if len(diff.Unlogged) > 0 {
+		return unsupportedMigration(fmt.Sprintf("foreign tablegroup %q has unlogged tables, which a migration cannot copy: %s",
+			source, namedTables(diff.Unlogged)))
+	}
+	return nil
+}

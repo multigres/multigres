@@ -98,6 +98,12 @@ lacks tables the tablegroup has, the migration is refused with
 `object_not_in_prerequisite_state`, naming those tables, and a hint to run
 `DROP ALL TABLES` then `ADD TABLES IN SCHEMA` with the same schemas.
 
+The import copies the schemas the tables are in, whole: every object in them,
+with owners and privileges. Each must be absent from the default tablegroup or
+empty there, and `CREATE MIGRATION` tries the copy and rolls it back first, so
+a copy the default tablegroup cannot apply is refused before anything is
+recorded (see [the migration SQL interface](../migration/migrator_sql_interface.md#notes)).
+
 The tables stay members of the foreign tablegroup until the import's cutover.
 `CREATE MIGRATION` moves none, and neither does cancelling the migration
 (`DROP MIGRATION ... FORCE`).

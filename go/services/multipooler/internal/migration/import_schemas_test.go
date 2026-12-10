@@ -1,0 +1,319 @@
+// Copyright 2026 Supabase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package migration
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/mterrors"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
+)
+
+// importCoord is a test coordinator with an import of app.items and
+// public.orders ready to create.
+func importCoord(t *testing.T) *testCoord {
+	t.Helper()
+	tc := newTestCoord(t)
+	tc.catalog.members[testSourceTableGroup] = []string{"app.items", "public.orders"}
+	tc.src.resolved = []string{"app.items", "public.orders"}
+	return tc
+}
+
+func requirePgCode(t *testing.T, err error, code mtrpcpb.Code, sqlstate string) *mterrors.PgDiagnostic {
+	t.Helper()
+	require.Error(t, err)
+	assert.Equal(t, code, mterrors.Code(err), "error: %v", err)
+	var diag *mterrors.PgDiagnostic
+	require.ErrorAs(t, err, &diag)
+	assert.Equal(t, sqlstate, diag.Code, diag.Message)
+	return diag
+}
+
+// CREATE MIGRATION refuses an import whose schemas are not each absent or
+// empty in the default tablegroup, naming what they hold. Extension members
+// do not count: SchemaObjects leaves them out.
+func TestCreateMigration_ImportSchemasMustBeAbsentOrEmpty(t *testing.T) {
+	t.Run("absent and empty schemas", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.schemaObjects = map[string][]string{"public": nil}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+	})
+	t.Run("a schema that holds objects", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.schemaObjects = map[string][]string{
+			"public": {"table public.orders", "function public.f()"},
+			"app":    {"type app.mood"},
+		}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, "a migration copies whole schemas, and the schemas it would copy into the default tablegroup are not empty", diag.Message)
+		assert.Equal(t, "app holds type app.mood; public holds table public.orders, function public.f().", diag.Detail)
+		assert.Contains(t, diag.Hint, "Drop or empty those schemas")
+		assert.Empty(t, tc.catalog.created, "nothing is created")
+	})
+	t.Run("more objects than it names", func(t *testing.T) {
+		tc := importCoord(t)
+		var many []string
+		for i := range maxNamedSchemaObjects + 1 {
+			many = append(many, "table public.t"+string(rune('a'+i)))
+		}
+		tc.tgt.schemaObjects = map[string][]string{"public": many}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Contains(t, diag.Detail, "table public.tj, and more.")
+	})
+}
+
+func TestCreateMigration_RefusesTheMultigresSchema(t *testing.T) {
+	tc := newTestCoord(t)
+	tc.catalog.members[testSourceTableGroup] = []string{"multigres.t"}
+	tc.src.resolved = []string{"multigres.t"}
+	_, err := tc.c.CreateMigration(context.Background(), importParams())
+	diag := requirePgCode(t, err, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.PgSSReservedName)
+	assert.Equal(t, `schema "multigres" is reserved for Multigres's own objects`, diag.Message)
+	assert.Empty(t, tc.catalog.created)
+}
+
+// The import copies whole schemas, so it refuses tables in them whose rows
+// it would not copy.
+func TestCreateMigration_RefusesTablesItWouldNotCopy(t *testing.T) {
+	t.Run("not owned by the connection's role", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.notOwned = []string{"public.audit"}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, `the schemas of foreign tablegroup "v2" hold tables the connection's role does not own: public.audit`, diag.Message)
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("unlogged", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.unlogged = []string{"public.cache"}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_UNIMPLEMENTED, mterrors.PgSSFeatureNotSupported)
+		assert.Contains(t, diag.Message, "unlogged tables, which a migration cannot copy: public.cache")
+		assert.Empty(t, tc.catalog.created)
+	})
+}
+
+func TestCreateMigration_RefusesAPgDumpThatCannotDumpTheSource(t *testing.T) {
+	for name, c := range map[string]struct {
+		pgDump, source int
+		contains       string
+	}{
+		"older than the source":      {pgDump: 170006, source: 180001, contains: "the source runs PostgreSQL 18, newer than this pooler's pg_dump 17.6"},
+		"a development build source": {pgDump: 170006, source: 180000, contains: "the source runs PostgreSQL 18"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := importCoord(t)
+			tc.pgDump = c.pgDump
+			tc.src.validateInfo = &SourceInfo{ServerVersionNum: c.source, CanCreateSubscription: true}
+			_, err := tc.c.CreateMigration(context.Background(), importParams())
+			diag := requirePgCode(t, err, mtrpcpb.Code_UNIMPLEMENTED, mterrors.PgSSFeatureNotSupported)
+			assert.Equal(t, c.contains, diag.Message[:min(len(diag.Message), len(c.contains))])
+			assert.Empty(t, tc.catalog.created)
+		})
+	}
+	t.Run("a newer pg_dump dumps an older source", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.pgDump = 180002
+		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 130020, CanCreateSubscription: true}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+	})
+	t.Run("an older minor of pg_dump dumps a newer minor", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.pgDump = 170006
+		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 170012, CanCreateSubscription: true}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+	})
+}
+
+// CREATE MIGRATION dumps the schemas and applies the dump to the target in a
+// transaction it rolls back; a dump the target cannot apply is refused
+// before anything is recorded.
+func TestCreateMigration_DryRunsTheSchemaCopy(t *testing.T) {
+	t.Run("a dump the target applies", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.schemaObjects = map[string][]string{"public": nil}
+		tc.src.dumpSchema = "CREATE TABLE app.items ();"
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"app", "public"}, tc.src.dumpedSchemas)
+		assert.Equal(t, []string{"app"}, tc.src.dumpCreate, "only the absent schema is created")
+		assert.Equal(t, "CREATE TABLE app.items ();", tc.tgt.dryRunSchema)
+		assert.Empty(t, tc.tgt.appliedSchema, "nothing is applied for real")
+	})
+	t.Run("a dump the target refuses", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.dryRunErr = mterrors.NewPgError("ERROR", "22023", `unrecognized parameter "pg_attver"`, "")
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, "the default tablegroup cannot create the definitions of the schemas the migration would copy", diag.Message)
+		assert.Equal(t, `22023: unrecognized parameter "pg_attver"`, diag.Detail)
+		assert.Contains(t, diag.Hint, "rolled back")
+		assert.Empty(t, tc.catalog.created)
+		assert.Empty(t, tc.store.migs)
+	})
+	t.Run("a dump that fails", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.dumpErr = errors.New("pg_dump: exit status 1: connection refused")
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.ErrorContains(t, err, "connection refused")
+		assert.NotContains(t, tc.log, "target.DryRunSchema")
+		assert.Empty(t, tc.catalog.created)
+	})
+}
+
+func TestCreateMigration_RefusesSkipSchemaCopyForAnImport(t *testing.T) {
+	tc := importCoord(t)
+	params := importParams()
+	params.SkipSchemaCopy = true
+	_, err := tc.c.CreateMigration(context.Background(), params)
+	diag := requirePgCode(t, err, mtrpcpb.Code_UNIMPLEMENTED, mterrors.PgSSFeatureNotSupported)
+	assert.Contains(t, diag.Message, "skip_schema_copy is not supported")
+	assert.Empty(t, tc.catalog.created)
+}
+
+// startImport creates the import and starts its setup.
+func startImport(t *testing.T, tc *testCoord) (*Migration, error) {
+	t.Helper()
+	ctx := context.Background()
+	p, err := tc.c.CreateMigration(ctx, importParams())
+	require.NoError(t, err)
+	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+	return tc.store.migs[p.ID], err
+}
+
+// Setup records the schemas it creates, then copies every schema's
+// definitions whole. It drops no table and strips nothing from the
+// definitions.
+func TestImportSetup_CopiesTheSchemasWhole(t *testing.T) {
+	tc := importCoord(t)
+	tc.tgt.schemaObjects = map[string][]string{"public": nil}
+	tc.src.dumpSchema = "CREATE TABLE app.items ();"
+	var recorded []string
+	tc.src.onValidate = nil
+	m, err := startImport(t, tc)
+	require.NoError(t, err)
+	recorded = m.CreatedSchemas
+
+	assert.Equal(t, []string{"app"}, recorded, "the absent schema is recorded")
+	assert.Equal(t, []string{"app", "public"}, tc.src.dumpedSchemas)
+	assert.Equal(t, []string{"app"}, tc.src.dumpCreate, "only the absent schema's own entries are kept")
+	assert.Equal(t, "CREATE TABLE app.items ();", tc.tgt.appliedSchema)
+	for _, step := range []string{
+		"DropTables", "DisableUserTriggers", "DropUserCheckConstraints", "DropUserDomainChecks",
+		"DisableUserRewriteRules", "DropUserExpressionIndexes", "DropUserGeneratedColumns", "CheckDropPrivilege",
+	} {
+		assert.NotContains(t, tc.log, "target."+step)
+	}
+	dump, apply := slices.Index(tc.log, "source.DumpSchemas"), slices.Index(tc.log, "target.ApplySchema")
+	require.GreaterOrEqual(t, dump, 0)
+	assert.Less(t, dump, apply, "the definitions are applied after the dump")
+	assert.Less(t, apply, slices.Index(tc.log, "source.CreatePublication"), "and before the publication")
+}
+
+// Setup checks the schemas again before the drain: one that gained objects
+// since CREATE MIGRATION fails the setup without draining the shard.
+func TestImportSetup_ChecksTheSchemasAgainBeforeTheDrain(t *testing.T) {
+	tc := importCoord(t)
+	ctx := context.Background()
+	p, err := tc.c.CreateMigration(ctx, importParams())
+	require.NoError(t, err)
+	tc.log = tc.log[:0]
+	tc.tgt.schemaObjects = map[string][]string{"app": {"table app.items"}}
+	drained := 0
+	tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+
+	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+	_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+	assert.Zero(t, drained, "the shard is not drained")
+	assert.NotContains(t, tc.log, "source.DumpSchemas")
+}
+
+// A setup that stopped after it recorded the schemas it creates is not run
+// again; FORCE cancels it.
+func TestImportSetup_DoesNotResumeAfterTheSchemaCopyStarted(t *testing.T) {
+	tc := importCoord(t)
+	ctx := context.Background()
+	p, err := tc.c.CreateMigration(ctx, importParams())
+	require.NoError(t, err)
+	tc.log = tc.log[:0]
+	m := tc.store.migs[p.ID]
+	m.Phase = PhaseSchemaCopy
+	m.CreatedSchemas = []string{"app"}
+
+	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+	diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+	assert.Contains(t, diag.Message, "stopped while it copied the schemas and cannot be resumed")
+	assert.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE")
+	assert.NotContains(t, tc.log, "source.DumpSchemas")
+}
+
+// DROP MIGRATION ... FORCE drops the schemas the import created, and no other.
+func TestDropMigration_ForceDropsTheCreatedSchemas(t *testing.T) {
+	t.Run("drops them", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.schemaObjects = map[string][]string{"public": nil}
+		m, err := startImport(t, tc)
+		require.NoError(t, err)
+		_, err = tc.c.DropMigration(context.Background(), Ref{ID: m.ID}, DropOptions{Force: true})
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{"app"}}, tc.tgt.droppedSchemas, "public existed before the import")
+		assert.Empty(t, tc.store.migs)
+	})
+	t.Run("none created", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.tgt.schemaObjects = map[string][]string{"public": nil, "app": nil}
+		m, err := startImport(t, tc)
+		require.NoError(t, err)
+		_, err = tc.c.DropMigration(context.Background(), Ref{ID: m.ID}, DropOptions{Force: true})
+		require.NoError(t, err)
+		assert.Empty(t, tc.tgt.droppedSchemas)
+	})
+	t.Run("a failure keeps the migration", func(t *testing.T) {
+		tc := importCoord(t)
+		m, err := startImport(t, tc)
+		require.NoError(t, err)
+		tc.tgt.dropSchemasErr = errors.New("lock timeout")
+		_, err = tc.c.DropMigration(context.Background(), Ref{ID: m.ID}, DropOptions{Force: true})
+		require.ErrorContains(t, err, "lock timeout")
+		assert.Contains(t, tc.store.migs, m.ID, "the drop can be run again")
+		assert.Empty(t, tc.catalog.cancelled)
+	})
+}
+
+func TestParsePgDumpVersion(t *testing.T) {
+	for out, want := range map[string]int{
+		"pg_dump (PostgreSQL) 17.12\n":            170012,
+		"pg_dump (PostgreSQL) 17.11 (Homebrew)\n": 170011,
+		"pg_dump (PostgreSQL) 18devel\n":          180000,
+		"pg_dump (PostgreSQL) 18beta1\n":          180000,
+	} {
+		got, err := parsePgDumpVersion(out)
+		require.NoError(t, err, out)
+		assert.Equal(t, want, got, out)
+	}
+	_, err := parsePgDumpVersion("psql (PostgreSQL) 17.12")
+	require.Error(t, err)
+}

@@ -250,10 +250,22 @@ type fakeTarget struct {
 	deniedConnectionOwnersErr error
 	lastOwnerRole             string
 	dropTablesErr             error
-	createPubErr              error
-	dropPubErr                error
-	createSubErr              error
-	dropSubErr                error
+	// schemaObjects answers SchemaObjects: the existing schemas, each with
+	// the objects in it. schemaObjectsErr fails it.
+	schemaObjects    map[string][]string
+	schemaObjectsErr error
+	// droppedSchemas records every DropSchemas call; dropSchemasErr fails it.
+	droppedSchemas [][]string
+	dropSchemasErr error
+	// appliedSchema is the script of the last ApplySchema call.
+	appliedSchema string
+	// dryRunSchema is the script of the last DryRunSchema call.
+	dryRunSchema string
+	dryRunErr    error
+	createPubErr error
+	dropPubErr   error
+	createSubErr error
+	dropSubErr   error
 
 	status    *SubscriptionStatus
 	statusErr error
@@ -297,9 +309,36 @@ func (t *fakeTarget) record(name string) {
 	}
 }
 
-func (t *fakeTarget) ApplySchema(context.Context, string) error {
+func (t *fakeTarget) ApplySchema(_ context.Context, script string) error {
 	t.record("ApplySchema")
+	t.appliedSchema = script
 	return t.applySchemaErr
+}
+
+func (t *fakeTarget) DryRunSchema(_ context.Context, script string) error {
+	t.record("DryRunSchema")
+	t.dryRunSchema = script
+	return t.dryRunErr
+}
+
+func (t *fakeTarget) SchemaObjects(_ context.Context, schemas []string) (map[string][]string, error) {
+	t.record("SchemaObjects")
+	if t.schemaObjectsErr != nil {
+		return nil, t.schemaObjectsErr
+	}
+	out := make(map[string][]string)
+	for _, s := range schemas {
+		if objects, ok := t.schemaObjects[s]; ok {
+			out[s] = objects
+		}
+	}
+	return out, nil
+}
+
+func (t *fakeTarget) DropSchemas(_ context.Context, schemas []string) error {
+	t.record("DropSchemas")
+	t.droppedSchemas = append(t.droppedSchemas, slices.Clone(schemas))
+	return t.dropSchemasErr
 }
 
 func (t *fakeTarget) DisableUserTriggers(context.Context, []string) error {
@@ -488,6 +527,8 @@ type fakeSource struct {
 
 	dumpSchema string
 	dumpErr    error
+	// dumpedSchemas and dumpCreate record the last DumpSchemas call.
+	dumpedSchemas, dumpCreate []string
 
 	createPubErr error
 	dropPubErr   error
@@ -616,6 +657,13 @@ func (s *fakeSource) Info() (*SourceInfo, error) {
 	return &SourceInfo{ServerVersionNum: 170000, CanCreateSubscription: true}, nil
 }
 func (s *fakeSource) DumpSchema([]string) (string, error) { return s.dumpSchema, s.dumpErr }
+
+func (s *fakeSource) DumpSchemas(schemas, create []string) (string, error) {
+	s.record("DumpSchemas")
+	s.dumpedSchemas, s.dumpCreate = slices.Clone(schemas), slices.Clone(create)
+	return s.dumpSchema, s.dumpErr
+}
+
 func (s *fakeSource) CreatePublication(string, []string) error {
 	s.record("CreatePublication")
 	return s.createPubErr
@@ -895,6 +943,11 @@ type testCoord struct {
 	// srcErr, when set, makes the source factory fail (source unreachable).
 	srcErr error
 
+	// pgDump is the pooler's pg_dump version (default 17.6),
+	// and pgDumpErr its failure.
+	pgDump    int
+	pgDumpErr error
+
 	// dialed is the canonical rendering of every source the coordinator opened.
 	dialed []string
 
@@ -908,6 +961,8 @@ type testCoord struct {
 	// Coordinator.diffSourceTables), diffErr its failure, and diffed and
 	// diffedSelectors the members and selectors it was given.
 	missing, extra  []string
+	notOwned        []string
+	unlogged        []string
 	diffErr         error
 	diffed          [][]string
 	diffedSelectors [][]TableSelector
@@ -935,7 +990,7 @@ const defaultConnID int64 = 1
 // override fake fields to steer specific branches.
 func newTestCoord(t *testing.T) *testCoord {
 	t.Helper()
-	tc := &testCoord{store: newFakeStore(), catalog: newFakeCatalog(), shards: map[string][]string{constants.DefaultTableGroup: {constants.DefaultShard}}}
+	tc := &testCoord{store: newFakeStore(), catalog: newFakeCatalog(), pgDump: 170006, shards: map[string][]string{constants.DefaultTableGroup: {constants.DefaultShard}}}
 	// slotReady defaults to healthy: most tests exercise applySwitch/Activate/
 	// Deactivate paths that incidentally go through ensureReverseExportLink, not
 	// the reverse-link repair itself (which has its own dedicated tests below
@@ -963,11 +1018,15 @@ func newTestCoord(t *testing.T) *testCoord {
 		}
 		return tc.src, nil
 	}
-	c.diffSourceTables = func(_ context.Context, _ *backingconn.Conn, selectors []TableSelector, members []string) ([]string, []string, error) {
+	c.diffSourceTables = func(_ context.Context, _ *backingconn.Conn, selectors []TableSelector, members []string) (*TableDiff, error) {
 		tc.diffed = append(tc.diffed, slices.Clone(members))
 		tc.diffedSelectors = append(tc.diffedSelectors, slices.Clone(selectors))
-		return tc.missing, tc.extra, tc.diffErr
+		if tc.diffErr != nil {
+			return nil, tc.diffErr
+		}
+		return &TableDiff{Missing: tc.missing, Extra: tc.extra, NotOwned: tc.notOwned, Unlogged: tc.unlogged}, nil
 	}
+	c.pgDumpVersion = func(context.Context) (int, error) { return tc.pgDump, tc.pgDumpErr }
 	tc.c = c
 	return tc
 }

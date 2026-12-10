@@ -551,15 +551,95 @@ func (s *source) DumpSchema(tables []string) (string, error) {
 		}
 		return "", fmt.Errorf("pg_dump: %w", err)
 	}
+	return stripMetaCommands(string(out)), nil
+}
+
+// DumpSchemas dumps the definitions of schemas from the source, owners and
+// privileges included, as a script ApplySchema runs. Each schema's own
+// statements, its CREATE SCHEMA, owner, privileges and comment, are kept only
+// for the schemas in create, which do not exist on the target yet; for the
+// others they are left out, and the target's schema is left as it is. The
+// script goes through rewriteDump (see dumpImportRules). The password travels
+// as for DumpSchema.
+func (s *source) DumpSchemas(schemas, create []string) (string, error) {
+	args := []string{"--schema-only", "--no-publications", "--no-subscriptions"}
+	for _, schema := range schemas {
+		// Quoted, the name is an exact, case-sensitive literal rather than a
+		// pattern.
+		args = append(args, "--schema="+ast.QuoteIdentifier(schema))
+	}
+	noPassword := s.src.Clone()
+	noPassword.Password = ""
+	args = append(args, noPassword.LibpqString())
+	out, err := runDumpTool(executil.Command(s.ctx, "pg_dump", args...).AddEnv("PGPASSWORD="+s.src.Password), "pg_dump")
+	if err != nil {
+		return "", err
+	}
+	return rewriteDump(string(out), dumpImportRules(schemas, create)...)
+}
+
+// runDumpTool runs pg_dump or pg_restore and returns its standard output. A
+// failure carries its standard error, which never holds the password.
+func runDumpTool(cmd *executil.Cmd, name string) ([]byte, error) {
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return out, nil
+}
+
+// stripMetaCommands drops the psql backslash meta-commands pg_dump and
+// pg_restore emit, which only psql understands.
+func stripMetaCommands(script string) string {
 	var b strings.Builder
-	for line := range strings.SplitSeq(string(out), "\n") {
+	for line := range strings.SplitSeq(script, "\n") {
 		if strings.HasPrefix(line, "\\") {
-			continue // psql-only meta-command
+			continue
 		}
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
-	return b.String(), nil
+	return b.String()
+}
+
+// pgDumpVersionNum runs pg_dump --version and returns its version as
+// server_version_num does: major*10000 + minor.
+func pgDumpVersionNum(ctx context.Context) (int, error) {
+	out, err := runDumpTool(executil.Command(ctx, "pg_dump", "--version"), "pg_dump")
+	if err != nil {
+		return 0, err
+	}
+	return parsePgDumpVersion(string(out))
+}
+
+// parsePgDumpVersion parses pg_dump --version output, such as
+// "pg_dump (PostgreSQL) 17.12 (Homebrew)".
+func parsePgDumpVersion(out string) (int, error) {
+	fields := strings.Fields(out)
+	if len(fields) < 3 || fields[0] != "pg_dump" {
+		return 0, fmt.Errorf("unrecognized pg_dump version %q", strings.TrimSpace(out))
+	}
+	major, minor, _ := strings.Cut(fields[2], ".")
+	// A development build reads "18devel" or "18beta1": its minor is 0.
+	ma, err := strconv.Atoi(leadingDigits(major))
+	if err != nil {
+		return 0, fmt.Errorf("unrecognized pg_dump version %q", strings.TrimSpace(out))
+	}
+	mi, _ := strconv.Atoi(leadingDigits(minor))
+	return ma*10000 + mi, nil
+}
+
+// leadingDigits returns the digits s starts with.
+func leadingDigits(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i]
 }
 
 // dumpSchemaArgs builds the fixed pg_dump flags plus one --table= per table.

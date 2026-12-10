@@ -282,6 +282,7 @@ func selectRow(id int64, name, createdAt string) *sqltypes.Row {
 		sqltypes.Value(""),                        // operation_id (COALESCE '')
 		sqltypes.Value(""),                        // source_tablegroup
 		sqltypes.Value(""),                        // source_shard
+		sqltypes.Value("[]"),                      // created_schemas
 		sqltypes.Value(`["public.orders"]`),       // tables
 		nil,                                       // copy_recovery (NULL)
 	}}
@@ -1033,6 +1034,7 @@ var upgradeOnlyColumns = map[string]string{
 	"operation_id":      "UUID NULL",
 	"source_tablegroup": "TEXT NOT NULL DEFAULT ''",
 	"source_shard":      "TEXT NOT NULL DEFAULT ''",
+	"created_schemas":   "TEXT NOT NULL DEFAULT '[]'",
 }
 
 // createMigrationColumns returns the columns of CreateMigrationSQL, with their definitions.
@@ -1107,7 +1109,7 @@ func TestStoreCopyRecoveryRoundTrip(t *testing.T) {
 			require.True(t, qs.tx.committed)
 			persisted := qs.tx.calls[0]
 			require.Equal(t, updateMigrationSQL, persisted.sql)
-			require.Len(t, persisted.args, 13)
+			require.Len(t, persisted.args, 14)
 			recoveryJSON, ok := persisted.args[12].(string)
 			require.True(t, ok, "JSON is passed as text with an explicit jsonb cast")
 			row := selectRow(1, "", "2026-03-04T05:06:07Z")
@@ -1201,4 +1203,19 @@ func TestScanMigrationRejectsMalformedCopyRecovery(t *testing.T) {
 func TestMigrationUpgradeColumnsIncludeCopyRecovery(t *testing.T) {
 	require.Contains(t, migrationUpgradeColumns, tableschema.Column{Name: "copy_recovery", Type: "JSONB NULL"},
 		"a table created by an older release gains the column before the coordinator reads it")
+}
+
+// The schemas an import created are written by Update and read back.
+func TestStorePersistsCreatedSchemas(t *testing.T) {
+	ctx := context.Background()
+	qs := &fakeQS{}
+	require.NoError(t, NewStore(qs).Update(ctx, &Migration{ID: 1, Phase: PhaseSchemaCopy, ConnectionID: 42, CreatedSchemas: []string{"app", "billing"}}))
+	require.Contains(t, qs.tx.calls[0].sql, "created_schemas=$14")
+	require.Contains(t, qs.tx.calls[0].args, `["app","billing"]`)
+
+	row := selectRow(1, "m", "2026-01-01T00:00:00Z")
+	row.Values[len(row.Values)-3] = sqltypes.Value(`["app","billing"]`)
+	m, err := scanMigration(row)
+	require.NoError(t, err)
+	require.Equal(t, []string{"app", "billing"}, m.CreatedSchemas)
 }

@@ -71,7 +71,9 @@ ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS operation_id UUID NULL;
 
 ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS source_tablegroup TEXT NOT NULL DEFAULT '';
 
-ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS source_shard TEXT NOT NULL DEFAULT ''
+ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS source_shard TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS created_schemas TEXT NOT NULL DEFAULT '[]'
 -- catalog shard only
 DO $fk$
 BEGIN

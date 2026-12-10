@@ -16,6 +16,7 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -38,12 +39,46 @@ type target struct {
 func newTarget(qs executor.InternalQueryService) *target { return &target{qs: qs} }
 
 // ApplySchema applies schema SQL (pg_dump --schema-only output, psql backslash
-// meta-commands already stripped) on the local Postgres.
+// meta-commands already stripped) on the local Postgres, as one implicit
+// transaction, and resets the session parameters the script set (see
+// applySchemaEnd).
 func (t *target) ApplySchema(ctx context.Context, schemaSQL string) error {
-	if err := t.qs.QueryAdminMultiStatement(ctx, schemaSQL); err != nil {
+	if err := t.qs.QueryAdminMultiStatement(ctx, schemaSQL+applySchemaEnd); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
 	return nil
+}
+
+// applySchemaEnd ends a script ApplySchema applies. A pg_dump script sets
+// session parameters (search_path, statement_timeout and others) that outlast
+// its transaction, and the admin connection it runs on goes back to the pool
+// as it is: RESET ALL returns them to the values the connection started with.
+const applySchemaEnd = "\nRESET ALL;"
+
+// dryRunSQLState is the SQLSTATE of the error DryRunSchema raises once a
+// script has applied whole.
+const dryRunSQLState = "MGDRY"
+
+// dryRunEnd ends a script DryRunSchema applies: it raises dryRunSQLState,
+// which aborts the implicit transaction the whole script runs in.
+const dryRunEnd = "\nDO $multigres_dry_run$ BEGIN RAISE EXCEPTION USING ERRCODE = '" + dryRunSQLState +
+	"', MESSAGE = 'dry run'; END $multigres_dry_run$;"
+
+// DryRunSchema applies schemaSQL as ApplySchema does, and rolls it back: the
+// script runs as one implicit transaction, and a statement added at its end
+// raises an error that aborts it. It returns the error of the statement that
+// failed, or nil if the whole script applied.
+func (t *target) DryRunSchema(ctx context.Context, schemaSQL string) error {
+	err := t.qs.QueryAdminMultiStatement(ctx, schemaSQL+dryRunEnd)
+	switch {
+	case mterrors.ExtractSQLSTATE(err) == dryRunSQLState:
+		return nil
+	case err == nil:
+		// Unreachable: the added statement always raises. Should the script
+		// have ended the transaction it ran in, what it applied stays.
+		return errors.New("dry run of the schema: the script was not rolled back")
+	}
+	return err
 }
 
 // CheckDropPrivilege verifies, for every table in tables that already exists
@@ -771,4 +806,85 @@ func tablesValuesClause(tables []string) string {
 		values[i] = "(" + ast.QuoteStringLiteral(tbl) + ")"
 	}
 	return "(VALUES " + strings.Join(values, ", ") + ") AS t(tbl)"
+}
+
+// maxNamedSchemaObjects is how many objects SchemaObjects names per schema.
+const maxNamedSchemaObjects = 10
+
+// schemaObjectsSQL lists, for the schemas $1 that exist, the objects in each,
+// at most maxNamedSchemaObjects+1 per schema, as pg_identify_object names
+// them: "table app.items", qualified whatever the search_path. A schema with no object still has a row, with a NULL
+// object. An object that depends on another as a member of an extension
+// (deptype 'e') or as part of it (deptype 'i') does not count: CREATE
+// EXTENSION or the other object made it, and goes with it. That leaves out an
+// extension's members, which the import does not carry, and what PostgreSQL
+// makes alongside an object: a relation's row type, an array type, a range's
+// multirange type and constructors, a constraint's index.
+var schemaObjectsSQL = fmt.Sprintf(`
+WITH s AS (SELECT oid, nspname FROM pg_catalog.pg_namespace WHERE nspname = ANY ($1::text[])),
+o AS (
+  SELECT relnamespace AS ns, 'pg_catalog.pg_class'::regclass AS classid, oid FROM pg_catalog.pg_class
+  UNION ALL SELECT pronamespace, 'pg_catalog.pg_proc'::regclass, oid FROM pg_catalog.pg_proc
+  UNION ALL SELECT typnamespace, 'pg_catalog.pg_type'::regclass, oid FROM pg_catalog.pg_type
+  UNION ALL SELECT collnamespace, 'pg_catalog.pg_collation'::regclass, oid FROM pg_catalog.pg_collation
+  UNION ALL SELECT connamespace, 'pg_catalog.pg_conversion'::regclass, oid FROM pg_catalog.pg_conversion
+  UNION ALL SELECT oprnamespace, 'pg_catalog.pg_operator'::regclass, oid FROM pg_catalog.pg_operator
+  UNION ALL SELECT opcnamespace, 'pg_catalog.pg_opclass'::regclass, oid FROM pg_catalog.pg_opclass
+  UNION ALL SELECT opfnamespace, 'pg_catalog.pg_opfamily'::regclass, oid FROM pg_catalog.pg_opfamily
+  UNION ALL SELECT stxnamespace, 'pg_catalog.pg_statistic_ext'::regclass, oid FROM pg_catalog.pg_statistic_ext
+  UNION ALL SELECT cfgnamespace, 'pg_catalog.pg_ts_config'::regclass, oid FROM pg_catalog.pg_ts_config
+  UNION ALL SELECT dictnamespace, 'pg_catalog.pg_ts_dict'::regclass, oid FROM pg_catalog.pg_ts_dict
+  UNION ALL SELECT prsnamespace, 'pg_catalog.pg_ts_parser'::regclass, oid FROM pg_catalog.pg_ts_parser
+  UNION ALL SELECT tmplnamespace, 'pg_catalog.pg_ts_template'::regclass, oid FROM pg_catalog.pg_ts_template
+),
+named AS (
+  SELECT s.nspname, (SELECT i.type || ' ' || i.identity FROM pg_catalog.pg_identify_object(o.classid, o.oid, 0) i) AS object,
+         row_number() OVER (PARTITION BY s.nspname ORDER BY o.classid, o.oid) AS n
+    FROM s JOIN o ON o.ns = s.oid
+   WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                      WHERE d.classid = o.classid AND d.objid = o.oid AND d.objsubid = 0
+                        AND d.deptype IN ('e', 'i'))
+)
+SELECT s.nspname::text, named.object
+  FROM s LEFT JOIN named ON named.nspname = s.nspname AND named.n <= %d
+ ORDER BY 1, named.n`, maxNamedSchemaObjects+1)
+
+// SchemaObjects reports which of schemas exist on the target, and for each
+// that does, up to maxNamedSchemaObjects+1 of the objects in it (see
+// schemaObjectsSQL). An existing schema with no object maps to an empty list.
+func (t *target) SchemaObjects(ctx context.Context, schemas []string) (map[string][]string, error) {
+	res, err := t.qs.QueryAdminArgs(ctx, schemaObjectsSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read the target's schemas: %w", err)
+	}
+	out := make(map[string][]string, len(res.Rows))
+	for _, row := range res.Rows {
+		var schema string
+		var object *string
+		if err := executor.ScanRow(row, &schema, &object); err != nil {
+			return nil, fmt.Errorf("read the target's schemas: %w", err)
+		}
+		objects := out[schema]
+		if object != nil {
+			objects = append(objects, *object)
+		}
+		out[schema] = objects
+	}
+	return out, nil
+}
+
+// DropSchemas drops schemas, and everything in them, on the target. A schema
+// that does not exist is skipped.
+func (t *target) DropSchemas(ctx context.Context, schemas []string) error {
+	if len(schemas) == 0 {
+		return nil
+	}
+	quoted := make([]string, len(schemas))
+	for i, s := range schemas {
+		quoted[i] = ast.QuoteIdentifier(s)
+	}
+	if _, err := t.qs.QueryAdmin(ctx, "DROP SCHEMA IF EXISTS "+strings.Join(quoted, ", ")+" CASCADE"); err != nil {
+		return fmt.Errorf("drop the schemas the import created: %w", err)
+	}
+	return nil
 }

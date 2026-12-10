@@ -52,6 +52,9 @@ type migrationStore interface {
 // (Multigres) Postgres side, driven through the admin pool.
 type migrationTarget interface {
 	ApplySchema(ctx context.Context, schemaSQL string) error
+	DryRunSchema(ctx context.Context, schemaSQL string) error
+	SchemaObjects(ctx context.Context, schemas []string) (map[string][]string, error)
+	DropSchemas(ctx context.Context, schemas []string) error
 	DisableUserTriggers(ctx context.Context, tables []string) error
 	DropUserCheckConstraints(ctx context.Context, tables []string) error
 	DropUserDomainChecks(ctx context.Context, tables []string) error
@@ -93,6 +96,7 @@ type migrationSource interface {
 	Validate(patterns []string) (info *SourceInfo, resolved []string, warnings []string, err error)
 	Info() (*SourceInfo, error)
 	DumpSchema(tables []string) (string, error)
+	DumpSchemas(schemas, create []string) (string, error)
 	CreatePublication(name string, tables []string) error
 	DropPublication(name string) error
 	CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error

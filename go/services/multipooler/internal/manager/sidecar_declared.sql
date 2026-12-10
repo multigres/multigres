@@ -134,7 +134,8 @@ CREATE TABLE multigres.migration (
 	copy_recovery             jsonb,
 	operation_id              uuid,
 	source_tablegroup         text    NOT NULL DEFAULT '',
-	source_shard              text    NOT NULL DEFAULT ''
+	source_shard              text    NOT NULL DEFAULT '',
+	created_schemas           text    NOT NULL DEFAULT '[]'
 );
 
 -- migration.MigrationNameUniqueIndexSQL. Partial, so that any number of

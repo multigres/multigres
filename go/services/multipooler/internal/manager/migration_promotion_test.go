@@ -61,6 +61,7 @@ func migrationRow(id string) *sqltypes.Row {
 		sqltypes.Value(""),                     // operation_id
 		sqltypes.Value(""),                     // source_tablegroup
 		sqltypes.Value(""),                     // source_shard
+		sqltypes.Value("[]"),                   // created_schemas
 		sqltypes.Value(`["public.orders"]`),    // tables
 		nil,                                    // copy_recovery (NULL)
 	}}
