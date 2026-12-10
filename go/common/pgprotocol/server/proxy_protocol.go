@@ -36,6 +36,9 @@ func (c *Conn) maybeHandleProxyProtocol() (err error) {
 		return nil
 	}
 	defer func() { c.proxyProtocolFailed = err != nil }()
+	if len(c.listener.trustedProxyCIDRs) == 0 {
+		return mterrors.New(mtrpcpb.Code_PERMISSION_DENIED, "header received but no trusted proxy CIDRs are configured")
+	}
 	peer, ok := c.conn.RemoteAddr().(*net.TCPAddr)
 	if !ok || !c.listener.trustsProxy(peer.AddrPort().Addr()) {
 		return mterrors.New(mtrpcpb.Code_PERMISSION_DENIED, "header from untrusted peer")
@@ -66,10 +69,10 @@ func (c *Conn) maybeHandleProxyProtocol() (err error) {
 	return nil
 }
 
+// trustsProxy reports whether addr may send a PROXY header. With no trusted
+// CIDRs configured, no peer is trusted: a peer that can claim any client
+// address must be named explicitly.
 func (l *Listener) trustsProxy(addr netip.Addr) bool {
-	if len(l.trustedProxyCIDRs) == 0 {
-		return true
-	}
 	for _, prefix := range l.trustedProxyCIDRs {
 		if prefix.Contains(addr.Unmap()) {
 			return true
