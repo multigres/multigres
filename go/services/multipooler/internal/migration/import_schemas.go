@@ -109,6 +109,24 @@ func (c *Coordinator) checkPgDump(ctx context.Context, sourceVersionNum int) err
 	return nil
 }
 
+// checkSchemaUsage refuses an import whose connection's role has no USAGE on
+// a schema it copies: pg_dump could not dump the schema's tables.
+func checkSchemaUsage(src migrationSource, schemas []string) error {
+	missing, err := src.SchemasWithoutUsage(schemas)
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	quoted := make([]string, len(missing))
+	for i, s := range missing {
+		quoted[i] = ast.QuoteIdentifier(s)
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSInsufficientPrivilege,
+		"the connection's role has no USAGE on schemas the migration copies: "+strings.Join(quoted, ", "), "")
+	diag.Detail = "pg_dump reads every object in the schemas a migration copies."
+	diag.Hint = "Grant the connection's role USAGE on those schemas on the source."
+	return mterrors.WithCode(diag, mtrpcpb.Code_PERMISSION_DENIED)
+}
+
 // dryRunImport dumps the schemas an import copies, and applies the dump to
 // the target in a transaction it rolls back: a dump the target cannot apply
 // is refused before anything is recorded. create are the schemas absent on

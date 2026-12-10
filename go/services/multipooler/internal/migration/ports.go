@@ -97,6 +97,7 @@ type migrationSource interface {
 	Info() (*SourceInfo, error)
 	DumpSchema(tables []string) (string, error)
 	DumpSchemas(schemas, create []string) (string, error)
+	SchemasWithoutUsage(schemas []string) ([]string, error)
 	CreatePublication(name string, tables []string) error
 	DropPublication(name string) error
 	CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error

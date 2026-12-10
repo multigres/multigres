@@ -529,6 +529,9 @@ type fakeSource struct {
 	dumpErr    error
 	// dumpedSchemas and dumpCreate record the last DumpSchemas call.
 	dumpedSchemas, dumpCreate []string
+	// noUsage are the schemas SchemasWithoutUsage reports.
+	noUsage    []string
+	noUsageErr error
 
 	createPubErr error
 	dropPubErr   error
@@ -662,6 +665,11 @@ func (s *fakeSource) DumpSchemas(schemas, create []string) (string, error) {
 	s.record("DumpSchemas")
 	s.dumpedSchemas, s.dumpCreate = slices.Clone(schemas), slices.Clone(create)
 	return s.dumpSchema, s.dumpErr
+}
+
+func (s *fakeSource) SchemasWithoutUsage([]string) ([]string, error) {
+	s.record("SchemasWithoutUsage")
+	return s.noUsage, s.noUsageErr
 }
 
 func (s *fakeSource) CreatePublication(string, []string) error {

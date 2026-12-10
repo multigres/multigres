@@ -194,6 +194,33 @@ func TestCreateMigration_RefusesSkipSchemaCopyForAnImport(t *testing.T) {
 	assert.Empty(t, tc.catalog.created)
 }
 
+// The connection's role must have USAGE on every schema the import copies,
+// at CREATE MIGRATION and again before the drain.
+func TestImport_RefusesSchemasWithoutUsage(t *testing.T) {
+	t.Run("at CREATE MIGRATION", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.noUsage = []string{"app", "My Schema"}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_PERMISSION_DENIED, mterrors.PgSSInsufficientPrivilege)
+		assert.Equal(t, `the connection's role has no USAGE on schemas the migration copies: app, "My Schema"`, diag.Message)
+		assert.Contains(t, diag.Hint, "Grant the connection's role USAGE")
+		assert.NotContains(t, tc.log, "source.DumpSchemas", "refused before the trial run")
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("before the drain", func(t *testing.T) {
+		tc := importCoord(t)
+		ctx := context.Background()
+		p, err := tc.c.CreateMigration(ctx, importParams())
+		require.NoError(t, err)
+		tc.src.noUsage = []string{"app"}
+		drained := 0
+		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+		_ = requirePgCode(t, err, mtrpcpb.Code_PERMISSION_DENIED, mterrors.PgSSInsufficientPrivilege)
+		assert.Zero(t, drained, "the shard is not drained")
+	})
+}
+
 // startImport creates the import and starts its setup.
 func startImport(t *testing.T, tc *testCoord) (*Migration, error) {
 	t.Helper()

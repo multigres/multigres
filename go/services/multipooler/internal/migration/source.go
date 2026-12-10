@@ -453,6 +453,32 @@ func (s *source) checkSchemasExist(schemas []string) error {
 	return nil
 }
 
+// SchemasWithoutUsage returns those of schemas the connection's role has no
+// USAGE on, sorted. pg_dump locks every table it dumps, which needs USAGE on
+// the table's schema.
+func (s *source) SchemasWithoutUsage(schemas []string) ([]string, error) {
+	rows, err := s.conn.Query(s.ctx,
+		`SELECT s FROM unnest($1::text[]) AS s
+		  WHERE NOT pg_catalog.has_schema_privilege(s, 'USAGE')
+		  ORDER BY s`, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("check schema privileges: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var schema string
+		if err := rows.Scan(&schema); err != nil {
+			return nil, fmt.Errorf("check schema privileges: %w", err)
+		}
+		out = append(out, schema)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("check schema privileges: %w", err)
+	}
+	return out, nil
+}
+
 // readTableMetadata resolves the "*" (allTables) and "schema.*" (schemas)
 // wildcards together with the explicit table names in a single query and reads
 // each matched table's validation metadata. It returns the concrete table list

@@ -598,6 +598,9 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
 			return nil, err
 		}
+		if err := checkSchemaUsage(src, importSchemas(selection)); err != nil {
+			return nil, err
+		}
 		if err := c.dryRunImport(ctx, src, importSchemas(selection), absentSchemas); err != nil {
 			return nil, err
 		}
@@ -727,12 +730,15 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "migration", m.ID, "warning", w)
 	}
-	// An import checks again what CREATE MIGRATION checked of its schemas
-	// and pg_dump, before the drain, so a failing check never drains the
+	// An import checks again what CREATE MIGRATION checked of its schemas,
+	// their privileges and pg_dump, before the drain, so a failing check never drains the
 	// shard. create are the schemas it creates.
 	var create []string
 	if isImport {
 		if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
+			return err
+		}
+		if err := checkSchemaUsage(src, importSchemas(m.Tables)); err != nil {
 			return err
 		}
 		if create, err = c.checkTargetSchemas(ctx, importSchemas(m.Tables)); err != nil {
