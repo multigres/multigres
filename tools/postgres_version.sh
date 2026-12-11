@@ -35,8 +35,18 @@ POSTGRES_VERSION="17.6"
 # reads apt-archive.postgresql.org, which keeps every published version.
 POSTGRES_APT_VERSION="17.6-2.pgdg24.04+1"
 
-# PGDG apt version of postgresql-17-postgis-3 and its -scripts package.
-POSTGIS_APT_VERSION="3.7.0+dfsg-3.pgdg24.04+1"
+# PostgreSQL 17.12 changed the server ABI: extensions built against it fail to
+# load on older minors (for example "undefined symbol: heap_datum_check"), and
+# PGDG's rebuilds since then depend on postgresql-17 (>> 17.12). Extension
+# versions below must be builds made before 17.12.
+
+# PGDG apt version of postgresql-17-postgis-3 and its -scripts package for
+# Ubuntu 24.04 (noble), used by the PostgREST job.
+POSTGIS_APT_VERSION="3.7.0+dfsg-1.pgdg24.04+1"
+
+# PGDG apt version of postgresql-17-pgvector for Debian 13 (trixie), the base
+# of POSTGRES_IMAGE. Dockerfile.cluster installs it.
+PGVECTOR_IMAGE_APT_VERSION="0.8.7-1.pgdg13+1"
 
 # Official postgres Docker image, pinned by its multi-arch index digest.
 POSTGRES_IMAGE="postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929"

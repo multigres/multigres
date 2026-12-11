@@ -57,6 +57,12 @@ func readPostgresVersionFile(t *testing.T) map[string]string {
 // can't read that file, so they carry copies that this test keeps in step.
 func TestPostgresVersionPinsAgree(t *testing.T) {
 	vars := readPostgresVersionFile(t)
+	for _, key := range []string{
+		"POSTGRES_VERSION", "POSTGRES_APT_VERSION", "POSTGIS_APT_VERSION",
+		"PGVECTOR_IMAGE_APT_VERSION", "POSTGRES_IMAGE",
+	} {
+		require.NotEmpty(t, vars[key], "tools/postgres_version.sh must set %s", key)
+	}
 	version := vars["POSTGRES_VERSION"]
 	require.Regexp(t, `^\d+\.\d+$`, version, "POSTGRES_VERSION must be major.minor")
 
