@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/consensusdata"
 	multipoolermanagerdata "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
@@ -295,6 +296,61 @@ func TestUnmanagedPoolerServesExternalPostgres(t *testing.T) {
 	require.NoError(t, err)
 	defer again.Close()
 	requireServesQueries(t, again, "the restarted unmanaged pooler never served a query")
+}
+
+// TestUnmanagedPoolerFollowsItsBackendDownAndUp: when the external database stops, the pooler stops
+// serving (DISABLED) but stays its shard's routing PRIMARY, and refuses a query as a pooler that
+// is not serving does; when the database is back, it serves again.
+func TestUnmanagedPoolerFollowsItsBackendDownAndUp(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires built binaries, etcd and PostgreSQL")
+	}
+	ctx := t.Context()
+	s := getSharedSetup(t)
+	ext := startStoppableExternalPostgres(t)
+	tablegroupID, _ := seedExternalTablegroup(t, s, "downuptg", "down-and-up", &backingconn.Conn{
+		Hosts: []string{"127.0.0.1"}, Ports: []int{ext.port}, Database: "postgres", User: "postgres",
+		Password: externalPostgresPassword, SSLMode: "disable",
+	})
+
+	const name = "unmanaged-down-up"
+	p := startUnmanagedPooler(t, s, name, "downuptg", tablegroupID)
+	client, err := NewMultipoolerClient(p.grpcPort)
+	require.NoError(t, err)
+	defer client.Close()
+
+	id := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: s.CellName, Name: name}
+	requireRoutingPrimary := func(msg string) {
+		t.Helper()
+		rec, err := s.TopoServer.GetMultipooler(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, rec.GetRoutingState().GetRole(), msg)
+	}
+	requireServingStatus := func(want clustermetadatapb.PoolerServingStatus, msg string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			h, err := p.firstHealth(ctx)
+			return err == nil && h.GetServingStatus() == want
+		}, 60*time.Second, 200*time.Millisecond, msg)
+	}
+
+	requireServesQueries(t, client, "the pooler never served a query")
+	requireServingStatus(clustermetadatapb.PoolerServingStatus_SERVING, "the pooler never reported SERVING")
+	requireRoutingPrimary("serving")
+
+	ext.stop()
+	requireServingStatus(clustermetadatapb.PoolerServingStatus_DISABLED, "the pooler kept serving with its database down")
+	requireRoutingPrimary("its database is down")
+	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err = client.Pooler.ExecuteQuery(queryCtx, "SELECT 1", 1)
+	cancel()
+	require.Error(t, err, "a pooler with its database down served a query")
+	require.ErrorContains(t, err, mterrors.MTF01.Format)
+
+	ext.start(t)
+	requireServesQueries(t, client, "the pooler never served again once its database was back")
+	requireServingStatus(clustermetadatapb.PoolerServingStatus_SERVING, "the pooler never reported SERVING again")
+	requireRoutingPrimary("its database is back")
 }
 
 // requireNotificationDelivered opens a LISTEN stream on the pooler for channel, issues a NOTIFY
