@@ -74,12 +74,22 @@ func (pm *MultipoolerManager) checkExternalReadiness(ctx context.Context) {
 }
 
 // applyExternalReadiness applies the probe's result under the action lock and reports whether it did.
+// A pooler in any serving status but DISABLED or SERVING is not touched.
 func (pm *MultipoolerManager) applyExternalReadiness(ctx context.Context, ready bool) bool {
 	lockCtx, lockErr := pm.actionLock.Acquire(ctx, "ExternalReadiness")
 	if lockErr != nil {
 		return false
 	}
 	defer pm.actionLock.Release(lockCtx)
+
+	// The monitor moves the pooler between DISABLED and SERVING and nothing else: any other
+	// serving status (DRAINING, SERVING_RDONLY) is another operation's, and is left alone.
+	switch current := pm.record.ServingStatus(); current {
+	case clustermetadatapb.PoolerServingStatus_DISABLED, clustermetadatapb.PoolerServingStatus_SERVING:
+	default:
+		pm.logger.DebugContext(ctx, "external readiness left the serving status alone", "serving_status", current)
+		return false
+	}
 
 	// The probe decides the serving status, and it passes only for a backend that is reachable and
 	// writable (out of recovery and not read only), so a backend that is up but in recovery stays

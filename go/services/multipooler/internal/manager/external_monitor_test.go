@@ -28,6 +28,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/services/multipooler/internal/servingstate"
+	"github.com/multigres/multigres/go/tools/timer"
 )
 
 func newExternalMonitorManager(t *testing.T) (*MultipoolerManager, *mock.QueryService) {
@@ -197,4 +198,65 @@ func TestABackendThatIsDownLeavesTheRoutingRolePrimary(t *testing.T) {
 	require.Equal(t, []clustermetadatapb.PoolerServingStatus{
 		clustermetadatapb.PoolerServingStatus_SERVING, clustermetadatapb.PoolerServingStatus_DISABLED, clustermetadatapb.PoolerServingStatus_SERVING,
 	}, serving, "one fan-out per serving change; a probe that changes nothing fans out nothing")
+}
+
+// setServingStatus puts the pooler in a serving status, as another operation would.
+func setServingStatus(t *testing.T, pm *MultipoolerManager, status clustermetadatapb.PoolerServingStatus) {
+	t.Helper()
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+	require.NoError(t, pm.stateManager.Mutate(lockCtx, func(s *servingStateMutation) { s.ServingStatus = status }))
+}
+
+// TestTheMonitorOnlyMovesBetweenDisabledAndServing: a serving status that is another operation's
+// (a drain) is left alone, whether the backend is ready or not.
+func TestTheMonitorOnlyMovesBetweenDisabledAndServing(t *testing.T) {
+	for _, status := range []clustermetadatapb.PoolerServingStatus{
+		clustermetadatapb.PoolerServingStatus_DRAINING,
+	} {
+		for _, ready := range []bool{true, false} {
+			t.Run(status.String()+map[bool]string{true: " with a ready backend", false: " with a backend that is down"}[ready], func(t *testing.T) {
+				pm, qs := newExternalMonitorManager(t)
+				setServingStatus(t, pm, status)
+				if ready {
+					healthyBackend(qs)
+				} else {
+					qs.AddQueryPatternOnceWithError(exactly(externalReadinessQuery), errors.New("connection lost"))
+				}
+				pm.checkExternalReadiness(t.Context())
+				require.Equal(t, status, pm.record.ServingStatus())
+				require.NoError(t, qs.ExpectationsWereMet())
+			})
+		}
+	}
+}
+
+// TestAShutdownIsNotUndoneByATickWaitingForTheLock: GracefulShutdown stops the monitor before it
+// sets DISABLED, so a tick that is waiting for the action lock behind the shutdown gets a cancelled
+// context and never writes SERVING after it. The shutdown queues for the lock first, then the tick
+// probes and queues behind it, and the test lets go of the lock.
+func TestAShutdownIsNotUndoneByATickWaitingForTheLock(t *testing.T) {
+	for range 20 {
+		pm, qs := newExternalMonitorManager(t)
+		qs.AddQueryPattern(exactly(externalReadinessQuery), probeRow(true, "db"))
+
+		lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+		require.NoError(t, err)
+		done := make(chan struct{})
+		go func() {
+			pm.GracefulShutdown(context.WithoutCancel(t.Context()))
+			close(done)
+		}()
+		time.Sleep(20 * time.Millisecond) // the shutdown is waiting for the lock
+		pm.pgMonitor.StartWithOptions(func(ctx context.Context) { pm.checkExternalReadiness(ctx) }, timer.WithFastStart())
+		require.Eventually(t, func() bool { return qs.AdminQueryCount() > 0 }, 5*time.Second, time.Millisecond, "the tick never probed")
+		time.Sleep(20 * time.Millisecond) // the tick is now waiting for the lock too
+
+		pm.actionLock.Release(lockCtx)
+		<-done
+		time.Sleep(20 * time.Millisecond)
+
+		require.Equal(t, clustermetadatapb.PoolerServingStatus_DISABLED, pm.record.ServingStatus(), "a tick served after the shutdown")
+	}
 }
