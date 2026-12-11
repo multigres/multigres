@@ -14,6 +14,9 @@
 # limitations under the License.
 
 # postgres_version.sh - the PostgreSQL version the tests and images run on.
+
+# The variables are read by the scripts that source this file.
+# shellcheck disable=SC2034
 #
 # Source this file; it only sets variables. It is the single source of truth
 # for the PostgreSQL minor version used by:
