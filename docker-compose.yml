@@ -20,8 +20,9 @@ services:
         # official Debian postgres. Point it at a prebuilt image that already
         # bundles the required extensions + pgBackRest and set
         # MULTIGRES_PROVISION_PG_PACKAGES=false to skip the apt provisioning,
-        # which only works on the Debian base.
-        POSTGRES_IMAGE: "${MULTIGRES_POSTGRES_IMAGE:-postgres:17.7}"
+        # which only works on the Debian base. The default must match
+        # POSTGRES_IMAGE in tools/postgres_version.sh.
+        POSTGRES_IMAGE: "${MULTIGRES_POSTGRES_IMAGE:-postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929}"
         PROVISION_PG_PACKAGES: "${MULTIGRES_PROVISION_PG_PACKAGES:-true}"
         # VCS identity reported by `SELECT multigres.version()`. Compose can't
         # run git itself, so export these to stamp a local build:

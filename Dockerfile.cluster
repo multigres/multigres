@@ -21,7 +21,9 @@
 # compose) to build against a different PostgreSQL, or a prebuilt base image. For
 # a base that already bundles the required extensions and pgBackRest, combine it
 # with PROVISION_PG_PACKAGES=false (see stage 3).
-ARG POSTGRES_IMAGE=postgres:17.7
+# The default is pinned by digest and must match POSTGRES_IMAGE in
+# tools/postgres_version.sh (go/test/endtoend/pgbuilder/version_test.go checks).
+ARG POSTGRES_IMAGE=postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
 
 # =========================================================================
 # Stage 1: Build the multigres binaries
@@ -86,7 +88,7 @@ RUN case "${TARGETARCH}" in \
 # Stage 3: Final image (PostgreSQL + pgBackRest + etcd + multigres)
 # =========================================================================
 # Base image is the global POSTGRES_IMAGE ARG declared at the top of this file.
-# checkov:skip=CKV_DOCKER_7:overridable base image, pinned to postgres:17.7 by default
+# checkov:skip=CKV_DOCKER_7:overridable base image, pinned to postgres:17.6 by digest by default
 FROM ${POSTGRES_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/multigres/multigres"
