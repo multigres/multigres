@@ -16,7 +16,6 @@ package migration
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -36,7 +35,9 @@ import (
 // the subscription, whoever owns those tables can run code as a superuser. So
 // the subscription is handed to this role, which is no superuser, and which
 // holds the privileges of the tables' owner and nothing more. Code on the
-// tables then runs with the privileges it would have had anyway.
+// tables then runs with the privileges it would have had anyway. When
+// superusers own all the tables, their code can already run as a superuser,
+// so the subscription stays with the superuser and no apply role is made.
 //
 // The role logs in, because pre-16 workers are refused for a role without
 // LOGIN, and has no password. It gets CONNECT on the database directly, because
@@ -48,19 +49,22 @@ import (
 const failbackApplyRoleAttrs = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT CONNECTION LIMIT -1 PASSWORD NULL"
 
 // failbackTableOwnersSQL reads, for each table in $1 (quoted
-// "schema"."table" names) in order, its owner, whether that owner can act as
-// a superuser, and whether the apply role would be subject to the table's
-// row-level security on this server. A table that does not resolve yields a
-// NULL owner.
+// "schema"."table" names) in order: its owner, whether that owner can act as
+// a superuser, whether the table forces row-level security, whether the owner
+// has USAGE on the table's schema, and which of the privileges apply needs on
+// the table the owner lacks. A table that does not resolve yields a NULL
+// owner.
 //
-// A member of the owner bypasses row-level security as the owner does, unless
-// the table forces it. PostgreSQL 15 then refuses to copy or apply into the
-// table. Before 15 apply does not check row-level security, and the copy does
-// not apply it, so the table replicates as it did under a superuser.
+// Apply looks each table up by its qualified name and checks INSERT, UPDATE,
+// DELETE and TRUNCATE on it as the subscription's owner, so the apply role
+// needs what the owner has. has_table_privilege with a list is true when any
+// one of them is held, hence one call each.
 const failbackTableOwnersSQL = `
 SELECT t.i, r.rolname::text, ` + canActAsSuperuserSQL + `,
-       c.relrowsecurity AND c.relforcerowsecurity
-         AND current_setting('server_version_num')::int BETWEEN 150000 AND 159999
+       c.relrowsecurity AND c.relforcerowsecurity,
+       has_schema_privilege(r.oid, c.relnamespace, 'USAGE'),
+       ARRAY(SELECT p FROM unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) AS p
+              WHERE NOT has_table_privilege(r.oid, c.oid, p))
   FROM unnest($1::text[]) WITH ORDINALITY AS t(tbl, i)
   LEFT JOIN pg_class c ON c.oid = to_regclass(t.tbl)
   LEFT JOIN pg_roles r ON r.oid = c.relowner
@@ -82,28 +86,50 @@ type queryer interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// FailbackTableOwner returns the single role that owns every given table, or an
-// error saying why the tables cannot be applied to by a fail-back apply role.
-// The apply role becomes a member of the owner, so:
+// failbackTablesRefusedError is a refusal of the migrated tables, as opposed
+// to a failure to read them.
+type failbackTablesRefusedError struct{ msg string }
+
+func (e *failbackTablesRefusedError) Error() string { return e.msg }
+
+func refuseFailbackTables(format string, args ...any) error {
+	return &failbackTablesRefusedError{msg: fmt.Sprintf(format, args...)}
+}
+
+// FailbackTableOwner says who the reverse subscription can apply the given
+// tables as, before PostgreSQL 16:
 //
-//   - the owner must not be a superuser, or belong to one: a member of a
-//     superuser role can SET ROLE to it and become a superuser, which is what
-//     the apply role exists to prevent;
-//   - all tables must share one owner: a member of several owners would let
+//   - superuser is true when every table is owned by a superuser or a member
+//     of one. Code on those tables can already run as a superuser, so the
+//     subscription stays with the superuser that creates it, and no apply
+//     role is needed. This is what PostgreSQL 16 does, applying as the owner.
+//   - Otherwise owner is the one role that owns every table, and the apply
+//     role becomes a member of it.
+//
+// It refuses, with a *failbackTablesRefusedError:
+//
+//   - tables owned both by superusers and by other roles: applying as a
+//     superuser would run the other owners' code as one, and an apply role
+//     that is a member of a superuser can SET ROLE to it;
+//   - tables with more than one owner: a member of several owners would let
 //     code on one owner's table act on another owner's tables with that
 //     owner's privileges;
-//   - on PostgreSQL 15, no table may force row-level security, because the
-//     server refuses to replicate into it as a role subject to its policies.
+//   - tables whose owner lacks USAGE on their schema, or INSERT, UPDATE,
+//     DELETE or TRUNCATE on them, which apply would then fail on in a loop;
+//   - tables that force row-level security: PostgreSQL 15 refuses to copy or
+//     apply into them as a role subject to their policies, which a member of
+//     the owner then is.
 //
 // The switch to EXPORT and the reseed call this before they touch the current
-// link, so a refusal leaves the link as it was.
-func (s *source) FailbackTableOwner(tables []string) (string, error) {
+// link, so a refusal leaves the link as it was. Creating the migration calls
+// it to warn early.
+func (s *source) FailbackTableOwner(tables []string) (owner string, superuser bool, err error) {
 	return failbackTableOwner(s.ctx, s.conn, tables)
 }
 
-func failbackTableOwner(ctx context.Context, q queryer, tables []string) (string, error) {
+func failbackTableOwner(ctx context.Context, q queryer, tables []string) (string, bool, error) {
 	if len(tables) == 0 {
-		return "", errors.New("no tables to read the owner of")
+		return "", false, refuseFailbackTables("no tables to read the owner of")
 	}
 	quoted := make([]string, len(tables))
 	for i, tbl := range tables {
@@ -111,56 +137,71 @@ func failbackTableOwner(ctx context.Context, q queryer, tables []string) (string
 	}
 	rows, err := q.Query(ctx, failbackTableOwnersSQL, quoted)
 	if err != nil {
-		return "", fmt.Errorf("read source table owners: %w", err)
+		return "", false, fmt.Errorf("read source table owners: %w", err)
 	}
 	defer rows.Close()
 	var owners []string
-	var missing, superOwned, forcedRLS []string
+	var missing, superOwned, otherOwned, forcedRLS, lacking []string
 	for rows.Next() {
 		var i int
 		var owner *string
-		var super, forced *bool
-		if err := rows.Scan(&i, &owner, &super, &forced); err != nil {
-			return "", fmt.Errorf("scan source table owner: %w", err)
+		var super, forced, schemaUsage *bool
+		var missingPrivs []string
+		if err := rows.Scan(&i, &owner, &super, &forced, &schemaUsage, &missingPrivs); err != nil {
+			return "", false, fmt.Errorf("scan source table owner: %w", err)
 		}
 		tbl := tables[i-1]
 		if owner == nil {
 			missing = append(missing, tbl)
 			continue
 		}
+		ownedBy := fmt.Sprintf("%s (owned by %s)", tbl, *owner)
 		if *super {
-			superOwned = append(superOwned, fmt.Sprintf("%s (owned by %s)", tbl, *owner))
-		} else if !slices.Contains(owners, *owner) {
+			superOwned = append(superOwned, ownedBy)
+			continue
+		}
+		otherOwned = append(otherOwned, ownedBy)
+		if !slices.Contains(owners, *owner) {
 			owners = append(owners, *owner)
 		}
 		if *forced {
 			forcedRLS = append(forcedRLS, tbl)
 		}
+		if !*schemaUsage {
+			missingPrivs = append([]string{"USAGE on its schema"}, missingPrivs...)
+		}
+		if len(missingPrivs) > 0 {
+			lacking = append(lacking, fmt.Sprintf("%s (%s lacks %s)", tbl, *owner, strings.Join(missingPrivs, ", ")))
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("read source table owners: %w", err)
+		return "", false, fmt.Errorf("read source table owners: %w", err)
 	}
-	if len(missing) > 0 {
-		return "", fmt.Errorf("source table(s) do not exist: %s", strings.Join(missing, ", "))
-	}
-	if len(superOwned) > 0 {
-		return "", fmt.Errorf("fail-back from a source older than PostgreSQL 16 cannot apply to tables owned by a superuser or a member of one: %s; change their owner to a role that is neither", strings.Join(superOwned, ", "))
-	}
-	if len(forcedRLS) > 0 {
-		return "", fmt.Errorf("fail-back from PostgreSQL 15 cannot apply to tables that force row-level security: %s; run ALTER TABLE ... NO FORCE ROW LEVEL SECURITY on them", strings.Join(forcedRLS, ", "))
-	}
-	if len(owners) > 1 {
+	switch {
+	case len(missing) > 0:
+		return "", false, refuseFailbackTables("source table(s) do not exist: %s", strings.Join(missing, ", "))
+	case len(superOwned) > 0 && len(otherOwned) > 0:
+		return "", false, refuseFailbackTables("fail-back from a source older than PostgreSQL 16 cannot apply to tables owned by superusers and by other roles together: %s are owned by a superuser or a member of one, %s are not; change them to one owner that is not a superuser, or have superusers own them all",
+			strings.Join(superOwned, ", "), strings.Join(otherOwned, ", "))
+	case len(superOwned) > 0:
+		return "", true, nil
+	case len(owners) > 1:
 		slices.Sort(owners)
-		return "", fmt.Errorf("fail-back from a source older than PostgreSQL 16 needs every migrated table to have one owner, found %s; change the tables to one owner", strings.Join(owners, ", "))
+		return "", false, refuseFailbackTables("fail-back from a source older than PostgreSQL 16 needs every migrated table to have one owner, found %s; change the tables to one owner", strings.Join(owners, ", "))
+	case len(lacking) > 0:
+		return "", false, refuseFailbackTables("fail-back from a source older than PostgreSQL 16 applies changes with the table owner's privileges, which are missing: %s; grant them to the owner", strings.Join(lacking, "; "))
+	case len(forcedRLS) > 0:
+		return "", false, refuseFailbackTables("fail-back from PostgreSQL 15 cannot apply to tables that force row-level security: %s; run ALTER TABLE ... NO FORCE ROW LEVEL SECURITY on them", strings.Join(forcedRLS, ", "))
 	}
-	return owners[0], nil
+	return owners[0], false, nil
 }
 
 // EnsureFailbackApplyRole creates the fail-back apply role for the given tables,
 // or resets an existing one to exactly what it needs: the attributes in
 // failbackApplyRoleAttrs, membership in the tables' owner and in no other role,
 // and CONNECT on the database. It fails, changing nothing, when the tables
-// cannot be applied to by such a role (see FailbackTableOwner). Idempotent.
+// cannot be applied to by such a role, or are owned by superusers and need
+// none (see FailbackTableOwner). Idempotent.
 //
 // The caller must be a superuser: the apply role is only used on a source older
 // than PostgreSQL 16, where only a superuser can create the subscription.
@@ -171,9 +212,12 @@ func (s *source) EnsureFailbackApplyRole(role string, tables []string) error {
 	}
 	defer func() { _ = tx.Rollback(s.ctx) }()
 
-	owner, err := failbackTableOwner(s.ctx, tx, tables)
+	owner, superuser, err := failbackTableOwner(s.ctx, tx, tables)
 	if err != nil {
 		return err
+	}
+	if superuser {
+		return refuseFailbackTables("the tables are owned by superusers, so fail-back applies to them as a superuser and needs no apply role")
 	}
 	var db string
 	if err := tx.QueryRow(s.ctx, "SELECT current_database()").Scan(&db); err != nil {

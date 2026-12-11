@@ -353,10 +353,10 @@ Notes:
   added between PG14 and PG17, and every newer wire feature (parallel-apply protocol v4, binary initial sync, `origin`
   filtering) is gated so an old subscriber never receives it. The constraints to respect: (1) creating the reverse
   **subscription runs on the old server**, so it needs a superuser DSN there when that version predates the
-  `pg_create_subscription` role (PG16) — on PG14/PG15 this means IMPORT (the common direction, source as publisher only)
+  `pg_create_subscription` role (PG16) — on PG15 this means IMPORT (the common direction, source as publisher only)
   works with a plain `REPLICATION`-capable role, but arming the reverse EXPORT subscription needs a superuser DSN for
   that source specifically. Applying as a superuser is unsafe there; see
-  _[Fail-back from a source older than PostgreSQL 16](#fail-back-from-a-source-older-than-postgresql-16)_. (2)
+  _[Fail-back from a PostgreSQL 15 source](#fail-back-from-a-postgresql-15-source)_. (2)
   Use the default **text** format, not `binary` — no built-in type's binary `send` format changes across majors, but
   binary demands an exact type match, fails outright for any type the older subscriber lacks a binary `recv` for, and is
   fragile for OID-embedding composite/`record` columns; text is version-robust. (3) Sequences and DDL still do not
@@ -725,10 +725,10 @@ OPTION`, so a non-superuser can confer those attributes.
 On **v2 / PG15** a non-superuser `CREATEROLE` cannot confer `REPLICATION`, so either reuse `supabase_etl_admin` or have
 the role provisioned out of band (platform-side, or as a superuser); the Migrator then only consumes its credentials.
 
-## Fail-back from a source older than PostgreSQL 16
+## Fail-back from a PostgreSQL 15 source
 
-While a migration is `EXPORTING`, the source keeps a subscription to the target, so it can take writes back. Before
-PostgreSQL 16 that subscription has two properties that matter for security:
+While a migration is `EXPORTING`, the source keeps a subscription to the target, so it can take writes back. On
+PostgreSQL 15 that subscription has two properties that matter for security:
 
 - Only a superuser can create or own a subscription, so EXPORT needs a superuser DSN for the source.
 - The apply worker runs every change as the subscription's owner. Triggers, defaults and index expressions on the
@@ -740,43 +740,60 @@ owner. On 16 and later the subscription stays with the source DSN's role.
 
 ### Create, then demote
 
-Before 16, Multigres hands the subscription to a dedicated apply role, `mt_failback_<migration id>`:
+On 15, Multigres hands the subscription to a dedicated apply role, `mt_failback_<migration id>`:
 
 1. Before a switch to EXPORT quiesces the source, and before a reseed drops the old link, Multigres checks the migrated
    tables. They must all have one owner. That owner must not be a superuser or belong to one, directly or through other
-   roles. On PostgreSQL 15 no table may force row-level security: the apply role is then subject to the table's
-   policies, and 15 refuses to copy or apply into it. Otherwise the request is refused and nothing changes.
+   roles. It must have `USAGE` on each table's schema and `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on each table,
+   because apply needs them. No table may force row-level security: the apply role is then subject to the table's
+   policies, and 15 refuses to copy or apply into it. Otherwise the request is refused and nothing changes. Creating the
+   migration runs the same check and logs a warning, since the switch can come long after the IMPORT.
 2. It creates the apply role, or resets an existing one: `LOGIN`, `NOSUPERUSER`, no other attributes, no password, and a
    member of the table owner only. It grants the role `CONNECT` on the source database directly, because the quiesce
    revokes it from `PUBLIC`.
-3. In one transaction it makes the role a superuser, creates the subscription disabled, hands it to the role, and
-   removes the superuser attribute. It then checks that the role owns the subscription and cannot act as a superuser,
-   including through a role it belongs to, and enables the subscription. If the check fails, the transaction rolls back
-   and nothing is created. No other session ever sees the role as a superuser.
-4. The apply worker starts at commit, so it starts as the demoted role. A worker keeps the identity it started with.
-   Because the subscription is enabled in the same transaction, a crash leaves either a running subscription or none,
-   and the reconcile creates a missing one again.
+3. In one transaction it makes the role a superuser, creates the subscription, hands it to the role, and removes the
+   superuser attribute. The role is a superuser for the hand-over because 15 only lets a superuser own a subscription.
+   Multigres then checks that the role owns the subscription, cannot act as a superuser, including through a role it
+   belongs to, and can log in and connect. If the check fails, the transaction rolls back and nothing is created. No
+   other session ever sees the role as a superuser.
+4. The apply worker starts at commit and reads its owner then, so it starts as the demoted role. A crash before commit
+   leaves no subscription, and the reconcile creates it again.
 
 Apply then runs as a member of the table owner, so a trigger on a migrated table can do what the table owner can do and
-no more.
+no more. Code that apply runs, such as triggers and the functions they call, has only the table owner's privileges, so it
+fails if it needs more. Multigres cannot check that in advance.
+
+The apply role belongs to Multigres. Changing it by hand can stop apply.
 
 A switch back to IMPORT drops the subscription and then the role, and so does dropping the migration. The role's
 remaining objects go to the table owner first, never to a superuser.
 
-A reverse subscription created by an earlier Multigres version is owned by the superuser. Multigres logs a warning for
-it once. Switching to IMPORT and back to EXPORT recreates it under the apply role, without a copy.
+### Tables that superusers own
+
+When superusers own every migrated table, directly or through a role they belong to, Multigres creates no apply role.
+The subscription stays with the superuser that Multigres connects as. Code on those tables can already run as a
+superuser, so applying as one gives it nothing new, and only a superuser can alter the subscription. This matches 16,
+where apply runs as the table owner. A migration whose tables are owned by superusers and by other roles is refused:
+applying as a superuser would run the other owners' code as one, and an apply role that belongs to a superuser can
+become one.
+
+### Subscriptions from earlier versions
+
+A reverse subscription created by an earlier Multigres version is owned by the superuser. Unless superusers own all the
+tables, Multigres logs a warning for it once. Switching to IMPORT and back to EXPORT recreates it under the apply role,
+without a copy.
 
 ### Remaining risk: the subscription's connection
 
-The apply role still owns the subscription, so it can run `ALTER SUBSCRIPTION`. Before 16 nothing requires a
-subscription owned by a role that is not a superuser to use a password (`password_required` is 16+). The owner can point
-the subscription's connection at any server and role, including a superuser on the source itself. If `pg_hba.conf`
+The apply role owns the subscription, so SQL that runs as that role can issue `ALTER SUBSCRIPTION`. Apply runs as the
+role, so a trigger on a migrated table can do this, and so can a client that logs in as the role. On 15 nothing requires
+a subscription owned by a role that is not a superuser to use a password (`password_required` is 16+). The role can
+point the subscription's connection at any server and role, including a superuser on the source itself. If `pg_hba.conf`
 trusts local or loopback connections for a superuser, the subscription connects as that superuser with no password. With
-a publication and slot that already exist, it can then copy data its owner cannot read. A trigger that fires during
-apply runs as the owner, so the table owner can issue that `ALTER SUBSCRIPTION` too.
+a publication and slot that already exist, it can then copy data the role cannot read.
 
 Multigres does not close this, because the trust lines are the source operator's configuration. Before enabling
-fail-back on PostgreSQL 13–15, the operator does one of the following:
+fail-back on PostgreSQL 15, the operator does one of the following:
 
 - Remove the `trust` lines for superusers from `pg_hba.conf`, both for local sockets and for loopback addresses.
 - Install, as a superuser, an event trigger that refuses `ALTER SUBSCRIPTION` and `DROP SUBSCRIPTION` from any role that
@@ -801,8 +818,9 @@ ALTER EVENT TRIGGER refuse_subscription_ddl ENABLE ALWAYS;
 
 The function must be `SECURITY INVOKER`. As `SECURITY DEFINER`, `current_user` inside it is the superuser that owns it,
 and the check never fires. `ENABLE ALWAYS` makes it fire inside the apply worker as well, which runs with
-`session_replication_role = replica`. Multigres connects as a superuser on these versions, so the guard does not block
-it.
+`session_replication_role = replica`. Multigres connects as a superuser on 15, so the guard does not block it. A test
+runs this SQL on PostgreSQL 15 to check that it refuses the apply role, from a client and from a trigger during apply,
+and still lets Multigres create and drop the subscription.
 
 ## Architecture
 

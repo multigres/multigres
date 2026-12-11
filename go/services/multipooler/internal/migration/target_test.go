@@ -619,7 +619,7 @@ func TestCreateSubscriptionSQL(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := createSubscriptionSQL("mt_sub", dsn, "mt_pub", c.copyData, c.slotName, false)
+			got := createSubscriptionSQL("mt_sub", dsn, "mt_pub", c.copyData, c.slotName)
 			// Safe lowercase identifiers are not quoted.
 			require.Contains(t, got, "CREATE SUBSCRIPTION mt_sub ")
 			require.Contains(t, got, "PUBLICATION mt_pub ")

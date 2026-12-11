@@ -446,6 +446,12 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if !info.CanCreateSubscription {
 		c.logger.WarnContext(ctx, "source cannot create subscriptions; EXPORT (fail-back) will be unavailable for this migration",
 			"server_version_num", info.ServerVersionNum)
+	} else if err := checkFailbackTableOwner(src, info, resolvedTables); err != nil {
+		// The switch to EXPORT refuses these tables, which can be long after
+		// the IMPORT finished; say so now. The owners can still change before
+		// then, so the switch checks again.
+		c.logger.WarnContext(ctx, "EXPORT (fail-back) will be refused for these tables unless this is fixed first",
+			"server_version_num", info.ServerVersionNum, "error", err)
 	}
 
 	c.mu.Lock()
@@ -1339,22 +1345,21 @@ func (c *Coordinator) checkExportPreconditions(ctx context.Context, m *Migration
 	if !info.CanCreateSubscription {
 		return fmt.Errorf("cannot switch to EXPORT: the source cannot create subscriptions (server_version_num %d) — needs superuser, or PostgreSQL 16+ with pg_create_subscription membership", info.ServerVersionNum)
 	}
-	if err := checkFailbackTableOwner(src, info, m); err != nil {
+	if err := checkFailbackTableOwner(src, info, m.Tables); err != nil {
 		return fmt.Errorf("cannot switch to EXPORT: %w", err)
 	}
 	return nil
 }
 
-// checkFailbackTableOwner refuses, before PostgreSQL 16, tables the fail-back
-// apply role cannot apply to: tables with more than one owner, or owned by a
-// superuser. Creating the reverse subscription checks this again, but by then
-// a switch has quiesced the source and a reseed has dropped the old link, so
-// callers check first.
-func checkFailbackTableOwner(src migrationSource, info *SourceInfo, m *Migration) error {
+// checkFailbackTableOwner refuses, before PostgreSQL 16, tables the reverse
+// subscription cannot apply to (see FailbackTableOwner). Creating the reverse
+// subscription checks this again, but by then a switch has quiesced the
+// source and a reseed has dropped the old link, so callers check first.
+func checkFailbackTableOwner(src migrationSource, info *SourceInfo, tables []string) error {
 	if info.ServerVersionNum >= failbackApplyRoleBelowVersion {
 		return nil
 	}
-	_, err := src.FailbackTableOwner(m.Tables)
+	_, _, err := src.FailbackTableOwner(tables)
 	return err
 }
 
@@ -1779,7 +1784,8 @@ const failbackApplyRoleBelowVersion = 160000
 // PostgreSQL 16, apply runs every change as the subscription's owner, which
 // only a superuser can be when the subscription is created; so the
 // subscription is handed to the fail-back apply role, which is not one (see
-// EnsureFailbackApplyRole). On PostgreSQL 16+ the DSN role keeps it.
+// EnsureFailbackApplyRole), unless superusers own all the tables. The DSN
+// role keeps it then, as it does on PostgreSQL 16+.
 func createReverseSubscription(src migrationSource, m *Migration, conninfo string, copyData bool) error {
 	info, err := src.Info()
 	if err != nil {
@@ -1787,9 +1793,15 @@ func createReverseSubscription(src migrationSource, m *Migration, conninfo strin
 	}
 	applyRole := ""
 	if info.ServerVersionNum < failbackApplyRoleBelowVersion {
-		applyRole = m.FailbackApplyRoleName()
-		if err := src.EnsureFailbackApplyRole(applyRole, m.Tables); err != nil {
+		_, superuser, err := src.FailbackTableOwner(m.Tables)
+		if err != nil {
 			return err
+		}
+		if !superuser {
+			applyRole = m.FailbackApplyRoleName()
+			if err := src.EnsureFailbackApplyRole(applyRole, m.Tables); err != nil {
+				return err
+			}
 		}
 	}
 	sub := m.SubscriptionName()
@@ -1797,13 +1809,14 @@ func createReverseSubscription(src migrationSource, m *Migration, conninfo strin
 }
 
 // checkReverseSubscriptionOwner warns when a reverse subscription on a source
-// older than PostgreSQL 16 applies changes as a superuser. A subscription
-// created before the fail-back apply role existed is owned by the superuser
-// Multigres connects as; only a new subscription is handed to the apply role.
-// Switching to IMPORT and back to EXPORT recreates it under the apply role
-// without a copy. Each migration is checked once while this coordinator runs,
-// and a failed read is left for the next tick. It never fails the caller: the
-// link itself works. Caller holds c.mu.
+// older than PostgreSQL 16 applies changes as a superuser to tables that
+// superusers do not all own. A subscription created before the fail-back
+// apply role existed is owned by the superuser Multigres connects as; only a
+// new subscription is handed to the apply role. Switching to IMPORT and back
+// to EXPORT recreates it under the apply role without a copy, once the tables
+// pass FailbackTableOwner. Each migration is checked once while this
+// coordinator runs, and a failed read is left for the next tick. It never
+// fails the caller: the link itself works. Caller holds c.mu.
 func (c *Coordinator) checkReverseSubscriptionOwner(ctx context.Context, src migrationSource, m *Migration, sub string) {
 	if _, done := c.reverseSubOwnerChecked[m.ID]; done {
 		return
@@ -1818,8 +1831,18 @@ func (c *Coordinator) checkReverseSubscriptionOwner(ctx context.Context, src mig
 			return
 		}
 		if super {
-			c.logger.WarnContext(ctx, "reverse export subscription applies changes as a superuser; switch the migration to IMPORT and back to EXPORT to recreate it under the fail-back apply role",
-				"migration", m.ID, "subscription", sub, "owner", owner)
+			_, tablesSuper, err := src.FailbackTableOwner(m.Tables)
+			var refused *failbackTablesRefusedError
+			if err != nil && !errors.As(err, &refused) {
+				return
+			}
+			if !tablesSuper {
+				attrs := []any{"migration", m.ID, "subscription", sub, "owner", owner}
+				if refused != nil {
+					attrs = append(attrs, "tables_error", refused.Error())
+				}
+				c.logger.WarnContext(ctx, "reverse export subscription applies changes as a superuser; switch the migration to IMPORT and back to EXPORT to recreate it under the fail-back apply role", attrs...)
+			}
 		}
 	}
 	if c.reverseSubOwnerChecked == nil {
@@ -1916,7 +1939,7 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 	if err != nil {
 		return nil, err
 	}
-	if err := checkFailbackTableOwner(src, info, m); err != nil {
+	if err := checkFailbackTableOwner(src, info, m.Tables); err != nil {
 		return nil, fmt.Errorf("cannot reseed the reverse export link: %w", err)
 	}
 

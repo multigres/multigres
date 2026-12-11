@@ -87,7 +87,7 @@ type migrationSource interface {
 	DropPublication(name string) error
 	CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error
 	DropSubscription(name string) error
-	FailbackTableOwner(tables []string) (string, error)
+	FailbackTableOwner(tables []string) (owner string, superuser bool, err error)
 	EnsureFailbackApplyRole(role string, tables []string) error
 	DropFailbackApplyRole(role string) error
 	SubscriptionOwner(name string) (owner string, canActAsSuperuser bool, err error)

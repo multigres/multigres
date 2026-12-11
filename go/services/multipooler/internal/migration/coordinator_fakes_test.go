@@ -493,6 +493,9 @@ type fakeSource struct {
 	failbackOwnerErr error
 	ensureRoleErr    error
 	dropRoleErr      error
+	// failbackOwnerSuper makes FailbackTableOwner report tables that
+	// superusers own.
+	failbackOwnerSuper bool
 	// subOwner, subOwnerSuper and subOwnerErr are what SubscriptionOwner
 	// returns.
 	subOwner      string
@@ -617,9 +620,12 @@ func (s *fakeSource) DropSubscription(string) error {
 	return s.dropSubErr
 }
 
-func (s *fakeSource) FailbackTableOwner([]string) (string, error) {
+func (s *fakeSource) FailbackTableOwner([]string) (string, bool, error) {
 	s.record("FailbackTableOwner")
-	return "owner", s.failbackOwnerErr
+	if s.failbackOwnerSuper {
+		return "", true, s.failbackOwnerErr
+	}
+	return "owner", false, s.failbackOwnerErr
 }
 
 func (s *fakeSource) EnsureFailbackApplyRole(string, []string) error {

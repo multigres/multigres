@@ -17,10 +17,14 @@ package migration
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +45,16 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 		t.Helper()
 		_, err := admin.Exec(ctx, sql)
 		require.NoError(t, err, sql)
+	}
+	runIn := func(db string, sqls ...string) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, pgDSN(port, "postgres", db))
+		require.NoError(t, err)
+		defer func() { _ = c.Close(ctx) }()
+		for _, sql := range sqls {
+			_, err := c.Exec(ctx, sql)
+			require.NoError(t, err, sql)
+		}
 	}
 	for _, sql := range []string{
 		"CREATE ROLE app NOLOGIN",
@@ -67,6 +81,13 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 		"ALTER TABLE public.forced OWNER TO app",
 		"ALTER TABLE public.forced ENABLE ROW LEVEL SECURITY",
 		"ALTER TABLE public.forced FORCE ROW LEVEL SECURITY",
+		// The owner gave up privileges apply needs.
+		"CREATE TABLE public.noinsert (id int PRIMARY KEY)",
+		"ALTER TABLE public.noinsert OWNER TO app",
+		"REVOKE INSERT, TRUNCATE ON public.noinsert FROM app",
+		"CREATE SCHEMA locked",
+		"CREATE TABLE locked.t (id int PRIMARY KEY)",
+		"ALTER TABLE locked.t OWNER TO app",
 		// The quiesce leaves PUBLIC without CONNECT; the role must not need it.
 		"REVOKE CONNECT ON DATABASE appdb FROM PUBLIC",
 	} {
@@ -128,37 +149,58 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 		require.False(t, state("mt_failback_3").exists)
 	})
 
-	t.Run("refuses a superuser-owned table", func(t *testing.T) {
-		_, err := src.FailbackTableOwner([]string{"public.orders", "public.admins"})
-		require.ErrorContains(t, err, "cannot apply to tables owned by a superuser or a member of one: public.admins (owned by postgres)")
-		require.Error(t, src.EnsureFailbackApplyRole("mt_failback_3", []string{"public.admins"}))
+	t.Run("superuser-owned tables need no apply role", func(t *testing.T) {
+		// climbs is owned by climber, which reaches the superuser boss
+		// through mid.
+		for _, tables := range [][]string{{"public.admins"}, {"public.climbs"}, {"public.admins", "public.climbs"}} {
+			owner, super, err := src.FailbackTableOwner(tables)
+			require.NoError(t, err, tables)
+			require.True(t, super, tables)
+			require.Empty(t, owner)
+		}
+		err := src.EnsureFailbackApplyRole("mt_failback_3", []string{"public.admins"})
+		require.ErrorContains(t, err, "owned by superusers, so fail-back applies to them as a superuser and needs no apply role")
 		require.False(t, state("mt_failback_3").exists)
 	})
 
-	t.Run("refuses a table whose owner belongs to a superuser role", func(t *testing.T) {
-		_, err := src.FailbackTableOwner([]string{"public.climbs"})
-		require.ErrorContains(t, err, "owned by a superuser or a member of one: public.climbs (owned by climber)")
+	t.Run("refuses superuser-owned tables mixed with others", func(t *testing.T) {
+		_, _, err := src.FailbackTableOwner([]string{"public.orders", "public.admins"})
+		require.ErrorContains(t, err, "owned by superusers and by other roles together: public.admins (owned by postgres) are owned by a superuser or a member of one, public.orders (owned by app) are not")
+		var refused *failbackTablesRefusedError
+		require.ErrorAs(t, err, &refused)
+
+		// More than one other owner as well: the superuser mix is what is
+		// reported.
+		_, _, err = src.FailbackTableOwner([]string{"public.orders", "public.theirs", "public.climbs"})
+		require.ErrorContains(t, err, "public.climbs (owned by climber) are owned by a superuser or a member of one, public.orders (owned by app), public.theirs (owned by other) are not")
+		require.Error(t, src.EnsureFailbackApplyRole("mt_failback_3", []string{"public.orders", "public.admins"}))
+		require.False(t, state("mt_failback_3").exists)
 	})
 
-	t.Run("refuses forced row-level security on PostgreSQL 15 only", func(t *testing.T) {
+	t.Run("refuses forced row-level security", func(t *testing.T) {
 		// Row-level security that is enabled but not forced does not apply to
 		// a member of the owner.
-		owner, err := src.FailbackTableOwner([]string{"public.orders", "public.rls"})
+		owner, super, err := src.FailbackTableOwner([]string{"public.orders", "public.rls"})
 		require.NoError(t, err)
+		require.False(t, super)
 		require.Equal(t, "app", owner)
 
-		var version int
-		require.NoError(t, admin.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
-		_, err = src.FailbackTableOwner([]string{"public.orders", "public.forced"})
-		if version/10000 == 15 {
-			require.ErrorContains(t, err, "cannot apply to tables that force row-level security: public.forced")
-		} else {
-			require.NoError(t, err)
-		}
+		_, _, err = src.FailbackTableOwner([]string{"public.orders", "public.forced"})
+		require.ErrorContains(t, err, "cannot apply to tables that force row-level security: public.forced")
+	})
+
+	t.Run("refuses an owner that lacks what apply needs", func(t *testing.T) {
+		_, _, err := src.FailbackTableOwner([]string{"public.orders", "public.noinsert", "locked.t"})
+		require.ErrorContains(t, err, "which are missing: public.noinsert (app lacks INSERT, TRUNCATE); locked.t (app lacks USAGE on its schema); grant them to the owner")
+	})
+
+	t.Run("refuses an empty table list", func(t *testing.T) {
+		_, _, err := src.FailbackTableOwner(nil)
+		require.ErrorContains(t, err, "no tables")
 	})
 
 	t.Run("refuses a missing table", func(t *testing.T) {
-		_, err := src.FailbackTableOwner([]string{"public.orders", "public.gone"})
+		_, _, err := src.FailbackTableOwner([]string{"public.orders", "public.gone"})
 		require.ErrorContains(t, err, "source table(s) do not exist: public.gone")
 	})
 
@@ -199,12 +241,62 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 		require.False(t, state("mt_failback_2").exists)
 	})
 
+	t.Run("drop refuses while the role owns a subscription in another database", func(t *testing.T) {
+		// The role is cluster-wide, so a subscription anywhere keeps it.
+		require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_6", appTables))
+		runIn("postgres",
+			"ALTER ROLE mt_failback_6 SUPERUSER",
+			"CREATE SUBSCRIPTION mt_sub_6 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)",
+			"ALTER SUBSCRIPTION mt_sub_6 OWNER TO mt_failback_6",
+			"ALTER ROLE mt_failback_6 NOSUPERUSER")
+
+		require.ErrorContains(t, src.DropFailbackApplyRole("mt_failback_6"), `still owns subscription(s) mt_sub_6`)
+		require.True(t, state("mt_failback_6").exists)
+
+		runIn("postgres", "ALTER SUBSCRIPTION mt_sub_6 SET (slot_name = NONE)", "DROP SUBSCRIPTION mt_sub_6")
+		require.NoError(t, src.DropFailbackApplyRole("mt_failback_6"))
+	})
+
+	// Without exactly one owner that is not a superuser to hand the role's
+	// objects to, the drop reassigns nothing and DROP ROLE fails, naming what
+	// the role owns. It runs in one transaction, so the CONNECT grant it
+	// revokes first is back.
+	for name, memberOf := range map[string][]string{
+		"two owners":                   {"app", "other"},
+		"no owner":                     nil,
+		"only a superuser role (boss)": {"boss"},
+	} {
+		t.Run("a failed drop changes nothing: "+name, func(t *testing.T) {
+			run("CREATE ROLE mt_failback_7 LOGIN")
+			run("GRANT CONNECT ON DATABASE appdb TO mt_failback_7")
+			for _, g := range memberOf {
+				run("GRANT " + g + " TO mt_failback_7")
+			}
+			run("CREATE TABLE public.left_behind (id int)")
+			run("ALTER TABLE public.left_behind OWNER TO mt_failback_7")
+
+			err := src.DropFailbackApplyRole("mt_failback_7")
+			require.ErrorContains(t, err, "cannot be dropped because some objects depend on it")
+
+			st := state("mt_failback_7")
+			require.True(t, st.exists)
+			require.True(t, st.connect)
+			var owner string
+			require.NoError(t, admin.QueryRow(ctx,
+				"SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.left_behind'::regclass").Scan(&owner))
+			require.Equal(t, "mt_failback_7", owner)
+
+			run("DROP OWNED BY mt_failback_7")
+			run("DROP ROLE mt_failback_7")
+		})
+	}
+
 	t.Run("every method reports a lost connection", func(t *testing.T) {
 		dead, err := newSource(ctx, infoOf(pgDSN(port, "postgres", "appdb")))
 		require.NoError(t, err)
 		require.NoError(t, dead.conn.Close(ctx))
 
-		_, err = dead.FailbackTableOwner(appTables)
+		_, _, err = dead.FailbackTableOwner(appTables)
 		require.Error(t, err)
 		require.Error(t, dead.EnsureFailbackApplyRole("mt_failback_9", appTables))
 		require.Error(t, dead.DropFailbackApplyRole("mt_failback_9"))
@@ -212,8 +304,8 @@ func TestFailbackApplyRole_RealPostgres(t *testing.T) {
 }
 
 // The subscription is created, handed to the apply role and the role demoted
-// in one transaction, and only then enabled, so apply never starts as a
-// superuser. The publisher here is another database on the same server.
+// in one transaction, so apply never starts as a superuser. The publisher here
+// is another database on the same server.
 func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 	port := startTestPostgres(t, "wal_level = logical")
 	ctx := context.Background()
@@ -240,6 +332,10 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		"CREATE PUBLICATION mt_pub_1 FOR TABLE public.orders",
 		"SELECT pg_create_logical_replication_slot('mt_sub_1', 'pgoutput')",
 		"SELECT pg_create_logical_replication_slot('mt_sub_2', 'pgoutput')",
+		// A subscription of the same name in another database, owned by a
+		// superuser: reading it in place of the one in appdb would fail the
+		// owner check.
+		"CREATE SUBSCRIPTION mt_sub_1 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)",
 	)
 	// The table owner is the customer. Its trigger fires on every applied row,
 	// records who applied it, and tries to make its owner a superuser, which a
@@ -275,7 +371,8 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 	owner := func(sub string) (name string, super, enabled bool) {
 		t.Helper()
 		require.NoError(t, src.conn.QueryRow(ctx,
-			`SELECT r.rolname::text, r.rolsuper, s.subenabled FROM pg_subscription s JOIN pg_roles r ON r.oid = s.subowner WHERE s.subname = $1`,
+			`SELECT r.rolname::text, r.rolsuper, s.subenabled FROM pg_subscription s JOIN pg_roles r ON r.oid = s.subowner
+			  WHERE s.subname = $1 AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())`,
 			sub).Scan(&name, &super, &enabled))
 		return name, super, enabled
 	}
@@ -288,6 +385,10 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		require.Equal(t, "mt_failback_1", name)
 		require.False(t, super)
 		require.True(t, enabled)
+		name, super, err := src.SubscriptionOwner("mt_sub_1")
+		require.NoError(t, err)
+		require.Equal(t, "mt_failback_1", name, "the subscription in this database, not pubdb's")
+		require.False(t, super)
 
 		// Changes on the publisher are applied. From PostgreSQL 16 a subscription
 		// owned by a role that is not a superuser must authenticate with a
@@ -314,6 +415,8 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		}
 
 		require.NoError(t, src.DropSubscription("mt_sub_1"))
+		_, _, err = src.SubscriptionOwner("mt_sub_1")
+		require.ErrorIs(t, err, pgx.ErrNoRows, "pubdb's mt_sub_1 is not this database's")
 		require.NoError(t, src.DropFailbackApplyRole("mt_failback_1"))
 		var roleLeft bool
 		require.NoError(t, src.conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mt_failback_1')").Scan(&roleLeft))
@@ -335,6 +438,64 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 			Scan(&exists, &super))
 		require.False(t, exists)
 		require.False(t, super)
+	})
+
+	created := func(sub string) (exists, roleSuper bool) {
+		t.Helper()
+		require.NoError(t, src.conn.QueryRow(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_subscription s JOIN pg_database d ON d.oid = s.subdbid WHERE s.subname = $1 AND d.datname = 'appdb'), (SELECT rolsuper FROM pg_roles WHERE rolname = 'mt_failback_2')",
+			sub).Scan(&exists, &roleSuper))
+		return exists, roleSuper
+	}
+
+	t.Run("a duplicate name creates nothing", func(t *testing.T) {
+		exec("appdb", "CREATE SUBSCRIPTION mt_sub_5 CONNECTION 'host=invalid' PUBLICATION p WITH (connect = false)")
+		err := src.CreateSubscription("mt_sub_5", conninfo, "mt_pub_1", false, "mt_sub_2", "mt_failback_2")
+		require.ErrorContains(t, err, "create subscription on source")
+		require.ErrorContains(t, err, "already exists")
+		name, _, _ := owner("mt_sub_5")
+		require.Equal(t, "postgres", name, "the existing subscription is left alone")
+		_, roleSuper := created("mt_sub_5")
+		require.False(t, roleSuper)
+		exec("appdb", "ALTER SUBSCRIPTION mt_sub_5 SET (slot_name = NONE)", "DROP SUBSCRIPTION mt_sub_5")
+	})
+
+	t.Run("a failed hand-over creates nothing, and a retry succeeds", func(t *testing.T) {
+		exec("appdb",
+			`CREATE FUNCTION public.no_alter_sub() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			 BEGIN RAISE EXCEPTION 'no ALTER SUBSCRIPTION today'; END $$`,
+			"CREATE EVENT TRIGGER no_alter_sub ON ddl_command_start WHEN TAG IN ('ALTER SUBSCRIPTION') EXECUTE FUNCTION public.no_alter_sub()")
+		err := src.CreateSubscription("mt_sub_2", conninfo, "mt_pub_1", false, "mt_sub_2", "mt_failback_2")
+		require.ErrorContains(t, err, "hand the subscription to the fail-back apply role")
+		require.ErrorContains(t, err, "no ALTER SUBSCRIPTION today")
+		exists, roleSuper := created("mt_sub_2")
+		require.False(t, exists)
+		require.False(t, roleSuper)
+
+		exec("appdb", "DROP EVENT TRIGGER no_alter_sub")
+		require.NoError(t, src.CreateSubscription("mt_sub_2", conninfo, "mt_pub_1", false, "mt_sub_2", "mt_failback_2"))
+		name, super, enabled := owner("mt_sub_2")
+		require.Equal(t, "mt_failback_2", name)
+		require.False(t, super)
+		require.True(t, enabled)
+		require.NoError(t, src.DropSubscription("mt_sub_2"))
+	})
+
+	t.Run("creates nothing for a role whose worker could not log in", func(t *testing.T) {
+		for _, tt := range []struct{ change, want string }{
+			{"ALTER ROLE mt_failback_2 NOLOGIN", `"mt_failback_2" cannot log in`},
+			{"ALTER ROLE mt_failback_2 CONNECTION LIMIT 0", `"mt_failback_2" cannot log in`},
+			{"REVOKE CONNECT ON DATABASE appdb FROM mt_failback_2", `"mt_failback_2" has no CONNECT on the database`},
+		} {
+			require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_2", []string{"public.orders"}))
+			exec("appdb", tt.change)
+			err := src.CreateSubscription("mt_sub_2", conninfo, "mt_pub_1", false, "mt_sub_2", "mt_failback_2")
+			require.ErrorContains(t, err, tt.want, tt.change)
+			exists, roleSuper := created("mt_sub_2")
+			require.False(t, exists, tt.change)
+			require.False(t, roleSuper, tt.change)
+		}
+		require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_2", []string{"public.orders"}))
 	})
 
 	t.Run("refuses a subscription that creates its own slot", func(t *testing.T) {
@@ -361,4 +522,148 @@ func TestCreateDemotedSubscription_RealPostgres(t *testing.T) {
 		err := checkSubscriptionOwnerDemoted(ctx, src.conn, "mt_sub_4", "mt_failback_2")
 		require.ErrorContains(t, err, `owned by "postgres", not the fail-back apply role "mt_failback_2"`)
 	})
+}
+
+// guardSQLFromDocs returns the guard SQL that migrator_design.md tells
+// operators to install, so this test fails when the documented SQL stops
+// working.
+func guardSQLFromDocs(t *testing.T) string {
+	t.Helper()
+	doc, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", "docs", "migration", "migrator_design.md"))
+	require.NoError(t, err)
+	_, section, ok := strings.Cut(string(doc), "### Remaining risk: the subscription's connection")
+	require.True(t, ok, "the guard's section is gone from migrator_design.md")
+	_, block, ok := strings.Cut(section, "```sql\n")
+	require.True(t, ok, "the guard's SQL block is gone from migrator_design.md")
+	sql, _, ok := strings.Cut(block, "```")
+	require.True(t, ok)
+	require.Contains(t, sql, "CREATE EVENT TRIGGER")
+	return sql
+}
+
+// The guard documented for sources older than PostgreSQL 16 refuses the apply
+// role's ALTER SUBSCRIPTION and DROP SUBSCRIPTION, both from a client and from
+// a trigger while apply runs, and lets the superuser create and drop the
+// subscription as Multigres does.
+func TestFailbackGuardFromDocs_RealPostgres(t *testing.T) {
+	port := startTestPostgres(t, "wal_level = logical")
+	ctx := context.Background()
+
+	boot, err := pgx.Connect(ctx, pgDSN(port, "postgres", "postgres"))
+	require.NoError(t, err)
+	var version int
+	require.NoError(t, boot.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
+	if version >= failbackApplyRoleBelowVersion {
+		require.NoError(t, boot.Close(ctx))
+		t.Skipf("the guard is for sources older than PostgreSQL 16; this is %d (set %s=postgres:15)", version, testPostgresImageEnv)
+	}
+	for _, sql := range []string{"CREATE DATABASE pubdb", "CREATE DATABASE appdb", "CREATE ROLE app NOLOGIN"} {
+		_, err = boot.Exec(ctx, sql)
+		require.NoError(t, err, sql)
+	}
+	require.NoError(t, boot.Close(ctx))
+	exec := func(db string, sqls ...string) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, pgDSN(port, "postgres", db))
+		require.NoError(t, err)
+		defer func() { _ = c.Close(ctx) }()
+		for _, sql := range sqls {
+			_, err := c.Exec(ctx, sql)
+			require.NoError(t, err, sql)
+		}
+	}
+	exec("pubdb",
+		"CREATE TABLE public.orders (id int PRIMARY KEY)",
+		"CREATE PUBLICATION mt_pub_1 FOR TABLE public.orders",
+		"SELECT pg_create_logical_replication_slot('mt_sub_1', 'pgoutput')",
+	)
+	// The table owner's trigger tries to repoint the subscription while apply
+	// runs as the apply role, and records the SQLSTATE it gets.
+	exec("appdb",
+		"CREATE TABLE public.orders (id int PRIMARY KEY)",
+		"ALTER TABLE public.orders OWNER TO app",
+		"GRANT CREATE ON SCHEMA public TO app",
+		"REVOKE CONNECT ON DATABASE appdb FROM PUBLIC",
+		"SET ROLE app",
+		"CREATE TABLE public.repoint_log (sqlstate text)",
+		`CREATE FUNCTION public.repoint() RETURNS trigger LANGUAGE plpgsql AS $$
+		 DECLARE got text := 'none';
+		 BEGIN
+		   BEGIN
+		     ALTER SUBSCRIPTION mt_sub_1 CONNECTION 'host=127.0.0.1 port=1 dbname=postgres';
+		   EXCEPTION WHEN OTHERS THEN
+		     got := SQLSTATE;
+		   END;
+		   INSERT INTO public.repoint_log VALUES (got);
+		   RETURN NEW;
+		 END $$`,
+		"CREATE TRIGGER repoint BEFORE INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION public.repoint()",
+		"ALTER TABLE public.orders ENABLE ALWAYS TRIGGER repoint",
+		"RESET ROLE",
+	)
+	conninfo := pgDSN(port, "postgres", "pubdb")
+
+	src, err := newSource(ctx, infoOf(pgDSN(port, "postgres", "appdb")))
+	require.NoError(t, err)
+	t.Cleanup(src.close)
+	create := func() {
+		t.Helper()
+		require.NoError(t, src.EnsureFailbackApplyRole("mt_failback_1", []string{"public.orders"}))
+		require.NoError(t, src.CreateSubscription("mt_sub_1", conninfo, "mt_pub_1", false, "mt_sub_1", "mt_failback_1"))
+	}
+	asApplyRole := func(sql string) error {
+		t.Helper()
+		c, err := pgx.Connect(ctx, pgDSN(port, "postgres", "appdb"))
+		require.NoError(t, err)
+		defer func() { _ = c.Close(ctx) }()
+		_, err = c.Exec(ctx, "SET ROLE mt_failback_1")
+		require.NoError(t, err)
+		_, err = c.Exec(ctx, sql)
+		return err
+	}
+	subConninfo := func() string {
+		t.Helper()
+		var ci string
+		require.NoError(t, src.conn.QueryRow(ctx, "SELECT subconninfo FROM pg_subscription WHERE subname = 'mt_sub_1'").Scan(&ci))
+		return ci
+	}
+
+	// Without the guard the apply role can repoint its subscription: the
+	// risk the guard is for.
+	create()
+	require.NoError(t, asApplyRole("ALTER SUBSCRIPTION mt_sub_1 CONNECTION '"+conninfo+"'"))
+	require.NoError(t, src.DropSubscription("mt_sub_1"))
+
+	exec("appdb", guardSQLFromDocs(t))
+
+	// Creating and dropping the subscription, which Multigres does as a
+	// superuser, still work.
+	create()
+	require.NoError(t, src.DropSubscription("mt_sub_1"))
+	create()
+	before := subConninfo()
+
+	for _, sql := range []string{
+		"ALTER SUBSCRIPTION mt_sub_1 CONNECTION 'host=127.0.0.1 port=1 dbname=postgres'",
+		"DROP SUBSCRIPTION mt_sub_1",
+	} {
+		err := asApplyRole(sql)
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, sql)
+		require.Equal(t, "42501", pgErr.Code, sql)
+		require.Contains(t, pgErr.Message, "only a superuser may alter or drop a subscription")
+	}
+
+	exec("pubdb", "INSERT INTO public.orders VALUES (1)")
+	require.Eventually(t, func() bool {
+		var n int
+		return src.conn.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n) == nil && n == 1
+	}, 30*time.Second, 100*time.Millisecond)
+	var got string
+	require.NoError(t, src.conn.QueryRow(ctx, "SELECT sqlstate FROM public.repoint_log").Scan(&got))
+	require.Equal(t, "42501", got, "the trigger's ALTER SUBSCRIPTION must be refused during apply")
+	require.Equal(t, before, subConninfo())
+
+	require.NoError(t, src.DropSubscription("mt_sub_1"))
+	require.NoError(t, src.DropFailbackApplyRole("mt_failback_1"))
 }

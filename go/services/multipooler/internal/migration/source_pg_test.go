@@ -35,10 +35,10 @@ var pgBinDirs = []string{"/opt/homebrew/opt/postgresql@18/bin", "/usr/lib/postgr
 
 // testPostgresImageEnv names a Docker image, such as postgres:15, that
 // startTestPostgres runs in place of the local install. It lets the
-// real-PostgreSQL tests cover a version that is not installed, such as the
-// releases before 16 that fail-back treats differently:
+// real-PostgreSQL tests cover a version that is not installed, such as 15,
+// which fail-back treats differently:
 //
-//	MULTIGRES_TEST_POSTGRES_IMAGE=postgres:13 go test -run 'Failback|Demoted' ./go/services/multipooler/internal/migration
+//	MULTIGRES_TEST_POSTGRES_IMAGE=postgres:15 go test -run 'Failback|Demoted' ./go/services/multipooler/internal/migration
 const testPostgresImageEnv = "MULTIGRES_TEST_POSTGRES_IMAGE"
 
 // startTestPostgres initializes and starts a throwaway PostgreSQL listening on a
