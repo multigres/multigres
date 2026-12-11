@@ -118,6 +118,15 @@ func TestTableGroupConnectionIsReadFromTheCatalog(t *testing.T) {
 		require.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
 		require.ErrorContains(t, err, "read tablegroup 7")
 	})
+	t.Run("a catalog that is not set up yet is UNAVAILABLE, which the caller waits out", func(t *testing.T) {
+		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
+		qs.AddQueryPatternWithError(tableGroupConnectionQuery,
+			&mterrors.PgDiagnostic{Code: mterrors.PgSSUndefinedTable, Message: `relation "multigres.tablegroup" does not exist`})
+		_, found, err := newConnectionStore(pm).TableGroupConnection(t.Context(), 7)
+		require.False(t, found)
+		require.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
+		require.ErrorContains(t, err, "the catalog is not set up yet")
+	})
 	t.Run("no query service is UNAVAILABLE, not an unknown error", func(t *testing.T) {
 		store := &connectionStore{queryService: func() executor.InternalQueryService { return nil }}
 		_, found, err := store.TableGroupConnection(t.Context(), 7)

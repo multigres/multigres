@@ -47,8 +47,8 @@ const selectCatalogConnectionSQL = "SELECT t.state, coalesce(c.name, ''), coales
 
 // TableGroupConnection returns the connection that serves the tablegroup, as the reply: the
 // connection of a foreign tablegroup. A managed tablegroup has none, and a tablegroup being
-// dropped is served to no one. A read that fails for want of a query service or a database
-// connection is UNAVAILABLE, which the caller retries; a stored connection that cannot be read or
+// dropped is served to no one. A read that fails for want of a query service, a database
+// connection or a catalog that is not set up yet is UNAVAILABLE, which the caller retries; a stored connection that cannot be read or
 // used is FAILED_PRECONDITION. found is false for a tablegroup the catalog does not have.
 func (s *connectionStore) TableGroupConnection(ctx context.Context, tablegroupID int64) (reply *multipoolerservicepb.BackingConnection, found bool, err error) {
 	qs := s.queryService()
@@ -59,6 +59,10 @@ func (s *connectionStore) TableGroupConnection(ctx context.Context, tablegroupID
 	switch {
 	case mterrors.IsConnectionError(err):
 		return nil, false, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "read tablegroup %d: %v", tablegroupID, err)
+	case mterrors.ExtractSQLSTATE(err) == mterrors.PgSSUndefinedTable:
+		// The catalog is not set up yet. That changes once it is, so this is UNAVAILABLE: a
+		// pooler that starts before the catalog waits for it instead of exiting.
+		return nil, false, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "read tablegroup %d: the catalog is not set up yet: %v", tablegroupID, err)
 	case err != nil:
 		return nil, false, err
 	}

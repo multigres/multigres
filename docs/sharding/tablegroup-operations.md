@@ -286,9 +286,12 @@ otherwise the catalog, read through the default primary with
 `GetBackingConnection(tablegroup_id)`, which returns the connection of the
 tablegroup if it is foreign or says the tablegroup is managed. The lookup takes
 no shard: a foreign tablegroup is not sharded, and its connection hangs off the
-tablegroup. A static leader, a pooler of the
-default tablegroup and a pooler with no `--tablegroup-id` are managed without a
-lookup. A read that fails is retried until it answers: the pooler waits, and
+tablegroup. A static leader and a pooler of the
+default tablegroup are managed without a lookup. A pooler of any other
+tablegroup must be given `--tablegroup-id`, the tablegroup's catalog id: one
+started without it (or with 0) refuses to start, before it registers anything,
+since it could not tell a foreign tablegroup from a managed one and would
+register as a managed pooler for good. A read that fails is retried until it answers: the pooler waits, and
 never starts as a managed pooler for want of an answer. The wait ends at once
 with the error, and the pooler exits, on an answer that asking again does not
 change: the request is refused (`INVALID_ARGUMENT`), the tablegroup is not in

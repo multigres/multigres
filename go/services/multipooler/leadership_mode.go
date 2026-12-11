@@ -35,7 +35,8 @@ type leadership struct {
 }
 
 // resolveLeadership decides how this pooler is managed, in the order documented in
-// docs/sharding/tablegroup-operations.md. A catalog read that fails is retried until ctx ends,
+// docs/sharding/tablegroup-operations.md. A pooler of a non-default tablegroup must have its
+// catalog id (--tablegroup-id), or it is refused. A catalog read that fails is retried until ctx ends,
 // unless the failure is permanent (isPermanentBootstrapError): the pooler never starts managed
 // for want of an answer.
 func (mp *Multipooler) resolveLeadership(ctx context.Context, logger *slog.Logger, id *clustermetadatapb.ID) (leadership, error) {
@@ -43,8 +44,15 @@ func (mp *Multipooler) resolveLeadership(ctx context.Context, logger *slog.Logge
 	if mp.staticLeader {
 		managed.mode = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_STATIC
 	}
-	// Only a shard of a non-default tablegroup with a catalog id can be foreign.
-	cataloged := !mp.staticLeader && mp.tableGroup.Get() != constants.DefaultTableGroup && mp.tableGroupID.Get() > 0
+	// Only a shard of a non-default tablegroup can be foreign, and only its catalog id says
+	// whether it is. A pooler that is not given the id would take the lookup for a managed
+	// pooler and register as one, a mode that never changes afterwards, so it is refused.
+	cataloged := !mp.staticLeader && mp.tableGroup.Get() != constants.DefaultTableGroup
+	if cataloged && mp.tableGroupID.Get() <= 0 {
+		return leadership{}, fmt.Errorf("tablegroup %q is not the default tablegroup, so --tablegroup-id must be set to its catalog id: "+
+			"without it the pooler cannot tell whether the tablegroup is served by an external PostgreSQL, and would register as a managed pooler for good",
+			mp.tableGroup.Get())
+	}
 
 	recorded, hasRecord := readRecordedLeadershipMode(ctx, mp.ts, id, logger)
 	switch {

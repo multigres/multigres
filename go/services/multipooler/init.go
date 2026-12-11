@@ -404,7 +404,7 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 	flags.String("database", mp.database.Default(), "database name this multipooler serves (overrides "+constants.PgDatabaseEnvVar+" env var)")
 	flags.String("table-group", mp.tableGroup.Default(), "table group this multipooler serves (required)")
 	flags.String("shard", mp.shard.Default(), "shard this multipooler serves (required)")
-	flags.Int64("tablegroup-id", mp.tableGroupID.Default(), "catalog id of the table group this multipooler serves, as reported by ListDesiredTableGroups; 0 when unknown (the default table group, or one configured outside the catalog)")
+	flags.Int64("tablegroup-id", mp.tableGroupID.Default(), "catalog id of the table group this multipooler serves, as reported by ListDesiredTableGroups; required for every table group but the default one (0 for the default table group)")
 	flags.String("service-id", mp.serviceID.Default(), "optional service ID (if empty, a random ID will be generated)")
 	flags.String("socket-file", mp.socketFilePath.Default(), "PostgreSQL Unix socket file path. If unset, derived as <pooler-dir>/pg_sockets/.s.PGSQL.<pg-port> when --pooler-dir is set; set explicitly to empty (--socket-file='') to force a TCP connection")
 	flags.String("pooler-dir", mp.poolerDir.Default(), "pooler directory path")

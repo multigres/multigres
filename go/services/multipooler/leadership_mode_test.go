@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,18 @@ func TestAnAnswerIsUsedOnlyIfTheSourceGaveAUsableOne(t *testing.T) {
 	require.ErrorContains(t, err, "returned a connection for a managed tablegroup", "both")
 	require.False(t, managed)
 
+	incomplete := *good
+	incomplete.User = ""
+	_, managed, err = fetchConnection(t.Context(), &fakeSource{conn: &incomplete}, 7)
+	require.ErrorIs(t, err, errInvalidBackingConnection, "a connection with no user")
+	require.False(t, managed)
+
+	withCredentials := *good
+	withCredentials.Hosts = []string{"alice@db.example.com"}
+	_, managed, err = fetchConnection(t.Context(), &fakeSource{conn: &withCredentials}, 7)
+	require.ErrorIs(t, err, errInvalidBackingConnection, "credentials in the host")
+	require.False(t, managed)
+
 	_, managed, err = fetchConnection(t.Context(), &fakeSource{err: errors.New("unavailable")}, 7)
 	require.ErrorContains(t, err, "unavailable")
 	require.False(t, managed, "a failed read is not managed")
@@ -156,13 +169,15 @@ func (f *resolveFixture) resolve(ctx context.Context) (leadership, error) {
 }
 
 // TestResolveLeadership: a pooler learns how it is managed from its own topology record, else
-// from its shard's catalog row; a static leader, a pooler of the default tablegroup and one
-// with no catalog id are managed without a lookup.
+// from its shard's catalog row; a static leader and a pooler of the default tablegroup are managed
+// without a lookup, and a pooler of another tablegroup must have its catalog id.
 func TestResolveLeadership(t *testing.T) {
 	const (
-		consensus = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_CONSENSUS
-		static    = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_STATIC
-		unmanaged = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED
+		consensus   = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_CONSENSUS
+		static      = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_STATIC
+		unmanaged   = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED
+		unspecified = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNSPECIFIED
+		unknown     = clustermetadatapb.LeadershipMode(99)
 	)
 	external := endpointConn("src", "db.example.com", 5432, "db", "u")
 	for name, tc := range map[string]struct {
@@ -175,17 +190,23 @@ func TestResolveLeadership(t *testing.T) {
 		wantAsked  int
 		wantErr    string
 	}{
-		"the default tablegroup is managed, without a lookup":          {source: &fakeSource{conn: external}, tableGroup: "default", id: "5", want: consensus},
-		"a static leader is managed, without a lookup":                 {source: &fakeSource{conn: external}, static: true, tableGroup: "migrateTG", id: "5", want: static},
-		"a tablegroup with no catalog id is managed, without a lookup": {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "0", want: consensus},
-		"a foreign tablegroup is unmanaged":                            {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", want: unmanaged, wantAsked: 1},
-		"a managed tablegroup is managed":                              {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", want: consensus, wantAsked: 1},
-		"a managed record is managed, without a lookup":                {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(consensus), want: consensus},
-		"an unmanaged record reads its connection":                     {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(unmanaged), want: unmanaged, wantAsked: 1},
-		"an unmanaged record the catalog calls managed is refused":     {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", record: new(unmanaged), wantAsked: 1, wantErr: "cannot start as"},
-		"an unmanaged record with no catalog id is refused":            {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "0", record: new(unmanaged), wantErr: "with a shard in the catalog"},
-		"an unmanaged record of the default tablegroup is refused":     {source: &fakeSource{conn: external}, tableGroup: "default", id: "5", record: new(unmanaged), wantErr: "with a shard in the catalog"},
-		"an unmanaged record of a static leader is refused":            {source: &fakeSource{conn: external}, static: true, tableGroup: "migrateTG", id: "5", record: new(unmanaged), wantErr: "with a shard in the catalog"},
+		"the default tablegroup is managed, without a lookup":           {source: &fakeSource{conn: external}, tableGroup: "default", id: "5", want: consensus},
+		"a static leader is managed, without a lookup":                  {source: &fakeSource{conn: external}, static: true, tableGroup: "migrateTG", id: "5", want: static},
+		"a static leader needs no catalog id":                           {source: &fakeSource{conn: external}, static: true, tableGroup: "migrateTG", id: "0", want: static},
+		"a tablegroup with no catalog id is refused":                    {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "0", wantErr: "--tablegroup-id must be set"},
+		"a managed record does not excuse a missing catalog id":         {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "0", record: new(consensus), wantErr: "--tablegroup-id must be set"},
+		"a legacy record is managed, without a lookup":                  {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(unspecified), want: consensus},
+		"a static record is managed, without a lookup":                  {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(static), want: consensus},
+		"an unknown recorded mode is not managed, so it asks":           {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(unknown), want: unmanaged, wantAsked: 1},
+		"an unknown recorded mode the catalog calls managed is refused": {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", record: new(unknown), wantAsked: 1, wantErr: "cannot start as"},
+		"a foreign tablegroup is unmanaged":                             {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", want: unmanaged, wantAsked: 1},
+		"a managed tablegroup is managed":                               {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", want: consensus, wantAsked: 1},
+		"a managed record is managed, without a lookup":                 {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(consensus), want: consensus},
+		"an unmanaged record reads its connection":                      {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "5", record: new(unmanaged), want: unmanaged, wantAsked: 1},
+		"an unmanaged record the catalog calls managed is refused":      {source: &fakeSource{managed: true}, tableGroup: "migrateTG", id: "5", record: new(unmanaged), wantAsked: 1, wantErr: "cannot start as"},
+		"an unmanaged record with no catalog id is refused":             {source: &fakeSource{conn: external}, tableGroup: "migrateTG", id: "0", record: new(unmanaged), wantErr: "--tablegroup-id must be set"},
+		"an unmanaged record of the default tablegroup is refused":      {source: &fakeSource{conn: external}, tableGroup: "default", id: "5", record: new(unmanaged), wantErr: "with a shard in the catalog"},
+		"an unmanaged record of a static leader is refused":             {source: &fakeSource{conn: external}, static: true, tableGroup: "migrateTG", id: "5", record: new(unmanaged), wantErr: "with a shard in the catalog"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newResolveFixture(t, tc.source, tc.static, "--tablegroup-id="+tc.id, "--table-group="+tc.tableGroup)
@@ -245,6 +266,30 @@ func TestAnUnreadableRecordDoesNotDecideTheMode(t *testing.T) {
 	got, err := f.resolve(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_CONSENSUS, got.mode)
+}
+
+// TestAnUnreadableRecordOfACatalogedTablegroupAsksTheCatalog: a pooler that cannot read its own
+// record goes by the catalog, as a pooler with no record does, and never settles for managed.
+func TestAnUnreadableRecordOfACatalogedTablegroupAsksTheCatalog(t *testing.T) {
+	source := &fakeSource{conn: endpointConn("src", "db.example.com", 5432, "db", "u")}
+	f := newResolveFixture(t, source, false, "--tablegroup-id=5")
+	f.factory.SetError(errors.New("topology unreachable"))
+	got, err := f.resolve(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED, got.mode)
+	require.Equal(t, []int64{5}, source.asked)
+}
+
+// TestABadClientTLSConfigRefusesThePooler: a pooler that dials the default primary builds its
+// transport from the --multipooler-grpc-* flags, and a configuration that cannot be built is an
+// error at once, not a wait.
+func TestABadClientTLSConfigRefusesThePooler(t *testing.T) {
+	f := newResolveFixture(t, nil, false, "--tablegroup-id=5", "--multipooler-grpc-require-tls=true")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := f.resolve(ctx)
+	require.ErrorContains(t, err, "default primary transport")
+	require.NoError(t, ctx.Err(), "refused, not waited out")
 }
 
 // TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged: while the catalog cannot be read, the
