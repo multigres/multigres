@@ -566,6 +566,9 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "warning", w)
 	}
+	if err := checkSourceVersion(info.ServerVersionNum); err != nil {
+		return nil, err
+	}
 	if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
 		return nil, err
 	}
@@ -708,6 +711,9 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 	// privileges, roles, extensions and references, and pg_dump, before the
 	// drain, so a failing check never drains the shard. create are the
 	// schemas the copy creates.
+	if err := checkSourceVersion(info.ServerVersionNum); err != nil {
+		return err
+	}
 	if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
 		return err
 	}

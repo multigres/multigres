@@ -115,6 +115,38 @@ func TestCreateMigration_RefusesTablesItWouldNotCopy(t *testing.T) {
 	})
 }
 
+// An import needs a PostgreSQL 15 or later source, checked at CREATE
+// MIGRATION and again at setup.
+func TestImport_RefusesASourceOlderThan15(t *testing.T) {
+	t.Run("at CREATE MIGRATION", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 140010, CanCreateSubscription: true}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, "the source runs PostgreSQL 14.10; a migration needs PostgreSQL 15 or later", diag.Message)
+		assert.Equal(t, "Upgrade the source to PostgreSQL 15 or later.", diag.Hint)
+		assert.Empty(t, tc.catalog.created)
+	})
+	t.Run("15 is accepted", func(t *testing.T) {
+		tc := importCoord(t)
+		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 150000, CanCreateSubscription: true}
+		_, err := tc.c.CreateMigration(context.Background(), importParams())
+		require.NoError(t, err)
+	})
+	t.Run("checked again before the drain", func(t *testing.T) {
+		tc := importCoord(t)
+		ctx := context.Background()
+		p, err := tc.c.CreateMigration(ctx, importParams())
+		require.NoError(t, err)
+		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 130020, CanCreateSubscription: true}
+		drained := 0
+		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Zero(t, drained, "the shard is not drained")
+	})
+}
+
 func TestCreateMigration_RefusesAPgDumpThatCannotDumpTheSource(t *testing.T) {
 	for name, c := range map[string]struct {
 		pgDump, source int
@@ -136,7 +168,7 @@ func TestCreateMigration_RefusesAPgDumpThatCannotDumpTheSource(t *testing.T) {
 	t.Run("a newer pg_dump dumps an older source", func(t *testing.T) {
 		tc := importCoord(t)
 		tc.pgDump = 180002
-		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 130020, CanCreateSubscription: true}
+		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 150020, CanCreateSubscription: true}
 		_, err := tc.c.CreateMigration(context.Background(), importParams())
 		require.NoError(t, err)
 	})

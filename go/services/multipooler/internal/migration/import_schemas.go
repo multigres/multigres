@@ -94,6 +94,21 @@ func (c *Coordinator) checkTargetSchemas(ctx context.Context, schemas []string) 
 	return nil, mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 
+// MinSourceVersionNum is the oldest source PostgreSQL an import supports.
+const MinSourceVersionNum = 150000
+
+// checkSourceVersion refuses a source older than MinSourceVersionNum.
+func checkSourceVersion(sourceVersionNum int) error {
+	if sourceVersionNum >= MinSourceVersionNum {
+		return nil
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the source runs PostgreSQL %s; a migration needs PostgreSQL %d or later",
+			versionString(sourceVersionNum), MinSourceVersionNum/10000), "")
+	diag.Hint = fmt.Sprintf("Upgrade the source to PostgreSQL %d or later.", MinSourceVersionNum/10000)
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
 // checkPgDump refuses an import this pooler's pg_dump cannot run: one older
 // than the source's major version, which pg_dump refuses to dump. The minor
 // versions need not match; rewriteDump handles the known differences.

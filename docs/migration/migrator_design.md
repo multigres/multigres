@@ -358,11 +358,11 @@ Notes:
 - MVP = one source → one target, a set of whole tables, single subscription/slot (no chunking; large-table copy uses
   stock tablesync — resumable chunked copy is a Roadmap item).
 - **Reverse stream across a major version (rollback to an older source).** A common shape is onboarding an older source
-  (PG14 is the floor the migrator supports) onto a newer Multigres target (PG17+) and keeping the reverse stream armed
+  (PG15 is the oldest source an import supports; CREATE MIGRATION refuses an older one) onto a newer Multigres target (PG17+) and keeping the reverse stream armed
   so the old server stays a warm rollback. The reverse direction then has a _newer publisher → older subscriber_, which
   stock logical replication supports: negotiation is subscriber-driven (the older subscriber only knows protocol
   versions up to its own, so it requests that and the newer publisher serves it), no new `pgoutput` message types were
-  added between PG14 and PG17, and every newer wire feature (parallel-apply protocol v4, binary initial sync, `origin`
+  added between PG15 and PG17, and every newer wire feature (parallel-apply protocol v4, binary initial sync, `origin`
   filtering) is gated so an old subscriber never receives it. The constraints to respect: (1) creating the reverse
   **subscription runs on the old server**, so it needs a superuser DSN there when that version predates the
   `pg_create_subscription` role (PG16) — on PG15 this means IMPORT (the common direction, source as publisher only)
@@ -378,12 +378,12 @@ Notes:
   loop-breaker (`origin = none`) is PG16+, so a pre-PG16 subscriber cannot suppress echoed changes — keep a single
   active direction (the quiesce+switch model). Parallel apply and binary initial sync are simply unavailable on the old
   side (a degradation, not a failure).
-- **Detecting EXPORT-capability on a PG14/PG15 source must not probe for a role that doesn't exist yet.** The
+- **Detecting EXPORT-capability on a PG15 source must not probe for a role that doesn't exist yet.** The
   `pg_create_subscription` role itself is PG16+, and `pg_has_role(current_user, 'pg_create_subscription', 'MEMBER')`
   raises a hard error for a nonexistent role name rather than returning false — so the membership check only runs
   inside a `CASE WHEN server_version_num >= 160000` branch, which Postgres guarantees short-circuits (unlike a plain
   `AND`/`OR`, where evaluation order isn't guaranteed). This is what lets `capabilities()` read version + role info in
-  one round-trip against any supported source version without erroring out on PG14/PG15.
+  one round-trip against any supported source version without erroring out on PG15.
 - A switch makes the new target correct and write-ready and keeps the new standby (old source) current, so the next
   switch back is always safe. It does not move client writes — that is gateway routing (out of scope).
 
