@@ -22,14 +22,40 @@ echo "==========================================="
 echo "Setting up test environment"
 echo "==========================================="
 
-# Install PostgreSQL 17 and pgBackRest from PGDG.
+# POSTGRES_VERSION, POSTGRES_APT_VERSION: the pinned PostgreSQL minor.
+# shellcheck source=tools/postgres_version.sh
+source tools/postgres_version.sh
+
+# Install PostgreSQL and pgBackRest from PGDG.
 # Ubuntu 24.04's default `postgresql` metapackage is PG 16, but multigres
 # requires PG 17.x — `multigres cluster start` rejects other majors.
-echo "Installing PostgreSQL 17 and pgBackRest from PGDG..."
+#
+# The PostgreSQL minor is pinned so a PGDG upload can't change what the tests
+# run against. PGDG's main repository only serves the newest minor, so add
+# apt-archive.postgresql.org, which keeps every version and is signed with the
+# same key. Its low pin priority means only the packages we ask for by exact
+# version come from it.
+echo "Installing PostgreSQL ${POSTGRES_VERSION} and pgBackRest from PGDG..."
 sudo apt-get update
 sudo apt-get install -y postgresql-common
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-sudo apt-get install -y postgresql-17 postgresql-client-17 postgresql-contrib-17 pgbackrest
+CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt-archive.postgresql.org/pub/repos/apt ${CODENAME}-pgdg-archive main" |
+  sudo tee /etc/apt/sources.list.d/pgdg-archive.list >/dev/null
+sudo tee /etc/apt/preferences.d/pgdg-archive >/dev/null <<'EOF'
+Package: *
+Pin: origin apt-archive.postgresql.org
+Pin-Priority: 100
+EOF
+sudo apt-get update
+# postgresql-17 provides postgresql-contrib-17. --allow-downgrades covers a
+# runner image that already has a newer postgresql-17 installed.
+sudo apt-get install -y --allow-downgrades \
+  "postgresql-17=${POSTGRES_APT_VERSION}" \
+  "postgresql-client-17=${POSTGRES_APT_VERSION}" \
+  pgbackrest
+# Keep later apt steps in the job from upgrading the server or client.
+sudo apt-mark hold postgresql-17 postgresql-client-17
 pgbackrest version
 
 # Set up postgres user password for tests
@@ -48,6 +74,18 @@ initdb --version
 pg_ctl --version
 pg_isready --version
 psql --version
+
+# Fail the job if any binary the tests use is not the pinned minor, for
+# example because another package or PATH entry shadows it.
+for bin in postgres initdb pg_ctl psql pg_dump; do
+  got="$("$bin" --version)"
+  # Output looks like "postgres (PostgreSQL) 17.6 (Ubuntu 17.6-2.pgdg24.04+1)".
+  if [[ ! "$got" =~ ^[a-z_]+\ \(PostgreSQL\)\ ${POSTGRES_VERSION//./\\.}([^0-9.]|$) ]]; then
+    echo "ERROR: expected $bin from PostgreSQL ${POSTGRES_VERSION}, got: $got" >&2
+    exit 1
+  fi
+done
+echo "PostgreSQL ${POSTGRES_VERSION} verified"
 
 # Install etcd binary
 echo "Installing etcd..."

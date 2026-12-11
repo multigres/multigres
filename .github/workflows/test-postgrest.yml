@@ -72,10 +72,15 @@ jobs:
           # extension the fixtures need, so the test uses the package instead of
           # building PostGIS from source (the pgcrypto/ltree/isn/file_fdw
           # extensions already ship in postgresql-contrib-17 from the shared
-          # setup script above).
+          # setup script above). PostGIS is pinned in tools/postgres_version.sh
+          # so a PGDG upload can't change it between runs.
+          source tools/postgres_version.sh
           sudo apt-get install -y \
             build-essential bison flex libreadline-dev zlib1g-dev \
-            postgresql-17-postgis-3
+            "postgresql-17-postgis-3=${POSTGIS_APT_VERSION}" \
+            "postgresql-17-postgis-3-scripts=${POSTGIS_APT_VERSION}"
+          dpkg-query -W -f='${Package} ${Version}\n' \
+            postgresql-17 postgresql-17-postgis-3
 
       - name: Build
         run: make build

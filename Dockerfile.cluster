@@ -21,7 +21,9 @@
 # compose) to build against a different PostgreSQL, or a prebuilt base image. For
 # a base that already bundles the required extensions and pgBackRest, combine it
 # with PROVISION_PG_PACKAGES=false (see stage 3).
-ARG POSTGRES_IMAGE=postgres:17.7
+# The default is pinned by digest and must match POSTGRES_IMAGE in
+# tools/postgres_version.sh (go/test/endtoend/pgbuilder/version_test.go checks).
+ARG POSTGRES_IMAGE=postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
 
 # =========================================================================
 # Stage 1: Build the multigres binaries
@@ -86,7 +88,7 @@ RUN case "${TARGETARCH}" in \
 # Stage 3: Final image (PostgreSQL + pgBackRest + etcd + multigres)
 # =========================================================================
 # Base image is the global POSTGRES_IMAGE ARG declared at the top of this file.
-# checkov:skip=CKV_DOCKER_7:overridable base image, pinned to postgres:17.7 by default
+# checkov:skip=CKV_DOCKER_7:overridable base image, pinned to postgres:17.6 by digest by default
 FROM ${POSTGRES_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/multigres/multigres"
@@ -113,8 +115,17 @@ ARG PROVISION_PG_PACKAGES=true
 # Redeclare the global POSTGRES_IMAGE inside this stage so the guardrail's error
 # message can name the offending base image (global ARGs aren't visible to RUN).
 ARG POSTGRES_IMAGE
-# hadolint ignore=DL3008
+# The base image's PostgreSQL server is held so installing an extension can't
+# upgrade it. PGDG's current extension builds require a newer minor than an
+# older base ships (e.g. pgvector now depends on postgresql-17 (>> 17.12)), so
+# on the default base pgvector is pinned to PGVECTOR_IMAGE_APT_VERSION from
+# tools/postgres_version.sh, fetched from apt-archive.postgresql.org. Other
+# bases get the newest pgvector, and the build fails if it needs a newer server.
+COPY tools/postgres_version.sh /tmp/postgres_version.sh
+# hadolint ignore=DL3008,SC1091
 RUN if [ "${PROVISION_PG_PACKAGES}" = "true" ]; then \
+    base_image="${POSTGRES_IMAGE}" && \
+    . /tmp/postgres_version.sh && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -123,10 +134,17 @@ RUN if [ "${PROVISION_PG_PACKAGES}" = "true" ]; then \
     lsb-release && \
     curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-archive-keyring.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
+    pgvector="postgresql-${PG_MAJOR}-pgvector" && \
+    if [ "${base_image}" = "${POSTGRES_IMAGE}" ]; then \
+      echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt-archive.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg-archive main" > /etc/apt/sources.list.d/pgdg-archive.list && \
+      printf 'Package: *\nPin: origin apt-archive.postgresql.org\nPin-Priority: 100\n' > /etc/apt/preferences.d/pgdg-archive && \
+      pgvector="${pgvector}=${PGVECTOR_IMAGE_APT_VERSION}"; \
+    fi && \
+    apt-mark hold "postgresql-${PG_MAJOR}" && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
     pgbackrest \
-    "postgresql-${PG_MAJOR}-pgvector" \
+    "${pgvector}" \
     procps && \
     pgbackrest version && \
     apt-get remove -y gnupg lsb-release && \

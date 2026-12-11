@@ -39,7 +39,8 @@ const (
 	// PostgresGitRepo is the official PostgreSQL git repository.
 	PostgresGitRepo = "https://github.com/postgres/postgres"
 
-	// PostgresVersion is the git tag to checkout.
+	// PostgresVersion is the git tag to checkout. It must match POSTGRES_VERSION
+	// in tools/postgres_version.sh; version_test.go checks.
 	PostgresVersion = "REL_17_6"
 
 	// PostgresCacheDir is the default cache directory for PostgreSQL source and builds.
