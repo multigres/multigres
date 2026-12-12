@@ -129,8 +129,9 @@ whose catalog lags can therefore delay a change, but never removes what should
 exist. The rule is that the one that owns the processes writes the record
 first and deletes it last.
 
-A tablegroup that lists a `connection` is a foreign tablegroup,
-served by an external PostgreSQL (see [Foreign tablegroups](#foreign-tablegroups)).
+A tablegroup that lists a `connection` is a foreign tablegroup, served by an
+external PostgreSQL, which the provisioner runs as described in
+[Foreign tablegroups](#foreign-tablegroups).
 
 **Poolers and multiorch** are unchanged. A new pooler registers in topology
 with its database, tablegroup, shard, and tablegroup id. Multiorch bootstraps
@@ -273,6 +274,38 @@ cannot be split: no operation changes a tablegroup's shards after creation yet
 (the gateway refuses `ALTER TABLEGROUP`), and the one that does must refuse a
 foreign tablegroup, whose connection names a single external database for the
 whole key range.
+
+A foreign tablegroup's shard is served by one unmanaged pooler, started with `--tablegroup-id`
+and `--shard` and no flag that says it is unmanaged: it has no standby, no
+pgctld, no multiorch and no backups. It is its shard's routing primary for as
+long as it runs, and it serves while its backend is ready: a backend that is
+down leaves it `PRIMARY` and `DISABLED`, so that what keys on the primary role
+sees no role change with every blip of the backend.
+
+**How the pooler learns it is unmanaged.** It is told only its tablegroup id
+and its shard. At startup it decides how it is managed in this order: its own
+topology record, if one exists (the mode of a pooler name never changes);
+otherwise the catalog, read through the default primary with
+`GetBackingConnection(tablegroup_id)`, which returns the connection of the
+tablegroup if it is foreign or says the tablegroup is managed. The lookup takes
+no shard: a foreign tablegroup is not sharded, and its connection hangs off the
+tablegroup. A static leader and a pooler of the
+default tablegroup are managed without a lookup. A pooler of any other
+tablegroup must be given `--tablegroup-id`, the tablegroup's catalog id: one
+started without it (or with 0) refuses to start, before it registers anything,
+since it could not tell a foreign tablegroup from a managed one and would
+register as a managed pooler for good. A read that fails is retried until it answers: the pooler waits, and
+never starts as a managed pooler for want of an answer. The wait ends at once
+with the error, and the pooler exits, on an answer that asking again does not
+change: the request is refused (`INVALID_ARGUMENT`), the tablegroup is not in
+the catalog (`NOT_FOUND`), the tablegroup cannot be served
+(`FAILED_PRECONDITION`: it is being dropped, or its stored connection is not
+one a pooler can front), or the reply says nothing. `UNAVAILABLE` and transport
+errors are waited out, as the default primary may be starting or failing over. Once
+it is known to be unmanaged, the flags of a pgctld-managed postgres
+(`--pg-port`, `--pooler-dir`, `--socket-file`, `--pgctld-addr`, the pgBackRest
+flags) are refused: at once if its topology record already says unmanaged,
+otherwise when the catalog has said so.
 
 ## Completion
 
