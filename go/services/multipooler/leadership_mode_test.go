@@ -240,7 +240,8 @@ func TestAnUnmanagedRecordRefusesManagedPostgresFlagsBeforeAskingTheCatalog(t *t
 	source := &fakeSource{err: errors.New("default primary unavailable")}
 	f := newResolveFixture(t, source, false, "--tablegroup-id=5", "--pg-port=5432")
 	require.NoError(t, f.ts.CreateMultipooler(t.Context(), &clustermetadatapb.Multipooler{
-		Id: f.id, LeadershipMode: clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED}))
+		Id: f.id, LeadershipMode: clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED,
+	}))
 
 	_, err := f.resolve(t.Context())
 	require.ErrorContains(t, err, "--pg-port")
