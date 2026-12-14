@@ -406,11 +406,27 @@ also takes:
 Failover doesn't depend on the topology for this: the new primary already
 needs the catalog primary to read its fences, and finds it the same way to
 register. It does need the catalog primary to accept a write: until it can, a
-new primary keeps refusing application work. A catalog primary on which the
+new primary keeps refusing application work, so a catalog shard that can't
+commit (for example, one that lost its sync standbys) keeps new primaries on
+every shard at `MTF02`. The
+`mg.pooler.fence.shard_primary_registration_wait.duration` histogram shows
+it: each fence read records how long it waited for the registration, with
+`status=timed_out` for every wait that hit its 10s bound. A catalog primary on which the
 catalog was never created, a shard the catalog doesn't hold yet, or a catalog
 primary from before the registration can't take it; the new primary then
 reads without it and keeps trying, and the race stays open for that shard
-until the registration lands. Deleting a fence deletes its acks, so a missing ack means no
+until the registration lands.
+
+The registration never lowers a shard's rule, so a shard whose consensus term
+starts over under the same `shard_id`, such as one re-initialized from
+scratch, registers below the rule the catalog holds: its registrations change
+nothing, and its acks don't count until its term passes the old one. The
+first `FenceScopes` that covers it then fails at its deadline, naming the
+shard. After such a re-initialization, delete the shard's row from
+`multigres.shard_primary`, then restart the shard's primary pooler, so it
+registers again.
+
+Deleting a fence deletes its acks, so a missing ack means no
 guarantee. Acks aren't in the routing snapshot and don't advance
 `routing_version`. `FenceScopes` reads them to decide when a
 fence is `FENCED`.
