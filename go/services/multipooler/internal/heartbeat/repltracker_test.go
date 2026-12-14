@@ -17,6 +17,7 @@ package heartbeat
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,6 +231,43 @@ func TestReplTrackerOnStateChangeIdempotent(t *testing.T) {
 	// Repeating the same (writable) state should not flap the writer either.
 	require.NoError(t, rt.OnStateChange(context.Background(), primaryState))
 	assert.True(t, rt.hw.IsOpen())
+}
+
+// TestReplTrackerWriteOnce verifies that a write-once tracker writes the
+// heartbeat once each time it becomes the writable leader, and runs the reader
+// otherwise.
+func TestReplTrackerWriteOnce(t *testing.T) {
+	queryService := mock.NewQueryService()
+	var writes atomic.Int64
+	queryService.AddQueryPatternWithCallback("INSERT INTO multigres", mock.MakeQueryResult([]string{}, [][]any{}),
+		func(string) { writes.Add(1) })
+	queryService.AddQueryPattern("SELECT ts, pg_last_wal_receive_lsn.*FROM multigres", mock.MakeQueryResult(
+		[]string{"ts", "receive_lsn"},
+		[][]any{{time.Now().Add(-5 * time.Second).UnixNano(), "0/16E5D38"}},
+	))
+
+	rt := NewReplTrackerWriteOnce(queryService, slog.Default(), []byte("test-shard"), "test-pooler", 50)
+	defer rt.Close()
+
+	primaryState := servingstate.State{Routing: servingstate.RoutingState{Role: servingstate.RoutingRolePrimary}, ServingStatus: clustermetadatapb.PoolerServingStatus_SERVING}
+	replicaState := servingstate.State{Routing: servingstate.RoutingState{Role: servingstate.RoutingRoleReplica}, ServingStatus: clustermetadatapb.PoolerServingStatus_SERVING}
+
+	require.NoError(t, rt.OnStateChange(context.Background(), primaryState))
+	assert.True(t, rt.hw.IsOpen())
+	assert.False(t, rt.hr.IsOpen(), "the reader does not run on the writable leader")
+	require.Eventually(t, func() bool { return writes.Load() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	// Several writer intervals pass without another write.
+	time.Sleep(300 * time.Millisecond)
+	assert.EqualValues(t, 1, writes.Load(), "the heartbeat is written once")
+
+	require.NoError(t, rt.OnStateChange(context.Background(), replicaState))
+	assert.True(t, rt.hr.IsOpen(), "the reader runs when not the writable leader")
+	assert.False(t, rt.hw.IsOpen())
+
+	// Becoming the writable leader again writes again.
+	require.NoError(t, rt.OnStateChange(context.Background(), primaryState))
+	require.Eventually(t, func() bool { return writes.Load() == 2 }, 2*time.Second, 5*time.Millisecond)
 }
 
 func TestReplTrackerStartAndStopWriting(t *testing.T) {
