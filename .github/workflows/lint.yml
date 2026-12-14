@@ -10,8 +10,47 @@ on: # yamllint disable-line rule:truthy
 permissions: {}
 
 jobs:
+  # Asks Trunk Dynamic CI which of this workflow's jobs the pull request
+  # needs. The gated jobs read its outputs, and run whenever it gives no
+  # answer: on every event other than pull_request, and on pull requests from
+  # forks, which have no token.
+  dynamic-ci:
+    name: Dynamic CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    # TRUNK_API_TOKEN is a secret of the ci environment.
+    environment:
+      name: ci
+      deployment: false
+    outputs:
+      build: ${{ steps.dynamic-ci.outputs.build }}
+      naming-lint: ${{ steps.dynamic-ci.outputs.naming-lint }}
+      normalize-script-test: ${{ steps.dynamic-ci.outputs.normalize-script-test }}
+      coverage-reporting-test: ${{ steps.dynamic-ci.outputs.coverage-reporting-test }}
+      verify-action-versions: ${{ steps.dynamic-ci.outputs.verify-action-versions }}
+      validate-generated-files: ${{ steps.dynamic-ci.outputs.validate-generated-files }}
+      typecheck-multiadmin: ${{ steps.dynamic-ci.outputs.typecheck-multiadmin }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          clean: false
+          persist-credentials: false
+      - id: dynamic-ci
+        name: Trunk Dynamic CI
+        uses: trunk-io/dynamic-ci@eeb2b20e389285b0f4a8f6d456b2ab5152c054aa # v0.1.16
+        with:
+          token: ${{ secrets.TRUNK_API_TOKEN }}
+
   build:
     name: Lint
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.build != 'false'
     runs-on: ubuntu-latest
 
     permissions:
@@ -44,6 +83,10 @@ jobs:
 
   naming-lint:
     name: Naming Lint
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.naming-lint != 'false'
     runs-on: ubuntu-latest
 
     permissions:
@@ -61,6 +104,10 @@ jobs:
 
   normalize-script-test:
     name: Normalize Script Test
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.normalize-script-test != 'false'
     runs-on: ubuntu-latest
 
     permissions:
@@ -78,6 +125,10 @@ jobs:
 
   coverage-reporting-test:
     name: Coverage Reporting Test
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.coverage-reporting-test != 'false'
     runs-on: ubuntu-latest
 
     permissions:
@@ -99,9 +150,13 @@ jobs:
 
   verify-action-versions:
     name: Verify Action Versions
+    needs: [dynamic-ci]
     runs-on: ubuntu-latest
     # Only run on pull requests to avoid failing main branch
-    if: github.event_name == 'pull_request'
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.verify-action-versions != 'false' &&
+      (github.event_name == 'pull_request')
 
     permissions:
       contents: read
@@ -119,6 +174,10 @@ jobs:
 
   validate-generated-files:
     name: Validate Generated Files
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.validate-generated-files != 'false'
     runs-on: ubuntu-latest
 
     permissions:
@@ -160,6 +219,10 @@ jobs:
 
   typecheck-multiadmin:
     name: Typecheck multiadmin web
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.typecheck-multiadmin != 'false'
     runs-on: ubuntu-latest
 
     permissions:
