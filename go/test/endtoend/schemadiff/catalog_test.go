@@ -63,6 +63,12 @@ var catalogSnapshots = []struct {
 // plain DDL.
 const catalogDeclaredPath = "../../../services/multipooler/internal/manager/pg_catalog_declared.sql"
 
+// migrationSchemaPath is the golden copy of the migrator's schema
+// (migration.SchemaSQL), which the migrator creates in the multigres schema
+// beside the catalog. Its statements are separated by blank lines, and the
+// ones only the catalog shard runs follow a "-- catalog shard only" line.
+const migrationSchemaPath = "../../../services/multipooler/internal/migration/testdata/migration_schema.golden"
+
 // catalogFormat1SQL is the statement of catalog format 1
 // (catalogMigrations), which a full ensure runs on the legacy catalog before
 // catalogTables.
@@ -468,4 +474,51 @@ func TestCatalogDeclaration_UpgradesEveryCatalog(t *testing.T) {
 			}
 		})
 	}
+}
+
+// readMigrationSchema returns the statements of the migrator's schema, as the
+// catalog shard runs them.
+func readMigrationSchema(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.FromSlash(migrationSchemaPath))
+	require.NoError(t, err)
+	var stmts []string
+	for group := range strings.SplitSeq(strings.TrimSuffix(string(data), ";\n"), "\n-- catalog shard only\n") {
+		stmts = append(stmts, strings.Split(group, ";\n\n")...)
+	}
+	return stmts
+}
+
+// TestCatalogDeclaration_KeepsTheMigratorSchema diffs a catalog shard's
+// multigres schema, which also holds the migrator's tables and its
+// stat_migration view, granted to PUBLIC, to the declaration. Introspect must
+// read it, recording the view's grant as Unmodeled; with KeepExtra, as the
+// ensure will diff, the diff is empty; without, it would drop the migrator's
+// schema.
+func TestCatalogDeclaration_KeepsTheMigratorSchema(t *testing.T) {
+	ctx := t.Context()
+	snaps := readCatalogSnapshots(t)
+	current := snaps[len(snaps)-1]
+	require.Equal(t, "current", current.name)
+	s := startCatalogServer(t, ctx, nil)
+	declared := introspectDeclaration(t, ctx, s)
+
+	c := s.createDB(t, ctx, "have", slices.Concat(current.tables, current.seed, readMigrationSchema(t))...)
+	live := introspectCatalog(t, ctx, c)
+	require.Contains(t, live.Views, "stat_migration")
+	assert.Equal(t, "grants", live.Views["stat_migration"].Unmodeled)
+
+	changes, err := schemadiff.Diff(live, declared, schemadiff.Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changeSQL(changes))
+
+	changes, err = schemadiff.Diff(live, declared, schemadiff.Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"ALTER TABLE migration_tables DROP CONSTRAINT migration_tables_migration_id_fkey",
+		"DROP VIEW stat_migration",
+		"DROP TABLE migration",
+		"DROP TABLE migration_journal",
+		"DROP TABLE migration_tables",
+	}, changeSQL(changes))
 }
