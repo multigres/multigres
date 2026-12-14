@@ -336,7 +336,7 @@ export class Relation extends Message<Relation> {
   columns: Column[] = [];
 
   /**
-   * indexes is the relation's indexes, ordered by name.
+   * indices is the relation's indexes, ordered by name.
    *
    * @generated from field: repeated schemacatalog.Index indices = 8;
    */

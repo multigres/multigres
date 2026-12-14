@@ -40,7 +40,8 @@ func (pm *MultipoolerManager) GetSchemaCatalog(ctx context.Context, _ *multipool
 	// Only the elected primary of the shard answers. A pooler in any other
 	// role is refused with FAILED_PRECONDITION; a failure to read the recovery
 	// state is UNAVAILABLE, since it says nothing about the role.
-	if _, err := pm.primaryRule(ctx, "its shard"); err != nil {
+	rule, err := pm.primaryRule(ctx, "its shard")
+	if err != nil {
 		if isRoleMismatch(err) {
 			return nil, err
 		}
@@ -56,5 +57,5 @@ func (pm *MultipoolerManager) GetSchemaCatalog(ctx context.Context, _ *multipool
 	if err != nil {
 		return nil, err
 	}
-	return &multipoolermanagerdatapb.GetSchemaCatalogResponse{SchemaToken: token, Relations: relations}, nil
+	return &multipoolermanagerdatapb.GetSchemaCatalogResponse{SchemaToken: token, Relations: relations, ConsensusRule: rule}, nil
 }

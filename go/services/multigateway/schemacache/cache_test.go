@@ -160,8 +160,7 @@ func (f *fakePrimaries) fetch(ctx context.Context, shard *clustermetadatapb.Shar
 	}
 	return Fetched{
 		PoolerID: poolerID,
-		Rule:     rule,
-		Response: &multipoolermanagerdatapb.GetSchemaCatalogResponse{SchemaToken: token, Relations: relations},
+		Response: &multipoolermanagerdatapb.GetSchemaCatalogResponse{SchemaToken: token, Relations: relations, ConsensusRule: rule},
 	}, nil
 }
 
@@ -664,7 +663,7 @@ func TestCache_DroppedTableGroup(t *testing.T) {
 		c.SetShardingSnapshot(testDB, shardingSnapshot(t, shardingFixture{dropped: true}))
 		_, ok := catalogOf(c, testDB, salesTG)
 		assert.False(t, ok, "the catalog is dropped with the tablegroup")
-		assert.False(t, h.status(t).Installed)
+		assert.Empty(t, c.Status().TableGroups, "a dropped tablegroup is not listed")
 		assert.Equal(t, uint64(1), generationOf(c, testDB), "a sharding catalog change does not move the generation")
 
 		gate <- struct{}{}
@@ -672,6 +671,46 @@ func TestCache_DroppedTableGroup(t *testing.T) {
 		_, ok = catalogOf(c, testDB, salesTG)
 		assert.False(t, ok, "the load of a dropped tablegroup is not installed")
 		assert.Equal(t, uint64(1), generationOf(c, testDB))
+
+		// The loader stops: no retry, however long, and none for a report.
+		p.mu.Lock()
+		p.gate = nil
+		p.mu.Unlock()
+		time.Sleep(10 * maxBackoff)
+		c.Observe(sales, "p1", true, nil, "t3")
+		synctest.Wait()
+		assert.Equal(t, 2, p.calls(), "a dropped tablegroup is not loaded again")
+		assert.Empty(t, c.Status().TableGroups)
+
+		// A snapshot that has the tablegroup again wakes the loader.
+		c.SetShardingSnapshot(testDB, shardingSnapshot(t, shardingFixture{}))
+		synctest.Wait()
+		assert.Equal(t, 3, p.calls())
+		cat, ok := catalogOf(c, testDB, salesTG)
+		require.True(t, ok)
+		assert.Len(t, cat.relations, 2)
+		assert.Equal(t, uint64(2), generationOf(c, testDB))
+	})
+}
+
+// TestCache_TableGroupNotInSnapshotYet: a report for a tablegroup the
+// snapshot does not have loads nothing, and the snapshot that has it loads.
+func TestCache_TableGroupNotInSnapshotYet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, shardingFixture{dropped: true})
+		c, p := h.cache, h.primaries
+
+		p.set("p1", "t1", table("a"))
+		c.Observe(shardOf(salesTG, "0-inf"), "p1", true, nil, "t1")
+		time.Sleep(10 * maxBackoff)
+		synctest.Wait()
+		assert.Zero(t, p.calls())
+
+		c.SetShardingSnapshot(testDB, shardingSnapshot(t, shardingFixture{}))
+		synctest.Wait()
+		assert.Equal(t, 1, p.calls())
+		_, ok := catalogOf(c, testDB, salesTG)
+		assert.True(t, ok)
 	})
 }
 

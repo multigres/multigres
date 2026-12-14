@@ -1056,6 +1056,10 @@ message GetSchemaCatalogResponse {
   // tables, outside the pg_* schemas, information_schema and the multigres
   // schema.
   repeated schemacatalog.Relation relations = 2;
+  // consensus_rule is the rule under which this pooler was its shard's primary
+  // when the read began. Catalogs of one shard are ordered by it first: one
+  // read under a higher rule supersedes any read under a lower one.
+  clustermetadata.RuleNumber consensus_rule = 3;
 }
 
 // =============================================================================

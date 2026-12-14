@@ -67,9 +67,6 @@ func catalogPrimaryClient(pg *poolergateway.PoolerGateway, database string) (mul
 type primaryPooler struct {
 	client   multipoolermanagerpb.MultipoolerManagerClient
 	poolerID string
-	// rule is the consensus rule the pooler last reported being the primary
-	// under.
-	rule *clustermetadatapb.RuleNumber
 }
 
 // shardPrimary returns the writable pooler of shard, with a manager client
@@ -87,11 +84,7 @@ func shardPrimary(pg *poolergateway.PoolerGateway, shard *clustermetadatapb.Shar
 	if err != nil {
 		return primaryPooler{}, status.Error(codes.Unimplemented, err.Error())
 	}
-	primary := primaryPooler{client: client, poolerID: string(conn.ID())}
-	if health := conn.Health(); health != nil {
-		primary.rule = health.RoutingState.GetRule()
-	}
-	return primary, nil
+	return primaryPooler{client: client, poolerID: string(conn.ID())}, nil
 }
 
 func (a *tableGroupAdmin) CreateTableGroup(ctx context.Context, database string, req *multipoolermanagerdatapb.CreateTableGroupRequest) (*multipoolermanagerdatapb.CreateTableGroupResponse, error) {

@@ -68,6 +68,8 @@ func TestGetSchemaCatalog_Primary(t *testing.T) {
 	resp, err := env.pm.GetSchemaCatalog(t.Context(), &multipoolermanagerdatapb.GetSchemaCatalogRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, "abc123", resp.GetSchemaToken())
+	assert.Equal(t, env.pm.stateManager.RoutingState().GetRule(), resp.GetConsensusRule(), "the rule this pooler is the primary under")
+	assert.NotNil(t, resp.GetConsensusRule())
 
 	// The isolation level comes first, then the pins, the token and the
 	// rows, so all of them read one snapshot under the pinned settings.

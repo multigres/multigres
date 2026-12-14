@@ -27,7 +27,7 @@ import (
 
 // fetchSchemaCatalog reads the schema catalog from the writable pooler of
 // shard, over the gateway's existing connection to it, and returns that
-// pooler's id and consensus rule with the response. It is the schema catalog
+// pooler's id with the response. It is the schema catalog
 // cache's FetchFunc.
 //
 // The catalog is read with a manager RPC and not on the query path: a query
@@ -41,7 +41,7 @@ func fetchSchemaCatalog(ctx context.Context, pg *poolergateway.PoolerGateway, sh
 	if err != nil {
 		return schemacache.Fetched{}, err
 	}
-	return schemacache.Fetched{PoolerID: primary.poolerID, Rule: primary.rule, Response: resp}, nil
+	return schemacache.Fetched{PoolerID: primary.poolerID, Response: resp}, nil
 }
 
 // handleSchemaCatalog serves /debug/schema-catalog as JSON: for each

@@ -52,10 +52,12 @@
 //   - the installed catalog came from the same pooler at the same token. So a
 //     report of a token older than the one the last load read costs one load
 //     that installs nothing;
-//   - the pooler that answered is the primary under a consensus rule older
+//   - the pooler that answered was the primary under a consensus rule older
 //     than the installed catalog's. A load asks the pooler the gateway routes
 //     writes to, which is an older primary while the gateway has lost the
-//     health stream of the newer one. The catalog never goes back to it.
+//     health stream of the newer one. The catalog never goes back to it. The
+//     rule is the one in the response, which the pooler read for that read,
+//     and not the one of its last health report.
 //
 // Consensus rules are compared only between poolers of one shard: a catalog
 // loaded from another shard, after the source shard changed, is replaced
@@ -65,6 +67,10 @@
 // and one wake-up slot, so reports that arrive during a load cause exactly
 // one more. A failed load is retried with exponential backoff, and each
 // distinct error is logged once.
+//
+// A tablegroup the sharding catalog snapshot does not have is not loaded and
+// not retried: its catalog was dropped with it, or its snapshot has not
+// arrived. Its loader waits, and a snapshot that has the tablegroup wakes it.
 //
 // # One shard stands for the tablegroup
 //
@@ -185,8 +191,8 @@ type Fetched struct {
 	// PoolerID is the pooler that answered, which is what the response's
 	// token is comparable within.
 	PoolerID string
-	// Rule is the consensus rule that pooler is the primary under.
-	Rule     *clustermetadatapb.RuleNumber
+	// Response carries the consensus rule the pooler was the primary under
+	// for the read, which is what its catalog is ordered by.
 	Response *multipoolermanagerdatapb.GetSchemaCatalogResponse
 }
 
@@ -337,6 +343,8 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 	db := c.databases[name]
 	if db == nil {
 		db = &database{}
+		// No loader of the database is stopped: without a snapshot a load
+		// fails and is retried.
 		db.current.Store(&DatabaseSchema{name: name, sharding: snapshot, tableGroups: map[string]*loadedCatalog{}})
 		c.databases[name] = db
 		c.mu.Unlock()
@@ -345,7 +353,6 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 	c.mu.Unlock()
 
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	cur := db.current.Load()
 	next := &DatabaseSchema{
 		name:        name,
@@ -362,6 +369,30 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 		next.tableGroups[tableGroup] = &placed
 	}
 	db.current.Store(next)
+	db.mu.Unlock()
+
+	c.mu.Lock()
+	c.wakeUnloadedLocked(next)
+	c.mu.Unlock()
+}
+
+// wakeUnloadedLocked asks for a load of each tablegroup of d's database that
+// a pooler has reported for, that d's sharding catalog snapshot has, and that
+// has no catalog in d. A loader that found its tablegroup missing from the
+// snapshot stopped; this is what starts it again. The caller holds c.mu.
+func (c *Cache) wakeUnloadedLocked(d *DatabaseSchema) {
+	for key, g := range c.groups {
+		if key.database == d.name && d.hasTableGroup(key.tableGroup) && d.tableGroups[key.tableGroup] == nil {
+			g.trigger()
+		}
+	}
+}
+
+// hasTableGroup reports whether the sharding catalog snapshot has the
+// tablegroup.
+func (d *DatabaseSchema) hasTableGroup(tableGroup string) bool {
+	_, ok := d.sharding.TableGroupByName(tableGroup)
+	return ok
 }
 
 // database returns the database with the given name, nil until its first
@@ -413,6 +444,14 @@ func (c *Cache) Observe(shard *clustermetadatapb.ShardRef, poolerID string, prim
 	// next one may be a heartbeat interval away, and the loader retries
 	// sooner than that.
 	v := c.current(key.database)
+	if v != nil && !v.hasTableGroup(key.tableGroup) {
+		// Nothing to load until a snapshot has the tablegroup, which wakes
+		// the loader created here.
+		c.mu.Lock()
+		c.groupLocked(key)
+		c.mu.Unlock()
+		return
+	}
 	sourceShard, err := sourceShardOf(v, key)
 	if err == nil && sourceShard != shard.GetShard() {
 		return
@@ -516,8 +555,15 @@ func (c *Cache) load(g *group, loggedError *string) error {
 	return nil
 }
 
+// fetchAndInstall is one load. An error is a load to retry. A tablegroup the
+// sharding catalog does not have is not one: SetShardingSnapshot wakes the
+// loader when a snapshot has it.
 func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, err error) {
-	sourceShard, err := sourceShardOf(c.current(g.key.database), g.key)
+	v := c.current(g.key.database)
+	if v != nil && !v.hasTableGroup(g.key.tableGroup) {
+		return outcomeNoTableGroup, nil
+	}
+	sourceShard, err := sourceShardOf(v, g.key)
 	if err != nil {
 		return outcomeFailed, err
 	}
@@ -528,7 +574,7 @@ func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, 
 		return outcomeFailed, err
 	}
 	poolerID, resp := fetched.PoolerID, fetched.Response
-	token := resp.GetSchemaToken()
+	token, rule := resp.GetSchemaToken(), resp.GetConsensusRule()
 	if token == "" {
 		return outcomeFailed, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "pooler %s returned a schema catalog with no token", poolerID)
 	}
@@ -536,7 +582,7 @@ func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, 
 	// Only this goroutine installs loads of the tablegroup, so the catalog
 	// compared here is still its load when the new one is installed below.
 	if cur := c.loaded(g.key); cur != nil {
-		if cur.olderPrimary(sourceShard, fetched.Rule) {
+		if cur.olderPrimary(sourceShard, rule) {
 			// Not an error to retry: the newer primary's next report loads.
 			return outcomeSuperseded, nil
 		}
@@ -552,7 +598,7 @@ func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, 
 		catalog:      cat,
 		sourceShard:  sourceShard,
 		sourcePooler: poolerID,
-		rule:         fetched.Rule,
+		rule:         rule,
 		token:        token,
 		loadedAt:     time.Now(),
 	}
@@ -562,9 +608,9 @@ func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, 
 	db.mu.Lock()
 	cur := db.current.Load()
 	// The sharding catalog may have dropped the tablegroup during the fetch.
-	if _, ok := cur.sharding.TableGroupByName(g.key.tableGroup); !ok {
+	if !cur.hasTableGroup(g.key.tableGroup) {
 		db.mu.Unlock()
-		return outcomeFailed, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %q is not in the sharding catalog of database %q", g.key.tableGroup, g.key.database)
+		return outcomeNoTableGroup, nil
 	}
 	applyPlacement(cat.relations, cur.sharding, g.key.tableGroup)
 	next := &DatabaseSchema{
@@ -649,6 +695,9 @@ func (c *Cache) Status() Status {
 		tg := TableGroupStatus{Database: key.database, TableGroup: key.tableGroup, Relations: []RelationStatus{}}
 		v := c.current(key.database)
 		if v != nil {
+			if !v.hasTableGroup(key.tableGroup) {
+				continue
+			}
 			tg.DatabaseGeneration = v.generation
 		}
 		if v != nil && v.tableGroups[key.tableGroup] != nil {

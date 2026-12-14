@@ -3912,6 +3912,15 @@ export class GetSchemaCatalogResponse extends Message<GetSchemaCatalogResponse> 
    */
   relations: Relation[] = [];
 
+  /**
+   * consensus_rule is the rule under which this pooler was its shard's primary
+   * when the read began. Catalogs of one shard are ordered by it first: one
+   * read under a higher rule supersedes any read under a lower one.
+   *
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 3;
+   */
+  consensusRule?: RuleNumber;
+
   constructor(data?: PartialMessage<GetSchemaCatalogResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -3922,6 +3931,7 @@ export class GetSchemaCatalogResponse extends Message<GetSchemaCatalogResponse> 
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "schema_token", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 2, name: "relations", kind: "message", T: Relation, repeated: true },
+    { no: 3, name: "consensus_rule", kind: "message", T: RuleNumber },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetSchemaCatalogResponse {

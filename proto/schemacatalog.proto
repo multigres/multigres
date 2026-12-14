@@ -117,7 +117,7 @@ message Relation {
   // columns is the relation's columns in attribute number order, without the
   // dropped ones.
   repeated Column columns = 7;
-  // indexes is the relation's indexes, ordered by name.
+  // indices is the relation's indexes, ordered by name.
   repeated Index indices = 8;
   // constraints is the relation's constraints, ordered by name.
   repeated Constraint constraints = 9;

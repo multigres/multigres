@@ -372,7 +372,7 @@ type Relation struct {
 	// columns is the relation's columns in attribute number order, without the
 	// dropped ones.
 	Columns []*Column `protobuf:"bytes,7,rep,name=columns,proto3" json:"columns,omitempty"`
-	// indexes is the relation's indexes, ordered by name.
+	// indices is the relation's indexes, ordered by name.
 	Indices []*Index `protobuf:"bytes,8,rep,name=indices,proto3" json:"indices,omitempty"`
 	// constraints is the relation's constraints, ordered by name.
 	Constraints []*Constraint `protobuf:"bytes,9,rep,name=constraints,proto3" json:"constraints,omitempty"`

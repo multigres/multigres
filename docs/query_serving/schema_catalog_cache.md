@@ -22,7 +22,7 @@ transaction on its admin pool:
 2. it computes the schema token, with the statement the schema tracker uses;
 3. it reads the relations, columns, indexes and constraints.
 
-The response is `{ schema_token, relations }`. It covers the relations the
+The response is `{ schema_token, relations, consensus_rule }`. It covers the relations the
 token covers: ordinary and partitioned tables, views, materialized views and
 foreign tables, outside the `pg_*` schemas, `information_schema` and the
 `multigres` schema. The filter is one SQL fragment shared by the token and the
@@ -87,10 +87,12 @@ catalog only. A response is installed unless one of these holds:
 - the installed catalog came from the same pooler at the same token. So a
   report of a token older than the one the last load read costs one load that
   installs nothing;
-- the pooler that answered is the primary under a consensus rule older than
+- the pooler that answered was the primary under a consensus rule older than
   the installed catalog's. A load asks the pooler the gateway routes writes
   to, which is an older primary while the gateway has lost the health stream
-  of the newer one. The catalog never goes back to it.
+  of the newer one. The catalog never goes back to it. The rule is the one in
+  the response (`consensus_rule`), which the pooler read for that read, and
+  not the one of its last health report.
 
 Consensus rules are compared only between poolers of one shard: a catalog
 loaded from another shard, after the source shard changed, is replaced
@@ -99,6 +101,11 @@ whatever its rule.
 Each tablegroup has one loader, so at most one load is in flight and reports
 that arrive during it cause exactly one more. A failed load is retried with
 exponential backoff (500ms doubling to 30s).
+
+A tablegroup the sharding catalog snapshot does not have is not loaded and not
+retried: it was dropped, or its snapshot has not arrived. Its loader waits,
+and a snapshot that has the tablegroup wakes it. `/debug/schema-catalog` does
+not list it.
 
 ### One shard stands for the tablegroup
 
@@ -194,11 +201,11 @@ counted by the `loads` metric.
 
 Metrics:
 
-| Metric                                    | Meaning                                                                                           |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `mg.gateway.schema_catalog.loads`         | Loads, per database and tablegroup, by outcome (`installed`, `unchanged`, `superseded`, `failed`) |
-| `mg.gateway.schema_catalog.load.duration` | Duration of a load, with the same attributes                                                      |
-| `mg.gateway.schema_catalog.generation`    | The generation of each database                                                                   |
+| Metric                                    | Meaning                                                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `mg.gateway.schema_catalog.loads`         | Loads, per database and tablegroup, by outcome (`installed`, `unchanged`, `superseded`, `no_tablegroup`, `failed`) |
+| `mg.gateway.schema_catalog.load.duration` | Duration of a load, with the same attributes                                                                       |
+| `mg.gateway.schema_catalog.generation`    | The generation of each database                                                                                    |
 
 ## Not done yet
 

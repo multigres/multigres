@@ -36,6 +36,9 @@ const (
 	// outcomeSuperseded is a load answered by a pooler that is the primary
 	// under an older consensus rule than the installed catalog's pooler.
 	outcomeSuperseded = "superseded"
+	// outcomeNoTableGroup is a load of a tablegroup the sharding catalog does
+	// not have: one that was dropped, or that its snapshot does not have yet.
+	outcomeNoTableGroup = "no_tablegroup"
 	// outcomeFailed is a load that left the installed catalog in place.
 	outcomeFailed = "failed"
 )
@@ -54,7 +57,7 @@ func newMetrics() (*metrics, error) {
 
 	m.loads, err = meter.Int64Counter(
 		"mg.gateway.schema_catalog.loads",
-		metric.WithDescription("Schema catalog loads, per database and tablegroup, by outcome (installed, unchanged, superseded, failed)"),
+		metric.WithDescription("Schema catalog loads, per database and tablegroup, by outcome (installed, unchanged, superseded, no_tablegroup, failed)"),
 		metric.WithUnit("{load}"),
 	)
 	if err != nil {

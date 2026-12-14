@@ -4538,7 +4538,11 @@ type GetSchemaCatalogResponse struct {
 	// covers: tables, partitioned tables, views, materialized views and foreign
 	// tables, outside the pg_* schemas, information_schema and the multigres
 	// schema.
-	Relations     []*schemacatalog.Relation `protobuf:"bytes,2,rep,name=relations,proto3" json:"relations,omitempty"`
+	Relations []*schemacatalog.Relation `protobuf:"bytes,2,rep,name=relations,proto3" json:"relations,omitempty"`
+	// consensus_rule is the rule under which this pooler was its shard's primary
+	// when the read began. Catalogs of one shard are ordered by it first: one
+	// read under a higher rule supersedes any read under a lower one.
+	ConsensusRule *clustermetadata.RuleNumber `protobuf:"bytes,3,opt,name=consensus_rule,json=consensusRule,proto3" json:"consensus_rule,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4583,6 +4587,13 @@ func (x *GetSchemaCatalogResponse) GetSchemaToken() string {
 func (x *GetSchemaCatalogResponse) GetRelations() []*schemacatalog.Relation {
 	if x != nil {
 		return x.Relations
+	}
+	return nil
+}
+
+func (x *GetSchemaCatalogResponse) GetConsensusRule() *clustermetadata.RuleNumber {
+	if x != nil {
+		return x.ConsensusRule
 	}
 	return nil
 }
@@ -5751,10 +5762,11 @@ const file_multipoolermanagerdata_proto_rawDesc = "" +
 	"plan_epoch\x18\x03 \x01(\x03R\tplanEpoch\x125\n" +
 	"\bsnapshot\x18\x04 \x01(\v2\x19.shardingcatalog.SnapshotR\bsnapshot\x12B\n" +
 	"\x0econsensus_rule\x18\x05 \x01(\v2\x1b.clustermetadata.RuleNumberR\rconsensusRule\"\x19\n" +
-	"\x17GetSchemaCatalogRequest\"t\n" +
+	"\x17GetSchemaCatalogRequest\"\xb8\x01\n" +
 	"\x18GetSchemaCatalogResponse\x12!\n" +
 	"\fschema_token\x18\x01 \x01(\tR\vschemaToken\x125\n" +
-	"\trelations\x18\x02 \x03(\v2\x17.schemacatalog.RelationR\trelations\"\x7f\n" +
+	"\trelations\x18\x02 \x03(\v2\x17.schemacatalog.RelationR\trelations\x12B\n" +
+	"\x0econsensus_rule\x18\x03 \x01(\v2\x1b.clustermetadata.RuleNumberR\rconsensusRule\"\x7f\n" +
 	"\x14ShardRoutingRuleSpec\x12'\n" +
 	"\x0ffrom_tablegroup\x18\x01 \x01(\tR\x0efromTablegroup\x12#\n" +
 	"\rto_tablegroup\x18\x02 \x01(\tR\ftoTablegroup\x12\x19\n" +
@@ -6035,18 +6047,19 @@ var file_multipoolermanagerdata_proto_depIdxs = []int32{
 	97, // 63: multipoolermanagerdata.GetRoutingSnapshotResponse.snapshot:type_name -> shardingcatalog.Snapshot
 	93, // 64: multipoolermanagerdata.GetRoutingSnapshotResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
 	98, // 65: multipoolermanagerdata.GetSchemaCatalogResponse.relations:type_name -> schemacatalog.Relation
-	69, // 66: multipoolermanagerdata.SetRoutingRulesRequest.rules:type_name -> multipoolermanagerdata.ShardRoutingRuleSpec
-	74, // 67: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	87, // 68: multipoolermanagerdata.FenceScopesRequest.drain_timeout:type_name -> google.protobuf.Duration
-	74, // 69: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	87, // 70: multipoolermanagerdata.RefreshFencesRequest.drain_timeout:type_name -> google.protobuf.Duration
-	93, // 71: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
-	81, // 72: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
-	73, // [73:73] is the sub-list for method output_type
-	73, // [73:73] is the sub-list for method input_type
-	73, // [73:73] is the sub-list for extension type_name
-	73, // [73:73] is the sub-list for extension extendee
-	0,  // [0:73] is the sub-list for field type_name
+	93, // 66: multipoolermanagerdata.GetSchemaCatalogResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
+	69, // 67: multipoolermanagerdata.SetRoutingRulesRequest.rules:type_name -> multipoolermanagerdata.ShardRoutingRuleSpec
+	74, // 68: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
+	87, // 69: multipoolermanagerdata.FenceScopesRequest.drain_timeout:type_name -> google.protobuf.Duration
+	74, // 70: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
+	87, // 71: multipoolermanagerdata.RefreshFencesRequest.drain_timeout:type_name -> google.protobuf.Duration
+	93, // 72: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
+	81, // 73: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
+	74, // [74:74] is the sub-list for method output_type
+	74, // [74:74] is the sub-list for method input_type
+	74, // [74:74] is the sub-list for extension type_name
+	74, // [74:74] is the sub-list for extension extendee
+	0,  // [0:74] is the sub-list for field type_name
 }
 
 func init() { file_multipoolermanagerdata_proto_init() }
