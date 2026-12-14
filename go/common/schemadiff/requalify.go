@@ -18,6 +18,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser"
 	"github.com/multigres/multigres/go/common/parser/ast"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
 // Requalify returns the statements of script, a SQL script, each with every
@@ -33,6 +34,12 @@ import (
 // body of a function written as a string (LANGUAGE plpgsql, or LANGUAGE sql
 // with AS): that body is the same text in both schemas, as Introspect reads
 // it. A BEGIN ATOMIC body is parsed, so its names are requalified.
+//
+// It takes only the statements whose every name it rewrites: CREATE TABLE,
+// CREATE INDEX, CREATE VIEW, CREATE FUNCTION or PROCEDURE, and GRANT or
+// REVOKE on tables, sequences, functions and procedures. Any other statement
+// fails, rather than keep a name in from that it does not know about, such as
+// that of a CREATE TYPE or the function a CREATE TRIGGER executes.
 func Requalify(script, from, to string) ([]string, error) {
 	stmts, err := parser.ParseSQL(script)
 	if err != nil {
@@ -40,6 +47,10 @@ func Requalify(script, from, to string) ([]string, error) {
 	}
 	out := make([]string, 0, len(stmts))
 	for _, stmt := range stmts {
+		if !requalifies(stmt) {
+			return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+				"requalify does not support %s statements", stmt.StatementType())
+		}
 		node := ast.Rewrite(stmt, func(c *ast.Cursor) bool {
 			switch n := c.Node().(type) {
 			case *ast.RangeVar:
@@ -60,6 +71,22 @@ func Requalify(script, from, to string) ([]string, error) {
 		out = append(out, node.SqlString())
 	}
 	return out, nil
+}
+
+// requalifies reports whether Requalify rewrites every name of stmt.
+func requalifies(stmt ast.Stmt) bool {
+	switch n := stmt.(type) {
+	case *ast.CreateStmt, *ast.IndexStmt, *ast.ViewStmt, *ast.CreateFunctionStmt:
+		return true
+	case *ast.GrantStmt:
+		// Objects are RangeVars or ObjectWithArgs for these; for a schema, a
+		// type or ALL ... IN SCHEMA they are bare names.
+		switch n.Objtype {
+		case ast.OBJECT_TABLE, ast.OBJECT_SEQUENCE, ast.OBJECT_FUNCTION, ast.OBJECT_PROCEDURE, ast.OBJECT_ROUTINE:
+			return n.Targtype == ast.ACL_TARGET_OBJECT
+		}
+	}
+	return false
 }
 
 // requalifyName changes the schema of name, a qualified name as a list of

@@ -19,6 +19,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/mterrors"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
 func TestRequalify(t *testing.T) {
@@ -82,4 +85,21 @@ CREATE VIEW a.v AS SELECT id FROM a.t;
 
 	_, err = Requalify("CREATE TABLE (", "a", "b")
 	require.Error(t, err)
+}
+
+// TestRequalify_RefusesWhatItDoesNotRewrite requires a statement with a name
+// Requalify would miss to fail, not keep that name in the old schema.
+func TestRequalify_RefusesWhatItDoesNotRewrite(t *testing.T) {
+	for _, stmt := range []string{
+		"CREATE TYPE a.e AS ENUM ('x')",
+		"CREATE DOMAIN a.d AS integer CHECK (VALUE > 0)",
+		"CREATE TRIGGER tr BEFORE INSERT ON a.t FOR EACH ROW EXECUTE FUNCTION a.tf()",
+		"GRANT USAGE ON SCHEMA a TO PUBLIC",
+		"GRANT SELECT ON ALL TABLES IN SCHEMA a TO PUBLIC",
+		"CREATE TABLE a.t (id bigint); CREATE TYPE a.e AS ENUM ('x')",
+	} {
+		_, err := Requalify(stmt, "a", "b")
+		require.ErrorContains(t, err, "requalify does not support", stmt)
+		assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err), stmt)
+	}
 }
