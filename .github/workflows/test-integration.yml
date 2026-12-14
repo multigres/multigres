@@ -23,6 +23,36 @@ on:
 permissions: {}
 
 jobs:
+  # Asks Trunk Dynamic CI which of this workflow's jobs the pull request
+  # needs. The gated jobs read its outputs, and run whenever it gives no
+  # answer: on every event other than pull_request, and on pull requests from
+  # forks, which have no token.
+  dynamic-ci:
+    name: Dynamic CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    # TRUNK_API_TOKEN is a secret of the ci environment.
+    environment:
+      name: ci
+      deployment: false
+    outputs:
+      test-integration: ${{ steps.dynamic-ci.outputs.test-integration }}
+      test-integration-matrix: ${{ steps.dynamic-ci.outputs.test-integration-matrix }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          clean: false
+          persist-credentials: false
+      - id: dynamic-ci
+        name: Trunk Dynamic CI
+        uses: trunk-io/dynamic-ci@eeb2b20e389285b0f4a8f6d456b2ab5152c054aa # v0.1.16
+        with:
+          token: ${{ secrets.TRUNK_API_TOKEN }}
+
   test-integration:
     # One job per slice of the end-to-end tree. Tests inside a package run
     # sequentially, so the three packages that each take 10-20 minutes are
@@ -30,48 +60,34 @@ jobs:
     # fits in one job. The slice names are required status checks in the
     # main branch ruleset, so renaming or adding one means updating it.
     name: Integration (${{ matrix.name }})
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.test-integration != 'false'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: rest
-            topology: multigres
-            packages: ./go/test/endtoend/...
-            skip_packages: /endtoend/(multiorch|queryserving|multipooler)$
-          - name: multiorch-1
-            topology: multigres
-            packages: ./go/test/endtoend/multiorch/
-            shard: 1/3
-          - name: multiorch-2
-            topology: multigres
-            packages: ./go/test/endtoend/multiorch/
-            shard: 2/3
-          - name: multiorch-3
-            topology: multigres
-            packages: ./go/test/endtoend/multiorch/
-            shard: 3/3
-          - name: queryserving-1
-            topology: multigres
-            packages: ./go/test/endtoend/queryserving/
-            shard: 1/2
-          - name: queryserving-2
-            topology: multigres
-            packages: ./go/test/endtoend/queryserving/
-            shard: 2/2
-          - name: multipooler
-            topology: multigres
-            packages: ./go/test/endtoend/multipooler/
-          # Runs the query-serving tests against a single Minigres process
-          # instead of a Multigres shard; tests that need Multiorch, replicas
-          # or several gateways skip themselves.
-          - name: minigres-queryserving-1
-            topology: minigres
-            packages: ./go/test/endtoend/queryserving/ ./go/test/endtoend/queryserving/pgparity/
-            shard: 1/2
-          - name: minigres-queryserving-2
-            topology: minigres
-            packages: ./go/test/endtoend/queryserving/ ./go/test/endtoend/queryserving/pgparity/
-            shard: 2/2
+      # The rows are a JSON literal so that Trunk Dynamic CI can send back
+      # only the slices a pull request needs, as test-integration-matrix. The
+      # literal is the whole matrix, and is used whenever Trunk sends nothing.
+      #
+      # The minigres rows run the query-serving tests against a single
+      # Minigres process instead of a Multigres shard; tests that need
+      # Multiorch, replicas or several gateways skip themselves.
+      matrix: >-
+        ${{ fromJSON(
+          needs.dynamic-ci.outputs.test-integration-matrix ||
+          '{"include":[
+            {"name":"rest","topology":"multigres","packages":"./go/test/endtoend/...","skip_packages":"/endtoend/(multiorch|queryserving|multipooler)$"},
+            {"name":"multiorch-1","topology":"multigres","packages":"./go/test/endtoend/multiorch/","shard":"1/3"},
+            {"name":"multiorch-2","topology":"multigres","packages":"./go/test/endtoend/multiorch/","shard":"2/3"},
+            {"name":"multiorch-3","topology":"multigres","packages":"./go/test/endtoend/multiorch/","shard":"3/3"},
+            {"name":"queryserving-1","topology":"multigres","packages":"./go/test/endtoend/queryserving/","shard":"1/2"},
+            {"name":"queryserving-2","topology":"multigres","packages":"./go/test/endtoend/queryserving/","shard":"2/2"},
+            {"name":"multipooler","topology":"multigres","packages":"./go/test/endtoend/multipooler/"},
+            {"name":"minigres-queryserving-1","topology":"minigres","packages":"./go/test/endtoend/queryserving/ ./go/test/endtoend/queryserving/pgparity/","shard":"1/2"},
+            {"name":"minigres-queryserving-2","topology":"minigres","packages":"./go/test/endtoend/queryserving/ ./go/test/endtoend/queryserving/pgparity/","shard":"2/2"}
+          ]}'
+        ) }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
@@ -172,3 +188,19 @@ jobs:
           report_type: test_results
           flags: integration${{ matrix.topology == 'minigres' && '-minigres' || '' }}
           fail_ci_if_error: false
+
+  # Reports one result for the whole matrix. A slice that Trunk Dynamic CI
+  # skips never reports its own check, so this is the check to require once
+  # slices can be skipped. Never gate this job.
+  test-integration-pass:
+    name: Integration (all slices)
+    needs: [test-integration]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that every slice passed or was skipped
+        env:
+          RESULT: ${{ needs.test-integration.result }}
+        run: |
+          echo "test-integration: ${RESULT}"
+          [[ "${RESULT}" =~ ^(success|skipped)$ ]]
