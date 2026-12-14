@@ -51,7 +51,10 @@ import (
 //     fence (fence_acks.go). A refresh is a hint: its result is only logged,
 //     and a shard still missing its ack is refreshed again with backoff,
 //     looking its primary up again each time, since a failover may have moved
-//     it. Only the acks decide.
+//     it. When the shard's registered primary (shard_primary.go) registered
+//     under a newer rule than the one the topology's primary advertises, the
+//     topology has not caught up with a failover, and the registered pooler
+//     is refreshed instead (fenceNudgeTarget). Only the acks decide.
 //  3. Commit. One catalog write moves every fence of the call to FENCED, at
 //     one new version, after checking under the catalog_state lock that each
 //     still exists as the operation's FENCING fence and that every shard that
@@ -176,6 +179,9 @@ type fenceProgress struct {
 	// shard id order. A shard is in the scope of at most one fence of a call,
 	// since a call's scopes do not overlap.
 	missing []*shardingcatalog.Shard
+	// registered maps a shard id to its registered primary, which tells a
+	// refresh where to go when the topology lags (fenceNudgeTarget).
+	registered map[int64]shardRegistration
 }
 
 // fenceAckProgress reports, against snap and the recorded acks, how far the
@@ -184,7 +190,7 @@ type fenceProgress struct {
 // owes nothing. The fences are looked up by id, so the acks of another fence
 // on the same scope never count.
 func fenceAckProgress(snap *shardingcatalog.Snapshot, operationID string, fences []catalogFence, acks fenceAckState) fenceProgress {
-	var p fenceProgress
+	p := fenceProgress{registered: acks.primaries}
 	for _, c := range fences {
 		f, ok := snap.FenceByID(c.fenceID)
 		if !ok || f.OperationID() != operationID {
@@ -382,9 +388,13 @@ func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceSto
 	nudges := map[int64]*nudge{}
 	returned := make(chan int64)
 	var missing []*shardingcatalog.Shard
+	var registered map[int64]shardRegistration
 	var lastErr string
 	for {
 		progress, err := store.readFenceProgress(ctx, operationID, fences)
+		if err == nil {
+			registered = progress.registered
+		}
 		switch {
 		case ctx.Err() != nil:
 			return catalogVersions{}, missing, ctx.Err()
@@ -433,8 +443,9 @@ func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceSto
 				continue
 			}
 			n.running = true
+			reg := registered[sh.ID()]
 			go func() {
-				if err := pm.nudgeFenceShard(ctx, sh, refresh); err != nil && ctx.Err() == nil {
+				if err := pm.nudgeFenceShard(ctx, sh, reg, refresh); err != nil && ctx.Err() == nil {
 					pm.logger.WarnContext(ctx, "failed to refresh the fences of a shard in scope; retrying while it has not acknowledged",
 						"operation_id", operationID, "shard", shardName(sh), "error", err)
 				}
@@ -476,11 +487,14 @@ func fenceWaitFinal(err error) bool {
 	return false
 }
 
-// nudgeFenceShard calls RefreshFences with req on the routing primary of
-// shard, found again in the topology on every call, whatever its serving
-// status: an unmanaged pooler whose postgres is down stays routing primary
-// and still answers. The catalog primary refreshes its own shard in process.
-func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingcatalog.Shard, req *multipoolermanagerdatapb.RefreshFencesRequest) error {
+// nudgeFenceShard calls RefreshFences with req on the pooler of shard that
+// fenceNudgeTarget picks, given reg, the shard's registered primary (zero when
+// unknown), from the shard's topology records, which it reads again on every
+// call.
+// The pick ignores serving status: an unmanaged pooler whose postgres is down
+// stays routing primary and still answers. The catalog primary refreshes its
+// own shard in process.
+func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingcatalog.Shard, reg shardRegistration, req *multipoolermanagerdatapb.RefreshFencesRequest) error {
 	own := pm.record.ShardRef()
 	if sh.TableGroup().Name() == own.GetTableGroup() && sh.Name() == own.GetShard() {
 		_, err := pm.RefreshFences(ctx, req)
@@ -489,16 +503,50 @@ func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingc
 	if pm.config.ManagerClient == nil {
 		return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler has no client to reach the poolers in scope with")
 	}
-	primary, err := commonconsensus.FindRoutingPrimary(ctx, pm.topoClient, &clustermetadatapb.ShardRef{
+	poolers, err := commonconsensus.ShardPoolers(ctx, pm.topoClient, &clustermetadatapb.ShardRef{
 		Database: own.GetDatabase(), TableGroup: sh.TableGroup().Name(), Shard: sh.Name(),
 	})
 	if err != nil {
 		return err
 	}
-	if _, err := pm.config.ManagerClient.RefreshFences(ctx, primary, req); err != nil {
-		return mterrors.Wrapf(mterrors.FromGRPC(err), "pooler %s", topoclient.ComponentIDString(primary.GetId()))
+	target := fenceNudgeTarget(poolers, reg)
+	if target == nil {
+		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "no routing primary of %s/%s/%s is registered",
+			own.GetDatabase(), sh.TableGroup().Name(), sh.Name())
+	}
+	if _, err := pm.config.ManagerClient.RefreshFences(ctx, target, req); err != nil {
+		return mterrors.Wrapf(mterrors.FromGRPC(err), "pooler %s", topoclient.ComponentIDString(target.GetId()))
 	}
 	return nil
+}
+
+// fenceNudgeTarget picks, among a shard's poolers, the one to refresh: the
+// routing primary the topology names (commonconsensus.RoutingPrimaryOf),
+// unless reg, the shard's registered primary, registered under a newer rule
+// than that one advertises. Then the topology has not caught up with a
+// failover, and the routing primary it names was deposed: its ack would not
+// count. The registered pooler is picked instead, found by its pooler_id
+// among the same records: it had a record before its promotion, only the
+// record's routing state lags. If it is not listed, the routing primary is
+// picked, as before the registration existed. Nil when there is neither. A
+// zero reg picks the routing primary: no rule reads as the lowest, and no
+// pooler_id matches no record.
+//
+// The pick only decides where the refresh goes. The pooler it reaches acks
+// only if it is routing primary itself, and the ack counts only under the
+// registered rule or a newer one (fenceAckState), so a wrong pick costs a
+// refresh, never a wrong commit.
+func fenceNudgeTarget(poolers []*clustermetadatapb.Multipooler, reg shardRegistration) *clustermetadatapb.Multipooler {
+	primary := commonconsensus.RoutingPrimaryOf(poolers)
+	if primary != nil && commonconsensus.CompareRuleNumbers(primary.GetRoutingState().GetRule(), reg.rule) >= 0 {
+		return primary
+	}
+	for _, p := range poolers {
+		if string(topoclient.ComponentIDString(p.GetId())) == reg.poolerID {
+			return p
+		}
+	}
+	return primary
 }
 
 // nudgeUnfencedShards calls RefreshFences, at least at version, on the routing
@@ -517,7 +565,7 @@ func (pm *MultipoolerManager) nudgeUnfencedShards(ctx context.Context, shards []
 	for _, sh := range shards {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			if err := pm.nudgeFenceShard(ctx, sh, req); err != nil {
+			if err := pm.nudgeFenceShard(ctx, sh, shardRegistration{}, req); err != nil {
 				pm.logger.InfoContext(ctx, "failed to refresh the fences of an unfenced shard; it reopens at its next re-read",
 					"shard", shardName(sh), "error", err)
 			}
@@ -603,8 +651,8 @@ func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string
 	return versions, deleted, nil
 }
 
-// loadFenceAcks reads the catalog, as a snapshot, every ack and the rule of
-// every shard's registered primary, in the caller's transaction.
+// loadFenceAcks reads the catalog, as a snapshot, every ack and every
+// shard's registered primary, in the caller's transaction.
 func loadFenceAcks(ctx context.Context, tx executor.InternalTx) (*shardingcatalog.Snapshot, fenceAckState, error) {
 	snap, err := loadCatalogSnapshot(ctx, tx)
 	if err != nil {
@@ -614,11 +662,11 @@ func loadFenceAcks(ctx context.Context, tx executor.InternalTx) (*shardingcatalo
 	if err != nil {
 		return nil, fenceAckState{}, err
 	}
-	rules, err := readShardPrimaryRules(ctx, tx)
+	primaries, err := readShardPrimaries(ctx, tx)
 	if err != nil {
 		return nil, fenceAckState{}, err
 	}
-	return snap, fenceAckState{acks: acks, primaryRules: rules}, nil
+	return snap, fenceAckState{acks: acks, primaries: primaries}, nil
 }
 
 // applyFenceCommit is the catalogWriter body of step 3 (planFenceCommit),

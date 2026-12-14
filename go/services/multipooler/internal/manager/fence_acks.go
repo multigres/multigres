@@ -149,14 +149,14 @@ func readFenceAcks(ctx context.Context, tx executor.InternalTx) (map[fenceAckKey
 }
 
 // fenceAckState is what a check of the acks reads: every recorded ack, with
-// the rule it was sent under, and the rule of every shard's registered
-// primary (shard_primary.go).
+// the rule it was sent under, and every shard's registered primary
+// (shard_primary.go).
 type fenceAckState struct {
 	// acks maps each recorded ack to the rule its sender was primary under,
 	// nil for a sender with none (an unmanaged pooler).
 	acks map[fenceAckKey]*clustermetadatapb.RuleNumber
-	// primaryRules maps a shard id to the rule of its registered primary.
-	primaryRules map[int64]*clustermetadatapb.RuleNumber
+	// primaries maps a shard id to its registered primary.
+	primaries map[int64]shardRegistration
 }
 
 // counts reports whether the shard's ack of the fence counts: it is
@@ -169,11 +169,11 @@ func (st fenceAckState) counts(fenceID, shardID int64) bool {
 	if !acked {
 		return false
 	}
-	recorded, ok := st.primaryRules[shardID]
+	registered, ok := st.primaries[shardID]
 	if !ok {
 		return true
 	}
-	return rule != nil && commonconsensus.CompareRuleNumbers(rule, recorded) >= 0
+	return rule != nil && commonconsensus.CompareRuleNumbers(rule, registered.rule) >= 0
 }
 
 // recordFenceAcks records acks in one transaction (see the file comment). An

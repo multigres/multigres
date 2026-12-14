@@ -60,9 +60,9 @@ import (
 // rule or a newer one (fenceAckState):
 //
 //   - B registered and read before the fence was raised: the commit sees B's
-//     rule, newer than A's, and A's ack does not count. FenceScopes keeps
-//     refreshing the shard's primary, which is B once its record is in the
-//     topology, and B acks under its own rule.
+//     rule, newer than A's, and A's ack does not count. FenceScopes
+//     refreshes B, found by its registered pooler_id while the topology
+//     still names A (fenceNudgeTarget), and B acks under its own rule.
 //   - B reads after the fence was raised: it sees the fence and never opens.
 //   - B has not read yet: its gate is unread and refuses work, so A's ack is
 //     safe to count.
@@ -106,9 +106,9 @@ ON CONFLICT (shard_id) DO UPDATE
 	WHERE (EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (p.coordinator_term, p.leader_subterm)
 RETURNING p.shard_id`
 
-	// selectShardPrimaryRulesSQL reads every shard's registered rule. The
+	// selectShardPrimariesSQL reads every shard's registered primary. The
 	// table holds at most one row per shard.
-	selectShardPrimaryRulesSQL = `SELECT shard_id, coordinator_term, leader_subterm FROM multigres.shard_primary`
+	selectShardPrimariesSQL = `SELECT shard_id, coordinator_term, leader_subterm, pooler_id FROM multigres.shard_primary`
 )
 
 // shardPrimaryWaitTimeout bounds how long a fence read waits for the
@@ -184,23 +184,30 @@ func checkShardPrimaryRegistration(req *multipoolermanagerdatapb.RegisterShardPr
 	return nil
 }
 
-// readShardPrimaryRules returns every shard's registered primary rule, by
-// shard id, in the caller's transaction.
-func readShardPrimaryRules(ctx context.Context, tx executor.InternalTx) (map[int64]*clustermetadatapb.RuleNumber, error) {
-	result, err := tx.Query(ctx, selectShardPrimaryRulesSQL)
+// shardRegistration is a shard's registered primary: the rule it registered
+// under and its pooler_id (a topoclient.ComponentIDString).
+type shardRegistration struct {
+	rule     *clustermetadatapb.RuleNumber
+	poolerID string
+}
+
+// readShardPrimaries returns every shard's registered primary, by shard id,
+// in the caller's transaction.
+func readShardPrimaries(ctx context.Context, tx executor.InternalTx) (map[int64]shardRegistration, error) {
+	result, err := tx.Query(ctx, selectShardPrimariesSQL)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read the shard primaries")
 	}
-	rules := make(map[int64]*clustermetadatapb.RuleNumber, len(result.Rows))
+	primaries := make(map[int64]shardRegistration, len(result.Rows))
 	for _, row := range result.Rows {
 		var shardID int64
-		rule := &clustermetadatapb.RuleNumber{}
-		if err := executor.ScanRow(row, &shardID, &rule.CoordinatorTerm, &rule.LeaderSubterm); err != nil {
+		reg := shardRegistration{rule: &clustermetadatapb.RuleNumber{}}
+		if err := executor.ScanRow(row, &shardID, &reg.rule.CoordinatorTerm, &reg.rule.LeaderSubterm, &reg.poolerID); err != nil {
 			return nil, mterrors.Wrap(err, "failed to read a shard primary")
 		}
-		rules[shardID] = rule
+		primaries[shardID] = reg
 	}
-	return rules, nil
+	return primaries, nil
 }
 
 // shardPrimaryRegistration is this pooler's registration as its shard's

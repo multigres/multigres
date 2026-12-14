@@ -27,6 +27,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
@@ -46,7 +47,7 @@ func TestFenceAckState_Counts(t *testing.T) {
 	state := func(ackRule, recorded *clustermetadatapb.RuleNumber) fenceAckState {
 		st := fenceAckState{acks: map[fenceAckKey]*clustermetadatapb.RuleNumber{ack: ackRule}}
 		if recorded != nil {
-			st.primaryRules = map[int64]*clustermetadatapb.RuleNumber{41: recorded}
+			st.primaries = map[int64]shardRegistration{41: {rule: recorded}}
 		}
 		return st
 	}
@@ -76,7 +77,7 @@ func TestFenceAckState_Counts(t *testing.T) {
 func TestFenceScopes_AckFromADeposedPrimaryDoesNotCount(t *testing.T) {
 	setup := func(t *testing.T, newPrimaryAcks bool) *coordinatorEnv {
 		env := newCoordinatorEnv(t)
-		env.store.registerPrimary(shardOrders, ruleOf(2, 0)) // B, before the fence
+		env.store.registerPrimary(shardOrders, ruleOf(2, 0), "") // B, before the fence
 		var mu sync.Mutex
 		calls := 0
 		env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
@@ -120,12 +121,74 @@ func TestFenceScopes_AckFromADeposedPrimaryDoesNotCount(t *testing.T) {
 	})
 }
 
-func TestReadFenceAcksAndPrimaryRules(t *testing.T) {
+// When the topology still names the deposed primary A, FenceScopes refreshes
+// the registered primary B, found by its pooler_id among the shard's records,
+// and commits on B's ack without waiting for the topology to catch up. A is
+// never refreshed.
+func TestFenceScopes_RefreshesTheRegisteredPrimaryWhileTheTopologyLags(t *testing.T) {
+	env := newCoordinatorEnv(t)
+	// B's record exists, from before its promotion, and still reads replica.
+	env.addPooler(t, "cell2", "orders-0-inf-b", "orders", "0-inf", tgOrders,
+		clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, clustermetadatapb.PoolerServingStatus_SERVING, clustermetadatapb.PoolerLifecycleStatus_LIFECYCLE_ACTIVE)
+	b := string(topoclient.ComponentIDString(&clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell2", Name: "orders-0-inf-b"}))
+	env.store.registerPrimary(shardOrders, ruleOf(2, 0), b)
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+		switch pooler {
+		case "orders-0-inf-b":
+			env.store.ackShardUnder(shardOrders, ruleOf(2, 0))
+		case "orders-0-inf":
+			env.store.ackShardUnder(shardOrders, ruleOf(1, 0))
+		default:
+			env.store.ackShard(env.shardOf[pooler])
+		}
+		return nil
+	})
+
+	o := env.run(t, fence(importOp, "orders", ""))
+	require.NoError(t, o.err)
+	assert.Equal(t, fenceStateFenced, env.store.fence(whole(tgOrders)).state)
+	assert.Contains(t, env.client.callsTo(), "orders-0-inf-b")
+	assert.NotContains(t, env.client.callsTo(), "orders-0-inf", "the deposed primary is not refreshed")
+}
+
+func TestFenceNudgeTarget(t *testing.T) {
+	pooler := func(name string, role clustermetadatapb.RoutingRole, rule *clustermetadatapb.RuleNumber) *clustermetadatapb.Multipooler {
+		return &clustermetadatapb.Multipooler{
+			Id:           &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: name},
+			RoutingState: &clustermetadatapb.RoutingState{Role: role, Rule: rule},
+		}
+	}
+	idOf := func(p *clustermetadatapb.Multipooler) string { return string(topoclient.ComponentIDString(p.GetId())) }
+	a := pooler("a", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, ruleOf(1, 0))
+	b := pooler("b", clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, nil)
+	bPrimary := pooler("b", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, ruleOf(2, 0))
+	for name, tc := range map[string]struct {
+		poolers []*clustermetadatapb.Multipooler
+		reg     shardRegistration
+		want    *clustermetadatapb.Multipooler
+	}{
+		"no registration: the routing primary":          {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{}, a},
+		"registered under the primary's rule":           {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{ruleOf(1, 0), idOf(a)}, a},
+		"the topology caught up":                        {[]*clustermetadatapb.Multipooler{a, bPrimary}, shardRegistration{ruleOf(2, 0), idOf(b)}, bPrimary},
+		"the topology lags: the registered pooler":      {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{ruleOf(2, 0), idOf(b)}, b},
+		"no routing primary: the registered pooler":     {[]*clustermetadatapb.Multipooler{b}, shardRegistration{ruleOf(2, 0), idOf(b)}, b},
+		"the registered pooler is not listed":           {[]*clustermetadatapb.Multipooler{a}, shardRegistration{ruleOf(2, 0), idOf(b)}, a},
+		"a registration with no pooler_id":              {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{rule: ruleOf(2, 0)}, a},
+		"neither a routing primary nor a listed pooler": {[]*clustermetadatapb.Multipooler{b}, shardRegistration{ruleOf(2, 0), "multipooler-zone1-c"}, nil},
+		"no poolers": {nil, shardRegistration{ruleOf(2, 0), idOf(b)}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Same(t, tc.want, fenceNudgeTarget(tc.poolers, tc.reg))
+		})
+	}
+}
+
+func TestReadFenceAcksAndShardPrimaries(t *testing.T) {
 	tx := newFakeRoutingTx()
 	tx.results[selectFenceAcksSQL] = mock.MakeQueryResult([]string{"fence_id", "shard_id", "coordinator_term", "leader_subterm"},
 		[][]any{{7, 41, 2, 3}, {7, 42, nil, nil}})
-	tx.results[selectShardPrimaryRulesSQL] = mock.MakeQueryResult([]string{"shard_id", "coordinator_term", "leader_subterm"},
-		[][]any{{41, 2, 1}})
+	tx.results[selectShardPrimariesSQL] = mock.MakeQueryResult([]string{"shard_id", "coordinator_term", "leader_subterm", "pooler_id"},
+		[][]any{{41, 2, 1, "multipooler-zone1-b"}})
 
 	acks, err := readFenceAcks(context.Background(), tx)
 	require.NoError(t, err)
@@ -134,9 +197,9 @@ func TestReadFenceAcksAndPrimaryRules(t *testing.T) {
 		{fenceID: 7, shardID: 42}: nil, // sent under no rule
 	}, acks)
 
-	rules, err := readShardPrimaryRules(context.Background(), tx)
+	primaries, err := readShardPrimaries(context.Background(), tx)
 	require.NoError(t, err)
-	assert.Equal(t, map[int64]*clustermetadatapb.RuleNumber{41: ruleOf(2, 1)}, rules)
+	assert.Equal(t, map[int64]shardRegistration{41: {rule: ruleOf(2, 1), poolerID: "multipooler-zone1-b"}}, primaries)
 }
 
 func TestCheckShardPrimaryRegistration(t *testing.T) {

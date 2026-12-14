@@ -148,7 +148,9 @@ type MultipoolerManagerClient interface {
 	//     primary registered (RegisterShardPrimary), or a newer one, so a
 	//     primary deposed before a newer one registered cannot ack for the
 	//     shard. Shards still missing an ack are refreshed again with backoff,
-	//     finding their primary again each time.
+	//     finding their primary again each time: the routing primary the
+	//     topology names, or, when it advertises an older rule than the
+	//     registered one, the registered pooler.
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
@@ -708,7 +710,9 @@ type MultipoolerManagerServer interface {
 	//     primary registered (RegisterShardPrimary), or a newer one, so a
 	//     primary deposed before a newer one registered cannot ack for the
 	//     shard. Shards still missing an ack are refreshed again with backoff,
-	//     finding their primary again each time.
+	//     finding their primary again each time: the routing primary the
+	//     topology names, or, when it advertises an older rule than the
+	//     registered one, the registered pooler.
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//

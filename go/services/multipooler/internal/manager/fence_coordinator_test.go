@@ -46,11 +46,10 @@ type fakeFenceStore struct {
 	cat  *routingCatalog
 	acks map[fenceAckKey]bool
 	// ackRules are the rules acks were sent under; an ack with none is sent
-	// under no rule. primaryRules are the rules of the shards' registered
-	// primaries.
-	ackRules     map[fenceAckKey]*clustermetadatapb.RuleNumber
-	primaryRules map[int64]*clustermetadatapb.RuleNumber
-	nextID       int64
+	// under no rule. primaries are the shards' registered primaries.
+	ackRules  map[fenceAckKey]*clustermetadatapb.RuleNumber
+	primaries map[int64]shardRegistration
+	nextID    int64
 	// writes records every write that changed the catalog, in order.
 	writes []fakeFenceWrite
 	// reads counts readFenceProgress calls.
@@ -76,7 +75,7 @@ type fakeFenceWrite struct {
 func newFakeFenceStore(fences ...catalogFence) *fakeFenceStore {
 	return &fakeFenceStore{
 		cat: unfencedCatalog(fences...), acks: map[fenceAckKey]bool{}, nextID: 500,
-		ackRules: map[fenceAckKey]*clustermetadatapb.RuleNumber{}, primaryRules: map[int64]*clustermetadatapb.RuleNumber{},
+		ackRules: map[fenceAckKey]*clustermetadatapb.RuleNumber{}, primaries: map[int64]shardRegistration{},
 	}
 }
 
@@ -250,16 +249,16 @@ func (s *fakeFenceStore) ackShardUnder(shardID int64, rule *clustermetadatapb.Ru
 	}
 }
 
-// registerPrimary registers, as RegisterShardPrimary does, a primary of
-// shardID under rule.
-func (s *fakeFenceStore) registerPrimary(shardID int64, rule *clustermetadatapb.RuleNumber) {
+// registerPrimary registers, as RegisterShardPrimary does, pooler as the
+// primary of shardID under rule. pooler is a topology component id, or empty.
+func (s *fakeFenceStore) registerPrimary(shardID int64, rule *clustermetadatapb.RuleNumber, pooler string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.primaryRules[shardID] = rule
+	s.primaries[shardID] = shardRegistration{rule: rule, poolerID: pooler}
 }
 
-// ackState is the store's acks and registered primaries' rules as the
-// catalog reads them.
+// ackState is the store's acks and registered primaries as the catalog reads
+// them.
 // Caller holds mu.
 func (s *fakeFenceStore) ackState() fenceAckState {
 	st := ackedBy(s.acks)
@@ -268,7 +267,7 @@ func (s *fakeFenceStore) ackState() fenceAckState {
 			st.acks[k] = rule
 		}
 	}
-	st.primaryRules = s.primaryRules
+	st.primaries = s.primaries
 	return st
 }
 
@@ -1102,8 +1101,8 @@ func TestFenceScopes_ThroughTheCatalog(t *testing.T) {
 	// Every read of the acks finds commerce 80-inf's.
 	env.expect("^"+regexp.QuoteMeta(selectFenceAcksSQL)+"$", []string{"fence_id", "shard_id", "coordinator_term", "leader_subterm"},
 		[][]any{{int64(500), int64(12), int64(1), int64(0)}})
-	env.expect("^"+regexp.QuoteMeta(selectShardPrimaryRulesSQL)+"$", []string{"shard_id", "coordinator_term", "leader_subterm"},
-		[][]any{{int64(12), int64(1), int64(0)}})
+	env.expect("^"+regexp.QuoteMeta(selectShardPrimariesSQL)+"$", []string{"shard_id", "coordinator_term", "leader_subterm", "pooler_id"},
+		[][]any{{int64(12), int64(1), int64(0), "multipooler-cell2-commerce-80-inf"}})
 	env.expectCatalogWrite(fenceWriteResults([]any{500, importOp, 3, 12, fenceStateFencing, 6}))
 	// The raise reads the catalog before its insert, with no fence yet.
 	env.qs.PrependQueryPatternOnce("^"+regexp.QuoteMeta(selectFencesSQL)+"$", fenceResult())
