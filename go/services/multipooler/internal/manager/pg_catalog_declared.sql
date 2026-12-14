@@ -148,6 +148,14 @@ CREATE TABLE multigres.foreign_tablegroup (
 	connection_id bigint NOT NULL UNIQUE REFERENCES multigres.connections (connection_id)
 );
 
+CREATE TABLE multigres.shard_primary (
+	shard_id         bigint PRIMARY KEY REFERENCES multigres.shard (shard_id) ON DELETE CASCADE,
+	coordinator_term bigint NOT NULL,
+	leader_subterm   bigint NOT NULL,
+	pooler_id        text   NOT NULL,
+	registered_at    timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE VIEW multigres.operations AS
 SELECT operation_id, kind, state,
        (request->>'tablegroup_id')::bigint AS tablegroup_id,

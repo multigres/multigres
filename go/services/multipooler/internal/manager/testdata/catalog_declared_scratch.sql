@@ -26,6 +26,8 @@ CREATE TABLE scratch.admission_fence_ack (fence_id BIGINT NOT NULL REFERENCES sc
 
 CREATE TABLE scratch.foreign_tablegroup (tablegroup_id BIGINT PRIMARY KEY REFERENCES scratch.tablegroup(tablegroup_id), connection_id BIGINT NOT NULL UNIQUE REFERENCES scratch.connections(connection_id));
 
+CREATE TABLE scratch.shard_primary (shard_id BIGINT PRIMARY KEY REFERENCES scratch.shard(shard_id) ON DELETE CASCADE, coordinator_term BIGINT NOT NULL, leader_subterm BIGINT NOT NULL, pooler_id TEXT NOT NULL, registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+
 CREATE VIEW scratch.operations AS SELECT operation_id, kind, state, CAST((request ->> 'tablegroup_id') AS BIGINT) AS tablegroup_id, request ->> 'name' AS tablegroup_name, request -> 'shards' AS shards, cancel_requested, last_error, created_at, updated_at FROM scratch.operation;
 
 CREATE FUNCTION scratch.cancel_operation (UUID) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
