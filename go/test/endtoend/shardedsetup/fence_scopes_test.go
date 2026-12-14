@@ -31,6 +31,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/multigres/multigres/go/common/shardingcatalog"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multipoolermanagerpb "github.com/multigres/multigres/go/pb/multipoolermanager"
 	mdpb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
@@ -186,15 +187,19 @@ WHERE g.name = $1`, tablegroup)
 func (env *fenceEnv) setPrimaryTerm(t *testing.T, tablegroup, shard string, term int64) (restore func()) {
 	t.Helper()
 	old := env.shardPrimaries(t, tablegroup)[shard]
-	set := func(term, subterm int64) {
-		_, err := env.catalog.ExecContext(context.Background(), `UPDATE multigres.shard_primary r
-SET coordinator_term = $3, leader_subterm = $4
+	env.putShardPrimary(t, tablegroup, shard, shardPrimary{term: term, poolerID: old.poolerID})
+	return func() { env.putShardPrimary(t, tablegroup, shard, old) }
+}
+
+// putShardPrimary overwrites the registered primary of a shard of
+// tablegroup with p, bypassing the registration's never-lower rule.
+func (env *fenceEnv) putShardPrimary(t *testing.T, tablegroup, shard string, p shardPrimary) {
+	t.Helper()
+	_, err := env.catalog.ExecContext(context.Background(), `UPDATE multigres.shard_primary r
+SET coordinator_term = $3, leader_subterm = $4, pooler_id = $5
 FROM multigres.shard s JOIN multigres.tablegroup g USING (tablegroup_id)
-WHERE r.shard_id = s.shard_id AND g.name = $1 AND s.shard_name = $2`, tablegroup, shard, term, subterm)
-		require.NoError(t, err)
-	}
-	set(term, 0)
-	return func() { set(old.term, old.subterm) }
+WHERE r.shard_id = s.shard_id AND g.name = $1 AND s.shard_name = $2`, tablegroup, shard, p.term, p.subterm, p.poolerID)
+	require.NoError(t, err)
 }
 
 // ackedShards returns, by shard name, the pooler that acknowledged each
@@ -327,6 +332,39 @@ func TestFenceScopes_AckUnderAnOlderRuleDoesNotCount(t *testing.T) {
 	assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
 	assert.Contains(t, err.Error(), "customer/0-40", "its ack, under an older rule, does not count")
 	assert.Empty(t, env.fences(t), "the fence is lifted")
+}
+
+// RegisterShardPrimary against the real catalog: a registration under an
+// older rule than the shard's never replaces it, one under a newer rule
+// does, and a shard the catalog does not hold answers NOT_FOUND.
+func TestRegisterShardPrimary_NeverLowersTheRule(t *testing.T) {
+	skipUnlessIntegration(t)
+	setup := getSharedSetup(t)
+	env := newFenceEnv(t, setup)
+	const tg, sh = "customer", "0-40"
+	cur, ok := env.shardPrimaries(t, tg)[sh]
+	require.True(t, ok, "%s/%s has a registered primary", tg, sh)
+	t.Cleanup(func() { env.putShardPrimary(t, tg, sh, cur) })
+	register := func(shard string, term, subterm int64, pooler string) error {
+		_, err := env.manager.RegisterShardPrimary(t.Context(), &mdpb.RegisterShardPrimaryRequest{
+			Tablegroup: tg, Shard: shard, PoolerId: pooler,
+			ConsensusRule: &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: subterm},
+		})
+		return err
+	}
+
+	require.NoError(t, register(sh, cur.term, cur.subterm-1, "older-subterm"))
+	require.NoError(t, register(sh, cur.term-1, cur.subterm+1000, "older-term"))
+	assert.Equal(t, cur, env.shardPrimaries(t, tg)[sh], "an older rule changes nothing")
+
+	require.NoError(t, register(sh, cur.term, cur.subterm, "same-rule"))
+	assert.Equal(t, shardPrimary{term: cur.term, subterm: cur.subterm, poolerID: "same-rule"}, env.shardPrimaries(t, tg)[sh],
+		"the same rule replaces it")
+	require.NoError(t, register(sh, cur.term+1, 0, "newer"))
+	assert.Equal(t, shardPrimary{term: cur.term + 1, poolerID: "newer"}, env.shardPrimaries(t, tg)[sh], "a newer rule replaces it")
+
+	err := register("ff-ffff", cur.term+2, 0, "no-shard")
+	assert.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 }
 
 // A primary that cannot be reached never acknowledges: FenceScopes fails at
