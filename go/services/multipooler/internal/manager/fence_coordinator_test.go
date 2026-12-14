@@ -42,10 +42,15 @@ import (
 // writes run the same planning as the catalog's (planFenceChange,
 // planFenceCommit, planFenceAbandon), each at the next routing version.
 type fakeFenceStore struct {
-	mu     sync.Mutex
-	cat    *routingCatalog
-	acks   map[fenceAckKey]bool
-	nextID int64
+	mu   sync.Mutex
+	cat  *routingCatalog
+	acks map[fenceAckKey]bool
+	// ackRules are the rules acks were sent under; an ack with none is sent
+	// under no rule. primaryRules are the rules of the shards' registered
+	// primaries.
+	ackRules     map[fenceAckKey]*clustermetadatapb.RuleNumber
+	primaryRules map[int64]*clustermetadatapb.RuleNumber
+	nextID       int64
 	// writes records every write that changed the catalog, in order.
 	writes []fakeFenceWrite
 	// reads counts readFenceProgress calls.
@@ -69,7 +74,10 @@ type fakeFenceWrite struct {
 }
 
 func newFakeFenceStore(fences ...catalogFence) *fakeFenceStore {
-	return &fakeFenceStore{cat: unfencedCatalog(fences...), acks: map[fenceAckKey]bool{}, nextID: 500}
+	return &fakeFenceStore{
+		cat: unfencedCatalog(fences...), acks: map[fenceAckKey]bool{}, nextID: 500,
+		ackRules: map[fenceAckKey]*clustermetadatapb.RuleNumber{}, primaryRules: map[int64]*clustermetadatapb.RuleNumber{},
+	}
 }
 
 func (s *fakeFenceStore) raiseFences(_ context.Context, change fenceChange) (fenceChangeResult, error) {
@@ -106,7 +114,7 @@ func (s *fakeFenceStore) readFenceProgress(_ context.Context, operationID string
 		s.readErrs = s.readErrs[1:]
 		return fenceProgress{}, err
 	}
-	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.acks), nil
+	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.ackState()), nil
 }
 
 func (s *fakeFenceStore) commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
@@ -117,7 +125,7 @@ func (s *fakeFenceStore) commitFences(ctx context.Context, operationID string, f
 		s.mu.Unlock()
 		return catalogVersions{}, nil, err
 	}
-	ids, missing, err := planFenceCommit(snapshotOf(s.cat), operationID, fences, s.acks)
+	ids, missing, err := planFenceCommit(snapshotOf(s.cat), operationID, fences, s.ackState())
 	if err != nil || len(ids) == 0 {
 		defer s.mu.Unlock()
 		return catalogVersions{routingVersion: s.cat.routingVersion}, missing, err
@@ -210,6 +218,7 @@ func (s *fakeFenceStore) deleteLocked(kind string, ids ...int64) {
 	for k := range s.acks {
 		if slices.Contains(ids, k.fenceID) {
 			delete(s.acks, k)
+			delete(s.ackRules, k)
 		}
 	}
 	s.cat.routingVersion = next
@@ -224,16 +233,55 @@ func (s *fakeFenceStore) unfence(id int64) {
 }
 
 // ackShard records, as AckFences does, an ack by shardID of every fence
-// covering it.
-func (s *fakeFenceStore) ackShard(shardID int64) {
+// covering it, sent under no rule.
+func (s *fakeFenceStore) ackShard(shardID int64) { s.ackShardUnder(shardID, nil) }
+
+// ackShardUnder is ackShard by a primary under rule.
+func (s *fakeFenceStore) ackShardUnder(shardID int64, rule *clustermetadatapb.RuleNumber) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sh := s.cat.shards[shardID]
 	for _, f := range s.cat.fences {
 		if f.scope.tablegroupID == sh.tablegroupID && (f.scope.shardID == 0 || f.scope.shardID == shardID) {
-			s.acks[fenceAckKey{fenceID: f.fenceID, shardID: shardID}] = true
+			k := fenceAckKey{fenceID: f.fenceID, shardID: shardID}
+			s.acks[k] = true
+			s.ackRules[k] = rule
 		}
 	}
+}
+
+// registerPrimary registers, as RegisterShardPrimary does, a primary of
+// shardID under rule.
+func (s *fakeFenceStore) registerPrimary(shardID int64, rule *clustermetadatapb.RuleNumber) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.primaryRules[shardID] = rule
+}
+
+// ackState is the store's acks and registered primaries' rules as the
+// catalog reads them.
+// Caller holds mu.
+func (s *fakeFenceStore) ackState() fenceAckState {
+	st := ackedBy(s.acks)
+	for k, rule := range s.ackRules {
+		if _, ok := st.acks[k]; ok {
+			st.acks[k] = rule
+		}
+	}
+	st.primaryRules = s.primaryRules
+	return st
+}
+
+// ackedBy is the ack state of acks, each sent under no rule, with no
+// registered primaries: every ack counts.
+func ackedBy(acks map[fenceAckKey]bool) fenceAckState {
+	st := fenceAckState{acks: map[fenceAckKey]*clustermetadatapb.RuleNumber{}}
+	for k, ok := range acks {
+		if ok {
+			st.acks[k] = nil
+		}
+	}
+	return st
 }
 
 // fence returns the fence row on scope, or nil.
@@ -439,22 +487,22 @@ func TestFenceAckProgress(t *testing.T) {
 
 	t.Run("a tablegroup fence needs every preparing and active shard", func(t *testing.T) {
 		cat := unfencedCatalog(orders, shard)
-		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders, shard}, map[fenceAckKey]bool{{7, shardOrders}: true})
+		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders, shard}, ackedBy(map[fenceAckKey]bool{{7, shardOrders}: true}))
 		require.NoError(t, p.lifted)
 		assert.Equal(t, []string{"orders/0-80", "orders/80-inf", "commerce/0-40"}, names(p))
 	})
 	t.Run("a retired shard needs none", func(t *testing.T) {
 		cat := unfencedCatalog(orders)
 		cat.shards[shardO80Inf].state = shardStateRetired
-		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, map[fenceAckKey]bool{{7, shardOrders}: true})
+		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(map[fenceAckKey]bool{{7, shardOrders}: true}))
 		assert.Equal(t, []string{"orders/0-80"}, names(p))
 	})
 	t.Run("the shards are those of the catalog read, not of the raise", func(t *testing.T) {
 		cat := unfencedCatalog(orders)
 		acks := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
-		assert.Empty(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, acks).missing)
+		assert.Empty(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(acks)).missing)
 		cat.shards[90] = &catalogShard{id: 90, tablegroupID: tgOrders, name: "80-c0", state: shardStatePreparing}
-		assert.Equal(t, []string{"orders/80-c0"}, names(fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, acks)))
+		assert.Equal(t, []string{"orders/80-c0"}, names(fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(acks))))
 	})
 	t.Run("acks of another fence on the scope never count", func(t *testing.T) {
 		// Fence 7 was lifted, and 9 raised on the same scope: 7's acks, had
@@ -462,15 +510,15 @@ func TestFenceAckProgress(t *testing.T) {
 		again := fenceRow(9, importOp, tgOrders, 0, fenceStateFencing)
 		cat := unfencedCatalog(again)
 		acks := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
-		assert.Len(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{again}, acks).missing, 3)
+		assert.Len(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{again}, ackedBy(acks)).missing, 3)
 	})
 	t.Run("a FENCED fence owes nothing", func(t *testing.T) {
 		done := orders
 		done.state = fenceStateFenced
-		assert.Empty(t, fenceAckProgress(snapshotOf(unfencedCatalog(done)), importOp, []catalogFence{orders}, nil).missing)
+		assert.Empty(t, fenceAckProgress(snapshotOf(unfencedCatalog(done)), importOp, []catalogFence{orders}, fenceAckState{}).missing)
 	})
 	t.Run("a lifted fence fails", func(t *testing.T) {
-		p := fenceAckProgress(snapshotOf(unfencedCatalog(shard)), importOp, []catalogFence{orders, shard}, nil)
+		p := fenceAckProgress(snapshotOf(unfencedCatalog(shard)), importOp, []catalogFence{orders, shard}, fenceAckState{})
 		requireRoutingCode(t, p.lifted, mtrpcpb.Code_FAILED_PRECONDITION,
 			`the fence of operation `+importOp+` on tablegroup "orders" was lifted while FenceScopes waited for its acks`)
 	})
@@ -481,20 +529,20 @@ func TestPlanFenceCommit(t *testing.T) {
 	done := fenceRow(8, importOp, tgSrc, 0, fenceStateFenced)
 	all := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
 
-	ids, missing, err := planFenceCommit(snapshotOf(unfencedCatalog(orders, done)), importOp, []catalogFence{orders, done}, all)
+	ids, missing, err := planFenceCommit(snapshotOf(unfencedCatalog(orders, done)), importOp, []catalogFence{orders, done}, ackedBy(all))
 	require.NoError(t, err)
 	assert.Empty(t, missing)
 	assert.Equal(t, []int64{7}, ids, "only FENCING fences are written")
 
 	cat := unfencedCatalog(orders)
 	delete(all, fenceAckKey{7, shardO80Inf})
-	ids, missing, err = planFenceCommit(snapshotOf(cat), importOp, []catalogFence{orders}, all)
+	ids, missing, err = planFenceCommit(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(all))
 	require.NoError(t, err)
 	assert.Empty(t, ids)
 	require.Len(t, missing, 1)
 	assert.Equal(t, int64(shardO80Inf), missing[0].ID())
 
-	_, _, err = planFenceCommit(snapshotOf(unfencedCatalog()), importOp, []catalogFence{orders}, all)
+	_, _, err = planFenceCommit(snapshotOf(unfencedCatalog()), importOp, []catalogFence{orders}, ackedBy(all))
 	requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, "was lifted")
 }
 
@@ -1052,7 +1100,10 @@ func TestFenceScopes_ThroughTheCatalog(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expect("^SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY$", nil, nil)
 	// Every read of the acks finds commerce 80-inf's.
-	env.expect("^"+regexp.QuoteMeta(selectFenceAcksSQL)+"$", []string{"fence_id", "shard_id"}, [][]any{{int64(500), int64(12)}})
+	env.expect("^"+regexp.QuoteMeta(selectFenceAcksSQL)+"$", []string{"fence_id", "shard_id", "coordinator_term", "leader_subterm"},
+		[][]any{{int64(500), int64(12), int64(1), int64(0)}})
+	env.expect("^"+regexp.QuoteMeta(selectShardPrimaryRulesSQL)+"$", []string{"shard_id", "coordinator_term", "leader_subterm"},
+		[][]any{{int64(12), int64(1), int64(0)}})
 	env.expectCatalogWrite(fenceWriteResults([]any{500, importOp, 3, 12, fenceStateFencing, 6}))
 	// The raise reads the catalog before its insert, with no fence yet.
 	env.qs.PrependQueryPatternOnce("^"+regexp.QuoteMeta(selectFencesSQL)+"$", fenceResult())

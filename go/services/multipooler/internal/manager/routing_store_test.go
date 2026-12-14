@@ -72,7 +72,7 @@ func (f *fakeRoutingTx) writes() []fakeRoutingCall {
 	for _, c := range f.calls {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectRoutingRulesSQL,
-			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL,
+			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL, selectShardPrimaryRulesSQL,
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery, snapshotShardIndicesQuery,
 			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery:
 			continue
