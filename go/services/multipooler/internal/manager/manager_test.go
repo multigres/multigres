@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1059,4 +1060,41 @@ func TestReopenConnections_DoesNotLeakHeartbeatWriters(t *testing.T) {
 		assert.False(t, rt.HeartbeatWriter().IsOpen(), "tracker %d was closed by a reopen and must stay closed", i)
 	}
 	assert.True(t, pm.replTracker.HeartbeatWriter().IsOpen(), "the current tracker must write heartbeats")
+}
+
+// A static leader writes the heartbeat row once per start, not every interval:
+// no replica measures lag from it and no coordinator checks its proof, but the
+// availability probe needs the row.
+func TestOpenConnections_StaticLeaderWritesHeartbeatOnce(t *testing.T) {
+	pm := newGracefulShutdownTestManager(t, nil)
+	queryService := mock.NewQueryService()
+	var writes atomic.Int64
+	queryService.AddQueryPatternWithCallback("INSERT INTO multigres\\.heartbeat", mock.MakeQueryResult([]string{}, [][]any{}),
+		func(string) { writes.Add(1) })
+	pm.qsc = &mockPoolerController{queryService: queryService}
+	pm.config.HeartbeatIntervalMs = 50
+	pm.config.StaticLeader = true
+	pm.stateManager = NewStateManager(pm.logger, pm.record, selfLeaderConsensusStatus, pm.healthStreamer)
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test-set-postgres-mode")
+	require.NoError(t, err)
+	require.NoError(t, pm.stateManager.Mutate(lockCtx, func(s *servingStateMutation) {
+		s.PostgresMode = pgmode.Primary
+	}))
+	pm.actionLock.Release(lockCtx)
+
+	pm.mu.Lock()
+	pm.openConnectionsLocked()
+	pm.mu.Unlock()
+	t.Cleanup(func() {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		pm.closeConnectionsLocked(false /* forReopen */)
+	})
+
+	require.NotNil(t, pm.replTracker)
+	require.Eventually(t, func() bool { return writes.Load() == 1 }, 2*time.Second, 5*time.Millisecond,
+		"a static leader writes the heartbeat row when it starts")
+	time.Sleep(300 * time.Millisecond)
+	assert.EqualValues(t, 1, writes.Load(), "and does not write it again while it stays leader")
+	assert.False(t, pm.replTracker.HeartbeatReader().IsOpen(), "nor reads it while it is the writable primary")
 }

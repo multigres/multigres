@@ -858,8 +858,15 @@ func (pm *MultipoolerManager) closeLocked(ctx context.Context, logMessage string
 // not by querying the database directly. If the type later changes (e.g., via promotion or
 // topology load), StateManager.Mutate will notify the replTracker.
 func (pm *MultipoolerManager) startHeartbeat(ctx context.Context, shardID []byte, poolerID string) error {
-	// Create the replication tracker using the executor's InternalQueryService
-	pm.replTracker = heartbeat.NewReplTracker(pm.qsc.InternalQueryService(), pm.logger, shardID, poolerID, pm.config.HeartbeatIntervalMs)
+	// Create the replication tracker using the executor's InternalQueryService.
+	// A static leader writes the heartbeat row once per start instead of every
+	// interval: it has no replica to measure lag from it and no coordinator to
+	// check its quorum-commit proof, but the availability probe needs the row.
+	newTracker := heartbeat.NewReplTracker
+	if pm.config.StaticLeader {
+		newTracker = heartbeat.NewReplTrackerWriteOnce
+	}
+	pm.replTracker = newTracker(pm.qsc.InternalQueryService(), pm.logger, shardID, poolerID, pm.config.HeartbeatIntervalMs)
 
 	// Register with StateManager and sync to current state. This ensures the
 	// heartbeat writer starts for PRIMARY or the reader starts for REPLICA,
