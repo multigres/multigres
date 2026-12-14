@@ -389,11 +389,14 @@ func (pm *MultipoolerManager) awaitShardPrimaryRegistration(ctx context.Context)
 	done := pm.registerShardPrimary(rule)
 	wait, cancel := context.WithTimeout(ctx, shardPrimaryWaitTimeout)
 	defer cancel()
+	start := time.Now()
 	select {
 	case <-done:
+		pm.metrics.recordShardPrimaryRegistrationWait(ctx, true, time.Since(start))
 		return nil
 	case <-wait.Done():
 	}
+	pm.metrics.recordShardPrimaryRegistrationWait(ctx, false, time.Since(start))
 	cause := wait.Err()
 	pm.shardPrimary.mu.Lock()
 	if pm.shardPrimary.done == done && pm.shardPrimary.lastErr != nil {
