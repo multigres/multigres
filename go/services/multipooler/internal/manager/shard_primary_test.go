@@ -16,6 +16,7 @@ package manager
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -222,14 +224,28 @@ func TestRefreshFences_WaitsForTheShardPrimaryRegistration(t *testing.T) {
 		env.requireAdmits(t)
 	})
 	for _, code := range []mtrpcpb.Code{mtrpcpb.Code_NOT_FOUND, mtrpcpb.Code_UNIMPLEMENTED} {
-		t.Run(code.String()+" ends the wait", func(t *testing.T) {
-			// No catalog, or a catalog primary from before the registration.
+		t.Run(code.String()+" ends the wait, and the registration keeps being tried", func(t *testing.T) {
+			// No catalog or shard yet, or a catalog primary from before the
+			// registration.
+			shortRegistrationBackoff(t)
 			env := newFenceTestEnv(t, fenceTestCommerceID)
 			env.serve(fenceTestSnapshot(7))
 			env.client.SetRegisterShardPrimaryError(mterrors.ToGRPC(mterrors.New(code, "cannot register")))
 			_, err := env.refresh(t, 0)
 			require.NoError(t, err)
 			assert.Equal(t, 1, env.snapshotReads())
+			require.Eventually(t, func() bool { return len(env.client.GetRegisterShardPrimaryRequests()) >= 3 },
+				5*time.Second, 5*time.Millisecond, "tried again")
+
+			// Once the catalog can take it, it registers and stops.
+			env.client.SetRegisterShardPrimaryError(nil)
+			var settled int
+			require.Eventually(t, func() bool {
+				n := len(env.client.GetRegisterShardPrimaryRequests())
+				same := n == settled
+				settled = n
+				return same
+			}, 5*time.Second, 100*time.Millisecond, "stops once registered")
 		})
 	}
 	t.Run("a replica neither registers nor waits", func(t *testing.T) {
@@ -282,4 +298,34 @@ func TestShardPrimaryRegistrar(t *testing.T) {
 	stopped := len(terms())
 	time.Sleep(100 * time.Millisecond)
 	assert.LessOrEqual(t, len(terms()), stopped+1, "no retries after the demotion")
+}
+
+// The catalog side of RegisterShardPrimary: a write that adds no row is a
+// success when a registration under a newer rule holds the shard, and
+// NOT_FOUND when the catalog does not hold the shard, so the sender tries
+// again.
+func TestRegisterShardPrimary_WhenNothingIsWritten(t *testing.T) {
+	req := &multipoolermanagerdatapb.RegisterShardPrimaryRequest{
+		Tablegroup: constants.DefaultTableGroup, Shard: constants.DefaultShard, ConsensusRule: ruleOf(1, 0), PoolerId: "zone1-pooler",
+	}
+	setup := func(t *testing.T, shardRows [][]any) *tableGroupTestEnv {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		env.expect("FROM multigres.catalog_state FOR UPDATE", []string{"routing_version", "plan_epoch"}, [][]any{{int64(9), int64(2)}})
+		env.expect("^"+regexp.QuoteMeta(registerShardPrimarySQL)+"$", []string{"shard_id"}, nil)
+		env.expect("^"+regexp.QuoteMeta(registeredShardSQL)+"$", []string{"shard_id"}, shardRows)
+		env.expectCommit()
+		return env
+	}
+	t.Run("a newer rule holds the shard", func(t *testing.T) {
+		env := setup(t, [][]any{{int64(1)}})
+		_, err := env.pm.RegisterShardPrimary(t.Context(), req)
+		require.NoError(t, err)
+	})
+	t.Run("the shard is not in the catalog", func(t *testing.T) {
+		env := setup(t, nil)
+		_, err := env.pm.RegisterShardPrimary(t.Context(), req)
+		assert.Equal(t, mtrpcpb.Code_NOT_FOUND, mterrors.Code(err), "%v", err)
+		assert.Contains(t, err.Error(), "not in the catalog")
+	})
 }

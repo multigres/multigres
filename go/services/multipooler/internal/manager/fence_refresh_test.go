@@ -357,7 +357,7 @@ func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 		// Before it reads, it registers as its shard's primary in its own
 		// catalog, in a catalog write.
 		env.expect("FROM multigres.catalog_state FOR UPDATE", []string{"routing_version", "plan_epoch"}, [][]any{{int64(9), int64(2)}})
-		env.expect("^"+regexp.QuoteMeta(registerShardPrimarySQL)+"$", nil, nil)
+		env.expect("^"+regexp.QuoteMeta(registerShardPrimarySQL)+"$", []string{"shard_id"}, [][]any{{int64(1)}})
 		env.expectSnapshotRead(9, 2)
 		env.expectCatalogRows() // fences the whole default tablegroup: fence 50
 		// Drained, it acknowledges the fence for its shard (0-inf, id 1) in

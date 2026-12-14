@@ -322,11 +322,12 @@ type MultipoolerManagerClient interface {
 	// per shard, the one under the newest rule: a registration under an older
 	// rule than the recorded one changes nothing, so the row names the newest
 	// primary that has registered, which after a failover is the old one until
-	// the new one registers. A shard the catalog does not hold records nothing.
-	// A routing primary registers when it becomes primary, and reads its fences
-	// only once it has (RefreshFences). Served only by the catalog primary, as
-	// AckFences; a catalog primary on which the catalog was never created
-	// answers NOT_FOUND.
+	// the new one registers. A shard the catalog does not hold answers
+	// NOT_FOUND. A routing primary registers when it becomes primary, and reads
+	// its fences only once it has (RefreshFences), or once the catalog has
+	// answered NOT_FOUND or UNIMPLEMENTED, while it keeps trying. Served only by
+	// the catalog primary, as AckFences; a catalog primary on which the catalog
+	// was never created answers NOT_FOUND.
 	RegisterShardPrimary(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardPrimaryRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardPrimaryResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by
@@ -942,11 +943,12 @@ type MultipoolerManagerHandler interface {
 	// per shard, the one under the newest rule: a registration under an older
 	// rule than the recorded one changes nothing, so the row names the newest
 	// primary that has registered, which after a failover is the old one until
-	// the new one registers. A shard the catalog does not hold records nothing.
-	// A routing primary registers when it becomes primary, and reads its fences
-	// only once it has (RefreshFences). Served only by the catalog primary, as
-	// AckFences; a catalog primary on which the catalog was never created
-	// answers NOT_FOUND.
+	// the new one registers. A shard the catalog does not hold answers
+	// NOT_FOUND. A routing primary registers when it becomes primary, and reads
+	// its fences only once it has (RefreshFences), or once the catalog has
+	// answered NOT_FOUND or UNIMPLEMENTED, while it keeps trying. Served only by
+	// the catalog primary, as AckFences; a catalog primary on which the catalog
+	// was never created answers NOT_FOUND.
 	RegisterShardPrimary(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardPrimaryRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardPrimaryResponse], error)
 	// ReloadConfig triggers a PostgreSQL configuration reload (SIGHUP via pgctld)
 	// on this multipooler's local PostgreSQL and confirms it took effect by

@@ -407,9 +407,10 @@ Failover doesn't depend on the topology for this: the new primary already
 needs the catalog primary to read its fences, and finds it the same way to
 register. It does need the catalog primary to accept a write: until it can, a
 new primary keeps refusing application work. A catalog primary on which the
-catalog was never created, or one from before the registration, can't
-register; the new primary then reads without it, which leaves the race open
-for that primary. Deleting a fence deletes its acks, so a missing ack means no
+catalog was never created, a shard the catalog doesn't hold yet, or a catalog
+primary from before the registration can't take it; the new primary then
+reads without it and keeps trying, and the race stays open for that shard
+until the registration lands. Deleting a fence deletes its acks, so a missing ack means no
 guarantee. Acks aren't in the routing snapshot and don't advance
 `routing_version`. `FenceScopes` reads them to decide when a
 fence is `FENCED`.

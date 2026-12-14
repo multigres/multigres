@@ -70,33 +70,41 @@ import (
 // A registration that fails is retried until it succeeds or the pooler stops
 // being primary; until then the fence reads wait, so the gate stays unread. A
 // replica registers nothing, and nor does a pooler with no consensus rule (an
-// unmanaged one). A catalog primary on which the catalog was never created
-// answers NOT_FOUND, which ends the wait: no fence exists, and a fence read
-// takes NOT_FOUND as no fences too. A catalog primary from before
-// RegisterShardPrimary answers UNIMPLEMENTED, which ends the wait as well, so
-// a rolling upgrade does not keep new primaries closed until the catalog
-// primary is upgraded; it leaves the race open for that primary, as before
-// the registration existed.
+// unmanaged one). Three answers mean the catalog cannot take the registration
+// yet, and release the fence reads while the registration keeps being tried:
+// NOT_FOUND from a catalog primary on which the catalog was never created (no
+// fence exists, and a fence read takes NOT_FOUND as no fences too), NOT_FOUND
+// for a shard the catalog does not hold (no fence covers it), and UNIMPLEMENTED
+// from a catalog primary from before RegisterShardPrimary, so a rolling
+// upgrade does not keep new primaries closed until it is upgraded. Until the
+// registration lands, the race stays open for that shard, as before the
+// registration existed; from then on it is closed.
 //
 // Failover needs no topology for this: the new primary already needs the
 // catalog primary to read its fences and open, and it finds it the same way.
 // ============================================================================
 
 const (
-	// registerShardPrimarySQL registers a shard's primary, replacing the
-	// shard's registration unless that one is under a newer rule. The shard
-	// is matched as the pooler matches its own fences: by tablegroup id when
-	// it has one, else by tablegroup name; a shard the catalog does not hold
-	// records nothing.
-	registerShardPrimarySQL = `INSERT INTO multigres.shard_primary AS p (shard_id, coordinator_term, leader_subterm, pooler_id)
-SELECT s.shard_id, $4, $5, $6
+	// registeredShardSQL selects the shard a registration names ($1
+	// tablegroup id, $2 tablegroup name, $3 shard name), matched as the
+	// pooler matches its own fences: by tablegroup id when it has one, else
+	// by tablegroup name.
+	registeredShardSQL = `SELECT s.shard_id
 FROM multigres.shard s JOIN multigres.tablegroup t USING (tablegroup_id)
 WHERE s.shard_name = $3
-	AND (($1::bigint > 0 AND t.tablegroup_id = $1::bigint) OR ($1::bigint <= 0 AND t.name = $2))
+	AND (($1::bigint > 0 AND t.tablegroup_id = $1::bigint) OR ($1::bigint <= 0 AND t.name = $2))`
+
+	// registerShardPrimarySQL registers a shard's primary, replacing the
+	// shard's registration unless that one is under a newer rule. It returns
+	// a row only when it wrote one: none means the catalog does not hold the
+	// shard, or holds a registration under a newer rule.
+	registerShardPrimarySQL = `INSERT INTO multigres.shard_primary AS p (shard_id, coordinator_term, leader_subterm, pooler_id)
+SELECT shard_id, $4, $5, $6 FROM (` + registeredShardSQL + `) s
 ON CONFLICT (shard_id) DO UPDATE
 	SET coordinator_term = EXCLUDED.coordinator_term, leader_subterm = EXCLUDED.leader_subterm,
 		pooler_id = EXCLUDED.pooler_id, registered_at = now()
-	WHERE (EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (p.coordinator_term, p.leader_subterm)`
+	WHERE (EXCLUDED.coordinator_term, EXCLUDED.leader_subterm) >= (p.coordinator_term, p.leader_subterm)
+RETURNING p.shard_id`
 
 	// selectShardPrimaryRulesSQL reads every shard's registered rule. The
 	// table holds at most one row per shard.
@@ -124,12 +132,27 @@ func (pm *MultipoolerManager) RegisterShardPrimary(ctx context.Context, req *mul
 	var behind error
 	_, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		r := req.GetConsensusRule()
-		if _, err := tx.QueryArgs(ctx, registerShardPrimarySQL, req.GetTablegroupId(), req.GetTablegroup(), req.GetShard(),
-			r.GetCoordinatorTerm(), r.GetLeaderSubterm(), req.GetPoolerId()); err != nil {
+		res, err := tx.QueryArgs(ctx, registerShardPrimarySQL, req.GetTablegroupId(), req.GetTablegroup(), req.GetShard(),
+			r.GetCoordinatorTerm(), r.GetLeaderSubterm(), req.GetPoolerId())
+		if err != nil {
 			if mterrors.ExtractSQLSTATE(err) == mterrors.PgSSUndefinedTable {
 				behind = err
 			}
 			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to register the shard primary")
+		}
+		if len(res.Rows) > 0 {
+			return catalogNoSnapshotChange, nil
+		}
+		// Nothing written: either a registration under a newer rule holds
+		// the row, which leaves the shard covered, or the shard is not in
+		// the catalog, which the sender must hear so it tries again.
+		shard, err := tx.QueryArgs(ctx, registeredShardSQL, req.GetTablegroupId(), req.GetTablegroup(), req.GetShard())
+		if err != nil {
+			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read the registered shard")
+		}
+		if len(shard.Rows) == 0 {
+			return catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND,
+				"shard %q of tablegroup %q (id %d) is not in the catalog", req.GetShard(), req.GetTablegroup(), req.GetTablegroupId())
 		}
 		return catalogNoSnapshotChange, nil
 	})
@@ -260,31 +283,44 @@ func (pm *MultipoolerManager) stopShardPrimaryRegistration() {
 }
 
 // runShardPrimaryRegistration registers this pooler under rule, with backoff,
-// until it succeeds or ctx ends, then closes done. A catalog that was never
-// created (NOT_FOUND), which holds no fence to wait for, and a catalog primary
-// from before the registration (UNIMPLEMENTED) close done too (see the file
-// comment).
+// until it succeeds or ctx ends, and closes done once it has. A registration
+// the catalog cannot take yet, because the catalog or the shard is not there
+// (NOT_FOUND) or the catalog primary is from before the registration
+// (UNIMPLEMENTED), closes done at once, so fence reads go on without it, and
+// is tried again until it succeeds: the shard is covered from the time it
+// does (see the file comment).
 func (pm *MultipoolerManager) runShardPrimaryRegistration(ctx context.Context, rule *clustermetadatapb.RuleNumber, done chan struct{}) {
 	backoff := retry.NewExponentialBackoff(fenceReadRetryBase, fenceReadRetryMax)
+	released := false
+	release := func() {
+		if !released {
+			close(done)
+			released = true
+		}
+	}
 	var lastErr string
 	for {
 		err := pm.sendShardPrimaryRegistration(ctx, rule)
-		switch code := mterrors.Code(err); {
+		code := mterrors.Code(err)
+		switch {
 		case err == nil:
 			pm.logger.InfoContext(ctx, "registered as the shard's primary in the catalog",
 				"consensus_rule", commonconsensus.FormatRuleNumber(rule))
-			close(done)
+			release()
+			return
+		case ctx.Err() != nil:
 			return
 		case code == mtrpcpb.Code_NOT_FOUND || code == mtrpcpb.Code_UNIMPLEMENTED:
-			pm.logger.WarnContext(ctx, "the catalog primary cannot register the shard's primary; reading fences without it",
-				"consensus_rule", commonconsensus.FormatRuleNumber(rule), "error", err)
-			close(done)
-			return
+			if !released {
+				pm.logger.WarnContext(ctx, "the catalog cannot take this pooler's registration as its shard's primary yet; reading fences without it and trying again",
+					"consensus_rule", commonconsensus.FormatRuleNumber(rule), "error", err)
+				lastErr = err.Error()
+			}
+			release()
 		}
-		if ctx.Err() != nil {
-			return
+		if !released {
+			pm.shardPrimary.setLastErr(done, err)
 		}
-		pm.shardPrimary.setLastErr(done, err)
 		if msg := err.Error(); msg != lastErr {
 			pm.logger.WarnContext(ctx, "failed to register as the shard's primary in the catalog; retrying", "error", err)
 			lastErr = msg
