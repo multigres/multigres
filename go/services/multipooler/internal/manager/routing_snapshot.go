@@ -332,13 +332,7 @@ func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multi
 	}
 	res, err := tx.Query(execCtx, catalogVersionsQuery)
 	if mterrors.ExtractSQLSTATE(err) == mterrors.PgSSUndefinedTable {
-		// The catalog was never created on this primary. A pooler serves as
-		// the catalog primary only once its sidecar ensure has created the
-		// catalog (see beforeServingPrimary), so this is a primary from before
-		// that, or one whose catalog was dropped under it. Every fence lives in
-		// the catalog, written under the catalog_state row lock, so none
-		// exists, and a pooler reading its fences takes NOT_FOUND as no fences.
-		return nil, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "the sharding catalog of database %q was never created on this primary", pm.record.ShardRef().GetDatabase())
+		return nil, pm.catalogNeverCreated()
 	}
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read catalog versions")
@@ -354,17 +348,7 @@ func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multi
 	} else {
 		snapshot, err := loadRoutingSnapshot(execCtx, tx)
 		if mterrors.ExtractSQLSTATE(err) == mterrors.PgSSUndefinedTable {
-			// catalog_state exists but a table this binary reads does not: the
-			// catalog is behind this binary, for instance a table dropped by
-			// hand under a catalog whose recorded definition hash says it is
-			// current. Forget the hash, so the next serving transition runs the
-			// full ensure, which recreates the table. It is not NOT_FOUND, which
-			// a pooler reading its fences takes as no fences: the table may be
-			// the one that holds them.
-			pm.forgetCatalogDefinition(ctx)
-			return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
-				"the sharding catalog of database %q is behind this binary's catalog schema: %v",
-				pm.record.ShardRef().GetDatabase(), err)
+			return nil, pm.catalogBehind(ctx, err)
 		}
 		if err != nil {
 			return nil, err
@@ -388,6 +372,32 @@ func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multi
 			commonconsensus.FormatRuleNumber(rule), commonconsensus.FormatRuleNumber(after))
 	}
 	return out, nil
+}
+
+// catalogNeverCreated is the NOT_FOUND a catalog read or write answers when
+// the catalog was never created on this primary. A pooler serves as the
+// catalog primary only once its sidecar ensure has created the catalog (see
+// beforeServingPrimary), so this is a primary from before that, or one whose
+// catalog was dropped under it. Every fence lives in the catalog, written
+// under the catalog_state row lock, so none exists, and a pooler reading its
+// fences takes NOT_FOUND as no fences.
+func (pm *MultipoolerManager) catalogNeverCreated() error {
+	return mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "the sharding catalog of database %q was never created on this primary", pm.record.ShardRef().GetDatabase())
+}
+
+// catalogBehind handles a catalog read or write that found catalog_state but
+// not a table this binary uses, err: the catalog is behind this binary, for
+// instance a table dropped by hand under a catalog whose recorded definition
+// hash says it is current. It forgets the hash, so the next serving
+// transition runs the full ensure, which recreates the table, and returns
+// UNAVAILABLE. Not NOT_FOUND, which a pooler reading its fences takes as no
+// fences: the table may be the one that holds them. It updates catalog_state,
+// so it must not run inside a transaction that holds its lock.
+func (pm *MultipoolerManager) catalogBehind(ctx context.Context, err error) error {
+	pm.forgetCatalogDefinition(ctx)
+	return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
+		"the sharding catalog of database %q is behind this binary's catalog schema: %v",
+		pm.record.ShardRef().GetDatabase(), err)
 }
 
 // The statements loadRoutingSnapshot reads the catalog with, one per table.
