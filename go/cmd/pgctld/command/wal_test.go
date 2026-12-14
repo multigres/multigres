@@ -414,11 +414,13 @@ fi
 	require.ErrorAs(t, err, &exit)
 	require.Equal(t, 127, exit.ExitCode())
 
-	// Neither kind of link to a mutable pgctld file is an independent wrapper.
+	// A symlink to a mutable pgctld file is not an independent wrapper.
 	ctl := filepath.Join(bin, "pgctld")
-	require.NoError(t, os.WriteFile(ctl, []byte("#!/bin/sh\necho wal-wrapper-v1\n"), 0o700))
+	wrapper, err := os.ReadFile(restore)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ctl, wrapper, 0o700))
 	require.NoError(t, os.Link(ctl, archive))
-	assertResolution(bin, false)
+	assertResolution(bin, true)
 	require.NoError(t, os.Remove(archive))
 	require.NoError(t, os.Symlink(ctl, archive))
 	assertResolution(bin, false)

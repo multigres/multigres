@@ -70,6 +70,45 @@ func TestWriteHeartbeatForAckedProposal(t *testing.T) {
 		assert.Equal(t, "0/100", got.String())
 	})
 
+	t.Run("upgrades an old heartbeat table before the write", func(t *testing.T) {
+		queryService := mock.NewQueryService()
+		queryService.AddQueryPatternOnce(heartbeatColumnsPattern, mock.MakeQueryResult(
+			[]string{"attname"}, [][]any{{"shard_id"}, {"leader_id"}, {"ts"}},
+		))
+		queryService.AddQueryPatternOnce("SET LOCAL lock_timeout", mock.MakeQueryResult(nil, nil))
+		queryService.AddQueryPatternOnce("ADD COLUMN IF NOT EXISTS quorum_commit_lsn pg_lsn", mock.MakeQueryResult(nil, nil))
+		queryService.AddQueryPatternOnce("ADD COLUMN IF NOT EXISTS quorum_commit_ts TIMESTAMPTZ", mock.MakeQueryResult(nil, nil))
+		writes := 0
+		queryService.AddQueryPatternWithCallback(heartbeatWritePattern, mock.MakeQueryResult(
+			[]string{"pg_current_wal_lsn"}, [][]any{{"0/900"}},
+		), func(string) { writes++ })
+		pm := newHeartbeatProofManager(t, queryService)
+		pm.qsc = &mockPoolerController{queryService: queryService}
+
+		pm.writeHeartbeatForAckedProposal(t.Context(), lsn, startedAt)
+
+		assert.NoError(t, queryService.ExpectationsWereMet(), "the columns were added")
+		assert.Equal(t, 1, writes)
+	})
+
+	t.Run("a failed upgrade is not fatal and the write still runs", func(t *testing.T) {
+		queryService := mock.NewQueryService()
+		queryService.AddQueryPatternOnceWithError(heartbeatColumnsPattern, errors.New("connection reset"))
+		writes := 0
+		queryService.AddQueryPatternWithCallback(heartbeatWritePattern, mock.MakeQueryResult(
+			[]string{"pg_current_wal_lsn"}, [][]any{{"0/900"}},
+		), func(string) { writes++ })
+		pm := newHeartbeatProofManager(t, queryService)
+		pm.qsc = &mockPoolerController{queryService: queryService}
+
+		pm.writeHeartbeatForAckedProposal(t.Context(), lsn, startedAt)
+
+		got, _, have := pm.replTracker.HeartbeatWriter().LastProven()
+		require.True(t, have)
+		assert.Equal(t, "0/100", got.String())
+		assert.Equal(t, 1, writes)
+	})
+
 	t.Run("no heartbeat tracker is a no-op", func(t *testing.T) {
 		pm := newGracefulShutdownTestManager(t, nil)
 		pm.replTracker = nil

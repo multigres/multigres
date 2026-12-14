@@ -17,6 +17,7 @@ syntax = "proto3";
 package multiadmin;
 
 import "clustermetadata.proto";
+import "consensus_state.proto";
 import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";

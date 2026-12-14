@@ -1818,6 +1818,7 @@ func TestPromoteGrantsHeartbeatToProbe(t *testing.T) {
 	runPromote := func(t *testing.T, grantErr error) (*mock.QueryService, error) {
 		m := mock.NewQueryService()
 		expectLeaderPromoteMocks(m)
+		m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 		if grantErr != nil {
 			m.AddQueryPatternOnceWithError(probeGrantPattern, grantErr)
 		} else {
