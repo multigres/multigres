@@ -98,7 +98,7 @@ func TestMultigateway_SetConfigRoutedAsSET(t *testing.T) {
 	})
 
 	// Extended protocol path: pgx parses+executes via Parse/Bind/Execute,
-	// which runs through Plan with IsPortal set. Both protocols must apply
+	// which runs through the executor's portal path. Both protocols must apply
 	// the same rewrite or the tracker diverges depending on which driver
 	// feature the client used.
 	t.Run("extended protocol also rewrites", func(t *testing.T) {

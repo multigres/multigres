@@ -390,22 +390,13 @@ func (e *Executor) resolvePortalPlan(
 	// in portal mode forwards the portal to the multipooler, which is what
 	// non-routable statements want anyway.
 	//
-	// IsPortal is set only here, on the path that never caches. It gates exactly
-	// one plan-time decision — the wrapped-EXECUTE unwrap (EXPLAIN EXECUTE /
-	// CREATE TABLE AS EXECUTE), which is simple-protocol only and itself
-	// non-cacheable. Keeping IsPortal off the cacheable branch makes the shared
-	// plan cache protocol-agnostic by construction: every plan that can be cached
-	// is built identically regardless of protocol, so a plan cached by one path
-	// is always correct to serve to the other. The protocol difference lives in
-	// the plan's PortalStreamExecute vs StreamExecute, never in its content.
-	//
 	// A unsafe connection is also forced down this path (mirroring resolvePlan):
 	// its plan is built with the unsafe-statement rejections suppressed, so it
 	// must never enter the shared cache where a normal connection could receive it
 	// as a database-wide hit — that would bypass analyzeStatement's function
 	// blocklist (e.g. a cached SELECT dblink(...) served to another client).
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
-		plan, err := e.planner.Plan(portalInfo.PreparedStatementInfo.Query, astStmt, conn, planner.PlanOptions{IsPortal: true, State: state})
+		plan, err := e.planner.Plan(portalInfo.PreparedStatementInfo.Query, astStmt, conn, planner.PlanOptions{State: state})
 		if err != nil {
 			return nil, false, "", "", err
 		}
@@ -422,8 +413,8 @@ func (e *Executor) resolvePortalPlan(
 		return cachedPlan, true, normalizedSQL, fingerprint, nil
 	}
 
-	// Cacheable DML is planned protocol-agnostically (zero-value PlanOptions, same
-	// as the simple path) so the cached entry is shared safely across protocols.
+	// Cacheable DML is planned with zero-value PlanOptions, same as the simple
+	// path, so the cached entry is shared safely across protocols.
 	// Epoch captured before planning — see the matching comment in resolvePlan.
 	epochAtPlan := e.planCache.Epoch()
 	plan, err := e.planner.Plan(normalizedSQL, astStmt, conn, planner.PlanOptions{})
