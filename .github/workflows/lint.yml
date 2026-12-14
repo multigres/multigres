@@ -47,11 +47,11 @@ jobs:
 
   build:
     name: Lint
+    runs-on: ubuntu-latest
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.build != 'false'
-    runs-on: ubuntu-latest
 
     permissions:
       contents: read
@@ -83,11 +83,11 @@ jobs:
 
   naming-lint:
     name: Naming Lint
+    runs-on: ubuntu-latest
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.naming-lint != 'false'
-    runs-on: ubuntu-latest
 
     permissions:
       contents: read
@@ -104,11 +104,11 @@ jobs:
 
   normalize-script-test:
     name: Normalize Script Test
+    runs-on: ubuntu-latest
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.normalize-script-test != 'false'
-    runs-on: ubuntu-latest
 
     permissions:
       contents: read
@@ -125,11 +125,11 @@ jobs:
 
   coverage-reporting-test:
     name: Coverage Reporting Test
+    runs-on: ubuntu-latest
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.coverage-reporting-test != 'false'
-    runs-on: ubuntu-latest
 
     permissions:
       contents: read
@@ -150,8 +150,8 @@ jobs:
 
   verify-action-versions:
     name: Verify Action Versions
-    needs: [dynamic-ci]
     runs-on: ubuntu-latest
+    needs: [dynamic-ci]
     # Only run on pull requests to avoid failing main branch
     if: >-
       !cancelled() &&
@@ -174,11 +174,11 @@ jobs:
 
   validate-generated-files:
     name: Validate Generated Files
+    runs-on: ubuntu-latest
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.validate-generated-files != 'false'
-    runs-on: ubuntu-latest
 
     permissions:
       contents: read
@@ -219,11 +219,11 @@ jobs:
 
   typecheck-multiadmin:
     name: Typecheck multiadmin web
+    runs-on: ubuntu-latest
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.typecheck-multiadmin != 'false'
-    runs-on: ubuntu-latest
 
     permissions:
       contents: read
