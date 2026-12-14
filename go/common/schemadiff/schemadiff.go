@@ -41,9 +41,9 @@
 // faithfully: a partitioned table, a materialized view, a view with options, a
 // view or function that depends on a constraint, an aggregate or window
 // function. What a view or function has that dropping it would lose (grants,
-// column grants, rules, triggers, comments) Introspect records as Unmodeled,
-// and Diff fails when it would drop such an object to create it again, or
-// create one. Diff also fails on a serial column it would have to create, and
+// column grants, rules, triggers, comments) Introspect records as Unmodeled.
+// Diff fails when it would drop such an object to create it again, and on any
+// in the target schema, which it could not give them. Diff also fails on a serial column it would have to create, and
 // on a function it would have to drop or create while a table calls it.
 package schemadiff
 
