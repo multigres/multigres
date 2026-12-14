@@ -16,7 +16,7 @@ each piece of state lives and how durable it is.
 ## State lives in three tiers
 
 A poolers's complete view of its place in the cluster is `ConsensusStatus`
-([clustermetadata.proto](../../proto/clustermetadata.proto)). It deliberately
+([consensus_state.proto](../../proto/consensus_state.proto)). It deliberately
 combines three layers that differ in _where they are stored_ and _how much you
 can trust them_:
 
@@ -137,7 +137,7 @@ only the _state_ it produces is described here.
 
 A `TermRevocation`
 ([revocation.go](../../go/common/consensus/revocation.go),
-[clustermetadata.proto](../../proto/clustermetadata.proto)) is the overview's
+[consensus_state.proto](../../proto/consensus_state.proto)) is the overview's
 "pledge not to participate in the old rule," made into durable state. It is
 **persisted to local disk before the node responds**, so it survives a process
 restart — the node cannot forget a promise it made.

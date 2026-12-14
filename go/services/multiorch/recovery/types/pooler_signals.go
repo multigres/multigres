@@ -45,7 +45,7 @@ import (
 //     election cycle that was never cleared (e.g. after a process restart).
 //
 // TODO: once the coordinator synthesizes AvailabilityStatus into
-// PoolerHealthState directly (see clustermetadata.proto TODO), read from
+// PoolerHealthState directly (see pooler_signals.proto TODO), read from
 // PoolerHealthState.AvailabilityStatus instead of ConsensusStatus so that
 // coordinator-synthesized signals (e.g. TEMPORARILY_UNAVAILABLE for unreachable
 // nodes) are handled here too.

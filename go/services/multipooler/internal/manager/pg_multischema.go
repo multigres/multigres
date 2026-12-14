@@ -130,9 +130,9 @@ func (pm *MultipoolerManager) isCatalogShard() bool {
 // ensureCatalogSchema). It comes from the serving transition that calls this,
 // which has not yet made this pooler the primary in the StateManager.
 //
-// Currently this is the shared multigres.shard_ref type, backend_vpid and the
-// probe role's read grant on the heartbeat table on every shard, plus, on the
-// catalog shard, the versioned sharding catalog
+// Currently this is the shared multigres.shard_ref type, backend_vpid, the
+// heartbeat table's newer columns and the probe role's read grant on it on every
+// shard, plus, on the catalog shard, the versioned sharding catalog
 // (ensureCatalogSchema, which is idempotent via its format version rather than
 // IF NOT EXISTS) and the migrator's schema that depends on it
 // (ensureCatalogMigrationSchema), both skipped by ensureCatalogShard when
@@ -148,6 +148,13 @@ func (pm *MultipoolerManager) ensureSidecarSchemas(ctx context.Context, rule *cl
 
 	// backend_vpid maps live backend pids to gateway virtual pids.
 	if err := pm.createBackendVpidTable(ctx); err != nil {
+		return err
+	}
+
+	// The heartbeat table is created once at bootstrap, so a shard bootstrapped by an
+	// older release lacks the columns this release's heartbeat queries name. A failure
+	// stops the pooler serving as the primary: it could not write heartbeats.
+	if err := pm.upgradeHeartbeatTable(ctx); err != nil {
 		return err
 	}
 
@@ -236,6 +243,24 @@ func (pm *MultipoolerManager) createHeartbeatTable(ctx context.Context) error {
 	defer cancel()
 	if err := pm.adminExec(execCtx, heartbeat.CreateTableSQL); err != nil {
 		return mterrors.Wrap(err, "failed to create heartbeat table")
+	}
+	return nil
+}
+
+// upgradeHeartbeatTable adds the columns an older release's heartbeat table lacks. It
+// writes nothing when they are all there.
+func (pm *MultipoolerManager) upgradeHeartbeatTable(ctx context.Context) error {
+	queryService := pm.internalQueryService()
+	if queryService == nil {
+		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "internal query service unavailable for the heartbeat table upgrade")
+	}
+	// The budget covers the read, the lock wait (one second at most), the ALTER and its
+	// commit, so it is the one the catalog ensure gets rather than a short one that a loaded
+	// pooler could exceed with nothing wrong.
+	execCtx, cancel := context.WithTimeout(ctx, catalogSchemaTimeout)
+	defer cancel()
+	if err := heartbeat.UpgradeSchema(execCtx, queryService); err != nil {
+		return mterrors.Wrap(err, "failed to upgrade the heartbeat table")
 	}
 	return nil
 }

@@ -441,125 +441,6 @@ func (RoutingRole) EnumDescriptor() ([]byte, []int) {
 	return file_clustermetadata_proto_rawDescGZIP(), []int{5}
 }
 
-// LeadershipSignal describes a leader's self-reported status for its current term.
-// Only published by nodes that are or were the consensus leader (leader_term != 0).
-// 0 (UNKNOWN) means the field was not intentionally set.
-type LeadershipSignal int32
-
-const (
-	LeadershipSignal_LEADERSHIP_SIGNAL_UNKNOWN LeadershipSignal = 0
-	// Node is actively and healthily serving as leader for leader_term.
-	// Published each poll cycle so the coordinator can distinguish a confirmed
-	// healthy leader from one that restarted and hasn't re-published yet.
-	LeadershipSignal_LEADERSHIP_SIGNAL_ACTIVE LeadershipSignal = 1
-	// Node is requesting demotion from leadership for leader_term. Coordinator
-	// should trigger an immediate failover rather than waiting for a heartbeat
-	// timeout. The node may continue as a follower after demotion.
-	//
-	// Staleness check: coordinator verifies leadership_status.leader_term matches
-	// the node's known leader_term before acting, to ignore signals left over from
-	// a previous failover cycle.
-	LeadershipSignal_LEADERSHIP_SIGNAL_REQUESTING_DEMOTION LeadershipSignal = 2
-)
-
-// Enum value maps for LeadershipSignal.
-var (
-	LeadershipSignal_name = map[int32]string{
-		0: "LEADERSHIP_SIGNAL_UNKNOWN",
-		1: "LEADERSHIP_SIGNAL_ACTIVE",
-		2: "LEADERSHIP_SIGNAL_REQUESTING_DEMOTION",
-	}
-	LeadershipSignal_value = map[string]int32{
-		"LEADERSHIP_SIGNAL_UNKNOWN":             0,
-		"LEADERSHIP_SIGNAL_ACTIVE":              1,
-		"LEADERSHIP_SIGNAL_REQUESTING_DEMOTION": 2,
-	}
-)
-
-func (x LeadershipSignal) Enum() *LeadershipSignal {
-	p := new(LeadershipSignal)
-	*p = x
-	return p
-}
-
-func (x LeadershipSignal) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (LeadershipSignal) Descriptor() protoreflect.EnumDescriptor {
-	return file_clustermetadata_proto_enumTypes[6].Descriptor()
-}
-
-func (LeadershipSignal) Type() protoreflect.EnumType {
-	return &file_clustermetadata_proto_enumTypes[6]
-}
-
-func (x LeadershipSignal) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use LeadershipSignal.Descriptor instead.
-func (LeadershipSignal) EnumDescriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{6}
-}
-
-// CohortEligibilitySignal describes a pooler's self-reported willingness to
-// be a member of the consensus cohort. 0 (UNKNOWN) means the field was not
-// intentionally set; coordinators should treat that the same as ELIGIBLE for
-// backwards compatibility with older poolers that don't publish the signal.
-type CohortEligibilitySignal int32
-
-const (
-	CohortEligibilitySignal_COHORT_ELIGIBILITY_SIGNAL_UNKNOWN CohortEligibilitySignal = 0
-	// Pooler is willing to serve as a cohort member.
-	CohortEligibilitySignal_COHORT_ELIGIBILITY_SIGNAL_ELIGIBLE CohortEligibilitySignal = 1
-	// Pooler is not willing to serve as a cohort member. If currently a member,
-	// the coordinator should remove and (when possible) replace it. If not
-	// currently a member, the coordinator should not add it to the cohort.
-	CohortEligibilitySignal_COHORT_ELIGIBILITY_SIGNAL_INELIGIBLE CohortEligibilitySignal = 2
-)
-
-// Enum value maps for CohortEligibilitySignal.
-var (
-	CohortEligibilitySignal_name = map[int32]string{
-		0: "COHORT_ELIGIBILITY_SIGNAL_UNKNOWN",
-		1: "COHORT_ELIGIBILITY_SIGNAL_ELIGIBLE",
-		2: "COHORT_ELIGIBILITY_SIGNAL_INELIGIBLE",
-	}
-	CohortEligibilitySignal_value = map[string]int32{
-		"COHORT_ELIGIBILITY_SIGNAL_UNKNOWN":    0,
-		"COHORT_ELIGIBILITY_SIGNAL_ELIGIBLE":   1,
-		"COHORT_ELIGIBILITY_SIGNAL_INELIGIBLE": 2,
-	}
-)
-
-func (x CohortEligibilitySignal) Enum() *CohortEligibilitySignal {
-	p := new(CohortEligibilitySignal)
-	*p = x
-	return p
-}
-
-func (x CohortEligibilitySignal) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (CohortEligibilitySignal) Descriptor() protoreflect.EnumDescriptor {
-	return file_clustermetadata_proto_enumTypes[7].Descriptor()
-}
-
-func (CohortEligibilitySignal) Type() protoreflect.EnumType {
-	return &file_clustermetadata_proto_enumTypes[7]
-}
-
-func (x CohortEligibilitySignal) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use CohortEligibilitySignal.Descriptor instead.
-func (CohortEligibilitySignal) EnumDescriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{7}
-}
-
 // ComponentType represents the type of Multigres component
 type ID_ComponentType int32
 
@@ -601,11 +482,11 @@ func (x ID_ComponentType) String() string {
 }
 
 func (ID_ComponentType) Descriptor() protoreflect.EnumDescriptor {
-	return file_clustermetadata_proto_enumTypes[8].Descriptor()
+	return file_clustermetadata_proto_enumTypes[6].Descriptor()
 }
 
 func (ID_ComponentType) Type() protoreflect.EnumType {
-	return &file_clustermetadata_proto_enumTypes[8]
+	return &file_clustermetadata_proto_enumTypes[6]
 }
 
 func (x ID_ComponentType) Number() protoreflect.EnumNumber {
@@ -2034,403 +1915,6 @@ func (x *RuleNumber) GetLeaderSubterm() int64 {
 	return 0
 }
 
-// ShardRule is the complete, authoritative description of shard state at a
-// specific rule number. Leader identity, cohort membership, and durability
-// policy are only meaningful together and relative to the rule that established
-// them.
-type ShardRule struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	RuleNumber *RuleNumber            `protobuf:"bytes,1,opt,name=rule_number,json=ruleNumber,proto3" json:"rule_number,omitempty"`
-	// The consensus leader for this rule, through which all transactions (including rules) are
-	// written to the WAL.
-	LeaderId      *ID   `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
-	CohortMembers []*ID `protobuf:"bytes,3,rep,name=cohort_members,json=cohortMembers,proto3" json:"cohort_members,omitempty"`
-	// What nodes need to acknowledge a write before it's considered durable.
-	DurabilityPolicy *DurabilityPolicy `protobuf:"bytes,4,opt,name=durability_policy,json=durabilityPolicy,proto3" json:"durability_policy,omitempty"`
-	// Which coordinator or pooler facilitated applying the rule.
-	CoordinatorId *ID `protobuf:"bytes,5,opt,name=coordinator_id,json=coordinatorId,proto3" json:"coordinator_id,omitempty"`
-	// At what time the coordinator or pooler began trying to apply the rule,
-	// from the coordinator's perspective.
-	CreationTime  *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=creation_time,json=creationTime,proto3" json:"creation_time,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ShardRule) Reset() {
-	*x = ShardRule{}
-	mi := &file_clustermetadata_proto_msgTypes[18]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ShardRule) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ShardRule) ProtoMessage() {}
-
-func (x *ShardRule) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[18]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ShardRule.ProtoReflect.Descriptor instead.
-func (*ShardRule) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{18}
-}
-
-func (x *ShardRule) GetRuleNumber() *RuleNumber {
-	if x != nil {
-		return x.RuleNumber
-	}
-	return nil
-}
-
-func (x *ShardRule) GetLeaderId() *ID {
-	if x != nil {
-		return x.LeaderId
-	}
-	return nil
-}
-
-func (x *ShardRule) GetCohortMembers() []*ID {
-	if x != nil {
-		return x.CohortMembers
-	}
-	return nil
-}
-
-func (x *ShardRule) GetDurabilityPolicy() *DurabilityPolicy {
-	if x != nil {
-		return x.DurabilityPolicy
-	}
-	return nil
-}
-
-func (x *ShardRule) GetCoordinatorId() *ID {
-	if x != nil {
-		return x.CoordinatorId
-	}
-	return nil
-}
-
-func (x *ShardRule) GetCreationTime() *timestamppb.Timestamp {
-	if x != nil {
-		return x.CreationTime
-	}
-	return nil
-}
-
-// RulePosition is a pooler's logical position: the highest rule it has
-// durably decided (marked committed), plus an optional proposal beyond it
-// that has been written to local WAL but not yet marked decided. A proposal
-// may already have reached quorum durability without this pooler (or the
-// coordinator that wrote it) ever learning the outcome — for example if the
-// writer crashed between the synchronous write completing and the decision
-// being confirmed.
-//
-// Comparable independent of any specific point in physical time: prefer the
-// higher rule (proposal if present, else decision), compared by
-// (coordinator_term, leader_subterm).
-type RulePosition struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The highest shard rule this pooler has marked as decided.
-	Decision *ShardRule `protobuf:"bytes,1,opt,name=decision,proto3" json:"decision,omitempty"`
-	// A shard rule this pooler has written to local WAL beyond its decision,
-	// not yet marked decided. Nil if there is no pending proposal. If non-empty,
-	// this rule must be greater than the decision.
-	Proposal      *ShardRule `protobuf:"bytes,2,opt,name=proposal,proto3" json:"proposal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RulePosition) Reset() {
-	*x = RulePosition{}
-	mi := &file_clustermetadata_proto_msgTypes[19]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RulePosition) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RulePosition) ProtoMessage() {}
-
-func (x *RulePosition) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[19]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RulePosition.ProtoReflect.Descriptor instead.
-func (*RulePosition) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{19}
-}
-
-func (x *RulePosition) GetDecision() *ShardRule {
-	if x != nil {
-		return x.Decision
-	}
-	return nil
-}
-
-func (x *RulePosition) GetProposal() *ShardRule {
-	if x != nil {
-		return x.Proposal
-	}
-	return nil
-}
-
-// PoolerPosition describes a pooler's committed position in logical and physical
-// time. It captures the highest RulePosition this pooler has replicated (or written,
-// for a leader) and the latest WAL position.
-//
-// Used in Status and Recruit responses so the coordinator can determine
-// which pooler is most advanced when selecting a promotion candidate.
-//
-// Comparison: prefer the pooler with the higher position (see RulePosition).
-// Break ties by LSN.
-type PoolerPosition struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The highest rule position this pooler has committed to local WAL.
-	Position *RulePosition `protobuf:"bytes,1,opt,name=position,proto3" json:"position,omitempty"`
-	// The current real-time WAL head at the time of reading. Note that this is likely
-	// beyond the LSN at which the rule was committed. For a primary: pg_current_wal_lsn().
-	// For a standby: pg_last_wal_receive_lsn() (or pg_last_wal_replay_lsn() if receive is null).
-	Lsn           string `protobuf:"bytes,2,opt,name=lsn,proto3" json:"lsn,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PoolerPosition) Reset() {
-	*x = PoolerPosition{}
-	mi := &file_clustermetadata_proto_msgTypes[20]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PoolerPosition) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PoolerPosition) ProtoMessage() {}
-
-func (x *PoolerPosition) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[20]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PoolerPosition.ProtoReflect.Descriptor instead.
-func (*PoolerPosition) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{20}
-}
-
-func (x *PoolerPosition) GetPosition() *RulePosition {
-	if x != nil {
-		return x.Position
-	}
-	return nil
-}
-
-func (x *PoolerPosition) GetLsn() string {
-	if x != nil {
-		return x.Lsn
-	}
-	return ""
-}
-
-// RuleNumberPosition mirrors RulePosition but carries only rule numbers, not
-// the full ShardRule (no leader, cohort, or durability policy) — for callers
-// that only need to compare ordinal position, not a rule's full content.
-//
-// TODO: go/common/consensus.RuleNumberPosition (compare.go) is the same
-// concept as a plain, non-serializable Go struct (it predates this message,
-// deliberately not proto3 since nothing needed to serialize it). Consider
-// unifying once something needs to compare or serialize this proto type —
-// e.g. give this message a Compare method mirroring the Go struct's, or
-// migrate the Go struct's usages onto this message and delete it.
-type RuleNumberPosition struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Decision      *RuleNumber            `protobuf:"bytes,1,opt,name=decision,proto3" json:"decision,omitempty"`
-	Proposal      *RuleNumber            `protobuf:"bytes,2,opt,name=proposal,proto3" json:"proposal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RuleNumberPosition) Reset() {
-	*x = RuleNumberPosition{}
-	mi := &file_clustermetadata_proto_msgTypes[21]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RuleNumberPosition) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RuleNumberPosition) ProtoMessage() {}
-
-func (x *RuleNumberPosition) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[21]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RuleNumberPosition.ProtoReflect.Descriptor instead.
-func (*RuleNumberPosition) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{21}
-}
-
-func (x *RuleNumberPosition) GetDecision() *RuleNumber {
-	if x != nil {
-		return x.Decision
-	}
-	return nil
-}
-
-func (x *RuleNumberPosition) GetProposal() *RuleNumber {
-	if x != nil {
-		return x.Proposal
-	}
-	return nil
-}
-
-// LsnPosition mirrors PoolerPosition but carries RuleNumberPosition instead
-// of the full RulePosition, paired with a WAL LSN.
-type LsnPosition struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Position      *RuleNumberPosition    `protobuf:"bytes,1,opt,name=position,proto3" json:"position,omitempty"`
-	Lsn           string                 `protobuf:"bytes,2,opt,name=lsn,proto3" json:"lsn,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *LsnPosition) Reset() {
-	*x = LsnPosition{}
-	mi := &file_clustermetadata_proto_msgTypes[22]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *LsnPosition) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*LsnPosition) ProtoMessage() {}
-
-func (x *LsnPosition) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[22]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use LsnPosition.ProtoReflect.Descriptor instead.
-func (*LsnPosition) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{22}
-}
-
-func (x *LsnPosition) GetPosition() *RuleNumberPosition {
-	if x != nil {
-		return x.Position
-	}
-	return nil
-}
-
-func (x *LsnPosition) GetLsn() string {
-	if x != nil {
-		return x.Lsn
-	}
-	return ""
-}
-
-// ConsensusPromises is the on-disk format for a multipooler's consensus
-// promises. It is not used on the wire elsewhere — ConsensusStatus surfaces
-// term_revocation and recruit_blocked_until as separate top-level fields.
-type ConsensusPromises struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	TermRevocation      *TermRevocation        `protobuf:"bytes,1,opt,name=term_revocation,json=termRevocation,proto3" json:"term_revocation,omitempty"`
-	RecruitBlockedUntil *LsnPosition           `protobuf:"bytes,2,opt,name=recruit_blocked_until,json=recruitBlockedUntil,proto3" json:"recruit_blocked_until,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *ConsensusPromises) Reset() {
-	*x = ConsensusPromises{}
-	mi := &file_clustermetadata_proto_msgTypes[23]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ConsensusPromises) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ConsensusPromises) ProtoMessage() {}
-
-func (x *ConsensusPromises) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[23]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ConsensusPromises.ProtoReflect.Descriptor instead.
-func (*ConsensusPromises) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{23}
-}
-
-func (x *ConsensusPromises) GetTermRevocation() *TermRevocation {
-	if x != nil {
-		return x.TermRevocation
-	}
-	return nil
-}
-
-func (x *ConsensusPromises) GetRecruitBlockedUntil() *LsnPosition {
-	if x != nil {
-		return x.RecruitBlockedUntil
-	}
-	return nil
-}
-
 // RoutingState is a pooler's self-reported routing/HA state: its writability
 // role plus the rule that qualifies it. The pooler's identity is contextual (the
 // enclosing Multipooler.id, or StreamPoolerHealthResponse.pooler_id) — a REPLICA
@@ -2469,7 +1953,7 @@ type RoutingState struct {
 
 func (x *RoutingState) Reset() {
 	*x = RoutingState{}
-	mi := &file_clustermetadata_proto_msgTypes[24]
+	mi := &file_clustermetadata_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2481,7 +1965,7 @@ func (x *RoutingState) String() string {
 func (*RoutingState) ProtoMessage() {}
 
 func (x *RoutingState) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[24]
+	mi := &file_clustermetadata_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2494,7 +1978,7 @@ func (x *RoutingState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutingState.ProtoReflect.Descriptor instead.
 func (*RoutingState) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{24}
+	return file_clustermetadata_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *RoutingState) GetRole() RoutingRole {
@@ -2509,676 +1993,6 @@ func (x *RoutingState) GetRule() *RuleNumber {
 		return x.Rule
 	}
 	return nil
-}
-
-// ReplicationPrimary advertises the primary this pooler believes it should be
-// pointed at for replication, along with the rule under which that primary
-// holds leadership. The primary contact info is the main payload — it's how a
-// pooler in a degraded state (partition, mid-bootstrap, SetPrimary-while-postgres-
-// was-down) figures out who to reconnect replication to. The rule is supporting
-// evidence and has secondary uses such as coordinators learning of rules newer
-// than what's in any replica's WAL.
-//
-// Not persisted across pooler restarts — best-effort, populated by SetPrimary and
-// Promote RPCs. Coordinators that notice a pooler has incorrect replication
-// settings will re-inform it.
-type ReplicationPrimary struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The rule position under which this primary holds leadership: decision is
-	// the last settled rule the sender observed, proposal is a newer rule the
-	// sender is establishing but has not yet confirmed decided (populated
-	// during a live promotion, when SetPrimary races the leader's own decide-
-	// in-progress write; nil once there is nothing left in flight). May be
-	// ahead of the pooler's own committed PoolerPosition while replication
-	// catches up. Coordinators compare this to what they would otherwise
-	// SetPrimary with — if it already matches, the SetPrimary is redundant and
-	// can be skipped.
-	Position *RulePosition `protobuf:"bytes,1,opt,name=position,proto3" json:"position,omitempty"`
-	// Contact info for the primary the pooler was last told to use. Snapshot
-	// from the most recent SetPrimary/Promote; treat as "what this pooler currently
-	// believes," not as the canonical primary for the cluster.
-	Primary *PoolerAddress `protobuf:"bytes,2,opt,name=primary,proto3" json:"primary,omitempty"`
-	// Whether the primary in this record is safe to pg_rewind from: it has
-	// completed a checkpoint on its current timeline, so its control file no
-	// longer advertises a stale checkpoint timeline. A diverged follower that
-	// rewinds before this is true copies the stale timeline into its own
-	// minRecoveryPoint and FATALs on startup. When the record's primary is this
-	// pooler itself, the value is computed live (checkpointed timeline == running
-	// timeline); for a follower it is the value most recently relayed via
-	// SetPrimary about the leader it follows.
-	//
-	// TODO: consider renaming to rewind_ready_through_coordinator_term int64
-	// (0 = not ready, >0 = the coordinator term through which readiness holds).
-	// The current bool is valid for the entire coordinator term and is
-	// invalidated only by a new promotion — encoding the term explicitly in the
-	// field name and value would make that scope self-documenting.
-	RewindReady   bool `protobuf:"varint,3,opt,name=rewind_ready,json=rewindReady,proto3" json:"rewind_ready,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ReplicationPrimary) Reset() {
-	*x = ReplicationPrimary{}
-	mi := &file_clustermetadata_proto_msgTypes[25]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ReplicationPrimary) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ReplicationPrimary) ProtoMessage() {}
-
-func (x *ReplicationPrimary) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[25]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ReplicationPrimary.ProtoReflect.Descriptor instead.
-func (*ReplicationPrimary) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{25}
-}
-
-func (x *ReplicationPrimary) GetPosition() *RulePosition {
-	if x != nil {
-		return x.Position
-	}
-	return nil
-}
-
-func (x *ReplicationPrimary) GetPrimary() *PoolerAddress {
-	if x != nil {
-		return x.Primary
-	}
-	return nil
-}
-
-func (x *ReplicationPrimary) GetRewindReady() bool {
-	if x != nil {
-		return x.RewindReady
-	}
-	return false
-}
-
-// TermRevocation records that this pooler has revoked participation in all terms
-// strictly below revoked_below_term. Two things are revoked:
-//
-//  1. Consensus participation: the pooler will refuse Recruit or other coordinator
-//     requests for any term < revoked_below_term, and for revoked_below_term itself
-//     from a different coordinator than accepted_coordinator_id.
-//
-//  2. Replication participation: a revoked primary must stop accepting writes; a
-//     revoked replica must clear primary_conninfo. Replication participation resumes
-//     once the pooler's highest known rule reaches or exceeds revoked_below_term
-//     (i.e. the rule for that term has replicated through).
-//     TODO: It's currently technically possible to begin a term without revoking
-//     replication, but we plan to remove that capability and this message is named
-//     for what we intend to do rather than what we currently do.
-//
-// Re-sending an identical recruitment is idempotent. A higher-term recruitment
-// supersedes lower ones automatically.
-//
-// Persisted to local disk before responding; survives process restarts.
-type TermRevocation struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// All terms strictly below this value are revoked. The pooler has accepted
-	// the coordinator's exclusive right to act at this term.
-	RevokedBelowTerm int64 `protobuf:"varint,1,opt,name=revoked_below_term,json=revokedBelowTerm,proto3" json:"revoked_below_term,omitempty"`
-	// The coordinator (multiorch instance) that recruited this revocation.
-	// Retained for idempotency: the same coordinator at the same term is re-accepted;
-	// a different coordinator at the same term is refused.
-	AcceptedCoordinatorId *ID `protobuf:"bytes,2,opt,name=accepted_coordinator_id,json=acceptedCoordinatorId,proto3" json:"accepted_coordinator_id,omitempty"`
-	// When the coordinator created this term, set by the coordinator before
-	// recruiting. All poolers that accept the same recruitment store the same value.
-	// TODO: populate once RecruitRequest carries this timestamp.
-	CoordinatorInitiatedAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=coordinator_initiated_at,json=coordinatorInitiatedAt,proto3" json:"coordinator_initiated_at,omitempty"`
-	// The rule the coordinator observed across the cohort at recruit time —
-	// the "from" side of the transition this recruit was authoring. Used as
-	// an override key during SetPrimary: if a subsequent SetPrimary carries a rule
-	// strictly greater than this, the cluster has demonstrably moved past
-	// the runaway recruit's premise and the revocation is moot.
-	OutgoingRule *RuleNumber `protobuf:"bytes,4,opt,name=outgoing_rule,json=outgoingRule,proto3" json:"outgoing_rule,omitempty"`
-	// The coordinator's intent/context for this recruitment. Today it carries the
-	// collective failover-backoff accounting; it may grow to hold other
-	// recruit-scoped information over time.
-	RecruitIntent *RecruitIntent `protobuf:"bytes,5,opt,name=recruit_intent,json=recruitIntent,proto3" json:"recruit_intent,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *TermRevocation) Reset() {
-	*x = TermRevocation{}
-	mi := &file_clustermetadata_proto_msgTypes[26]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *TermRevocation) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*TermRevocation) ProtoMessage() {}
-
-func (x *TermRevocation) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[26]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use TermRevocation.ProtoReflect.Descriptor instead.
-func (*TermRevocation) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{26}
-}
-
-func (x *TermRevocation) GetRevokedBelowTerm() int64 {
-	if x != nil {
-		return x.RevokedBelowTerm
-	}
-	return 0
-}
-
-func (x *TermRevocation) GetAcceptedCoordinatorId() *ID {
-	if x != nil {
-		return x.AcceptedCoordinatorId
-	}
-	return nil
-}
-
-func (x *TermRevocation) GetCoordinatorInitiatedAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.CoordinatorInitiatedAt
-	}
-	return nil
-}
-
-func (x *TermRevocation) GetOutgoingRule() *RuleNumber {
-	if x != nil {
-		return x.OutgoingRule
-	}
-	return nil
-}
-
-func (x *TermRevocation) GetRecruitIntent() *RecruitIntent {
-	if x != nil {
-		return x.RecruitIntent
-	}
-	return nil
-}
-
-// RecruitIntent carries the coordinator's intent and context for a
-// recruitment — a container (not flat fields) so it can grow without
-// widening TermRevocation. Its first occupant is collective failover-backoff
-// accounting: how many recruitment attempts have targeted the same decided
-// baseline without the cohort advancing past it, letting independent
-// orchestrators back off collectively without coordinating (see go/common/ha).
-type RecruitIntent struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The decided rule this recruitment intends to move past. Deliberately
-	// distinct from TermRevocation.outgoing_rule, which may be an undecided
-	// proposal under propagation — the attempt count must key on a settled
-	// decision, or a stuck proposal could never advance it and reset the count.
-	ReplaceDecision *RuleNumber `protobuf:"bytes,1,opt,name=replace_decision,json=replaceDecision,proto3" json:"replace_decision,omitempty"`
-	// How many consecutive recruits have targeted replace_decision. Starts at 1 and
-	// increments while replace_decision is unchanged; resets to 1 when it advances
-	// (the cohort committed a newer decision).
-	Attempt       int64 `protobuf:"varint,2,opt,name=attempt,proto3" json:"attempt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RecruitIntent) Reset() {
-	*x = RecruitIntent{}
-	mi := &file_clustermetadata_proto_msgTypes[27]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RecruitIntent) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RecruitIntent) ProtoMessage() {}
-
-func (x *RecruitIntent) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[27]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RecruitIntent.ProtoReflect.Descriptor instead.
-func (*RecruitIntent) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{27}
-}
-
-func (x *RecruitIntent) GetReplaceDecision() *RuleNumber {
-	if x != nil {
-		return x.ReplaceDecision
-	}
-	return nil
-}
-
-func (x *RecruitIntent) GetAttempt() int64 {
-	if x != nil {
-		return x.Attempt
-	}
-	return 0
-}
-
-// ExternallyCertifiedRevocation certifies that the outgoing cohort's revocation
-// has been established by an external agent rather than through normal Recruit
-// RPCs. The incoming cohort is still recruited normally via Recruit RPCs.
-//
-// The external actor certifies:
-//
-//  1. No pooler in the outgoing cohort can make progress beyond frozen_lsn
-//     under term_revocation.outgoing_rule — all durable transactions at the
-//     time of revocation are captured at or below that position.
-//
-//  2. The term in term_revocation is globally unique; no other coordinator has
-//     used or will use it.
-//
-// The coordinator names itself as the initiator in term_revocation even though
-// it is acting on an external request.
-type ExternallyCertifiedRevocation struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Records the unique coordinator term for this proposal, the coordinator
-	// facilitating the request, and the outgoing_rule the cohort is being
-	// transitioned from. The coordinator fills this in even though it is acting
-	// on behalf of an external operator request.
-	TermRevocation *TermRevocation `protobuf:"bytes,1,opt,name=term_revocation,json=termRevocation,proto3" json:"term_revocation,omitempty"`
-	// The LSN at which the outgoing cohort's progress is frozen. No durable writes
-	// occurred beyond this position under term_revocation.outgoing_rule. The chosen
-	// leader's WAL position must meet or exceed this LSN.
-	FrozenLsn     string `protobuf:"bytes,2,opt,name=frozen_lsn,json=frozenLsn,proto3" json:"frozen_lsn,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExternallyCertifiedRevocation) Reset() {
-	*x = ExternallyCertifiedRevocation{}
-	mi := &file_clustermetadata_proto_msgTypes[28]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExternallyCertifiedRevocation) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExternallyCertifiedRevocation) ProtoMessage() {}
-
-func (x *ExternallyCertifiedRevocation) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[28]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExternallyCertifiedRevocation.ProtoReflect.Descriptor instead.
-func (*ExternallyCertifiedRevocation) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{28}
-}
-
-func (x *ExternallyCertifiedRevocation) GetTermRevocation() *TermRevocation {
-	if x != nil {
-		return x.TermRevocation
-	}
-	return nil
-}
-
-func (x *ExternallyCertifiedRevocation) GetFrozenLsn() string {
-	if x != nil {
-		return x.FrozenLsn
-	}
-	return ""
-}
-
-// ConsensusStatus is a pooler's complete view of its position in the distributed
-// system. It combines three layers with different durability and precision guarantees:
-//
-//  1. term_revocation (disk-backed, authoritative)
-//     Written to local disk before responding; survives process restarts.
-//     Records the highest coordinator term accepted and the coordinator's identity.
-//
-//  2. current_position (postgres-WAL-backed, authoritative)
-//     The highest ShardRule committed to local WAL (from rule_history) and the
-//     current LSN. Authoritative because postgres WAL is durable and ordered.
-//
-//  3. replication_primary (best-effort, coordinator-provided)
-//     The primary this pooler should be pointed at for replication, plus the
-//     rule under which that primary holds leadership. May be ahead of
-//     current_position; not persisted and may be stale after restarts.
-type ConsensusStatus struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// term_revocation records the highest coordinator term this pooler has revoked for.
-	//
-	// This is a monotonic promise floor: it is always reported here even after it
-	// has been satisfied (the pooler's own committed rule caught up to or past
-	// revoked_below_term), so its mere presence does NOT mean the pooler is still
-	// recruited. Consumers must check whether it still revokes the pooler's own
-	// position — see consensus.IsSelfRevoked.
-	//
-	// TODO: we could omit an obsolete revocation from this reported status (once
-	// the committed coordinator term reaches revoked_below_term) so that absence
-	// alone signals "not recruited". Deliberately not done yet: keeping the raw
-	// revocation visible aids debugging (a lingering self-revoking revocation is
-	// exactly the signal for a stranded pooler), and the omit condition is subtle
-	// — it must be the committed-term check, not IsSelfRevoked, or the
-	// runaway-recruit subterm-override case would drop term information that
-	// NewTermRevocation relies on and risk term reuse.
-	TermRevocation *TermRevocation `protobuf:"bytes,1,opt,name=term_revocation,json=termRevocation,proto3" json:"term_revocation,omitempty"`
-	// current_position is the highest rule this pooler has committed to local WAL
-	// and the latest WAL position.
-	CurrentPosition *PoolerPosition `protobuf:"bytes,2,opt,name=current_position,json=currentPosition,proto3" json:"current_position,omitempty"`
-	// replication_primary is the pooler's best-effort view of who its primary
-	// should be (and under what rule). May reflect a rule ahead of
-	// current_position when the pooler has been informed of a newer rule that
-	// has not yet been replicated through WAL.
-	ReplicationPrimary *ReplicationPrimary `protobuf:"bytes,3,opt,name=replication_primary,json=replicationPrimary,proto3" json:"replication_primary,omitempty"`
-	// id identifies the pooler that produced this status. Makes ConsensusStatus
-	// self-describing when passed around without a surrounding envelope.
-	Id *ID `protobuf:"bytes,4,opt,name=id,proto3" json:"id,omitempty"`
-	// recruit_blocked_until, if set, is the minimum position (rule numbers +
-	// LSN) this pooler must reach before Recruit() may succeed — recorded
-	// before pg_rewind, which rewinds to the last shared checkpoint rather
-	// than the last common WAL position and so can silently discard
-	// acknowledged, durably-stored transactions. Omitted once current_position
-	// clears it — its mere presence here is what Recruit() checks, rather than
-	// comparing against stored state itself.
-	//
-	// Worst case this guards against: in a three node shard, two failed
-	// leader-promotion attempts leave two poolers with divergent WAL;
-	// a third promotion succeeds and rewinds them both back to their last
-	// shared checkpoint (which can be well behind their fork point); the
-	// new leader then dies before either catches back up. That WAL gap is
-	// now unrecoverable anywhere in the cluster — without this floor,
-	// either pooler could still be recruited as the next leader despite
-	// silently missing committed data.
-	RecruitBlockedUntil *LsnPosition `protobuf:"bytes,5,opt,name=recruit_blocked_until,json=recruitBlockedUntil,proto3" json:"recruit_blocked_until,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *ConsensusStatus) Reset() {
-	*x = ConsensusStatus{}
-	mi := &file_clustermetadata_proto_msgTypes[29]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ConsensusStatus) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ConsensusStatus) ProtoMessage() {}
-
-func (x *ConsensusStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[29]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ConsensusStatus.ProtoReflect.Descriptor instead.
-func (*ConsensusStatus) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{29}
-}
-
-func (x *ConsensusStatus) GetTermRevocation() *TermRevocation {
-	if x != nil {
-		return x.TermRevocation
-	}
-	return nil
-}
-
-func (x *ConsensusStatus) GetCurrentPosition() *PoolerPosition {
-	if x != nil {
-		return x.CurrentPosition
-	}
-	return nil
-}
-
-func (x *ConsensusStatus) GetReplicationPrimary() *ReplicationPrimary {
-	if x != nil {
-		return x.ReplicationPrimary
-	}
-	return nil
-}
-
-func (x *ConsensusStatus) GetId() *ID {
-	if x != nil {
-		return x.Id
-	}
-	return nil
-}
-
-func (x *ConsensusStatus) GetRecruitBlockedUntil() *LsnPosition {
-	if x != nil {
-		return x.RecruitBlockedUntil
-	}
-	return nil
-}
-
-// LeadershipStatus is published only by nodes that are or have been the consensus leader.
-// It lets the coordinator distinguish an actively healthy leader, a leader
-// requesting demotion, and a node that has never held leadership.
-type LeadershipStatus struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The leader_term at which this node was most recently appointed.
-	// Non-zero only on nodes that have been appointed as leader.
-	LeaderTerm    int64            `protobuf:"varint,1,opt,name=leader_term,json=leaderTerm,proto3" json:"leader_term,omitempty"`
-	Signal        LeadershipSignal `protobuf:"varint,2,opt,name=signal,proto3,enum=clustermetadata.LeadershipSignal" json:"signal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *LeadershipStatus) Reset() {
-	*x = LeadershipStatus{}
-	mi := &file_clustermetadata_proto_msgTypes[30]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *LeadershipStatus) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*LeadershipStatus) ProtoMessage() {}
-
-func (x *LeadershipStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[30]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use LeadershipStatus.ProtoReflect.Descriptor instead.
-func (*LeadershipStatus) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{30}
-}
-
-func (x *LeadershipStatus) GetLeaderTerm() int64 {
-	if x != nil {
-		return x.LeaderTerm
-	}
-	return 0
-}
-
-func (x *LeadershipStatus) GetSignal() LeadershipSignal {
-	if x != nil {
-		return x.Signal
-	}
-	return LeadershipSignal_LEADERSHIP_SIGNAL_UNKNOWN
-}
-
-// AvailabilityStatus carries best-effort operational fitness signals for a pooler.
-// Unlike ConsensusStatus (which is authoritative and backed by postgres WAL and
-// on-disk state), AvailabilityStatus is in-memory and may be absent after a
-// process restart. Coordinators must treat absence as "unknown," not "unfit."
-//
-// Signals are re-derivable from continuous health polling, so process restarts
-// do not create permanent unavailability. See LeadershipSignal for re-derivation
-// rules.
-//
-// Sources: self-reported by the pooler (fast path) or synthesized by the
-// coordinator from observed health state.
-// TODO: coordinator should synthesize AvailabilityStatus into
-// PoolerHealthState.AvailabilityStatus so the analyzer reads from one place
-// regardless of source.
-type AvailabilityStatus struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// leadership_status is only set by poolers that are or have been the consensus leader.
-	LeadershipStatus *LeadershipStatus `protobuf:"bytes,1,opt,name=leadership_status,json=leadershipStatus,proto3" json:"leadership_status,omitempty"`
-	// cohort_eligibility_status is published by every pooler regardless of
-	// current cohort membership. It expresses whether the pooler is willing to
-	// serve as a cohort member; meaning falls out of the combination with the
-	// pooler's current membership in ShardRule.cohort_members. A current cohort
-	// member signaling INELIGIBLE is a candidate for removal/replacement; a
-	// non-member signaling INELIGIBLE should be skipped when growing the cohort.
-	CohortEligibilityStatus *CohortEligibilityStatus `protobuf:"bytes,2,opt,name=cohort_eligibility_status,json=cohortEligibilityStatus,proto3" json:"cohort_eligibility_status,omitempty"`
-	// suspected_divergence is true when the pooler suspects its local WAL may have
-	// diverged from the cluster's chosen history and a pg_rewind may be needed to
-	// rejoin replication as a standby. This is a best-effort, in-memory signal that's
-	// usually set when a former primary learns an failover happened. A pooler with
-	// suspected divergence may be slower to endorse a new rule proposal because it
-	// needs to stop, run pg_rewind, and restart.
-	SuspectedDivergence bool `protobuf:"varint,3,opt,name=suspected_divergence,json=suspectedDivergence,proto3" json:"suspected_divergence,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *AvailabilityStatus) Reset() {
-	*x = AvailabilityStatus{}
-	mi := &file_clustermetadata_proto_msgTypes[31]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AvailabilityStatus) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AvailabilityStatus) ProtoMessage() {}
-
-func (x *AvailabilityStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[31]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AvailabilityStatus.ProtoReflect.Descriptor instead.
-func (*AvailabilityStatus) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{31}
-}
-
-func (x *AvailabilityStatus) GetLeadershipStatus() *LeadershipStatus {
-	if x != nil {
-		return x.LeadershipStatus
-	}
-	return nil
-}
-
-func (x *AvailabilityStatus) GetCohortEligibilityStatus() *CohortEligibilityStatus {
-	if x != nil {
-		return x.CohortEligibilityStatus
-	}
-	return nil
-}
-
-func (x *AvailabilityStatus) GetSuspectedDivergence() bool {
-	if x != nil {
-		return x.SuspectedDivergence
-	}
-	return false
-}
-
-// CohortEligibilityStatus carries the pooler's cohort-eligibility signal.
-// Unlike LeadershipStatus there is no per-term gating: eligibility is a
-// current preference, not tied to a specific epoch. Staleness comes from the
-// freshness of the surrounding health snapshot.
-type CohortEligibilityStatus struct {
-	state         protoimpl.MessageState  `protogen:"open.v1"`
-	Signal        CohortEligibilitySignal `protobuf:"varint,1,opt,name=signal,proto3,enum=clustermetadata.CohortEligibilitySignal" json:"signal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *CohortEligibilityStatus) Reset() {
-	*x = CohortEligibilityStatus{}
-	mi := &file_clustermetadata_proto_msgTypes[32]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *CohortEligibilityStatus) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*CohortEligibilityStatus) ProtoMessage() {}
-
-func (x *CohortEligibilityStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_clustermetadata_proto_msgTypes[32]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use CohortEligibilityStatus.ProtoReflect.Descriptor instead.
-func (*CohortEligibilityStatus) Descriptor() ([]byte, []int) {
-	return file_clustermetadata_proto_rawDescGZIP(), []int{32}
-}
-
-func (x *CohortEligibilityStatus) GetSignal() CohortEligibilitySignal {
-	if x != nil {
-		return x.Signal
-	}
-	return CohortEligibilitySignal_COHORT_ELIGIBILITY_SIGNAL_UNKNOWN
 }
 
 var File_clustermetadata_proto protoreflect.FileDescriptor
@@ -3299,66 +2113,10 @@ const file_clustermetadata_proto_rawDesc = "" +
 	"\n" +
 	"RuleNumber\x12)\n" +
 	"\x10coordinator_term\x18\x01 \x01(\x03R\x0fcoordinatorTerm\x12%\n" +
-	"\x0eleader_subterm\x18\x02 \x01(\x03R\rleaderSubterm\"\x84\x03\n" +
-	"\tShardRule\x12<\n" +
-	"\vrule_number\x18\x01 \x01(\v2\x1b.clustermetadata.RuleNumberR\n" +
-	"ruleNumber\x120\n" +
-	"\tleader_id\x18\x02 \x01(\v2\x13.clustermetadata.IDR\bleaderId\x12:\n" +
-	"\x0ecohort_members\x18\x03 \x03(\v2\x13.clustermetadata.IDR\rcohortMembers\x12N\n" +
-	"\x11durability_policy\x18\x04 \x01(\v2!.clustermetadata.DurabilityPolicyR\x10durabilityPolicy\x12:\n" +
-	"\x0ecoordinator_id\x18\x05 \x01(\v2\x13.clustermetadata.IDR\rcoordinatorId\x12?\n" +
-	"\rcreation_time\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\fcreationTime\"~\n" +
-	"\fRulePosition\x126\n" +
-	"\bdecision\x18\x01 \x01(\v2\x1a.clustermetadata.ShardRuleR\bdecision\x126\n" +
-	"\bproposal\x18\x02 \x01(\v2\x1a.clustermetadata.ShardRuleR\bproposal\"]\n" +
-	"\x0ePoolerPosition\x129\n" +
-	"\bposition\x18\x01 \x01(\v2\x1d.clustermetadata.RulePositionR\bposition\x12\x10\n" +
-	"\x03lsn\x18\x02 \x01(\tR\x03lsn\"\x86\x01\n" +
-	"\x12RuleNumberPosition\x127\n" +
-	"\bdecision\x18\x01 \x01(\v2\x1b.clustermetadata.RuleNumberR\bdecision\x127\n" +
-	"\bproposal\x18\x02 \x01(\v2\x1b.clustermetadata.RuleNumberR\bproposal\"`\n" +
-	"\vLsnPosition\x12?\n" +
-	"\bposition\x18\x01 \x01(\v2#.clustermetadata.RuleNumberPositionR\bposition\x12\x10\n" +
-	"\x03lsn\x18\x02 \x01(\tR\x03lsn\"\xaf\x01\n" +
-	"\x11ConsensusPromises\x12H\n" +
-	"\x0fterm_revocation\x18\x01 \x01(\v2\x1f.clustermetadata.TermRevocationR\x0etermRevocation\x12P\n" +
-	"\x15recruit_blocked_until\x18\x02 \x01(\v2\x1c.clustermetadata.LsnPositionR\x13recruitBlockedUntil\"q\n" +
+	"\x0eleader_subterm\x18\x02 \x01(\x03R\rleaderSubterm\"q\n" +
 	"\fRoutingState\x120\n" +
 	"\x04role\x18\x01 \x01(\x0e2\x1c.clustermetadata.RoutingRoleR\x04role\x12/\n" +
-	"\x04rule\x18\x02 \x01(\v2\x1b.clustermetadata.RuleNumberR\x04rule\"\xac\x01\n" +
-	"\x12ReplicationPrimary\x129\n" +
-	"\bposition\x18\x01 \x01(\v2\x1d.clustermetadata.RulePositionR\bposition\x128\n" +
-	"\aprimary\x18\x02 \x01(\v2\x1e.clustermetadata.PoolerAddressR\aprimary\x12!\n" +
-	"\frewind_ready\x18\x03 \x01(\bR\vrewindReady\"\xea\x02\n" +
-	"\x0eTermRevocation\x12,\n" +
-	"\x12revoked_below_term\x18\x01 \x01(\x03R\x10revokedBelowTerm\x12K\n" +
-	"\x17accepted_coordinator_id\x18\x02 \x01(\v2\x13.clustermetadata.IDR\x15acceptedCoordinatorId\x12T\n" +
-	"\x18coordinator_initiated_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x16coordinatorInitiatedAt\x12@\n" +
-	"\routgoing_rule\x18\x04 \x01(\v2\x1b.clustermetadata.RuleNumberR\foutgoingRule\x12E\n" +
-	"\x0erecruit_intent\x18\x05 \x01(\v2\x1e.clustermetadata.RecruitIntentR\rrecruitIntent\"q\n" +
-	"\rRecruitIntent\x12F\n" +
-	"\x10replace_decision\x18\x01 \x01(\v2\x1b.clustermetadata.RuleNumberR\x0freplaceDecision\x12\x18\n" +
-	"\aattempt\x18\x02 \x01(\x03R\aattempt\"\x88\x01\n" +
-	"\x1dExternallyCertifiedRevocation\x12H\n" +
-	"\x0fterm_revocation\x18\x01 \x01(\v2\x1f.clustermetadata.TermRevocationR\x0etermRevocation\x12\x1d\n" +
-	"\n" +
-	"frozen_lsn\x18\x02 \x01(\tR\tfrozenLsn\"\xf4\x02\n" +
-	"\x0fConsensusStatus\x12H\n" +
-	"\x0fterm_revocation\x18\x01 \x01(\v2\x1f.clustermetadata.TermRevocationR\x0etermRevocation\x12J\n" +
-	"\x10current_position\x18\x02 \x01(\v2\x1f.clustermetadata.PoolerPositionR\x0fcurrentPosition\x12T\n" +
-	"\x13replication_primary\x18\x03 \x01(\v2#.clustermetadata.ReplicationPrimaryR\x12replicationPrimary\x12#\n" +
-	"\x02id\x18\x04 \x01(\v2\x13.clustermetadata.IDR\x02id\x12P\n" +
-	"\x15recruit_blocked_until\x18\x05 \x01(\v2\x1c.clustermetadata.LsnPositionR\x13recruitBlockedUntil\"n\n" +
-	"\x10LeadershipStatus\x12\x1f\n" +
-	"\vleader_term\x18\x01 \x01(\x03R\n" +
-	"leaderTerm\x129\n" +
-	"\x06signal\x18\x02 \x01(\x0e2!.clustermetadata.LeadershipSignalR\x06signal\"\xfd\x01\n" +
-	"\x12AvailabilityStatus\x12N\n" +
-	"\x11leadership_status\x18\x01 \x01(\v2!.clustermetadata.LeadershipStatusR\x10leadershipStatus\x12d\n" +
-	"\x19cohort_eligibility_status\x18\x02 \x01(\v2(.clustermetadata.CohortEligibilityStatusR\x17cohortEligibilityStatus\x121\n" +
-	"\x14suspected_divergence\x18\x03 \x01(\bR\x13suspectedDivergence\"[\n" +
-	"\x17CohortEligibilityStatus\x12@\n" +
-	"\x06signal\x18\x01 \x01(\x0e2(.clustermetadata.CohortEligibilitySignalR\x06signal*D\n" +
+	"\x04rule\x18\x02 \x01(\v2\x1b.clustermetadata.RuleNumberR\x04rule*D\n" +
 	"\n" +
 	"PoolerType\x12\v\n" +
 	"\aUNKNOWN\x10\x00\x12\v\n" +
@@ -3389,15 +2147,7 @@ const file_clustermetadata_proto_rawDesc = "" +
 	"\vRoutingRole\x12\x18\n" +
 	"\x14ROUTING_ROLE_UNKNOWN\x10\x00\x12\x18\n" +
 	"\x14ROUTING_ROLE_PRIMARY\x10\x01\x12\x18\n" +
-	"\x14ROUTING_ROLE_REPLICA\x10\x02*z\n" +
-	"\x10LeadershipSignal\x12\x1d\n" +
-	"\x19LEADERSHIP_SIGNAL_UNKNOWN\x10\x00\x12\x1c\n" +
-	"\x18LEADERSHIP_SIGNAL_ACTIVE\x10\x01\x12)\n" +
-	"%LEADERSHIP_SIGNAL_REQUESTING_DEMOTION\x10\x02*\x92\x01\n" +
-	"\x17CohortEligibilitySignal\x12%\n" +
-	"!COHORT_ELIGIBILITY_SIGNAL_UNKNOWN\x10\x00\x12&\n" +
-	"\"COHORT_ELIGIBILITY_SIGNAL_ELIGIBLE\x10\x01\x12(\n" +
-	"$COHORT_ELIGIBILITY_SIGNAL_INELIGIBLE\x10\x02B6Z4github.com/multigres/multigres/go/pb/clustermetadatab\x06proto3"
+	"\x14ROUTING_ROLE_REPLICA\x10\x02B6Z4github.com/multigres/multigres/go/pb/clustermetadatab\x06proto3"
 
 var (
 	file_clustermetadata_proto_rawDescOnce sync.Once
@@ -3411,120 +2161,73 @@ func file_clustermetadata_proto_rawDescGZIP() []byte {
 	return file_clustermetadata_proto_rawDescData
 }
 
-var file_clustermetadata_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
-var file_clustermetadata_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_clustermetadata_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_clustermetadata_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_clustermetadata_proto_goTypes = []any{
-	(PoolerType)(0),                       // 0: clustermetadata.PoolerType
-	(PoolerLifecycleStatus)(0),            // 1: clustermetadata.PoolerLifecycleStatus
-	(PoolerServingStatus)(0),              // 2: clustermetadata.PoolerServingStatus
-	(QuorumType)(0),                       // 3: clustermetadata.QuorumType
-	(LeadershipMode)(0),                   // 4: clustermetadata.LeadershipMode
-	(RoutingRole)(0),                      // 5: clustermetadata.RoutingRole
-	(LeadershipSignal)(0),                 // 6: clustermetadata.LeadershipSignal
-	(CohortEligibilitySignal)(0),          // 7: clustermetadata.CohortEligibilitySignal
-	(ID_ComponentType)(0),                 // 8: clustermetadata.ID.ComponentType
-	(*GlobalTopoConfig)(nil),              // 9: clustermetadata.GlobalTopoConfig
-	(*Cell)(nil),                          // 10: clustermetadata.Cell
-	(*Database)(nil),                      // 11: clustermetadata.Database
-	(*ShardInitClaim)(nil),                // 12: clustermetadata.ShardInitClaim
-	(*TableGroupProvisionClaim)(nil),      // 13: clustermetadata.TableGroupProvisionClaim
-	(*BackupLocation)(nil),                // 14: clustermetadata.BackupLocation
-	(*FilesystemBackup)(nil),              // 15: clustermetadata.FilesystemBackup
-	(*S3Backup)(nil),                      // 16: clustermetadata.S3Backup
-	(*PoolerAddress)(nil),                 // 17: clustermetadata.PoolerAddress
-	(*Multipooler)(nil),                   // 18: clustermetadata.Multipooler
-	(*Multigateway)(nil),                  // 19: clustermetadata.Multigateway
-	(*ShardRef)(nil),                      // 20: clustermetadata.ShardRef
-	(*Multiorch)(nil),                     // 21: clustermetadata.Multiorch
-	(*ID)(nil),                            // 22: clustermetadata.ID
-	(*KeyRange)(nil),                      // 23: clustermetadata.KeyRange
-	(*PoolerLifecycle)(nil),               // 24: clustermetadata.PoolerLifecycle
-	(*DurabilityPolicy)(nil),              // 25: clustermetadata.DurabilityPolicy
-	(*RuleNumber)(nil),                    // 26: clustermetadata.RuleNumber
-	(*ShardRule)(nil),                     // 27: clustermetadata.ShardRule
-	(*RulePosition)(nil),                  // 28: clustermetadata.RulePosition
-	(*PoolerPosition)(nil),                // 29: clustermetadata.PoolerPosition
-	(*RuleNumberPosition)(nil),            // 30: clustermetadata.RuleNumberPosition
-	(*LsnPosition)(nil),                   // 31: clustermetadata.LsnPosition
-	(*ConsensusPromises)(nil),             // 32: clustermetadata.ConsensusPromises
-	(*RoutingState)(nil),                  // 33: clustermetadata.RoutingState
-	(*ReplicationPrimary)(nil),            // 34: clustermetadata.ReplicationPrimary
-	(*TermRevocation)(nil),                // 35: clustermetadata.TermRevocation
-	(*RecruitIntent)(nil),                 // 36: clustermetadata.RecruitIntent
-	(*ExternallyCertifiedRevocation)(nil), // 37: clustermetadata.ExternallyCertifiedRevocation
-	(*ConsensusStatus)(nil),               // 38: clustermetadata.ConsensusStatus
-	(*LeadershipStatus)(nil),              // 39: clustermetadata.LeadershipStatus
-	(*AvailabilityStatus)(nil),            // 40: clustermetadata.AvailabilityStatus
-	(*CohortEligibilityStatus)(nil),       // 41: clustermetadata.CohortEligibilityStatus
-	nil,                                   // 42: clustermetadata.Multipooler.PortMapEntry
-	nil,                                   // 43: clustermetadata.Multigateway.PortMapEntry
-	nil,                                   // 44: clustermetadata.Multiorch.PortMapEntry
-	(*timestamppb.Timestamp)(nil),         // 45: google.protobuf.Timestamp
+	(PoolerType)(0),                  // 0: clustermetadata.PoolerType
+	(PoolerLifecycleStatus)(0),       // 1: clustermetadata.PoolerLifecycleStatus
+	(PoolerServingStatus)(0),         // 2: clustermetadata.PoolerServingStatus
+	(QuorumType)(0),                  // 3: clustermetadata.QuorumType
+	(LeadershipMode)(0),              // 4: clustermetadata.LeadershipMode
+	(RoutingRole)(0),                 // 5: clustermetadata.RoutingRole
+	(ID_ComponentType)(0),            // 6: clustermetadata.ID.ComponentType
+	(*GlobalTopoConfig)(nil),         // 7: clustermetadata.GlobalTopoConfig
+	(*Cell)(nil),                     // 8: clustermetadata.Cell
+	(*Database)(nil),                 // 9: clustermetadata.Database
+	(*ShardInitClaim)(nil),           // 10: clustermetadata.ShardInitClaim
+	(*TableGroupProvisionClaim)(nil), // 11: clustermetadata.TableGroupProvisionClaim
+	(*BackupLocation)(nil),           // 12: clustermetadata.BackupLocation
+	(*FilesystemBackup)(nil),         // 13: clustermetadata.FilesystemBackup
+	(*S3Backup)(nil),                 // 14: clustermetadata.S3Backup
+	(*PoolerAddress)(nil),            // 15: clustermetadata.PoolerAddress
+	(*Multipooler)(nil),              // 16: clustermetadata.Multipooler
+	(*Multigateway)(nil),             // 17: clustermetadata.Multigateway
+	(*ShardRef)(nil),                 // 18: clustermetadata.ShardRef
+	(*Multiorch)(nil),                // 19: clustermetadata.Multiorch
+	(*ID)(nil),                       // 20: clustermetadata.ID
+	(*KeyRange)(nil),                 // 21: clustermetadata.KeyRange
+	(*PoolerLifecycle)(nil),          // 22: clustermetadata.PoolerLifecycle
+	(*DurabilityPolicy)(nil),         // 23: clustermetadata.DurabilityPolicy
+	(*RuleNumber)(nil),               // 24: clustermetadata.RuleNumber
+	(*RoutingState)(nil),             // 25: clustermetadata.RoutingState
+	nil,                              // 26: clustermetadata.Multipooler.PortMapEntry
+	nil,                              // 27: clustermetadata.Multigateway.PortMapEntry
+	nil,                              // 28: clustermetadata.Multiorch.PortMapEntry
+	(*timestamppb.Timestamp)(nil),    // 29: google.protobuf.Timestamp
 }
 var file_clustermetadata_proto_depIdxs = []int32{
-	14, // 0: clustermetadata.Database.backup_location:type_name -> clustermetadata.BackupLocation
-	25, // 1: clustermetadata.Database.bootstrap_durability_policy:type_name -> clustermetadata.DurabilityPolicy
-	22, // 2: clustermetadata.ShardInitClaim.claimer_id:type_name -> clustermetadata.ID
-	22, // 3: clustermetadata.ShardInitClaim.cohort_members:type_name -> clustermetadata.ID
-	45, // 4: clustermetadata.TableGroupProvisionClaim.claimed_at:type_name -> google.protobuf.Timestamp
-	15, // 5: clustermetadata.BackupLocation.filesystem:type_name -> clustermetadata.FilesystemBackup
-	16, // 6: clustermetadata.BackupLocation.s3:type_name -> clustermetadata.S3Backup
-	22, // 7: clustermetadata.PoolerAddress.id:type_name -> clustermetadata.ID
-	22, // 8: clustermetadata.Multipooler.id:type_name -> clustermetadata.ID
-	20, // 9: clustermetadata.Multipooler.shard_ref:type_name -> clustermetadata.ShardRef
-	23, // 10: clustermetadata.Multipooler.key_range:type_name -> clustermetadata.KeyRange
+	12, // 0: clustermetadata.Database.backup_location:type_name -> clustermetadata.BackupLocation
+	23, // 1: clustermetadata.Database.bootstrap_durability_policy:type_name -> clustermetadata.DurabilityPolicy
+	20, // 2: clustermetadata.ShardInitClaim.claimer_id:type_name -> clustermetadata.ID
+	20, // 3: clustermetadata.ShardInitClaim.cohort_members:type_name -> clustermetadata.ID
+	29, // 4: clustermetadata.TableGroupProvisionClaim.claimed_at:type_name -> google.protobuf.Timestamp
+	13, // 5: clustermetadata.BackupLocation.filesystem:type_name -> clustermetadata.FilesystemBackup
+	14, // 6: clustermetadata.BackupLocation.s3:type_name -> clustermetadata.S3Backup
+	20, // 7: clustermetadata.PoolerAddress.id:type_name -> clustermetadata.ID
+	20, // 8: clustermetadata.Multipooler.id:type_name -> clustermetadata.ID
+	18, // 9: clustermetadata.Multipooler.shard_ref:type_name -> clustermetadata.ShardRef
+	21, // 10: clustermetadata.Multipooler.key_range:type_name -> clustermetadata.KeyRange
 	0,  // 11: clustermetadata.Multipooler.type:type_name -> clustermetadata.PoolerType
 	2,  // 12: clustermetadata.Multipooler.serving_status:type_name -> clustermetadata.PoolerServingStatus
-	42, // 13: clustermetadata.Multipooler.port_map:type_name -> clustermetadata.Multipooler.PortMapEntry
-	24, // 14: clustermetadata.Multipooler.lifecycle_status:type_name -> clustermetadata.PoolerLifecycle
-	33, // 15: clustermetadata.Multipooler.routing_state:type_name -> clustermetadata.RoutingState
+	26, // 13: clustermetadata.Multipooler.port_map:type_name -> clustermetadata.Multipooler.PortMapEntry
+	22, // 14: clustermetadata.Multipooler.lifecycle_status:type_name -> clustermetadata.PoolerLifecycle
+	25, // 15: clustermetadata.Multipooler.routing_state:type_name -> clustermetadata.RoutingState
 	4,  // 16: clustermetadata.Multipooler.leadership_mode:type_name -> clustermetadata.LeadershipMode
-	22, // 17: clustermetadata.Multigateway.id:type_name -> clustermetadata.ID
-	43, // 18: clustermetadata.Multigateway.port_map:type_name -> clustermetadata.Multigateway.PortMapEntry
-	22, // 19: clustermetadata.Multiorch.id:type_name -> clustermetadata.ID
-	44, // 20: clustermetadata.Multiorch.port_map:type_name -> clustermetadata.Multiorch.PortMapEntry
-	8,  // 21: clustermetadata.ID.component:type_name -> clustermetadata.ID.ComponentType
+	20, // 17: clustermetadata.Multigateway.id:type_name -> clustermetadata.ID
+	27, // 18: clustermetadata.Multigateway.port_map:type_name -> clustermetadata.Multigateway.PortMapEntry
+	20, // 19: clustermetadata.Multiorch.id:type_name -> clustermetadata.ID
+	28, // 20: clustermetadata.Multiorch.port_map:type_name -> clustermetadata.Multiorch.PortMapEntry
+	6,  // 21: clustermetadata.ID.component:type_name -> clustermetadata.ID.ComponentType
 	1,  // 22: clustermetadata.PoolerLifecycle.status:type_name -> clustermetadata.PoolerLifecycleStatus
-	45, // 23: clustermetadata.PoolerLifecycle.updated:type_name -> google.protobuf.Timestamp
+	29, // 23: clustermetadata.PoolerLifecycle.updated:type_name -> google.protobuf.Timestamp
 	3,  // 24: clustermetadata.DurabilityPolicy.quorum_type:type_name -> clustermetadata.QuorumType
-	26, // 25: clustermetadata.ShardRule.rule_number:type_name -> clustermetadata.RuleNumber
-	22, // 26: clustermetadata.ShardRule.leader_id:type_name -> clustermetadata.ID
-	22, // 27: clustermetadata.ShardRule.cohort_members:type_name -> clustermetadata.ID
-	25, // 28: clustermetadata.ShardRule.durability_policy:type_name -> clustermetadata.DurabilityPolicy
-	22, // 29: clustermetadata.ShardRule.coordinator_id:type_name -> clustermetadata.ID
-	45, // 30: clustermetadata.ShardRule.creation_time:type_name -> google.protobuf.Timestamp
-	27, // 31: clustermetadata.RulePosition.decision:type_name -> clustermetadata.ShardRule
-	27, // 32: clustermetadata.RulePosition.proposal:type_name -> clustermetadata.ShardRule
-	28, // 33: clustermetadata.PoolerPosition.position:type_name -> clustermetadata.RulePosition
-	26, // 34: clustermetadata.RuleNumberPosition.decision:type_name -> clustermetadata.RuleNumber
-	26, // 35: clustermetadata.RuleNumberPosition.proposal:type_name -> clustermetadata.RuleNumber
-	30, // 36: clustermetadata.LsnPosition.position:type_name -> clustermetadata.RuleNumberPosition
-	35, // 37: clustermetadata.ConsensusPromises.term_revocation:type_name -> clustermetadata.TermRevocation
-	31, // 38: clustermetadata.ConsensusPromises.recruit_blocked_until:type_name -> clustermetadata.LsnPosition
-	5,  // 39: clustermetadata.RoutingState.role:type_name -> clustermetadata.RoutingRole
-	26, // 40: clustermetadata.RoutingState.rule:type_name -> clustermetadata.RuleNumber
-	28, // 41: clustermetadata.ReplicationPrimary.position:type_name -> clustermetadata.RulePosition
-	17, // 42: clustermetadata.ReplicationPrimary.primary:type_name -> clustermetadata.PoolerAddress
-	22, // 43: clustermetadata.TermRevocation.accepted_coordinator_id:type_name -> clustermetadata.ID
-	45, // 44: clustermetadata.TermRevocation.coordinator_initiated_at:type_name -> google.protobuf.Timestamp
-	26, // 45: clustermetadata.TermRevocation.outgoing_rule:type_name -> clustermetadata.RuleNumber
-	36, // 46: clustermetadata.TermRevocation.recruit_intent:type_name -> clustermetadata.RecruitIntent
-	26, // 47: clustermetadata.RecruitIntent.replace_decision:type_name -> clustermetadata.RuleNumber
-	35, // 48: clustermetadata.ExternallyCertifiedRevocation.term_revocation:type_name -> clustermetadata.TermRevocation
-	35, // 49: clustermetadata.ConsensusStatus.term_revocation:type_name -> clustermetadata.TermRevocation
-	29, // 50: clustermetadata.ConsensusStatus.current_position:type_name -> clustermetadata.PoolerPosition
-	34, // 51: clustermetadata.ConsensusStatus.replication_primary:type_name -> clustermetadata.ReplicationPrimary
-	22, // 52: clustermetadata.ConsensusStatus.id:type_name -> clustermetadata.ID
-	31, // 53: clustermetadata.ConsensusStatus.recruit_blocked_until:type_name -> clustermetadata.LsnPosition
-	6,  // 54: clustermetadata.LeadershipStatus.signal:type_name -> clustermetadata.LeadershipSignal
-	39, // 55: clustermetadata.AvailabilityStatus.leadership_status:type_name -> clustermetadata.LeadershipStatus
-	41, // 56: clustermetadata.AvailabilityStatus.cohort_eligibility_status:type_name -> clustermetadata.CohortEligibilityStatus
-	7,  // 57: clustermetadata.CohortEligibilityStatus.signal:type_name -> clustermetadata.CohortEligibilitySignal
-	58, // [58:58] is the sub-list for method output_type
-	58, // [58:58] is the sub-list for method input_type
-	58, // [58:58] is the sub-list for extension type_name
-	58, // [58:58] is the sub-list for extension extendee
-	0,  // [0:58] is the sub-list for field type_name
+	5,  // 25: clustermetadata.RoutingState.role:type_name -> clustermetadata.RoutingRole
+	24, // 26: clustermetadata.RoutingState.rule:type_name -> clustermetadata.RuleNumber
+	27, // [27:27] is the sub-list for method output_type
+	27, // [27:27] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_clustermetadata_proto_init() }
@@ -3541,8 +2244,8 @@ func file_clustermetadata_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_clustermetadata_proto_rawDesc), len(file_clustermetadata_proto_rawDesc)),
-			NumEnums:      9,
-			NumMessages:   36,
+			NumEnums:      7,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

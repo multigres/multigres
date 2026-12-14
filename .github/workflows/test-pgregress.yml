@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         topology: [multigres, minigres]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     # contents: write is needed to push the live badge endpoints to the
     # gh-pages branch (see "Publish badge endpoints to GitHub Pages"). The push
     # only happens on scheduled/manual runs; on pull_request (label) runs the
@@ -218,6 +218,7 @@ jobs:
       - name: Publish badge endpoints to GitHub Pages
         if: >-
           !cancelled() &&
+          github.repository == 'multigres/multigres' &&
           steps.results.outputs.badges != '' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: peaceiris/actions-gh-pages@4f9cc6602d3f66b9c108549d475ec49e8ef4d45e # v4.0.0

@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -168,6 +170,7 @@ func (pm *MultipoolerManager) forgetMigrationState() {
 	coord := pm.migrationCoord
 	pm.migrationSchemaEnsured = false
 	pm.mu.Unlock()
+	pm.migrationReconcileLog.reset()
 	if coord != nil {
 		coord.ForgetCachedMigrations()
 	}
@@ -423,11 +426,118 @@ func (pm *MultipoolerManager) releaseForMigrationExport(ctx context.Context) err
 	return pm.stateManager.ReconcileMigrationHold(lockCtx, pm.migrationServingHold())
 }
 
-// runMigrationReconcile is the reconcile poller. Each tick, if this pooler is
-// the primary of the catalog shard, it advances in-flight migrations and
-// resumes coordination, which is what picks a migration up on a newly promoted
-// primary. On a standby every tick is a cheap no-op, and it does nothing off the
-// catalog shard, where migrations are not supported.
+// errMigrationCoordinatorNotReady means the query service is not up yet, so
+// the tick is skipped without touching the poller's error history.
+var errMigrationCoordinatorNotReady = errors.New("migration coordinator not ready")
+
+// runMigrationReconcileOnce is one tick of the reconcile poller. If this
+// pooler is the primary of the catalog shard it ensures the migration schema
+// and advances in-flight migrations, which is what picks a migration up on a
+// newly promoted primary. It does nothing off the catalog shard, where
+// migrations are not supported, and returns a role mismatch on a standby.
+//
+// It does not log the outcome. The error covers everything that went wrong in
+// the tick, and the results are the per-migration outcomes of a successful
+// listing. A schema failure ends the tick before anything is read.
+func (pm *MultipoolerManager) runMigrationReconcileOnce(ctx context.Context) (map[int64]migration.ReconcileResult, error) {
+	if err := pm.checkPrimaryGuardrails(ctx); err != nil {
+		return nil, err
+	}
+	coord := pm.migrationCoordinator()
+	if coord == nil {
+		return nil, errMigrationCoordinatorNotReady
+	}
+
+	if err := pm.ensureMigrationSchema(ctx, coord); err != nil {
+		return nil, err
+	}
+	if !pm.isCatalogShard() {
+		// Migrations run on the catalog shard: their connections live in
+		// multigres.connections, which exists there only.
+		return nil, nil
+	}
+	return coord.Reconcile(ctx)
+}
+
+// migrationReconcileLog remembers what the reconcile poller last reported, so
+// a failure that persists across ticks is logged once when it starts or
+// changes, and once at info when it clears. It is reset on promotion so a
+// failure that outlives a primary tenure logs afresh in the next one.
+type migrationReconcileLog struct {
+	mu sync.Mutex
+	// generation counts resets, so a tick that started before one cannot report
+	// into the next tenure.
+	generation  uint64
+	lastErr     string
+	lastResults map[int64]migration.ReconcileResult
+}
+
+func (l *migrationReconcileLog) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.resetLocked()
+}
+
+func (l *migrationReconcileLog) resetLocked() {
+	l.generation++
+	l.lastErr, l.lastResults = "", nil
+}
+
+// current returns the generation a tick must capture before it starts.
+func (l *migrationReconcileLog) current() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.generation
+}
+
+// report logs the outcome of one tick that started in the given generation. A
+// tick from an earlier generation is dropped, a tick that was skipped because
+// the coordinator is not ready leaves the history alone, and a role mismatch
+// ends the tenure, so it resets it.
+func (l *migrationReconcileLog) report(ctx context.Context, logger *slog.Logger, generation uint64, results map[int64]migration.ReconcileResult, err error) {
+	if errors.Is(err, errMigrationCoordinatorNotReady) {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if generation != l.generation {
+		return
+	}
+	if isRoleMismatch(err) {
+		l.resetLocked()
+		return
+	}
+
+	msg := errString(err)
+	switch {
+	case msg != "" && msg != l.lastErr:
+		logger.WarnContext(ctx, "migration reconcile pass failed",
+			"operation", "migration_reconcile", "error", err)
+	case msg == "" && l.lastErr != "":
+		logger.InfoContext(ctx, "migration reconcile pass succeeded again")
+	}
+	l.lastErr = msg
+
+	if results == nil {
+		return // nothing was listed this tick
+	}
+	for id, result := range results {
+		prev := l.lastResults[id]
+		switch {
+		case result.Err != nil && (prev.Err == nil ||
+			prev.Phase != result.Phase || errString(prev.Err) != errString(result.Err)):
+			logger.WarnContext(ctx, "reconcile migration failed",
+				"migration", id, "phase", result.Phase, "error", result.Err)
+		case result.Err == nil && prev.Err != nil:
+			logger.InfoContext(ctx, "reconcile migration succeeded again",
+				"migration", id, "phase", result.Phase)
+		}
+	}
+	l.lastResults = results
+}
+
+// runMigrationReconcile is the reconcile poller: it runs a tick on every
+// interval and logs what changed since the last one.
 func (pm *MultipoolerManager) runMigrationReconcile(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -436,31 +546,9 @@ func (pm *MultipoolerManager) runMigrationReconcile(ctx context.Context, interva
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := pm.checkPrimaryGuardrails(ctx); err != nil {
-				// A role mismatch is an expected timer skip. A failed probe
-				// must remain visible rather than looking like a standby.
-				if !isRoleMismatch(err) {
-					pm.logger.ErrorContext(ctx, "failed to check recovery status for migration reconcile",
-						"operation", "migration_reconcile", "error", err)
-				}
-				continue
-			}
-			coord := pm.migrationCoordinator()
-			if coord == nil {
-				continue // query service not ready
-			}
-			if err := pm.ensureMigrationSchema(ctx, coord); err != nil {
-				pm.logger.WarnContext(ctx, "ensure migration schema failed", "error", err)
-				continue
-			}
-			if !pm.isCatalogShard() {
-				// Migrations run on the catalog shard: their connections live in
-				// multigres.connections, which exists there only.
-				continue
-			}
-			if err := coord.Reconcile(ctx); err != nil {
-				pm.logger.WarnContext(ctx, "migration reconcile failed", "error", err)
-			}
 		}
+		generation := pm.migrationReconcileLog.current()
+		results, err := pm.runMigrationReconcileOnce(ctx)
+		pm.migrationReconcileLog.report(ctx, pm.logger, generation, results, err)
 	}
 }
