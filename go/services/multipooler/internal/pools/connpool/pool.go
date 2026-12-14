@@ -671,13 +671,11 @@ func (pool *Pool[C]) returnConnAt(conn *Pooled[C], depth int) bool {
 }
 
 func (pool *Pool[C]) pop(stack *connStack[C]) *Pooled[C] {
-	// retry-loop: pop a connection from the stack and atomically check whether
-	// its timeout has elapsed. If the timeout has elapsed, the borrow will fail,
-	// which means that a background worker has already marked this connection
-	// as stale and is in the process of shutting it down. If we successfully mark
-	// the timeout as borrowed, we know that background workers will not be able
-	// to expire this connection (even if it's still visible to them), so it's
-	// safe to return it
+	// Pop a connection from the stack and mark its idle clock as borrowed.
+	// The idle worker unlinks a connection in the same critical section that
+	// marks it expired (see closeIdleResources), so an expired connection
+	// should never be found here. The loop still skips one if it is, rather
+	// than hand out a connection that is marked for closing.
 	for conn, ok := stack.Pop(); ok; conn, ok = stack.Pop() {
 		if conn.timeUsed.borrow() {
 			return conn
@@ -1151,30 +1149,38 @@ func (pool *Pool[C]) closeIdleResources(now time.Time) {
 	mono := monotonicFromTime(now)
 
 	closeInStack := func(s *connStack[C]) {
-		// Do a read-only best effort iteration of all the connections in this
-		// stack and atomically attempt to mark them as expired.
-		// Any connections that are marked as expired are _not_ removed from
-		// the stack; it's generally unsafe to remove nodes from the stack
-		// besides the head. When clients pop from the stack, they'll immediately
-		// notice the expired connection and ignore it.
+		// Take every expired connection out of the stack before closing it.
+		// A closed connection left linked stays there, still holding its
+		// buffers, until a client pops down to it. In a pool whose demand
+		// never drains the stack that never happens, and every pass would
+		// bury more closed connections under the replacements pushed on top.
+		// PopFirst marks a connection expired and unlinks it under the same
+		// stack mutex, so clients never find an expired connection.
 		// see: timestamp.expired
-		var expiredCount int
-		s.ForEach(func(conn *Pooled[C]) bool {
-			if conn.timeUsed.expired(mono, timeout) {
-				pool.Metrics.idleClosed.Add(1)
-
-				conn.Close()
-				pool.closedConn()
-				expiredCount++
+		var expired []*Pooled[C]
+		for {
+			conn, _, ok := s.PopFirst(func(conn *Pooled[C]) bool {
+				return conn.timeUsed.expired(mono, timeout)
+			})
+			if !ok {
+				break
 			}
-			return true // continue iteration
-		})
+			expired = append(expired, conn)
+		}
 
-		// Create replacement connections AFTER ForEach releases the stack
-		// mutex. Calling getNew/tryReturnConn inside ForEach would deadlock:
-		// tryReturnConn may Push to the same stack whose mutex ForEach holds,
-		// and sync.Mutex is not reentrant.
-		for range expiredCount {
+		// Close outside the stack mutex: Close does network I/O, and clients
+		// take that mutex on every Get and Recycle.
+		for _, conn := range expired {
+			pool.Metrics.idleClosed.Add(1)
+
+			conn.Close()
+			pool.closedConn()
+		}
+
+		// Create the replacement connections outside the stack mutex too:
+		// tryReturnConn may Push to this same stack, and sync.Mutex is not
+		// reentrant.
+		for range expired {
 			c, err := pool.getNew(pool.ctx)
 			if err != nil || c == nil {
 				return
