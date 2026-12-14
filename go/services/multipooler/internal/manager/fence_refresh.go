@@ -51,10 +51,15 @@ import (
 // ack sent under the registered rule or a newer one, which only this primary
 // can send, so a fence raised after its read waits for its ack, whether or
 // not the coordinator has found it in the topology yet. A pooler with no rule
-// (an unmanaged one) is its shard's only pooler, so the only ack that can
-// count for a fence raised after its read is its own. Neither needs the
-// pooler's topology record, so a pooler reads without waiting for it; the
-// coordinator reaches it once the record lands.
+// (an unmanaged one) registers nothing, so every ack for its shard counts:
+// this relies on it being the shard's only routing primary, which holds while
+// one unmanaged pooler fronts the shard and nothing enforces otherwise. Two
+// that overlap, such as a replacement started before the old one's record is
+// SHUTDOWN, both route as primary with no rule, and FenceScopes may commit on
+// the old one's ack while the new one, which read before the fence, admits
+// work. Waiting for the topology record did not cover that either. Neither
+// case needs the pooler's topology record, so a pooler reads without waiting
+// for it; the coordinator reaches it once the record lands.
 //
 // The gate applies a read only if its snapshot is not older, by consensus rule
 // and then routing version, than the newest one it has applied (poolerserver
