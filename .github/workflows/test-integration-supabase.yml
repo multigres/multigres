@@ -24,7 +24,7 @@ permissions: {}
 jobs:
   test-integration-supabase:
     name: Run integration tests against Supabase Postgres
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
     environment:
@@ -81,6 +81,8 @@ jobs:
       - name: Upload results and apply Trunk quarantine
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' }}
         uses: ./.github/actions/upload-test-results
+        env:
+          TRUNK_TEST_COLLECTION_ID: ${{ vars.TRUNK_TEST_COLLECTION_ID }}
         with:
           junit-paths: integration-test-results.xml
           previous-step-outcome: ${{ steps.integration-tests.outcome }}

@@ -17,8 +17,10 @@ syntax = "proto3";
 package multiorchdata;
 
 import "clustermetadata.proto";
+import "consensus_state.proto";
 import "google/protobuf/timestamp.proto";
 import "multipoolermanagerdata.proto";
+import "pooler_signals.proto";
 
 option go_package = "github.com/multigres/multigres/go/pb/multiorchdata";
 
