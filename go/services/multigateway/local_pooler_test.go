@@ -29,12 +29,14 @@ import (
 
 // severalPoolersFlags are the flags of the features that need several poolers or
 // gateways: replica reads, failover buffering, the multipooler gRPC TLS
-// settings, which also secure cancel forwarding, and tablegroup DDL.
+// settings, which also secure cancel forwarding, tablegroup DDL, and the schema
+// catalog cache.
 var severalPoolersFlags = []string{
 	"pg-replica-port", "low-replication-lag-ms", "high-replication-lag-tolerance-ms",
 	"buffer-enabled", "buffer-window",
 	"multipooler-grpc-cert", "multipooler-grpc-require-tls",
 	"enable-tablegroup-ddl",
+	"enable-schema-catalog",
 }
 
 // newTestMultigateway builds a multigateway, with a local pooler (a single
@@ -77,6 +79,7 @@ func TestNewMultigateway_LocalPoolerIgnoresEnvironment(t *testing.T) {
 	t.Setenv("MT_LOW_REPLICATION_LAG_MS", "100")
 	t.Setenv("MT_BUFFER_ENABLED", "true")
 	t.Setenv("MT_ENABLE_TABLEGROUP_DDL", "true")
+	t.Setenv("MT_ENABLE_SCHEMA_CATALOG", "true")
 
 	mg, _ := newTestMultigateway(t, true)
 
@@ -85,6 +88,7 @@ func TestNewMultigateway_LocalPoolerIgnoresEnvironment(t *testing.T) {
 	assert.Nil(t, mg.bufferConfig, "no failover buffer")
 	assert.Nil(t, mg.connConfig, "no multipooler gRPC TLS settings")
 	assert.Nil(t, mg.tableGroupDDLEnabled, "no tablegroup DDL")
+	assert.Nil(t, mg.schemaCatalogEnabled, "no schema catalog cache")
 }
 
 func TestReplicaConfig(t *testing.T) {
