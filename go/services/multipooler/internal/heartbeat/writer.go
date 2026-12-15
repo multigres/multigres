@@ -65,11 +65,18 @@ type Writer struct {
 
 	writes      atomic.Int64
 	writeErrors atomic.Int64
+
+	// once makes the writer stop writing after its first successful write since
+	// it was last opened; written records that write. The timer keeps ticking
+	// while open, but each tick after the write returns without a query.
+	once    bool
+	written atomic.Bool
 }
 
 // NewWriter creates a new heartbeat writer.
 //
-// We do not support on-demand or disabled heartbeats at this time.
+// It writes every interval while open; see NewWriteOnceWriter for a writer
+// that writes once per open.
 func NewWriter(queryService executor.InternalQueryService, logger *slog.Logger, shardID []byte, poolerID string, intervalMs int) *Writer {
 	interval := time.Duration(intervalMs) * time.Millisecond
 	if intervalMs <= 0 {
@@ -87,12 +94,34 @@ func NewWriter(queryService executor.InternalQueryService, logger *slog.Logger, 
 	}
 }
 
+// NewWriteOnceWriter creates a heartbeat writer that writes the heartbeat row
+// once each time it is opened, retrying every interval until a write
+// succeeds, and then stops writing until it is closed and opened again.
+//
+// It is for a static leader (Minigres): no replica measures lag from the
+// heartbeats and no coordinator checks their quorum-commit proof, but the
+// availability probe (multigres_probe) needs the row to exist. Its ts is then
+// when this pooler last started as leader, not when it last wrote.
+func NewWriteOnceWriter(queryService executor.InternalQueryService, logger *slog.Logger, shardID []byte, poolerID string, intervalMs int) *Writer {
+	w := NewWriter(queryService, logger, shardID, poolerID, intervalMs)
+	w.once = true
+	return w
+}
+
 // Compile-time check that Writer implements switcher.Toggleable.
 var _ switcher.Toggleable = (*Writer)(nil)
 
 // Open starts the heartbeat writer.
 func (w *Writer) Open() {
 	w.logger.Info("heartbeat Writer: opening")
+	if w.once {
+		// Write straight away rather than after one interval, so the row exists as
+		// soon as possible after startup. The reset runs only when the runner
+		// actually starts, so a repeated Open doesn't write again.
+		w.runner.StartWithOptions(w.writeHeartbeat, timer.WithFastStart(),
+			timer.WithOnStart(func() { w.written.Store(false) }))
+		return
+	}
 	w.runner.Start(w.writeHeartbeat, nil)
 }
 
@@ -111,6 +140,9 @@ func (w *Writer) IsOpen() bool {
 
 // writeHeartbeat updates the heartbeat row with the current time in nanoseconds.
 func (w *Writer) writeHeartbeat(ctx context.Context) {
+	if w.once && w.written.Load() {
+		return
+	}
 	writeCtx, cancel := context.WithTimeout(ctx, w.interval)
 	defer cancel()
 
@@ -120,6 +152,10 @@ func (w *Writer) writeHeartbeat(ctx context.Context) {
 		w.writeErrors.Add(1)
 	} else {
 		w.writes.Add(1)
+		if w.once {
+			w.written.Store(true)
+			w.logger.InfoContext(ctx, "heartbeat written; no more writes until the writer reopens")
+		}
 		w.logger.DebugContext(ctx, "heartbeat written",
 			"shard_id", w.shardID,
 			"pooler_id", w.poolerID,

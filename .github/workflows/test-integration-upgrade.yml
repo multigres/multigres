@@ -28,6 +28,37 @@ on: # yamllint disable-line rule:truthy
 permissions: {}
 
 jobs:
+  # Asks Trunk Dynamic CI which of this workflow's jobs the pull request
+  # needs. The gated jobs read its outputs, and run whenever it gives no
+  # answer: on every event other than pull_request, and on pull requests from
+  # forks, which have no token.
+  dynamic-ci:
+    name: Dynamic CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    # TRUNK_API_TOKEN is a secret of the ci environment.
+    environment:
+      name: ci
+      deployment: false
+    outputs:
+      test-upgrade: ${{ steps.dynamic-ci.outputs.test-upgrade }}
+      test-upgrade-matrix: ${{ steps.dynamic-ci.outputs.test-upgrade-matrix }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          clean: false
+          persist-credentials: false
+      - id: dynamic-ci
+        name: Trunk Dynamic CI
+        uses: trunk-io/dynamic-ci@eeb2b20e389285b0f4a8f6d456b2ab5152c054aa # v0.1.16
+        with:
+          token: ${{ secrets.TRUNK_API_TOKEN }}
+
+  # Not gated: test-upgrade downloads the binaries this job uploads.
   build-baseline:
     name: Build baseline
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -79,42 +110,44 @@ jobs:
 
   test-upgrade:
     name: Upgrade (${{ matrix.name }})
-    needs: build-baseline
+    needs: [build-baseline, dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.test-upgrade != 'false' &&
+      needs.build-baseline.result == 'success'
     strategy:
       fail-fast: false
-      matrix:
-        # Every slice runs the same upgrade (see the header). They differ only in
-        # which end-to-end packages run on the upgraded shards, and the big
-        # packages are sharded to cut wall-clock time.
-        include:
-          # Everything not covered by the slices below: pgctld, migrator,
-          # backups, cluster setup and the other smaller suites.
-          - name: rest
-            packages: ./go/test/endtoend/...
-            skip_packages: /endtoend/(multiorch|queryserving|multipooler)$
-          # Orchestration on upgraded poolers: bootstrap, failover, planned
-          # switchover, recovery and replication. The largest package.
-          - name: multiorch-1
-            packages: ./go/test/endtoend/multiorch/
-            shard: 1/3
-          - name: multiorch-2
-            packages: ./go/test/endtoend/multiorch/
-            shard: 2/3
-          - name: multiorch-3
-            packages: ./go/test/endtoend/multiorch/
-            shard: 3/3
-          # The client query path through a multigateway (current build) to
-          # upgraded poolers: wire protocol, prepared statements and routing.
-          - name: queryserving-1
-            packages: ./go/test/endtoend/queryserving/
-            shard: 1/2
-          - name: queryserving-2
-            packages: ./go/test/endtoend/queryserving/
-            shard: 2/2
-          # The multipooler itself: the catalog and sidecar schema migrated
-          # from the older build, routing snapshots and the serving state.
-          - name: multipooler
-            packages: ./go/test/endtoend/multipooler/
+      # Every slice runs the same upgrade (see the header). They differ only in
+      # which end-to-end packages run on the upgraded shards, and the big
+      # packages are sharded to cut wall-clock time.
+      #
+      # - rest: everything not covered by the slices below: pgctld, migrator,
+      #   backups, cluster setup and the other smaller suites.
+      # - multiorch: orchestration on upgraded poolers: bootstrap, failover,
+      #   planned switchover, recovery and replication. The largest package.
+      # - queryserving: the client query path through a multigateway (current
+      #   build) to upgraded poolers: wire protocol, prepared statements and
+      #   routing.
+      # - multipooler: the multipooler itself: the catalog and sidecar schema
+      #   migrated from the older build, routing snapshots and the serving
+      #   state.
+      #
+      # The rows are a JSON literal so that Trunk Dynamic CI can send back
+      # only the slices a pull request needs, as test-upgrade-matrix. The
+      # literal is the whole matrix, and is used whenever Trunk sends nothing.
+      matrix: >-
+        ${{ fromJSON(
+          needs.dynamic-ci.outputs.test-upgrade-matrix ||
+          '{"include":[
+            {"name":"rest","packages":"./go/test/endtoend/...","skip_packages":"/endtoend/(multiorch|queryserving|multipooler)$"},
+            {"name":"multiorch-1","packages":"./go/test/endtoend/multiorch/","shard":"1/3"},
+            {"name":"multiorch-2","packages":"./go/test/endtoend/multiorch/","shard":"2/3"},
+            {"name":"multiorch-3","packages":"./go/test/endtoend/multiorch/","shard":"3/3"},
+            {"name":"queryserving-1","packages":"./go/test/endtoend/queryserving/","shard":"1/2"},
+            {"name":"queryserving-2","packages":"./go/test/endtoend/queryserving/","shard":"2/2"},
+            {"name":"multipooler","packages":"./go/test/endtoend/multipooler/"}
+          ]}'
+        ) }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     environment:
       name: ci
@@ -181,3 +214,22 @@ jobs:
             integration-test-results.jsonl
             integration-test-results.xml
           retention-days: 14
+
+  # Reports one result for the whole matrix. A slice that Trunk Dynamic CI
+  # skips never reports its own check, so this is the check to require once
+  # slices can be skipped. Never gate this job.
+  test-upgrade-pass:
+    name: Upgrade (all slices)
+    needs: [build-baseline, test-upgrade]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      # A failed baseline build skips every slice, so it must fail here.
+      - name: Check the baseline build, and that every slice passed or was skipped
+        env:
+          BASELINE_RESULT: ${{ needs.build-baseline.result }}
+          RESULT: ${{ needs.test-upgrade.result }}
+        run: |
+          echo "build-baseline: ${BASELINE_RESULT}"
+          echo "test-upgrade: ${RESULT}"
+          [[ "${BASELINE_RESULT}" == "success" && "${RESULT}" =~ ^(success|skipped)$ ]]

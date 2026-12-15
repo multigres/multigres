@@ -16,7 +16,9 @@ package heartbeat
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,6 +337,59 @@ func TestCloseWhileStuckWriting(t *testing.T) {
 	}
 
 	assert.False(t, tw.IsOpen())
+}
+
+// countInserts makes every heartbeat write succeed and counts the attempts.
+func countInserts(queryService *mock.QueryService) *atomic.Int64 {
+	var n atomic.Int64
+	queryService.AddQueryPatternWithCallback("\\s*INSERT INTO multigres\\.heartbeat.*",
+		mock.MakeQueryResult([]string{}, [][]any{}), func(string) { n.Add(1) })
+	return &n
+}
+
+// TestWriteOnceWriterWritesOncePerOpen verifies that a write-once writer writes
+// as soon as it opens, makes no further writes while open, and writes again
+// after it is closed and opened.
+func TestWriteOnceWriterWritesOncePerOpen(t *testing.T) {
+	queryService := mock.NewQueryService()
+	inserts := countInserts(queryService)
+	tw := NewWriteOnceWriter(queryService, slog.Default(), []byte("test-shard"), "test-pooler", 50)
+	defer tw.Close()
+
+	tw.Open()
+	require.Eventually(t, func() bool { return inserts.Load() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	// Several intervals pass, and a repeated Open doesn't count as a new start.
+	tw.Open()
+	time.Sleep(300 * time.Millisecond)
+	assert.EqualValues(t, 1, inserts.Load(), "no write after the first success")
+	assert.True(t, tw.IsOpen())
+
+	tw.Close()
+	tw.Open()
+	require.Eventually(t, func() bool { return inserts.Load() == 2 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	assert.EqualValues(t, 2, inserts.Load(), "one write per open")
+	assert.EqualValues(t, 2, tw.Writes())
+	assert.EqualValues(t, 0, tw.WriteErrors())
+}
+
+// TestWriteOnceWriterRetriesUntilSuccess verifies that a write-once writer
+// retries every interval until a write succeeds, then stops.
+func TestWriteOnceWriterRetriesUntilSuccess(t *testing.T) {
+	queryService := mock.NewQueryService()
+	queryService.AddQueryPatternOnceWithError("\\s*INSERT INTO multigres\\.heartbeat.*", errors.New("connection refused"))
+	queryService.AddQueryPatternOnceWithError("\\s*INSERT INTO multigres\\.heartbeat.*", errors.New("connection refused"))
+	inserts := countInserts(queryService)
+	tw := NewWriteOnceWriter(queryService, slog.Default(), []byte("test-shard"), "test-pooler", 50)
+	defer tw.Close()
+
+	tw.Open()
+	require.Eventually(t, func() bool { return tw.Writes() == 1 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
+	assert.EqualValues(t, 2, tw.WriteErrors(), "both failed writes were retried")
+	assert.EqualValues(t, 1, inserts.Load(), "no write after the first success")
+	assert.EqualValues(t, 1, tw.Writes())
 }
 
 // newTestWriter creates a new heartbeat writer for testing.
