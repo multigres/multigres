@@ -453,13 +453,13 @@ func waitForPostgreSQLWithConfig(ctx context.Context, logger *slog.Logger, confi
 	nextProgressLog := start.Add(readyProgressLogInterval)
 	r := retry.New(readyPollBaseDelay, readyPollMaxDelay)
 	for i, err := range r.Attempts(ctx) {
-		attempt := i + 1
+		attempt := i
 		if err != nil {
 			// On timeout, include diagnostic information
 			logTail := readLogTail(logPath, 20)
 			logger.Error("Postgres startup timeout", //nolint:sloglint // message intentionally starts with an operation name or proper noun
 				"timeout_seconds", config.Timeout,
-				"attempts", attempt-1,
+				"attempts", attempt,
 				"last_pg_isready_output", lastOutput,
 				"postgresql_log_tail", logTail,
 			)

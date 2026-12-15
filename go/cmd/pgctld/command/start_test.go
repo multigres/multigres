@@ -953,7 +953,7 @@ func TestWaitForPostgreSQL(t *testing.T) {
 // the next whole second.
 func TestWaitForPostgreSQLNoticesReadinessPromptly(t *testing.T) {
 	const wholeSecond = time.Second
-	wait := func(t *testing.T, pgIsReadyScript string) time.Duration {
+	wait := func(t *testing.T, pgIsReadyScript string) (time.Duration, string) {
 		t.Helper()
 		baseDir, cleanup := testutil.TempDir(t, "pgctld_ready_prompt_test")
 		defer cleanup()
@@ -968,22 +968,24 @@ func TestWaitForPostgreSQLNoticesReadinessPromptly(t *testing.T) {
 			pgctld.PostgresDataDir(), pgctld.PostgresConfigFile(), baseDir, "localhost", pgctld.PostgresSocketDir(baseDir))
 		require.NoError(t, err)
 
+		var logs strings.Builder
 		start := time.Now()
-		err = waitForPostgreSQLWithConfig(t.Context(), slog.New(slog.NewTextHandler(os.Stderr, nil)), config)
+		err = waitForPostgreSQLWithConfig(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config)
 		elapsed := time.Since(start)
 		require.NoError(t, err)
-		return elapsed
+		return elapsed, logs.String()
 	}
 
 	t.Run("ready at the first check", func(t *testing.T) {
-		elapsed := wait(t, "exit 0")
+		elapsed, _ := wait(t, "exit 0")
 		assert.Less(t, elapsed, wholeSecond)
 	})
 
 	t.Run("ready at the third check", func(t *testing.T) {
 		// The first two checks fail, as they do while postgres is still starting.
-		elapsed := wait(t, `n=$(cat COUNTER 2>/dev/null || echo 0); n=$((n+1)); echo $n > COUNTER; [ "$n" -ge 3 ] && exit 0; exit 2`)
+		elapsed, logs := wait(t, `n=$(cat COUNTER 2>/dev/null || echo 0); n=$((n+1)); echo $n > COUNTER; [ "$n" -ge 3 ] && exit 0; exit 2`)
 		assert.Less(t, elapsed, wholeSecond)
+		assert.Contains(t, logs, "attempts=3")
 	})
 }
 
