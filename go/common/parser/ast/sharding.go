@@ -128,6 +128,103 @@ func shardRangeListSql(l *NodeList) string {
 	return "(" + strings.Join(parts, ", ") + ")"
 }
 
+// Multigres sharded tables: CREATE TABLE names the tablegroup the table lives
+// in with a trailing TABLEGROUP clause (CreateStmt.TableGroup) and its primary
+// shard key with a PRIMARY SHARD KEY element (PrimaryShardKey below). Neither
+// is PostgreSQL syntax: the gateway removes both before it sends the statement
+// to a shard (CreateStmt.WithoutSharding).
+
+// IsShardedCreateTable reports whether stmt is a CREATE TABLE with a PRIMARY
+// SHARD KEY or a TABLEGROUP clause. Like tablegroup DDL it is not PostgreSQL
+// syntax, so the gateway never forwards its text to postgres.
+func IsShardedCreateTable(stmt Stmt) bool {
+	create, ok := stmt.(*CreateStmt)
+	return ok && create.HasShardingClause()
+}
+
+// PrimaryShardKey is PRIMARY SHARD KEY [name] (column, ...) [USING index], an
+// element of a CREATE TABLE column list. Name is empty when the key is not
+// named, and Index is empty when USING is omitted.
+type PrimaryShardKey struct {
+	BaseNode
+	Name    string
+	Columns *NodeList // *String column names
+	Index   string
+}
+
+func NewPrimaryShardKey(name string, columns *NodeList, index string) *PrimaryShardKey {
+	return &PrimaryShardKey{BaseNode: BaseNode{Tag: T_PrimaryShardKey}, Name: name, Columns: columns, Index: index}
+}
+
+// ColumnNames returns the key's columns in the order they were written.
+func (k *PrimaryShardKey) ColumnNames() []string {
+	if k.Columns == nil {
+		return nil
+	}
+	names := make([]string, 0, k.Columns.Len())
+	for _, item := range k.Columns.Items {
+		if str, ok := item.(*String); ok {
+			names = append(names, str.SVal)
+		}
+	}
+	return names
+}
+
+func (k *PrimaryShardKey) SqlString() string {
+	s := "PRIMARY SHARD KEY "
+	if k.Name != "" {
+		s += QuoteIdentifier(k.Name) + " "
+	}
+	columns := k.ColumnNames()
+	for i, column := range columns {
+		columns[i] = QuoteIdentifier(column)
+	}
+	s += "(" + strings.Join(columns, ", ") + ")"
+	if k.Index != "" {
+		s += " USING " + QuoteIdentifier(k.Index)
+	}
+	return s
+}
+
+// PrimaryShardKeys returns the PRIMARY SHARD KEY elements among elts, the
+// element list of a CREATE TABLE or CREATE FOREIGN TABLE.
+func PrimaryShardKeys(elts *NodeList) []*PrimaryShardKey {
+	if elts == nil {
+		return nil
+	}
+	var keys []*PrimaryShardKey
+	for _, item := range elts.Items {
+		if key, ok := item.(*PrimaryShardKey); ok {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// HasShardingClause reports whether the statement carries a TABLEGROUP clause
+// or a PRIMARY SHARD KEY element.
+func (c *CreateStmt) HasShardingClause() bool {
+	return c.TableGroup != "" || len(PrimaryShardKeys(c.TableElts)) > 0
+}
+
+// WithoutSharding returns a copy of the statement with the TABLEGROUP clause
+// and every PRIMARY SHARD KEY element removed: the statement PostgreSQL
+// understands. The receiver is not changed.
+func (c *CreateStmt) WithoutSharding() *CreateStmt {
+	plain := CloneRefOfCreateStmt(c)
+	plain.TableGroup = ""
+	if plain.TableElts != nil {
+		kept := make([]Node, 0, len(plain.TableElts.Items))
+		for _, item := range plain.TableElts.Items {
+			if _, ok := item.(*PrimaryShardKey); !ok {
+				kept = append(kept, item)
+			}
+		}
+		plain.TableElts.Items = kept
+	}
+	return plain
+}
+
 // IsTableGroupDDL reports whether stmt is a CREATE, ALTER or DROP TABLEGROUP,
 // or a CREATE or DROP FOREIGN TABLEGROUP.
 // None of them is PostgreSQL syntax, so the gateway handles every one itself

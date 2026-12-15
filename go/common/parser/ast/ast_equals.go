@@ -1343,6 +1343,12 @@ func EqualsNode(inA, inB Node) bool {
 			return false
 		}
 		return EqualsRefOfPrepareStmt(a, b)
+	case *PrimaryShardKey:
+		b, ok := inB.(*PrimaryShardKey)
+		if !ok {
+			return false
+		}
+		return EqualsRefOfPrimaryShardKey(a, b)
 	case *PublicationObjSpec:
 		b, ok := inB.(*PublicationObjSpec)
 		if !ok {
@@ -3389,6 +3395,7 @@ func EqualsRefOfCreateStmt(a, b *CreateStmt) bool {
 		a.TableSpaceName == b.TableSpaceName &&
 		a.AccessMethod == b.AccessMethod &&
 		a.IfNotExists == b.IfNotExists &&
+		a.TableGroup == b.TableGroup &&
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsRefOfRangeVar(a.Relation, b.Relation) &&
 		EqualsRefOfNodeList(a.TableElts, b.TableElts) &&
@@ -6045,6 +6052,20 @@ func EqualsRefOfPrepareStmt(a, b *PrepareStmt) bool {
 		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
 		EqualsRefOfNodeList(a.Argtypes, b.Argtypes) &&
 		EqualsNode(a.Query, b.Query)
+}
+
+// EqualsRefOfPrimaryShardKey does a deep equality check between the two inputs.
+func EqualsRefOfPrimaryShardKey(a, b *PrimaryShardKey) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Name == b.Name &&
+		a.Index == b.Index &&
+		EqualsBaseNode(a.BaseNode, b.BaseNode) &&
+		EqualsRefOfNodeList(a.Columns, b.Columns)
 }
 
 // EqualsRefOfPublicationObjSpec does a deep equality check between the two inputs.
