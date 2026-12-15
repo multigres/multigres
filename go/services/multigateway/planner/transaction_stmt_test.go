@@ -42,13 +42,13 @@ func newPortalInfoFor(t *testing.T, sql string) *preparedstatement.PortalInfo {
 }
 
 // planPortal plans sql on the extended-protocol (portal) path, mirroring how the
-// executor drives the portal flow through Plan with IsPortal set. Routable
+// executor drives the portal flow through Plan. Routable
 // statements come back as a plain Route (which reissues the portal to the
 // backend); gateway-local statements come back as their dedicated primitive.
 func planPortal(t *testing.T, p *Planner, conn *server.Conn, sql string) (*engine.Plan, error) {
 	t.Helper()
 	pi := newPortalInfoFor(t, sql)
-	return p.Plan(pi.PreparedStatementInfo.Query, pi.PreparedStatementInfo.AstStmt(), conn, PlanOptions{IsPortal: true})
+	return p.Plan(pi.PreparedStatementInfo.Query, pi.PreparedStatementInfo.AstStmt(), conn, PlanOptions{})
 }
 
 // TestPlanPortal_TransactionStmt pins that BEGIN/COMMIT/ROLLBACK over the
