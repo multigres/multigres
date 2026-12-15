@@ -396,9 +396,11 @@ checked under the `catalog_state` lock when it commits, which a registration
 also takes:
 
 - A new primary that read before the fence had registered a newer rule, so
-  the deposed primary's ack doesn't count. `FenceScopes` keeps refreshing the
-  shard's primary, which reaches the new one once the topology names it, and
-  that one acks under its own rule.
+  the deposed primary's ack doesn't count. `FenceScopes` refreshes the new
+  one, which acks under its own rule. It finds it by the `pooler_id` it
+  registered, among the shard's topology records, while the topology's
+  routing state still names the deposed primary; the new primary's record
+  exists from before its promotion, only its routing state lags.
 - A new primary that reads after the fence sees it and never opens.
 - A new primary that hasn't read yet refuses work, so the deposed primary's
   ack is safe to count.
