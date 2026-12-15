@@ -471,6 +471,35 @@ func (s *managerService) DropForeignTableGroup(ctx context.Context, req *multipo
 	return resp, nil
 }
 
+// RegisterShardedTable records a sharded table in a held catalog transaction.
+func (s *managerService) RegisterShardedTable(ctx context.Context, req *multipoolermanagerdatapb.RegisterShardedTableRequest) (*multipoolermanagerdatapb.RegisterShardedTableResponse, error) {
+	resp, err := s.manager.RegisterShardedTable(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// UnregisterShardedTable removes a sharded table's rows in a held catalog
+// transaction.
+func (s *managerService) UnregisterShardedTable(ctx context.Context, req *multipoolermanagerdatapb.UnregisterShardedTableRequest) (*multipoolermanagerdatapb.UnregisterShardedTableResponse, error) {
+	resp, err := s.manager.UnregisterShardedTable(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// ConcludeCatalogTransaction prepares, commits or rolls back a held catalog
+// transaction.
+func (s *managerService) ConcludeCatalogTransaction(ctx context.Context, req *multipoolermanagerdatapb.ConcludeCatalogTransactionRequest) (*multipoolermanagerdatapb.ConcludeCatalogTransactionResponse, error) {
+	resp, err := s.manager.ConcludeCatalogTransaction(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // DropTableGroup records the intent to drop a tablegroup.
 func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	resp, err := s.manager.DropTableGroup(ctx, req)

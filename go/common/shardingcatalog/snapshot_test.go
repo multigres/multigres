@@ -192,6 +192,54 @@ func TestNew_TableLookup(t *testing.T) {
 	assert.False(t, ok, "names match exactly")
 }
 
+func TestNew_ShardedTableAndShardIndexLookups(t *testing.T) {
+	pbSnap := validSnapshot(t)
+	pbSnap.Tables = append(pbSnap.Tables,
+		&pb.Table{TableId: 12, SchemaName: "app", TableName: "orders", TablegroupId: 2},
+		&pb.Table{TableId: 13, SchemaName: "app", TableName: "carts", TablegroupId: 2},
+	)
+	pbSnap.ShardIndices = append(pbSnap.ShardIndices,
+		&pb.ShardIndex{ShardIndexId: 21, Name: "hash", Type: "hash", Params: `{}`, State: pb.ShardIndexState_SHARD_INDEX_STATE_RETIRED})
+	pbSnap.ShardKeys = append(pbSnap.ShardKeys,
+		&pb.ShardKey{ShardKeyId: 33, TableId: 12, ShardIndexId: 20, Name: "k", Role: keyPrimary, State: keyActive, Columns: []string{"id"}},
+		&pb.ShardKey{ShardKeyId: 34, TableId: 13, ShardIndexId: 20, Name: "k", Role: keyPrimary, State: keyActive, Columns: []string{"id"}},
+	)
+	s, err := New(pbSnap)
+	require.NoError(t, err)
+
+	assert.True(t, s.HasShardedTables())
+	var schemas []string
+	for _, table := range s.ShardedTablesNamed("orders") {
+		schemas = append(schemas, table.Schema())
+	}
+	assert.Equal(t, []string{"app", "public"}, schemas, "every schema, ordered")
+	assert.Empty(t, s.ShardedTablesNamed("settings"), "a table without a primary shard key is not sharded")
+	assert.Empty(t, s.ShardedTablesNamed("missing"))
+
+	var names []string
+	for _, table := range s.ShardedTablesInSchema("app") {
+		names = append(names, table.Name())
+	}
+	assert.Equal(t, []string{"carts", "orders"}, names)
+	assert.Empty(t, s.ShardedTablesInSchema("other"))
+
+	idx, ok := s.ShardIndexByName("hash_xx")
+	require.True(t, ok)
+	assert.Equal(t, int64(20), idx.ID())
+	idx, ok = s.ShardIndexByName("hash")
+	require.True(t, ok, "in any state")
+	assert.Equal(t, pb.ShardIndexState_SHARD_INDEX_STATE_RETIRED, idx.State())
+	_, ok = s.ShardIndexByName("missing")
+	assert.False(t, ok)
+
+	plain := validSnapshot(t)
+	plain.ShardKeys = nil
+	plain.RoutingRules = nil
+	s, err = New(plain)
+	require.NoError(t, err)
+	assert.False(t, s.HasShardedTables())
+}
+
 func TestShardFor(t *testing.T) {
 	p := validSnapshot(t)
 	// A four-way layout with a two-byte bound, to cover multi-byte compares.

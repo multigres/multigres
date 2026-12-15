@@ -43,6 +43,11 @@ type Snapshot struct {
 	tableGroupsByID   map[int64]*TableGroup
 	tableGroupsByName map[string]*TableGroup
 	tables            map[tableName]*Table
+	// shardedTables is the tables that have an active primary shard key, by
+	// table name, each list ordered by schema.
+	shardedTables map[string][]*Table
+	// shardIndexes is every shard index, in any state, by name.
+	shardIndexes map[string]*ShardIndex
 	// routingRules is every routing rule, ordered by id.
 	routingRules []*RoutingRule
 	// fences is every admission fence, ordered by id.
@@ -230,18 +235,19 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 	}
 
 	indexes := make(map[int64]*ShardIndex, len(pb.GetShardIndices()))
-	indexNames := make(map[string]struct{}, len(pb.GetShardIndices()))
+	s.shardIndexes = make(map[string]*ShardIndex, len(pb.GetShardIndices()))
 	for _, si := range pb.GetShardIndices() {
 		if _, dup := indexes[si.GetShardIndexId()]; dup {
 			return nil, mterrors.NewInvalidShardingCatalogSnapshot("shard index id %d is repeated", si.GetShardIndexId())
 		}
-		if _, dup := indexNames[si.GetName()]; dup {
+		if _, dup := s.shardIndexes[si.GetName()]; dup {
 			return nil, mterrors.NewInvalidShardingCatalogSnapshot("shard index name %q is repeated", si.GetName())
 		}
-		indexNames[si.GetName()] = struct{}{}
-		indexes[si.GetShardIndexId()] = &ShardIndex{
+		index := &ShardIndex{
 			id: si.GetShardIndexId(), name: si.GetName(), typ: si.GetType(), params: si.GetParams(), state: si.GetState(),
 		}
+		indexes[index.id] = index
+		s.shardIndexes[index.name] = index
 	}
 
 	// keys is every shard key, in any role and state, by id.
@@ -275,6 +281,17 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 				table.schema, table.name, table.primaryKey.id, key.id)
 		}
 		table.primaryKey = key
+	}
+	for _, table := range s.tables {
+		if table.primaryKey != nil {
+			if s.shardedTables == nil {
+				s.shardedTables = make(map[string][]*Table)
+			}
+			s.shardedTables[table.name] = append(s.shardedTables[table.name], table)
+		}
+	}
+	for _, tables := range s.shardedTables {
+		slices.SortFunc(tables, func(a, b *Table) int { return cmp.Compare(a.schema, b.schema) })
 	}
 
 	if err := s.addRoutingRules(pb.GetRoutingRules(), tablesByID, keys); err != nil {
@@ -545,6 +562,36 @@ func (s *Snapshot) TableGroupByID(id int64) (*TableGroup, bool) {
 func (s *Snapshot) Table(schema, name string) (*Table, bool) {
 	t, ok := s.tables[tableName{schema: schema, name: name}]
 	return t, ok
+}
+
+// HasShardedTables reports whether any table has an active primary shard key.
+func (s *Snapshot) HasShardedTables() bool { return len(s.shardedTables) > 0 }
+
+// ShardedTablesNamed returns the tables called name, in any schema, that have
+// an active primary shard key, ordered by schema. It is how a caller finds
+// out whether an unqualified name may refer to a sharded table before it
+// resolves the name. The result must not be modified.
+func (s *Snapshot) ShardedTablesNamed(name string) []*Table { return s.shardedTables[name] }
+
+// ShardedTablesInSchema returns the tables of schema that have an active
+// primary shard key, ordered by name.
+func (s *Snapshot) ShardedTablesInSchema(schema string) []*Table {
+	var tables []*Table
+	for _, named := range s.shardedTables {
+		for _, table := range named {
+			if table.schema == schema {
+				tables = append(tables, table)
+			}
+		}
+	}
+	slices.SortFunc(tables, func(a, b *Table) int { return cmp.Compare(a.name, b.name) })
+	return tables
+}
+
+// ShardIndexByName returns the shard index called name, in any state.
+func (s *Snapshot) ShardIndexByName(name string) (*ShardIndex, bool) {
+	si, ok := s.shardIndexes[name]
+	return si, ok
 }
 
 // ID is the tablegroup's catalog id.

@@ -123,6 +123,15 @@ const (
 	// MultipoolerManagerDropForeignTableGroupProcedure is the fully-qualified name of the
 	// MultipoolerManager's DropForeignTableGroup RPC.
 	MultipoolerManagerDropForeignTableGroupProcedure = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
+	// MultipoolerManagerRegisterShardedTableProcedure is the fully-qualified name of the
+	// MultipoolerManager's RegisterShardedTable RPC.
+	MultipoolerManagerRegisterShardedTableProcedure = "/multipoolermanager.MultipoolerManager/RegisterShardedTable"
+	// MultipoolerManagerUnregisterShardedTableProcedure is the fully-qualified name of the
+	// MultipoolerManager's UnregisterShardedTable RPC.
+	MultipoolerManagerUnregisterShardedTableProcedure = "/multipoolermanager.MultipoolerManager/UnregisterShardedTable"
+	// MultipoolerManagerConcludeCatalogTransactionProcedure is the fully-qualified name of the
+	// MultipoolerManager's ConcludeCatalogTransaction RPC.
+	MultipoolerManagerConcludeCatalogTransactionProcedure = "/multipoolermanager.MultipoolerManager/ConcludeCatalogTransaction"
 	// MultipoolerManagerListTableGroupsProcedure is the fully-qualified name of the
 	// MultipoolerManager's ListTableGroups RPC.
 	MultipoolerManagerListTableGroupsProcedure = "/multipoolermanager.MultipoolerManager/ListTableGroups"
@@ -376,6 +385,40 @@ type MultipoolerManagerClient interface {
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error)
+	// RegisterShardedTable records a table with a primary shard key in a managed
+	// tablegroup: its tablegroup_table row and an active primary shard key on
+	// one column. The gateway calls it while it runs CREATE TABLE ... PRIMARY
+	// SHARD KEY ... TABLEGROUP, before it creates the table on the tablegroup's
+	// shards, which the response names.
+	//
+	// The write runs in a catalog transaction that stays open, holding the
+	// catalog lock, until ConcludeCatalogTransaction ends it: the catalog is one
+	// more participant in the client's transaction, so the registration commits
+	// or rolls back with the tables on the shards. A request without a
+	// catalog_transaction_id opens the transaction; later statements of the same
+	// client transaction pass the id back. While it is open no other catalog
+	// write proceeds, so the tablegroup cannot be dropped or change its shards
+	// under the statement. A transaction nobody concludes is rolled back after
+	// a few minutes.
+	//
+	// Any error rolls the whole catalog transaction back and closes it, earlier
+	// registrations of the same client transaction included: the client's
+	// transaction has failed and can only roll back.
+	RegisterShardedTable(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardedTableResponse], error)
+	// UnregisterShardedTable removes a sharded table's catalog rows, for DROP
+	// TABLE, in a catalog transaction as RegisterShardedTable describes. The
+	// gateway calls it after it has dropped the table on the shards.
+	UnregisterShardedTable(context.Context, *connect.Request[multipoolermanagerdata.UnregisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.UnregisterShardedTableResponse], error)
+	// ConcludeCatalogTransaction prepares, commits or rolls back a catalog
+	// transaction RegisterShardedTable or UnregisterShardedTable opened. The
+	// gateway prepares it before it commits the client's transaction on the
+	// shards and commits it after: prepare checks that the transaction is still
+	// open on this pooler and that the catalog it would commit is valid, so
+	// those failures roll everything back instead of leaving tables on the
+	// shards that the catalog does not know. Committing advances
+	// routing_version and plan_epoch and publishes them, as every catalog write
+	// does. Rolling back a transaction that is no longer open succeeds.
+	ConcludeCatalogTransaction(context.Context, *connect.Request[multipoolermanagerdata.ConcludeCatalogTransactionRequest]) (*connect.Response[multipoolermanagerdata.ConcludeCatalogTransactionResponse], error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -584,6 +627,24 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerManagerMethods.ByName("DropForeignTableGroup")),
 			connect.WithClientOptions(opts...),
 		),
+		registerShardedTable: connect.NewClient[multipoolermanagerdata.RegisterShardedTableRequest, multipoolermanagerdata.RegisterShardedTableResponse](
+			httpClient,
+			baseURL+MultipoolerManagerRegisterShardedTableProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("RegisterShardedTable")),
+			connect.WithClientOptions(opts...),
+		),
+		unregisterShardedTable: connect.NewClient[multipoolermanagerdata.UnregisterShardedTableRequest, multipoolermanagerdata.UnregisterShardedTableResponse](
+			httpClient,
+			baseURL+MultipoolerManagerUnregisterShardedTableProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("UnregisterShardedTable")),
+			connect.WithClientOptions(opts...),
+		),
+		concludeCatalogTransaction: connect.NewClient[multipoolermanagerdata.ConcludeCatalogTransactionRequest, multipoolermanagerdata.ConcludeCatalogTransactionResponse](
+			httpClient,
+			baseURL+MultipoolerManagerConcludeCatalogTransactionProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("ConcludeCatalogTransaction")),
+			connect.WithClientOptions(opts...),
+		),
 		listTableGroups: connect.NewClient[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse](
 			httpClient,
 			baseURL+MultipoolerManagerListTableGroupsProcedure,
@@ -638,6 +699,9 @@ type multipoolerManagerClient struct {
 	getOperation               *connect.Client[multipoolermanagerdata.GetOperationRequest, multipoolermanagerdata.GetOperationResponse]
 	dropTableGroup             *connect.Client[multipoolermanagerdata.DropTableGroupRequest, multipoolermanagerdata.DropTableGroupResponse]
 	dropForeignTableGroup      *connect.Client[multipoolermanagerdata.DropForeignTableGroupRequest, multipoolermanagerdata.DropForeignTableGroupResponse]
+	registerShardedTable       *connect.Client[multipoolermanagerdata.RegisterShardedTableRequest, multipoolermanagerdata.RegisterShardedTableResponse]
+	unregisterShardedTable     *connect.Client[multipoolermanagerdata.UnregisterShardedTableRequest, multipoolermanagerdata.UnregisterShardedTableResponse]
+	concludeCatalogTransaction *connect.Client[multipoolermanagerdata.ConcludeCatalogTransactionRequest, multipoolermanagerdata.ConcludeCatalogTransactionResponse]
 	listTableGroups            *connect.Client[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse]
 	getRoutingSnapshot         *connect.Client[multipoolermanagerdata.GetRoutingSnapshotRequest, multipoolermanagerdata.GetRoutingSnapshotResponse]
 	getSchemaCatalog           *connect.Client[multipoolermanagerdata.GetSchemaCatalogRequest, multipoolermanagerdata.GetSchemaCatalogResponse]
@@ -768,6 +832,22 @@ func (c *multipoolerManagerClient) DropTableGroup(ctx context.Context, req *conn
 // DropForeignTableGroup calls multipoolermanager.MultipoolerManager.DropForeignTableGroup.
 func (c *multipoolerManagerClient) DropForeignTableGroup(ctx context.Context, req *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error) {
 	return c.dropForeignTableGroup.CallUnary(ctx, req)
+}
+
+// RegisterShardedTable calls multipoolermanager.MultipoolerManager.RegisterShardedTable.
+func (c *multipoolerManagerClient) RegisterShardedTable(ctx context.Context, req *connect.Request[multipoolermanagerdata.RegisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardedTableResponse], error) {
+	return c.registerShardedTable.CallUnary(ctx, req)
+}
+
+// UnregisterShardedTable calls multipoolermanager.MultipoolerManager.UnregisterShardedTable.
+func (c *multipoolerManagerClient) UnregisterShardedTable(ctx context.Context, req *connect.Request[multipoolermanagerdata.UnregisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.UnregisterShardedTableResponse], error) {
+	return c.unregisterShardedTable.CallUnary(ctx, req)
+}
+
+// ConcludeCatalogTransaction calls
+// multipoolermanager.MultipoolerManager.ConcludeCatalogTransaction.
+func (c *multipoolerManagerClient) ConcludeCatalogTransaction(ctx context.Context, req *connect.Request[multipoolermanagerdata.ConcludeCatalogTransactionRequest]) (*connect.Response[multipoolermanagerdata.ConcludeCatalogTransactionResponse], error) {
+	return c.concludeCatalogTransaction.CallUnary(ctx, req)
 }
 
 // ListTableGroups calls multipoolermanager.MultipoolerManager.ListTableGroups.
@@ -1030,6 +1110,40 @@ type MultipoolerManagerHandler interface {
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error)
+	// RegisterShardedTable records a table with a primary shard key in a managed
+	// tablegroup: its tablegroup_table row and an active primary shard key on
+	// one column. The gateway calls it while it runs CREATE TABLE ... PRIMARY
+	// SHARD KEY ... TABLEGROUP, before it creates the table on the tablegroup's
+	// shards, which the response names.
+	//
+	// The write runs in a catalog transaction that stays open, holding the
+	// catalog lock, until ConcludeCatalogTransaction ends it: the catalog is one
+	// more participant in the client's transaction, so the registration commits
+	// or rolls back with the tables on the shards. A request without a
+	// catalog_transaction_id opens the transaction; later statements of the same
+	// client transaction pass the id back. While it is open no other catalog
+	// write proceeds, so the tablegroup cannot be dropped or change its shards
+	// under the statement. A transaction nobody concludes is rolled back after
+	// a few minutes.
+	//
+	// Any error rolls the whole catalog transaction back and closes it, earlier
+	// registrations of the same client transaction included: the client's
+	// transaction has failed and can only roll back.
+	RegisterShardedTable(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardedTableResponse], error)
+	// UnregisterShardedTable removes a sharded table's catalog rows, for DROP
+	// TABLE, in a catalog transaction as RegisterShardedTable describes. The
+	// gateway calls it after it has dropped the table on the shards.
+	UnregisterShardedTable(context.Context, *connect.Request[multipoolermanagerdata.UnregisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.UnregisterShardedTableResponse], error)
+	// ConcludeCatalogTransaction prepares, commits or rolls back a catalog
+	// transaction RegisterShardedTable or UnregisterShardedTable opened. The
+	// gateway prepares it before it commits the client's transaction on the
+	// shards and commits it after: prepare checks that the transaction is still
+	// open on this pooler and that the catalog it would commit is valid, so
+	// those failures roll everything back instead of leaving tables on the
+	// shards that the catalog does not know. Committing advances
+	// routing_version and plan_epoch and publishes them, as every catalog write
+	// does. Rolling back a transaction that is no longer open succeeds.
+	ConcludeCatalogTransaction(context.Context, *connect.Request[multipoolermanagerdata.ConcludeCatalogTransactionRequest]) (*connect.Response[multipoolermanagerdata.ConcludeCatalogTransactionResponse], error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -1234,6 +1348,24 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		connect.WithSchema(multipoolerManagerMethods.ByName("DropForeignTableGroup")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerManagerRegisterShardedTableHandler := connect.NewUnaryHandler(
+		MultipoolerManagerRegisterShardedTableProcedure,
+		svc.RegisterShardedTable,
+		connect.WithSchema(multipoolerManagerMethods.ByName("RegisterShardedTable")),
+		connect.WithHandlerOptions(opts...),
+	)
+	multipoolerManagerUnregisterShardedTableHandler := connect.NewUnaryHandler(
+		MultipoolerManagerUnregisterShardedTableProcedure,
+		svc.UnregisterShardedTable,
+		connect.WithSchema(multipoolerManagerMethods.ByName("UnregisterShardedTable")),
+		connect.WithHandlerOptions(opts...),
+	)
+	multipoolerManagerConcludeCatalogTransactionHandler := connect.NewUnaryHandler(
+		MultipoolerManagerConcludeCatalogTransactionProcedure,
+		svc.ConcludeCatalogTransaction,
+		connect.WithSchema(multipoolerManagerMethods.ByName("ConcludeCatalogTransaction")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerManagerListTableGroupsHandler := connect.NewUnaryHandler(
 		MultipoolerManagerListTableGroupsProcedure,
 		svc.ListTableGroups,
@@ -1310,6 +1442,12 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 			multipoolerManagerDropTableGroupHandler.ServeHTTP(w, r)
 		case MultipoolerManagerDropForeignTableGroupProcedure:
 			multipoolerManagerDropForeignTableGroupHandler.ServeHTTP(w, r)
+		case MultipoolerManagerRegisterShardedTableProcedure:
+			multipoolerManagerRegisterShardedTableHandler.ServeHTTP(w, r)
+		case MultipoolerManagerUnregisterShardedTableProcedure:
+			multipoolerManagerUnregisterShardedTableHandler.ServeHTTP(w, r)
+		case MultipoolerManagerConcludeCatalogTransactionProcedure:
+			multipoolerManagerConcludeCatalogTransactionHandler.ServeHTTP(w, r)
 		case MultipoolerManagerListTableGroupsProcedure:
 			multipoolerManagerListTableGroupsHandler.ServeHTTP(w, r)
 		case MultipoolerManagerGetRoutingSnapshotProcedure:
@@ -1425,6 +1563,18 @@ func (UnimplementedMultipoolerManagerHandler) DropTableGroup(context.Context, *c
 
 func (UnimplementedMultipoolerManagerHandler) DropForeignTableGroup(context.Context, *connect.Request[multipoolermanagerdata.DropForeignTableGroupRequest]) (*connect.Response[multipoolermanagerdata.DropForeignTableGroupResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.DropForeignTableGroup is not implemented"))
+}
+
+func (UnimplementedMultipoolerManagerHandler) RegisterShardedTable(context.Context, *connect.Request[multipoolermanagerdata.RegisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.RegisterShardedTableResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.RegisterShardedTable is not implemented"))
+}
+
+func (UnimplementedMultipoolerManagerHandler) UnregisterShardedTable(context.Context, *connect.Request[multipoolermanagerdata.UnregisterShardedTableRequest]) (*connect.Response[multipoolermanagerdata.UnregisterShardedTableResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.UnregisterShardedTable is not implemented"))
+}
+
+func (UnimplementedMultipoolerManagerHandler) ConcludeCatalogTransaction(context.Context, *connect.Request[multipoolermanagerdata.ConcludeCatalogTransactionRequest]) (*connect.Response[multipoolermanagerdata.ConcludeCatalogTransactionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.ConcludeCatalogTransaction is not implemented"))
 }
 
 func (UnimplementedMultipoolerManagerHandler) ListTableGroups(context.Context, *connect.Request[multipoolermanagerdata.ListTableGroupsRequest]) (*connect.Response[multipoolermanagerdata.ListTableGroupsResponse], error) {

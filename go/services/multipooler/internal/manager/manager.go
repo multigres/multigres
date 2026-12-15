@@ -248,6 +248,10 @@ type MultipoolerManager struct {
 	// Guarded by pm.mu.
 	tableGroupOpsEnabled bool
 
+	// heldCatalog is the catalog transaction this pooler keeps open across
+	// RPCs for a client's sharded table DDL, if any (catalog_transaction.go).
+	heldCatalog catalogTxSlot
+
 	// healthStreamer streams health state to subscribers.
 	// Owns all health-related state and provides typed update methods.
 	healthStreamer *healthStreamer
@@ -846,6 +850,8 @@ func (pm *MultipoolerManager) closeLocked(ctx context.Context, logMessage string
 		pm.logger.WarnContext(ctx, "failed to transition to DISABLED during close", "error", err)
 	}
 
+	// A held catalog transaction cannot outlive the admin pool it runs on.
+	pm.rollbackHeldCatalogTx(ctx)
 	pm.closeConnectionsLocked(false /* forReopen */)
 	pm.cancel()
 	pm.isOpen = false
@@ -1094,10 +1100,12 @@ func (pm *MultipoolerManager) closeConnectionsLocked(forReopen bool) {
 // the manager's context. This is used to refresh stale connection pool file
 // descriptors after PostgreSQL has been restarted, without disrupting contexts
 // derived from pm.ctx (e.g., during auto-restore at startup).
-func (pm *MultipoolerManager) reopenConnections(_ context.Context) {
+func (pm *MultipoolerManager) reopenConnections(ctx context.Context) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
+	// A held catalog transaction cannot outlive the admin pool it runs on.
+	pm.rollbackHeldCatalogTx(ctx)
 	// forReopen=true: CloseForReopen marks a reopen window so in-flight
 	// connection requests wait for openConnectionsLocked below and retry,
 	// instead of leaking a transient closed-pool error to clients.

@@ -345,6 +345,46 @@ service MultipoolerManager {
   rpc DropForeignTableGroup(multipoolermanagerdata.DropForeignTableGroupRequest)
       returns (multipoolermanagerdata.DropForeignTableGroupResponse);
 
+  // RegisterShardedTable records a table with a primary shard key in a managed
+  // tablegroup: its tablegroup_table row and an active primary shard key on
+  // one column. The gateway calls it while it runs CREATE TABLE ... PRIMARY
+  // SHARD KEY ... TABLEGROUP, before it creates the table on the tablegroup's
+  // shards, which the response names.
+  //
+  // The write runs in a catalog transaction that stays open, holding the
+  // catalog lock, until ConcludeCatalogTransaction ends it: the catalog is one
+  // more participant in the client's transaction, so the registration commits
+  // or rolls back with the tables on the shards. A request without a
+  // catalog_transaction_id opens the transaction; later statements of the same
+  // client transaction pass the id back. While it is open no other catalog
+  // write proceeds, so the tablegroup cannot be dropped or change its shards
+  // under the statement. A transaction nobody concludes is rolled back after
+  // a few minutes.
+  //
+  // Any error rolls the whole catalog transaction back and closes it, earlier
+  // registrations of the same client transaction included: the client's
+  // transaction has failed and can only roll back.
+  rpc RegisterShardedTable(multipoolermanagerdata.RegisterShardedTableRequest)
+      returns (multipoolermanagerdata.RegisterShardedTableResponse);
+
+  // UnregisterShardedTable removes a sharded table's catalog rows, for DROP
+  // TABLE, in a catalog transaction as RegisterShardedTable describes. The
+  // gateway calls it after it has dropped the table on the shards.
+  rpc UnregisterShardedTable(multipoolermanagerdata.UnregisterShardedTableRequest)
+      returns (multipoolermanagerdata.UnregisterShardedTableResponse);
+
+  // ConcludeCatalogTransaction prepares, commits or rolls back a catalog
+  // transaction RegisterShardedTable or UnregisterShardedTable opened. The
+  // gateway prepares it before it commits the client's transaction on the
+  // shards and commits it after: prepare checks that the transaction is still
+  // open on this pooler and that the catalog it would commit is valid, so
+  // those failures roll everything back instead of leaving tables on the
+  // shards that the catalog does not know. Committing advances
+  // routing_version and plan_epoch and publishes them, as every catalog write
+  // does. Rolling back a transaction that is no longer open succeeds.
+  rpc ConcludeCatalogTransaction(multipoolermanagerdata.ConcludeCatalogTransactionRequest)
+      returns (multipoolermanagerdata.ConcludeCatalogTransactionResponse);
+
   // ListTableGroups returns every non-default tablegroup with its shard
   // layout: creating and active ones for the provisioner to provision,
   // dropping ones for it to remove. See ListTableGroupsResponse for why a

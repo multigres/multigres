@@ -960,6 +960,95 @@ message DropForeignTableGroupResponse {
   bool cancelled_creation = 4;
 }
 
+// RegisterShardedTableRequest records a sharded table in the catalog. See the
+// RPC's comment for the catalog transaction it runs in.
+message RegisterShardedTableRequest {
+  // catalog_transaction_id is the open catalog transaction to write in, as an
+  // earlier response returned it. Empty opens a new one.
+  string catalog_transaction_id = 1;
+  // tablegroup is the tablegroup the table is created in. It must be an
+  // active, managed tablegroup other than the default one.
+  string tablegroup = 2;
+  // schema_name and table_name are the table's resolved name. Table names are
+  // unique within a schema across all tablegroups.
+  string schema_name = 3;
+  string table_name = 4;
+  // shard_key_name names the primary shard key. Empty generates
+  // <table_name>_shard_key.
+  string shard_key_name = 5;
+  // shard_key_columns are the key's columns, in key order. The shard index
+  // decides how many it takes; the built-in hash index takes one.
+  repeated string shard_key_columns = 6;
+  // shard_index names the shard index the key uses. It must be active.
+  string shard_index = 7;
+  // if_not_exists turns a table that is already registered into
+  // already_exists instead of an error.
+  bool if_not_exists = 8;
+}
+
+message RegisterShardedTableResponse {
+  // catalog_transaction_id is the catalog transaction the write is in, to
+  // pass to later calls and to ConcludeCatalogTransaction.
+  string catalog_transaction_id = 1;
+  // already_exists is set when if_not_exists found the table registered.
+  // Nothing was written, and the fields after it are unset.
+  bool already_exists = 2;
+  // shards are the names of the tablegroup's active shards, in range order:
+  // where the gateway creates the table.
+  repeated string shards = 3;
+  int64 table_id = 4;
+  // shard_key_name is the name the key was given.
+  string shard_key_name = 5;
+  // shard_index_type and shard_index_params are the type and the parameters
+  // (a JSON object) of the key's shard index, as the catalog stores them.
+  // The gateway builds the index from them to check the key column's type
+  // against it, so the check does not depend on the gateway's snapshot.
+  string shard_index_type = 6;
+  string shard_index_params = 7;
+}
+
+// UnregisterShardedTableRequest removes a sharded table from the catalog.
+message UnregisterShardedTableRequest {
+  // catalog_transaction_id is as in RegisterShardedTableRequest.
+  string catalog_transaction_id = 1;
+  string schema_name = 2;
+  string table_name = 3;
+  // tablegroup and shards are the tablegroup the gateway believes the table
+  // is in and the shards it is about to drop the table on. The call is
+  // refused with ABORTED when the catalog disagrees, which means the gateway
+  // read them from a stale snapshot.
+  string tablegroup = 4;
+  repeated string shards = 5;
+}
+
+message UnregisterShardedTableResponse {
+  string catalog_transaction_id = 1;
+}
+
+// CatalogTransactionAction is what ConcludeCatalogTransaction does.
+enum CatalogTransactionAction {
+  CATALOG_TRANSACTION_ACTION_UNSPECIFIED = 0;
+  // PREPARE checks that the transaction is open and that the catalog it would
+  // commit is valid, and keeps it from expiring for the short time a commit
+  // takes. The transaction stays open.
+  CATALOG_TRANSACTION_ACTION_PREPARE = 1;
+  CATALOG_TRANSACTION_ACTION_COMMIT = 2;
+  CATALOG_TRANSACTION_ACTION_ROLLBACK = 3;
+}
+
+message ConcludeCatalogTransactionRequest {
+  string catalog_transaction_id = 1;
+  CatalogTransactionAction action = 2;
+}
+
+message ConcludeCatalogTransactionResponse {
+  // routing_version and consensus_rule are the position the catalog committed
+  // at, set for COMMIT: a gateway whose snapshot is at or after it sees the
+  // transaction's changes.
+  int64 routing_version = 1;
+  clustermetadata.RuleNumber consensus_rule = 2;
+}
+
 // ListTableGroupsRequest lists the tablegroups the provisioner should have
 // and the ones it should remove.
 message ListTableGroupsRequest {
