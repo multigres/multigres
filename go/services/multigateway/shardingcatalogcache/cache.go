@@ -119,6 +119,13 @@ func New(ctx context.Context, logger *slog.Logger, fetch FetchFunc, pollInterval
 	}
 }
 
+// Snapshot returns the database's current snapshot, or nil when none has
+// been fetched yet. The snapshot is immutable.
+func (c *Cache) Snapshot(name string) *shardingcatalog.Snapshot {
+	snap, _ := c.Installed(name)
+	return snap
+}
+
 // Installed returns the database's current snapshot together with the
 // position it was served at, or nil when none has been fetched yet. The
 // snapshot is immutable.

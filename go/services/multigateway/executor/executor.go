@@ -17,6 +17,7 @@ package executor
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,6 +93,12 @@ func (e *Executor) SetTableGroupAdmin(admin engine.TableGroupAdmin) {
 	e.planner.SetTableGroupAdmin(admin)
 }
 
+// HomeTableGroup returns the home of database, the tablegroup a statement
+// that names no table goes to; see Planner.HomeTableGroup.
+func (e *Executor) HomeTableGroup(database string) string {
+	return e.planner.HomeTableGroup(database)
+}
+
 // InvalidatePlanCache discards every cached plan, so the next request for
 // any statement is re-planned from scratch. Call this whenever a dynamic
 // flag that affects planning decisions (e.g. enable-slot-based-replication)
@@ -119,6 +126,13 @@ func NewExecutor(exec engine.IExecute, logger *slog.Logger, planCacheMemory int)
 		planCache: plancache.New(planCacheMemory),
 		metrics:   metrics,
 	}
+}
+
+// SetShardingCatalog sets the snapshots that name each database's home
+// tablegroup, which the planner routes statements to. Must be called before
+// connections are accepted.
+func (e *Executor) SetShardingCatalog(catalog planner.CatalogSource) {
+	e.planner.SetShardingCatalog(catalog)
 }
 
 // SetMigrationBackend wires the migration/connection DDL backend into the
@@ -224,7 +238,7 @@ func (e *Executor) resolvePlan(
 	normResult := ast.Normalize(astStmt)
 	normalizedSQL := normResult.NormalizedSQL
 	fingerprint := normResult.Fingerprint()
-	cacheKey := buildCacheKey(conn.Database(), normalizedSQL)
+	cacheKey := buildCacheKey(conn.Database(), e.planner.PlanEpoch(conn.Database()), normalizedSQL)
 	var bindVars []*ast.A_Const
 	if normResult.WasNormalized() {
 		bindVars = normResult.BindValues
@@ -406,7 +420,7 @@ func (e *Executor) resolvePortalPlan(
 	}
 
 	normalizedSQL, fingerprint := portalInfo.PreparedStatementInfo.CanonicalSQLAndFingerprint()
-	cacheKey := buildCacheKey(conn.Database(), normalizedSQL)
+	cacheKey := buildCacheKey(conn.Database(), e.planner.PlanEpoch(conn.Database()), normalizedSQL)
 
 	if cachedPlan, ok := e.planCache.Get(ctx, cacheKey); ok {
 		e.logger.DebugContext(ctx, "portal plan cache hit", "query", normalizedSQL)
@@ -435,8 +449,13 @@ func (e *Executor) resolvePortalPlan(
 // TODO(GuptaManan100): When shard-aware routing is introduced and the planner
 // starts resolving table names for shard selection, search_path will need to
 // be included in the cache key as well, since it affects table name resolution.
-func buildCacheKey(database, normalizedSQL string) string {
-	return database + "\x00" + normalizedSQL
+//
+// planEpoch is the plan_epoch of the database's sharding catalog snapshot,
+// read before planning. A catalog change that can change a plan, such as a
+// new home tablegroup, advances it, so a plan made before the change is not
+// served after it.
+func buildCacheKey(database string, planEpoch int64, normalizedSQL string) string {
+	return database + "\x00" + strconv.FormatInt(planEpoch, 10) + "\x00" + normalizedSQL
 }
 
 // Describe returns metadata about a prepared statement or portal.
@@ -533,9 +552,9 @@ func (e *Executor) Describe(
 	// TODO: We will need to plan the query to find whether it can
 	// be served by a single shard or not. For now, since we only
 	// support unsharded, we don't have to do much.
-	// We just send the query to the default table group.
+	// We just send the query to the database's home tablegroup.
 
-	return e.exec.Describe(ctx, e.planner.GetDefaultTableGroup(), constants.DefaultShard, conn, state, portalInfo, preparedStatementInfo)
+	return e.exec.Describe(ctx, e.planner.HomeTableGroup(conn.Database()), constants.DefaultShard, conn, state, portalInfo, preparedStatementInfo)
 }
 
 // clusterViewPrepareSQL returns sql with every cluster view folded over an
@@ -623,7 +642,7 @@ func (e *Executor) PrepareInTransaction(
 	ps := &query.PreparedStatement{Query: queryStr, ParamTypes: paramTypes, ForceReparse: true}
 	return e.runFenced(ctx, conn, state, func(context.Context, *sqltypes.Result) error { return nil },
 		func(exec engine.IExecute, callback func(context.Context, *sqltypes.Result) error) error {
-			return exec.StreamExecute(ctx, conn, DefaultTableGroup, constants.DefaultShard, "", ps, state, engine.PlanExecInfo{}, false, callback)
+			return exec.StreamExecute(ctx, conn, e.planner.HomeTableGroup(conn.Database()), constants.DefaultShard, "", ps, state, engine.PlanExecInfo{}, false, callback)
 		})
 }
 
@@ -650,9 +669,9 @@ func isMigrationDDLText(queryStr string) bool {
 }
 
 // StreamReplication routes a logical-replication connection to the PRIMARY
-// pooler for the default tablegroup/shard and returns the live bidi stream.
+// pooler of the database's home tablegroup and returns the live bidi stream.
 // Replication bypasses query planning entirely, so this just forwards to the
-// execution backend with the default routing target.
+// execution backend with the home as the routing target.
 func (e *Executor) StreamReplication(
 	ctx context.Context,
 	conn *server.Conn,
@@ -664,7 +683,7 @@ func (e *Executor) StreamReplication(
 		"database", conn.Database(),
 		"connection_id", conn.ConnectionID())
 
-	return e.exec.StreamReplication(ctx, conn, e.planner.GetDefaultTableGroup(), constants.DefaultShard, state, init)
+	return e.exec.StreamReplication(ctx, conn, e.planner.HomeTableGroup(conn.Database()), constants.DefaultShard, state, init)
 }
 
 // ReleaseAll releases all reserved connections, regardless of reservation
