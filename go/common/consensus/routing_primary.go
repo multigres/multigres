@@ -40,11 +40,30 @@ import (
 // the shard's cohort confirms is current is the primary even while a cell
 // cannot be read, so reaching the rest of the cells should be enough.
 func FindRoutingPrimary(ctx context.Context, ts topoclient.Store, shard *clustermetadatapb.ShardRef) (*clustermetadatapb.Multipooler, error) {
+	poolers, err := ShardPoolers(ctx, ts, shard)
+	if err != nil {
+		return nil, err
+	}
+	best := RoutingPrimaryOf(poolers)
+	if best == nil {
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "no routing primary of %s/%s/%s is registered",
+			shard.GetDatabase(), shard.GetTableGroup(), shard.GetShard())
+	}
+	return best, nil
+}
+
+// ShardPoolers returns the topology records of shard's poolers, from every
+// cell, skipping those that shut down. It fails with UNAVAILABLE when the
+// cells cannot be listed, returning no records, or when any cell cannot be
+// read. Then it also returns the records of the cells it read: they are fine
+// for finding a pooler by its id, but not for picking the routing primary
+// (see FindRoutingPrimary).
+func ShardPoolers(ctx context.Context, ts topoclient.Store, shard *clustermetadatapb.ShardRef) ([]*clustermetadatapb.Multipooler, error) {
 	cells, err := ts.GetCellNames(ctx)
 	if err != nil {
 		return nil, mterrors.WithCode(mterrors.Wrap(err, "failed to list cells to find the routing primary"), mtrpcpb.Code_UNAVAILABLE)
 	}
-	var best *clustermetadatapb.Multipooler
+	var poolers []*clustermetadatapb.Multipooler
 	var unread []string
 	for _, cell := range cells {
 		infos, err := ts.GetMultipoolersByCell(ctx, cell, &topoclient.GetMultipoolersByCellOptions{
@@ -60,23 +79,29 @@ func FindRoutingPrimary(ctx context.Context, ts topoclient.Store, shard *cluster
 				p.GetLifecycleStatus().GetStatus() == clustermetadatapb.PoolerLifecycleStatus_LIFECYCLE_SHUTDOWN {
 				continue
 			}
-			rs := p.GetRoutingState()
-			if rs.GetRole() != clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY {
-				continue
-			}
-			if best == nil || CompareRuleNumbers(rs.GetRule(), best.GetRoutingState().GetRule()) > 0 {
-				best = p
-			}
+			poolers = append(poolers, p)
 		}
 	}
 	if len(unread) > 0 {
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
+		return poolers, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
 			"cells %v could not be read, so the routing primary of %s/%s/%s cannot be determined",
 			unread, shard.GetDatabase(), shard.GetTableGroup(), shard.GetShard())
 	}
-	if best == nil {
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "no routing primary of %s/%s/%s is registered",
-			shard.GetDatabase(), shard.GetTableGroup(), shard.GetShard())
+	return poolers, nil
+}
+
+// RoutingPrimaryOf returns, among poolers, the one that advertises the
+// PRIMARY routing role under the highest consensus rule, or nil if none does.
+func RoutingPrimaryOf(poolers []*clustermetadatapb.Multipooler) *clustermetadatapb.Multipooler {
+	var best *clustermetadatapb.Multipooler
+	for _, p := range poolers {
+		rs := p.GetRoutingState()
+		if rs.GetRole() != clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY {
+			continue
+		}
+		if best == nil || CompareRuleNumbers(rs.GetRule(), best.GetRoutingState().GetRule()) > 0 {
+			best = p
+		}
 	}
-	return best, nil
+	return best
 }

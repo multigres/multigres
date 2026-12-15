@@ -126,29 +126,15 @@ func (p *Planner) admitsFailoverSlots() bool {
 
 // PlanOptions carries planning inputs for a single Plan call.
 //
-// IsPortal is supplied by the caller to select the protocol; the remaining
-// fields are per-statement routing signals that Plan derives from analyzing the
-// statement (e.g. its expression tree) and threads into the routing builders,
-// which fold them into the plan they produce. Grouping them keeps builder
-// signatures stable as new signals are added; the zero value means "simple
-// protocol, no special routing".
+// The fields are per-statement routing signals that Plan derives from analyzing
+// the statement (e.g. its expression tree) and threads into the routing
+// builders, which fold them into the plan they produce. Grouping them keeps
+// builder signatures stable as new signals are added; the zero value means "no
+// special routing". Planning does not depend on the query protocol: the plan
+// cache is shared across the simple and extended protocols (keyed only by
+// database + normalized SQL), and protocol differences live in a plan's
+// PortalStreamExecute vs StreamExecute, never in its content.
 type PlanOptions struct {
-	// IsPortal selects the extended (portal) query protocol. The single
-	// behavioral difference today is that the wrapped-EXECUTE unwrap
-	// (EXPLAIN EXECUTE / CREATE TABLE AS EXECUTE) is simple-protocol only: the
-	// rewritten Route cannot carry its prepared-statement metadata through the
-	// portal path, so in portal mode such statements route normally instead.
-	//
-	// INVARIANT: IsPortal must never change the plan produced for a cacheable
-	// statement. The plan cache is shared across both protocols (keyed only by
-	// database + normalized SQL), so a plan cached by one protocol may be served
-	// to the other. Any IsPortal-conditional planning must therefore stay on a
-	// non-cacheable path — as the unwrap does, since it only matches the
-	// (non-cacheable) EXPLAIN EXECUTE / CREATE TABLE AS EXECUTE shapes. Protocol
-	// differences for cacheable plans belong in PortalStreamExecute vs
-	// StreamExecute, not in plan content.
-	IsPortal bool
-
 	// PinForAdvisoryLock indicates the statement acquires a session-level
 	// advisory lock, so its route must keep the backend pinned for the lock's
 	// lifetime (AdvisoryLockRoute rather than a plain Route). Derived by Plan.
@@ -188,9 +174,9 @@ type PlanOptions struct {
 	// unavailable.
 	//
 	// Only the non-cacheable VariableSetStmt dispatch reads State, so it never
-	// needs populating on the cacheable path. The same reasoning as the
-	// IsPortal invariant above applies: State-conditional planning must stay
-	// off any plan that can be served from the cache to a different connection.
+	// needs populating on the cacheable path. State-conditional planning must
+	// stay off any plan that can be served from the cache to a different
+	// connection.
 	State *handler.MultigatewayConnectionState
 }
 
@@ -200,13 +186,10 @@ type PlanOptions struct {
 // appropriate primitives. Uses PostgreSQL's utility.c dispatch pattern
 // with switch on NodeTag for extensibility.
 //
-// Plan serves both query protocols. The simple protocol calls it with
-// opts.IsPortal == false; the extended (portal) protocol calls it with
-// opts.IsPortal == true. Both share the same dispatch and the same plan cache —
-// the resulting plan's PortalStreamExecute / StreamExecute methods own the
-// protocol-specific execution, so a Route, a gateway-local primitive, or a
-// Sequence all behave correctly on either path. See PlanOptions.IsPortal for the
-// one planning-time difference.
+// Plan serves both query protocols identically. Both share the same dispatch
+// and the same plan cache — the resulting plan's PortalStreamExecute /
+// StreamExecute methods own the protocol-specific execution, so a Route, a
+// gateway-local primitive, or a Sequence all behave correctly on either path.
 //
 // Supported statement types:
 // - VariableSetStmt: SET/RESET commands → ApplySessionState
@@ -257,22 +240,19 @@ func (p *Planner) Plan(
 	// body and splices the result in place of the ExecuteStmt, so `EXPLAIN EXECUTE
 	// p(5)` runs as `EXPLAIN SELECT ...` — an ordinary query. See execute_unwrap.go.
 	//
-	// Gated to the simple protocol: this call site passes no portal (nil), so an
-	// EXECUTE argument that is an outer bound parameter ($N from an extended-protocol
-	// Bind) cannot be resolved. Extended-protocol wrapped EXECUTE therefore falls
-	// through to normal dispatch. The substitution itself is protocol-agnostic;
-	// lifting this gate needs the portal threaded through so bound args resolve.
-	if !opts.IsPortal {
-		if unwrappedPlan, err := p.tryUnwrapWrappedExecute(sql, stmt, conn); err != nil {
-			return nil, err
-		} else if unwrappedPlan != nil {
-			// A wrapped CREATE UNLOGGED TABLE ... AS EXECUTE returns here before the
-			// main dispatch, so attach the failover warning on this path too.
-			p.maybeWrapStatementWarning(sql, stmt, unwrappedPlan)
-			unwrappedPlan.TablesUsed = ast.ExtractTablesUsed(stmt)
-			unwrappedPlan.Type = planType(unwrappedPlan.Primitive, unwrappedPlan.ExecInfo)
-			return unwrappedPlan, nil
-		}
+	// This runs on both protocols: on the extended protocol the resulting Route
+	// forwards the rewritten SQL in place of the client's prepared statement.
+	// An EXECUTE argument that is itself a bound parameter ($N) is rejected,
+	// since arguments are substituted at plan time without the portal's values.
+	if unwrappedPlan, err := p.tryUnwrapWrappedExecute(sql, stmt, conn); err != nil {
+		return nil, err
+	} else if unwrappedPlan != nil {
+		// A wrapped CREATE UNLOGGED TABLE ... AS EXECUTE returns here before the
+		// main dispatch, so attach the failover warning on this path too.
+		p.maybeWrapStatementWarning(sql, stmt, unwrappedPlan)
+		unwrappedPlan.TablesUsed = ast.ExtractTablesUsed(stmt)
+		unwrappedPlan.Type = planType(unwrappedPlan.Primitive, unwrappedPlan.ExecInfo)
+		return unwrappedPlan, nil
 	}
 
 	// Fold the per-statement routing signals derived from the expression

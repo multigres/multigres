@@ -303,6 +303,15 @@ answers every question about its role:
 - **No switchover.** `ResignLeadership` (Multiadmin `SwitchPrimary`) returns
   `FAILED_PRECONDITION`: there is no other pooler, and the monitor would promote
   this one straight back.
+- **Heartbeat written once per start.** A Multigres primary updates its row in
+  `multigres.heartbeat` every second (`--heartbeat-interval-milliseconds`), so
+  replicas can measure lag and Multiorch can see that commits reach a quorum.
+  Neither applies here, so the static leader writes the row once each time it
+  starts as primary, retrying every interval until the write succeeds, and then
+  stops (`heartbeat.NewReplTrackerWriteOnce`). The row is still needed: the
+  availability probe (`multigres_probe`) runs `SELECT ts FROM multigres.heartbeat`
+  and counts an empty result as a failure. It doesn't check how old `ts` is,
+  which here means when the pooler last started, not when it last wrote.
 
 ## Bootstrap and the rule store
 

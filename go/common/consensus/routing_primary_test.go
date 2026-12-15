@@ -117,6 +117,13 @@ func TestFindRoutingPrimary_UnreadableCell(t *testing.T) {
 	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 	assert.Contains(t, err.Error(), "cells [cell2] could not be read")
 
+	// ShardPoolers fails the same way but keeps the records of the cells it
+	// read, for a caller that looks a pooler up by id.
+	poolers, err := ShardPoolers(t.Context(), cellFailingStore{Store: ts, cell: "cell2"}, routingPrimaryShard)
+	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
+	require.Len(t, poolers, 1)
+	assert.Equal(t, "deposed", poolers[0].GetId().GetName())
+
 	got, err := FindRoutingPrimary(t.Context(), ts, routingPrimaryShard)
 	require.NoError(t, err)
 	assert.Equal(t, "leader", got.GetId().GetName())

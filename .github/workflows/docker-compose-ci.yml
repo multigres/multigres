@@ -34,8 +34,41 @@ permissions:
   contents: read
 
 jobs:
+  # Asks Trunk Dynamic CI which of this workflow's jobs the pull request
+  # needs. The gated jobs read its outputs, and run whenever it gives no
+  # answer: on every event other than pull_request, and on pull requests from
+  # forks, which have no token.
+  dynamic-ci:
+    name: Dynamic CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    # TRUNK_API_TOKEN is a secret of the ci environment.
+    environment:
+      name: ci
+      deployment: false
+    outputs:
+      compose-smoke-test: ${{ steps.dynamic-ci.outputs.compose-smoke-test }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          clean: false
+          persist-credentials: false
+      - id: dynamic-ci
+        name: Trunk Dynamic CI
+        uses: trunk-io/dynamic-ci@eeb2b20e389285b0f4a8f6d456b2ab5152c054aa # v0.1.16
+        with:
+          token: ${{ secrets.TRUNK_API_TOKEN }}
+
   compose-smoke-test:
     name: Build cluster image and run compatibility smoke test
+    needs: [dynamic-ci]
+    if: >-
+      !cancelled() &&
+      needs.dynamic-ci.outputs.compose-smoke-test != 'false'
     runs-on: ubuntu-24.04
     environment:
       name: ci

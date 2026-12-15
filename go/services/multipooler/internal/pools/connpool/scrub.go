@@ -80,11 +80,11 @@ type scrubbed[C Connection] struct {
 // the scrubber restore the idle clock: a scrub must not refresh it, or a
 // small pool would have every connection kept forever-fresh by scrubbing and
 // the idle-timeout worker could never shrink it. The stamp read before
-// borrow is reliable: the only concurrent writer for an in-stack connection
-// is the expirer, and if it won the race the borrow fails and the connection
-// (already closed by the expirer) is left for pool.pop to discard. Returns
-// false when every idle connection in the stack has already been probed
-// this pass.
+// borrow is reliable: the only other writer for an in-stack connection is
+// the idle worker, which marks a connection expired and unlinks it under
+// this same stack mutex, so the scrubber never sees an expired connection.
+// Returns false when every idle connection in the stack has already been
+// probed this pass.
 func (pool *Pool[C]) scrubPop(stack *connStack[C]) (scrubbed[C], bool) {
 	var s scrubbed[C]
 	conn, depth, ok := stack.PopFirst(func(c *Pooled[C]) bool {
