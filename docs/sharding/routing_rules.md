@@ -96,7 +96,7 @@ three steps, and holds no catalog lock between them:
 1. **Record.** One write validates the call and inserts a `FENCING` fence on
    each scope that has none, all at one routing version V. A `FENCING` fence
    already closes its scope to every pooler that reads it.
-2. **Nudge and wait.** It calls `RefreshFences(V, drain_timeout)` on the
+2. **Nudge and wait.** It calls `RefreshCatalog(V, drain_timeout)` on the
    routing primary of every shard in scope, in parallel, and polls the
    catalog until each shard has acknowledged its fence (see
    [Fence acks](#fence-acks)). The refreshes are only hints: a failure is
@@ -121,7 +121,7 @@ shard needs none: nothing routes to it, and its poolers may be gone.
 
 **Deadline and failures.** The wait is bounded by `drain_timeout` plus 30
 seconds, for the snapshot reads, refreshes and acks around the drains, and by
-the caller's deadline. `drain_timeout` follows `RefreshFences`: at most 10
+the caller's deadline. `drain_timeout` follows `RefreshCatalog`: at most 10
 minutes, and unset uses the catalog primary's drain grace period, or 30
 seconds, which is then sent to every pooler. A commit that fails is tried
 again while the wait lasts, and a commit that lands is a success even if the
@@ -176,7 +176,7 @@ them was set after that version, so a delayed unfence cannot lift a fence
 raised again since, but unrelated catalog writes do not force a retry. Lifting
 is always allowed, even by an operation that has finished (which by then holds
 no fences). Once the delete commits, `UnfenceScopes` calls
-`RefreshFences(new version)` on the routing primary of every shard of the
+`RefreshCatalog(new version)` on the routing primary of every shard of the
 lifted scopes, in parallel and for at most 5 seconds, so they reopen at once.
 It succeeds whatever those calls do: a primary that misses the refresh stays
 closed until its next 30-second re-read.
@@ -220,7 +220,7 @@ tablegroup's poolers have no id, and its name is permanent.
 A pooler reads the fences from its database's catalog primary
 (`GetRoutingSnapshot`; the catalog primary reads its own catalog in process):
 
-- on `RefreshFences(min_routing_version, drain_timeout)`, which
+- on `RefreshCatalog(min_routing_version, drain_timeout)`, which
   `FenceScopes` and `UnfenceScopes` call on the routing primary of every
   shard of the scopes they change. The snapshot read
   must be at `min_routing_version` or later (`FAILED_PRECONDITION`
@@ -289,7 +289,7 @@ The failure is reported, but the pooler does not roll back: the fence is
 still in the catalog, and the pooler could not show that the scope is
 drained. So the gate stays draining, refusing all new work, and the pools
 stay sealed, because a request admitted before the fence may still be on its
-way to the pool. The pooler's own fence reader keeps re-reading: every 30
+way to the pool. The pooler's own catalog reader keeps re-reading: every 30
 seconds, and with backoff (up to 10 seconds) after a read of its own fails.
 
 The pools are sealed for as long as some drain holds the seal, and the
@@ -307,15 +307,15 @@ another drain takes it over or the fence is lifted:
   too: the gate is reset, or not consulted on a replica.
 
 ```text
-t0  RefreshFences(drain_timeout=5s): the drain starts, the gate is draining
+t0  RefreshCatalog(drain_timeout=5s): the drain starts, the gate is draining
 t5  timeout: the pools are sealed, what is lent is killed
     one backend does not exit in time: the drain fails
     the gate stays draining, the pools stay sealed, the gate keeps the hold
-    RefreshFences returns UNAVAILABLE: the operation does not move data
-t6  RefreshFences again: a new drain takes over the hold and waits
+    RefreshCatalog returns UNAVAILABLE: the operation does not move data
+t6  RefreshCatalog again: a new drain takes over the hold and waits
     the backend has exited, nothing is left: the drain succeeds
     the hold is released, the pools unseal, the gate is closed
-    RefreshFences succeeds: the operation moves the data
+    RefreshCatalog succeeds: the operation moves the data
 ```
 
 **Cancellation.** A read that finds no fence, or the pooler losing or
@@ -364,9 +364,9 @@ primary was drained for a fence: one per fence and shard, so a tablegroup
 fence gets one per shard.
 
 A pooler acks every fence covering its shard once its gate is closed after a
-drain, as routing primary, with no promotion since the fence read. Replicas
+drain, as routing primary, with no promotion since the catalog read. Replicas
 and failed drains write none. The acks go to the catalog primary
-(`AckFences`), and `RefreshFences` succeeds only once they are recorded.
+(`AckFences`), and `RefreshCatalog` succeeds only once they are recorded.
 Otherwise the gate stays closed and the call fails: with `UNAVAILABLE` when
 the catalog primary can't be reached, which the caller (or the pooler's own
 30-second recheck) retries, and with the catalog primary's
@@ -387,7 +387,7 @@ So a pooler that becomes a shard's routing primary registers itself in the
 catalog (`RegisterShardPrimary`, into `multigres.shard_primary`) under the
 consensus rule it is primary under, retrying until it succeeds. Every routing
 primary registers, fence gate or not: the registration is there for anything
-that needs a shard's newest primary from the catalog. The fence reader waits
+that needs a shard's newest primary from the catalog. The catalog reader waits
 for it before every read. The catalog keeps one
 row per shard, the registration under the newest rule, so after a failover it
 names the old primary until the new one registers. `FenceScopes` counts a
@@ -412,7 +412,7 @@ new primary keeps refusing application work, so a catalog shard that can't
 commit (for example, one that lost its sync standbys) keeps new primaries on
 every shard at `MTF02`. The
 `mg.pooler.fence.shard_primary_registration_wait.duration` histogram shows
-it: each fence read records how long it waited for the registration, with
+it: each catalog read records how long it waited for the registration, with
 `status=timed_out` for every wait that hit its 10s bound. A catalog primary on which the
 catalog was never created, a shard the catalog doesn't hold yet, or a catalog
 primary from before the registration can't take it; the new primary then

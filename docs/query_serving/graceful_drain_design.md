@@ -282,7 +282,7 @@ backend has to be terminated.
 
 A drain that reports drained while any of this can still run breaks what
 its caller relies on: a fence's caller moves the scope's data once
-`RefreshFences` succeeds, and the IMPORT hold's caller drops target tables.
+`RefreshCatalog` succeeds, and the IMPORT hold's caller drops target tables.
 
 ### The steps
 
@@ -431,7 +431,7 @@ no kill of it can still be running.
 | Bound                     | Value                                                                                         |
 | ------------------------- | --------------------------------------------------------------------------------------------- |
 | Not-serving drain timeout | `--connpool-drain-grace-period` (default 3s; zero waits without a bound and never ends early) |
-| Fence drain timeout       | `RefreshFences.drain_timeout` (at most 10 minutes), else the grace period, else 30s           |
+| Fence drain timeout       | `RefreshCatalog.drain_timeout` (at most 10 minutes), else the grace period, else 30s          |
 | Each kill                 | 5s for the backend to exit                                                                    |
 | Settle (step 4)           | 10s                                                                                           |
 
@@ -507,7 +507,7 @@ work left (above) and the NOT_SERVING transition completes.
   ends the work, several drains holding the seal, and `EnsureDrained`
 - **`endtoend/multipooler/fence_gate_test.go`**: a `pg_sleep` single query
   still running at the fence drain's timeout is killed, and its backend is
-  gone when `RefreshFences` succeeds
+  gone when `RefreshCatalog` succeeds
 - End-to-end failover survival (continuous traffic across a planned
   failover with zero client-visible errors) is covered by the existing
   `queryserving` buffer tests (e.g. `TestBufferPlannedFailover`).

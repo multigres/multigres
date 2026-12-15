@@ -143,7 +143,7 @@ type managerMetrics struct {
 	// refusing to serve.
 	servingPrimaryEnsures metric.Int64Counter
 
-	// shardPrimaryRegistrationWait is how long a routing primary's fence read
+	// shardPrimaryRegistrationWait is how long a routing primary's catalog read
 	// waited for its registration as its shard's primary in the catalog,
 	// labelled by status: registered, or timed_out when the wait hit its
 	// bound. The registration is a catalog write, so a catalog shard that
@@ -398,7 +398,7 @@ func (m *managerMetrics) recordServingPrimaryEnsure(ctx context.Context, err err
 	m.servingPrimaryEnsures.Add(ctx, 1, metric.WithAttributes(attribute.String("status", status)))
 }
 
-// recordShardPrimaryRegistrationWait records how long a fence read waited for
+// recordShardPrimaryRegistrationWait records how long a catalog read waited for
 // the shard primary registration, and whether it was registered or the wait
 // timed out. Nil-receiver safe.
 func (m *managerMetrics) recordShardPrimaryRegistrationWait(ctx context.Context, registered bool, d time.Duration) {

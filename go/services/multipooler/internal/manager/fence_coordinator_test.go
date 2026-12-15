@@ -310,21 +310,21 @@ func (s *fakeFenceStore) readCount() int {
 	return s.reads
 }
 
-// nudgeClient is a FakeClient whose RefreshFences records its calls and runs
+// nudgeClient is a FakeClient whose RefreshCatalog records its calls and runs
 // refresh, keyed by the pooler's name.
 type nudgeClient struct {
 	*rpcclient.FakeClient
 	mu      sync.Mutex
 	calls   []nudgeCall
-	refresh func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshFencesRequest) error
+	refresh func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshCatalogRequest) error
 }
 
 type nudgeCall struct {
 	pooler string
-	req    *multipoolermanagerdatapb.RefreshFencesRequest
+	req    *multipoolermanagerdatapb.RefreshCatalogRequest
 }
 
-func (c *nudgeClient) RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+func (c *nudgeClient) RefreshCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	name := pooler.GetId().GetName()
 	c.mu.Lock()
 	c.calls = append(c.calls, nudgeCall{pooler: name, req: req})
@@ -335,10 +335,10 @@ func (c *nudgeClient) RefreshFences(ctx context.Context, pooler *clustermetadata
 			return nil, err
 		}
 	}
-	return &multipoolermanagerdatapb.RefreshFencesResponse{}, nil
+	return &multipoolermanagerdatapb.RefreshCatalogResponse{}, nil
 }
 
-func (c *nudgeClient) setRefresh(f func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshFencesRequest) error) {
+func (c *nudgeClient) setRefresh(f func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshCatalogRequest) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.refresh = f
@@ -354,10 +354,10 @@ func (c *nudgeClient) callsTo() []string {
 	return out
 }
 
-func (c *nudgeClient) requests() []*multipoolermanagerdatapb.RefreshFencesRequest {
+func (c *nudgeClient) requests() []*multipoolermanagerdatapb.RefreshCatalogRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []*multipoolermanagerdatapb.RefreshFencesRequest
+	var out []*multipoolermanagerdatapb.RefreshCatalogRequest
 	for _, call := range c.calls {
 		out = append(out, call.req)
 	}
@@ -391,7 +391,7 @@ func newCoordinatorEnv(t *testing.T, fences ...catalogFence) *coordinatorEnv {
 			env.addPrimary(t, sh, clustermetadatapb.PoolerServingStatus_SERVING)
 		}
 	}
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		env.store.ackShard(env.shardOf[pooler])
 		return nil
 	})
@@ -573,7 +573,7 @@ func TestFenceScopes_FencedOnlyOnceEveryShardAcked(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	acked := map[string]bool{}
 	var mu sync.Mutex
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if acked[pooler] {
@@ -618,7 +618,7 @@ func TestFenceScopes_NudgesInParallel(t *testing.T) {
 	var mu sync.Mutex
 	inFlight, most := 0, 0
 	all := make(chan struct{})
-	env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		mu.Lock()
 		inFlight++
 		most = max(most, inFlight)
@@ -685,7 +685,7 @@ func TestFenceScopes_RefreshesAgainUntilAcked(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	var mu sync.Mutex
 	failures := 0
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if pooler == "srctg-0-inf" && failures < 3 {
@@ -718,7 +718,7 @@ func TestFenceScopes_Deadline(t *testing.T) {
 	env := newCoordinatorEnv(t, held)
 	env.store.acks[fenceAckKey{7, shardC0080}] = true
 	fenceAckMargin = 50 * time.Millisecond
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		if pooler == "orders-80-inf" {
 			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "unreachable")
 		}
@@ -756,7 +756,7 @@ func TestFenceScopes_RetryOfResumedFencesCleansUp(t *testing.T) {
 	env := newCoordinatorEnv(t, fenceRow(7, importOp, tgOrders, 0, fenceStateFencing))
 	env.store.acks[fenceAckKey{7, shardOrders}] = true
 	fenceAckMargin = 50 * time.Millisecond
-	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 
 	c := fence(importOp, "orders", "")
 	c.expectedRoutingVersion = 1 // stale: a resume does not check it
@@ -768,7 +768,7 @@ func TestFenceScopes_RetryOfResumedFencesCleansUp(t *testing.T) {
 
 func TestFenceScopes_CancelledCallerStillCleansUp(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 	ctx, cancel := context.WithCancel(t.Context())
 	out := env.start(ctx, fence(importOp, "orders", ""), time.Minute)
 	require.Eventually(t, func() bool { return len(env.client.callsTo()) > 0 }, 5*time.Second, time.Millisecond)
@@ -811,7 +811,7 @@ func TestFenceScopes_HeldFencedScopeWithANewOne(t *testing.T) {
 	t.Run("a cleanup lifts only the new scope", func(t *testing.T) {
 		env := newCoordinatorEnv(t, held)
 		fenceAckMargin = 50 * time.Millisecond
-		env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+		env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 
 		o := await(t, env.start(t.Context(), call, 10*time.Millisecond))
 		requireRoutingCode(t, o.err, mtrpcpb.Code_DEADLINE_EXCEEDED, "shards [srctg/0-inf] did not acknowledge")
@@ -869,7 +869,7 @@ func TestFenceScopes_Retries(t *testing.T) {
 	t.Run("a second call during the wait behaves as a retry", func(t *testing.T) {
 		env := newCoordinatorEnv(t)
 		block := make(chan struct{})
-		env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+		env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 			select {
 			case <-block:
 			case <-ctx.Done():
@@ -893,7 +893,7 @@ func TestFenceScopes_Retries(t *testing.T) {
 
 func TestFenceScopes_UnfenceDuringWait(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 	out := env.start(t.Context(), fence(importOp, "orders", ""), time.Second)
 	require.Eventually(t, func() bool { return len(env.client.callsTo()) > 0 }, 5*time.Second, time.Millisecond)
 	env.store.unfence(env.store.fence(whole(tgOrders)).fenceID)
@@ -990,7 +990,7 @@ func guardrailTimeout() error {
 // lifts the other fences it raised.
 func TestFenceScopes_OneOfSeveralScopesLifted(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		if pooler != "orders-80-inf" {
 			env.store.ackShard(env.shardOf[pooler])
 		}
@@ -1008,7 +1008,7 @@ func TestFenceScopes_OneOfSeveralScopesLifted(t *testing.T) {
 
 func TestFenceScopes_ShardSetReadAtCheckTime(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		if pooler != "orders-80-inf" {
 			env.store.ackShard(env.shardOf[pooler])
 		}
@@ -1131,7 +1131,7 @@ func TestUnfenceScopes_NudgesTheLiftedShards(t *testing.T) {
 	env.addServingPrimary(t, "cell1", "srctg", "0-inf", tgSrc)
 	hang := make(chan struct{})
 	defer close(hang)
-	client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		switch pooler {
 		case "commerce-80-inf":
 			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "unreachable")

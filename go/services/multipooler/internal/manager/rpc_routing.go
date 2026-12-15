@@ -112,7 +112,7 @@ func (pm *MultipoolerManager) FenceScopes(ctx context.Context, req *multipoolerm
 }
 
 // checkFenceDrainTimeout validates a requested drain timeout, as
-// RefreshFences does: unset or between 0 and poolerserver.MaxFenceDrainTimeout.
+// RefreshCatalog does: unset or between 0 and poolerserver.MaxFenceDrainTimeout.
 // It returns the requested duration, 0 when unset.
 func checkFenceDrainTimeout(d *durationpb.Duration) (time.Duration, error) {
 	if d == nil {

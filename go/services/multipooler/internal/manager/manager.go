@@ -274,15 +274,15 @@ type MultipoolerManager struct {
 
 	// fenceGateEnabled is set unless the pooler has nothing to fence (a
 	// static leader: Minigres). It arms the query server's fence gate and
-	// enables the fence reader (fence_refresh.go). Immutable.
+	// enables the catalog reader (catalog_refresh.go). Immutable.
 	fenceGateEnabled bool
-	// fenceReadsOnce starts the background fence reader once.
-	fenceReadsOnce sync.Once
+	// catalogReadsOnce starts the background catalog reader once.
+	catalogReadsOnce sync.Once
 	// fenceAcks is what this pooler has acknowledged in its current fence
-	// gate epoch (fence_refresh.go).
+	// gate epoch (catalog_refresh.go).
 	fenceAcks fenceAckSet
 	// shardPrimary is this pooler's registration as its shard's primary in
-	// the catalog, made whenever it is routing primary; its fence reads wait
+	// the catalog, made whenever it is routing primary; its catalog reads wait
 	// for it (shard_primary.go).
 	shardPrimary shardPrimaryRegistration
 
@@ -492,7 +492,7 @@ func newMultipoolerManager(logger *slog.Logger, multipooler *clustermetadatapb.M
 			!unmanaged)
 	}
 	// Armed before anything is served, so a primary admits no application
-	// work until it has read its fences (see fence_refresh.go).
+	// work until it has read its fences (see catalog_refresh.go).
 	if pm.fenceGateEnabled {
 		pm.qsc.EnableFenceGate()
 	}
@@ -2093,7 +2093,7 @@ func (pm *MultipoolerManager) startPostgresMonitorPollerLocked() {
 func (pm *MultipoolerManager) StartTopoRegistration(alarm func(string)) {
 	pm.record.Register(pm.shutdownCtx, alarm)
 	pm.startShardPrimaryRegistration()
-	pm.startFenceReads()
+	pm.startCatalogReads()
 }
 
 // StopTopoRegistration transitions the pooler to its shutdown topology

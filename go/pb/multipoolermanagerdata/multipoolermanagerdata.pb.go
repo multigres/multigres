@@ -4971,7 +4971,7 @@ type FenceScopesRequest struct {
 	// FENCED or still FENCING, succeeds or resumes whatever its value.
 	ExpectedRoutingVersion int64 `protobuf:"varint,4,opt,name=expected_routing_version,json=expectedRoutingVersion,proto3" json:"expected_routing_version,omitempty"`
 	// drain_timeout bounds the drain of each primary pooler in scope, at most
-	// 10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+	// 10 minutes, as RefreshCatalogRequest.drain_timeout does. Unset or zero
 	// uses the catalog primary's drain grace period, or 30 seconds when that is
 	// zero, and every pooler is asked for that same bound. The call waits for
 	// the acks for the drain timeout plus a fixed margin (see FenceScopes).
@@ -5219,12 +5219,12 @@ func (x *UnfenceScopesResponse) GetRoutingVersion() int64 {
 	return 0
 }
 
-// RefreshFencesRequest makes a pooler read and apply the admission fences on
-// its scope.
-type RefreshFencesRequest struct {
+// RefreshCatalogRequest makes a pooler read and apply its database's catalog
+// snapshot.
+type RefreshCatalogRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// min_routing_version is the lowest routing version the snapshot read may
-	// be at: the version of the fence change the caller wants applied.
+	// be at: the version of the catalog change the caller wants applied.
 	MinRoutingVersion int64 `protobuf:"varint,1,opt,name=min_routing_version,json=minRoutingVersion,proto3" json:"min_routing_version,omitempty"`
 	// drain_timeout bounds the drain of a pooler the refresh fences, at most
 	// 10 minutes. Unset or zero uses the pooler's drain grace period, or 30
@@ -5234,20 +5234,20 @@ type RefreshFencesRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *RefreshFencesRequest) Reset() {
-	*x = RefreshFencesRequest{}
+func (x *RefreshCatalogRequest) Reset() {
+	*x = RefreshCatalogRequest{}
 	mi := &file_multipoolermanagerdata_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RefreshFencesRequest) String() string {
+func (x *RefreshCatalogRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RefreshFencesRequest) ProtoMessage() {}
+func (*RefreshCatalogRequest) ProtoMessage() {}
 
-func (x *RefreshFencesRequest) ProtoReflect() protoreflect.Message {
+func (x *RefreshCatalogRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_multipoolermanagerdata_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -5259,27 +5259,27 @@ func (x *RefreshFencesRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RefreshFencesRequest.ProtoReflect.Descriptor instead.
-func (*RefreshFencesRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use RefreshCatalogRequest.ProtoReflect.Descriptor instead.
+func (*RefreshCatalogRequest) Descriptor() ([]byte, []int) {
 	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{69}
 }
 
-func (x *RefreshFencesRequest) GetMinRoutingVersion() int64 {
+func (x *RefreshCatalogRequest) GetMinRoutingVersion() int64 {
 	if x != nil {
 		return x.MinRoutingVersion
 	}
 	return 0
 }
 
-func (x *RefreshFencesRequest) GetDrainTimeout() *durationpb.Duration {
+func (x *RefreshCatalogRequest) GetDrainTimeout() *durationpb.Duration {
 	if x != nil {
 		return x.DrainTimeout
 	}
 	return nil
 }
 
-// RefreshFencesResponse returns the routing version the pooler applied.
-type RefreshFencesResponse struct {
+// RefreshCatalogResponse returns the routing version the pooler applied.
+type RefreshCatalogResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	RoutingVersion int64                  `protobuf:"varint,1,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
 	// fenced reports whether the snapshot fences the pooler's scope.
@@ -5288,20 +5288,20 @@ type RefreshFencesResponse struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *RefreshFencesResponse) Reset() {
-	*x = RefreshFencesResponse{}
+func (x *RefreshCatalogResponse) Reset() {
+	*x = RefreshCatalogResponse{}
 	mi := &file_multipoolermanagerdata_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RefreshFencesResponse) String() string {
+func (x *RefreshCatalogResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RefreshFencesResponse) ProtoMessage() {}
+func (*RefreshCatalogResponse) ProtoMessage() {}
 
-func (x *RefreshFencesResponse) ProtoReflect() protoreflect.Message {
+func (x *RefreshCatalogResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_multipoolermanagerdata_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -5313,19 +5313,19 @@ func (x *RefreshFencesResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RefreshFencesResponse.ProtoReflect.Descriptor instead.
-func (*RefreshFencesResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use RefreshCatalogResponse.ProtoReflect.Descriptor instead.
+func (*RefreshCatalogResponse) Descriptor() ([]byte, []int) {
 	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{70}
 }
 
-func (x *RefreshFencesResponse) GetRoutingVersion() int64 {
+func (x *RefreshCatalogResponse) GetRoutingVersion() int64 {
 	if x != nil {
 		return x.RoutingVersion
 	}
 	return 0
 }
 
-func (x *RefreshFencesResponse) GetFenced() bool {
+func (x *RefreshCatalogResponse) GetFenced() bool {
 	if x != nil {
 		return x.Fenced
 	}
@@ -5926,11 +5926,11 @@ const file_multipoolermanagerdata_proto_rawDesc = "" +
 	"\x06scopes\x18\x03 \x03(\v2&.multipoolermanagerdata.FenceScopeSpecR\x06scopes\x128\n" +
 	"\x18expected_routing_version\x18\x04 \x01(\x03R\x16expectedRoutingVersion\"@\n" +
 	"\x15UnfenceScopesResponse\x12'\n" +
-	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\"\x86\x01\n" +
-	"\x14RefreshFencesRequest\x12.\n" +
+	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\"\x87\x01\n" +
+	"\x15RefreshCatalogRequest\x12.\n" +
 	"\x13min_routing_version\x18\x01 \x01(\x03R\x11minRoutingVersion\x12>\n" +
-	"\rdrain_timeout\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\fdrainTimeout\"X\n" +
-	"\x15RefreshFencesResponse\x12'\n" +
+	"\rdrain_timeout\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\fdrainTimeout\"Y\n" +
+	"\x16RefreshCatalogResponse\x12'\n" +
 	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\x12\x16\n" +
 	"\x06fenced\x18\x02 \x01(\bR\x06fenced\"\xa1\x01\n" +
 	"\bFenceAck\x12\x19\n" +
@@ -6091,8 +6091,8 @@ var file_multipoolermanagerdata_proto_goTypes = []any{
 	(*FenceScopesResponse)(nil),                 // 76: multipoolermanagerdata.FenceScopesResponse
 	(*UnfenceScopesRequest)(nil),                // 77: multipoolermanagerdata.UnfenceScopesRequest
 	(*UnfenceScopesResponse)(nil),               // 78: multipoolermanagerdata.UnfenceScopesResponse
-	(*RefreshFencesRequest)(nil),                // 79: multipoolermanagerdata.RefreshFencesRequest
-	(*RefreshFencesResponse)(nil),               // 80: multipoolermanagerdata.RefreshFencesResponse
+	(*RefreshCatalogRequest)(nil),               // 79: multipoolermanagerdata.RefreshCatalogRequest
+	(*RefreshCatalogResponse)(nil),              // 80: multipoolermanagerdata.RefreshCatalogResponse
 	(*FenceAck)(nil),                            // 81: multipoolermanagerdata.FenceAck
 	(*AckFencesRequest)(nil),                    // 82: multipoolermanagerdata.AckFencesRequest
 	(*AckFencesResponse)(nil),                   // 83: multipoolermanagerdata.AckFencesResponse
@@ -6186,7 +6186,7 @@ var file_multipoolermanagerdata_proto_depIdxs = []int32{
 	74,  // 68: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
 	89,  // 69: multipoolermanagerdata.FenceScopesRequest.drain_timeout:type_name -> google.protobuf.Duration
 	74,  // 70: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	89,  // 71: multipoolermanagerdata.RefreshFencesRequest.drain_timeout:type_name -> google.protobuf.Duration
+	89,  // 71: multipoolermanagerdata.RefreshCatalogRequest.drain_timeout:type_name -> google.protobuf.Duration
 	95,  // 72: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
 	81,  // 73: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
 	95,  // 74: multipoolermanagerdata.RegisterShardPrimaryRequest.consensus_rule:type_name -> clustermetadata.RuleNumber
