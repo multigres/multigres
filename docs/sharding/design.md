@@ -25,15 +25,17 @@ This document is the design. Only part of it is implemented:
   `ShardRef{database, table_group, shard}`), shard names and key ranges
   (`go/common/keyrange`), the sharding catalog that stores tablegroups and
   their shards in the `multigres` schema of each database's catalog shard,
-  creating a tablegroup with a shard layout
-  ([tablegroup-operations.md](tablegroup-operations.md)), and the bookkeeping
-  for routing rules and admission fences ([routing_rules.md](routing_rules.md)).
-- **Not implemented:** placing a table in a tablegroup, sharding functions
-  (hash, range, lookup, multicol, reference), resolving a query to a shard,
-  scatter, and resharding. The catalog has tables for table membership, shard
-  indexes and shard keys, and the snapshot carries them, but nothing writes
-  them. The gateway caches the catalog snapshot, but its planner does not read
-  it: every statement is routed to the `default` tablegroup's `0-inf` shard.
+  creating and dropping a tablegroup with a shard layout
+  ([tablegroup-operations.md](tablegroup-operations.md)), the bookkeeping
+  for routing rules and admission fences ([routing_rules.md](routing_rules.md)),
+  the `hash` shard index ([shard-indexes.md](shard-indexes.md)), and creating
+  and dropping a table with a primary shard key in a tablegroup
+  ([ddl.md](ddl.md#tables)).
+- **Not implemented:** the other sharding functions (range, lookup, multicol,
+  reference), resolving a query to a shard, scatter, and resharding. The
+  gateway's planner reads its copy of the catalog only to know which names are
+  sharded tables: every query and data change is still routed to the `default`
+  tablegroup's `0-inf` shard, where a sharded table does not exist.
 
 The [Proto](#proto) section below is the design sketch, not the committed
 schema; see the note there.

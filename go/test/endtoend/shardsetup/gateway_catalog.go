@@ -28,8 +28,8 @@ import (
 
 // gatewayCatalogTimeout bounds how long a gateway takes to install a catalog
 // version. The catalog primary publishes its own writes on its health stream
-// at once, and rereads catalog_state every few seconds, which is how a direct
-// write (RegisterShardedTable) reaches gateways.
+// at once, and rereads catalog_state every few seconds, which is how a write
+// made behind its back reaches gateways.
 const gatewayCatalogTimeout = 30 * time.Second
 
 // GatewayCatalog is one database's entry in a gateway's

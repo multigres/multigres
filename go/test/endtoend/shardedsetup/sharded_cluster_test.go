@@ -108,9 +108,8 @@ func TestShardedTableRowsLandOnTheirShards(t *testing.T) {
 	skipUnlessIntegration(t)
 	setup := getSharedSetup(t)
 
-	tbl := setup.RegisterShardedTable(t, "commerce", "public", "orders",
-		`CREATE TABLE public.orders (id bigint PRIMARY KEY, note text NOT NULL)`,
-		[]string{"id"}, "orders_hash")
+	tbl := setup.CreateShardedTable(t,
+		`CREATE TABLE public.orders (id bigint PRIMARY KEY, note text NOT NULL, PRIMARY SHARD KEY (id)) TABLEGROUP commerce`)
 
 	var rows [][]any
 	for id := int64(1); id <= 40; id++ {
@@ -146,9 +145,9 @@ func TestShardedTableRowsLandOnTheirShards(t *testing.T) {
 	}
 	assert.Equal(t, len(rows), total)
 
-	// The gateway installs the registration. Sharded routing is not built
-	// yet: the gateway sends every statement to the default tablegroup, so
-	// orders cannot be read or written through it.
+	// The gateway installs the table. Sharded routing is not built yet: the
+	// gateway sends every query to the default tablegroup, so orders cannot
+	// be read or written through it.
 	setup.WaitForGatewayRoutingVersion(t, tbl.RoutingVersion)
 }
 
@@ -189,8 +188,8 @@ func TestProvisionedShardFailover(t *testing.T) {
 
 	sh := setup.Shard(t, "commerce", "80-inf")
 	oldPrimary := sh.RefreshPrimary(t).Name
-	tbl := setup.RegisterShardedTable(t, "commerce", "public", "failover_rows",
-		`CREATE TABLE public.failover_rows (id bigint PRIMARY KEY)`, []string{"id"}, "failover_rows_hash")
+	tbl := setup.CreateShardedTable(t,
+		`CREATE TABLE public.failover_rows (id bigint PRIMARY KEY, PRIMARY SHARD KEY (id)) TABLEGROUP commerce`)
 	key := keyOn(t, setup, sh)
 	require.Equal(t, map[string]int{sh.Name: 1}, setup.InsertShardedRows(t, tbl, []string{"id"}, []any{key}))
 
