@@ -57,10 +57,10 @@ func newFencedTestPooler(t *testing.T, mock *drainMockPoolManager, role servings
 	return s
 }
 
-// applyFence applies a fence read taken at the current epoch.
+// applyFence applies a catalog read taken at the current epoch.
 func applyFence(t *testing.T, s *QueryPoolerServer, fenced bool) {
 	t.Helper()
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: fenced}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: fenced}, time.Second))
 }
 
 // TestStartRequest_FenceMatrix checks every request kind against every fence
@@ -148,21 +148,21 @@ func TestFenceGate_FailsClosedUntilRead(t *testing.T) {
 	requireMTF02(t, err)
 	require.ErrorContains(t, err, "admission fences have not yet been read")
 	requireMTF02(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	unread, closed, _ := s.FenceReadState()
+	unread, closed, _ := s.CatalogReadState()
 	assert.False(t, unread.IsZero())
 	assert.False(t, closed)
 
 	applyFence(t, s, false)
 	require.NoError(t, admit(s.StartRequest(nil, RequestSingleQuery)))
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	unread, closed, _ = s.FenceReadState()
+	unread, closed, _ = s.CatalogReadState()
 	assert.True(t, unread.IsZero())
 	assert.False(t, closed)
 
 	applyFence(t, s, true)
 	requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)))
 	require.NoError(t, admit(s.StartRequest(nil, RequestExistingReserved)), "an existing reserved connection is always admitted")
-	_, closed, _ = s.FenceReadState()
+	_, closed, _ = s.CatalogReadState()
 	assert.True(t, closed)
 	assert.True(t, s.IsServing(), "a fenced pooler stays serving")
 
@@ -173,12 +173,12 @@ func TestFenceGate_FailsClosedUntilRead(t *testing.T) {
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
 }
 
-// Becoming primary resets the gate to unread, and refuses a fence read taken
+// Becoming primary resets the gate to unread, and refuses a catalog read taken
 // before the promotion. A replica is never gated.
 func TestFenceGate_PromotionResetsTheGate(t *testing.T) {
 	s := newFencedTestPooler(t, newDrainMockPoolManager(), servingstate.RoutingRoleReplica)
 	require.NoError(t, admit(s.StartRequest(nil, RequestSingleQuery)), "a replica is not fenced, read or not")
-	unread, closed, _ := s.FenceReadState()
+	unread, closed, _ := s.CatalogReadState()
 	assert.True(t, unread.IsZero(), "a replica needs no read")
 	assert.False(t, closed)
 	applyFence(t, s, true)
@@ -193,7 +193,7 @@ func TestFenceGate_PromotionResetsTheGate(t *testing.T) {
 		t.Fatal("becoming primary did not ask for a fence read")
 	}
 	requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)), "a new primary is unread")
-	err := s.ApplyFence(t.Context(), FenceRead{Epoch: stale, Fenced: false}, time.Second)
+	err := s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: stale, Fenced: false}, time.Second)
 	assert.Equal(t, mtrpcpb.Code_ABORTED, mterrors.Code(err), "a read from before the promotion is refused")
 	requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)))
 
@@ -219,9 +219,9 @@ func TestFenceGate_Off(t *testing.T) {
 	s := newTestPoolerWithDrain(newDrainMockPoolManager())
 	require.NoError(t, s.OnStateChange(t.Context(), servingState(servingstate.RoutingRolePrimary)))
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: 0, Fenced: true}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: 0, Fenced: true}, time.Second))
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)))
-	unread, closed, _ := s.FenceReadState()
+	unread, closed, _ := s.CatalogReadState()
 	assert.True(t, unread.IsZero())
 	assert.False(t, closed)
 }
@@ -247,7 +247,7 @@ func TestFenceGate_TwoStageDrain(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- s.ApplyFence(context.Background(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 5*time.Second)
+		done <- s.ApplyCatalogRead(context.Background(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 5*time.Second)
 	}()
 
 	waitForFenceDrainPhase(t, s, drainReserved)
@@ -287,7 +287,7 @@ func TestFenceGate_DrainTimeoutForceCloses(t *testing.T) {
 	mock.reservedAdd(1) // a transaction that outlives the timeout
 
 	start := time.Now()
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 100*time.Millisecond))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 100*time.Millisecond))
 	assert.GreaterOrEqual(t, time.Since(start), 80*time.Millisecond)
 	assert.Equal(t, 1, mock.killCallCount())
 	assert.False(t, mock.isSealed(), "a drain that ended its work unseals the pools")
@@ -306,7 +306,7 @@ func TestFenceGate_DrainOutlivesTheCaller(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	start := time.Now()
-	require.NoError(t, s.ApplyFence(ctx, FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 100*time.Millisecond))
+	require.NoError(t, s.ApplyCatalogRead(ctx, CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 100*time.Millisecond))
 	assert.GreaterOrEqual(t, time.Since(start), 80*time.Millisecond, "the drain waited for its timeout")
 	assert.Equal(t, 1, mock.killCallCount())
 }
@@ -321,7 +321,7 @@ func TestFenceGate_DrainsDoNotInterfere(t *testing.T) {
 
 	fenceDone := make(chan error, 1)
 	go func() {
-		fenceDone <- s.ApplyFence(context.Background(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 5*time.Second)
+		fenceDone <- s.ApplyCatalogRead(context.Background(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 5*time.Second)
 	}()
 	waitForFenceDrainPhase(t, s, drainReserved)
 
@@ -366,7 +366,7 @@ func TestFenceGate_ReplicaDoesNotDrain(t *testing.T) {
 	mock.reservedAdd(1)
 	defer mock.reservedAdd(-1)
 	start := time.Now()
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 5*time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 5*time.Second))
 	assert.Less(t, time.Since(start), time.Second, "no drain on a replica")
 	assert.Zero(t, mock.killCallCount())
 }
@@ -381,7 +381,7 @@ func TestFenceGate_DrainMetricsReason(t *testing.T) {
 	mock.reservedAdd(1)
 	mock.killedCount = 1
 	mock.onKill = endLent
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
 
 	fence := map[string]string{"reason": drainReasonFence, "routing_role": "primary"}
 	outcome := map[string]string{"reason": drainReasonFence, "routing_role": "primary", "outcome": drainOutcomeForceClose}
@@ -434,28 +434,28 @@ func at(term, version int64) shardingcatalog.Position {
 // first and then routing version, also after a promotion reset the gate.
 func TestFenceGate_RefusesAnOlderSnapshot(t *testing.T) {
 	s := newFencedTestPooler(t, newDrainMockPoolManager(), servingstate.RoutingRolePrimary)
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: at(2, 4), Fenced: true}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: at(2, 4), Fenced: true}, time.Second))
 
 	for name, pos := range map[string]shardingcatalog.Position{
 		"a deposed primary's, at a higher version": at(1, 9),
 		"the same primary's, at a lower version":   at(2, 3),
 		"no catalog":                               {},
 	} {
-		err := s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: pos, Fenced: false}, time.Second)
+		err := s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: pos, Fenced: false}, time.Second)
 		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%s: %v", name, err)
 		requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)), name)
 	}
 
 	// The same snapshot again, and a newer primary's at a lower version, are
 	// applied.
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: at(2, 4), Fenced: true}, time.Second))
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: at(3, 1), Fenced: true}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: at(2, 4), Fenced: true}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: at(3, 1), Fenced: true}, time.Second))
 
 	require.NoError(t, s.OnStateChange(t.Context(), servingState(servingstate.RoutingRoleReplica)))
 	require.NoError(t, s.OnStateChange(t.Context(), servingState(servingstate.RoutingRolePrimary)))
-	err := s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: at(2, 9), Fenced: false}, time.Second)
+	err := s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: at(2, 9), Fenced: false}, time.Second)
 	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "the floor survives a promotion: %v", err)
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: at(3, 2), Fenced: false}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: at(3, 2), Fenced: false}, time.Second))
 	require.NoError(t, admit(s.StartRequest(nil, RequestSingleQuery)))
 }
 
@@ -466,8 +466,8 @@ func startFenceDrain(t *testing.T, s *QueryPoolerServer, mock *drainMockPoolMana
 	mock.reservedAdd(1)
 	t.Cleanup(func() { mock.reservedAdd(-1) })
 	done := make(chan error, 1)
-	read := FenceRead{Epoch: s.FenceEpoch(), Position: pos, Fenced: true}
-	go func() { done <- s.ApplyFence(context.Background(), read, 5*time.Second) }()
+	read := CatalogRead{Epoch: s.FenceEpoch(), Position: pos, Fenced: true}
+	go func() { done <- s.ApplyCatalogRead(context.Background(), read, 5*time.Second) }()
 	waitForFenceDrainPhase(t, s, drainReserved)
 	return done
 }
@@ -483,13 +483,13 @@ func TestFenceGate_JoinsTheRunningDrain(t *testing.T) {
 
 	joined := make(chan error, 1)
 	go func() {
-		joined <- s.ApplyFence(context.Background(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, time.Millisecond)
+		joined <- s.ApplyCatalogRead(context.Background(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, time.Millisecond)
 	}()
 	requirePending(t, joined, "a read joining a running drain")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	err := s.ApplyFence(ctx, FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, time.Second)
+	err := s.ApplyCatalogRead(ctx, CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, time.Second)
 	assert.Equal(t, mtrpcpb.Code_DEADLINE_EXCEEDED, mterrors.Code(err), "%v", err)
 
 	mock.reservedAdd(-1)
@@ -511,7 +511,7 @@ func TestFenceGate_UnfenceCancelsTheDrain(t *testing.T) {
 	applyFence(t, s, false)
 	running := startFenceDrain(t, s, mock, at(1, 4))
 
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Position: at(1, 5), Fenced: false}, time.Second))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Position: at(1, 5), Fenced: false}, time.Second))
 	require.NoError(t, admit(s.StartRequest(nil, RequestNewReservation)), "the gate opened")
 	err := requireReturns(t, running, "the cancelled drain")
 	assert.Equal(t, mtrpcpb.Code_ABORTED, mterrors.Code(err), "%v", err)
@@ -586,7 +586,7 @@ func TestFenceGate_FenceClosedOnPrimary(t *testing.T) {
 		s := newFencedTestPooler(t, mock, servingstate.RoutingRolePrimary)
 		applyFence(t, s, false)
 		mock.reservedAdd(1)
-		err := s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond)
+		err := s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond)
 		require.ErrorIs(t, err, ErrDrainIncomplete)
 		assert.False(t, s.FenceClosedOnPrimary(s.FenceEpoch()))
 	})

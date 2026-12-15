@@ -31,15 +31,18 @@ import (
 	"github.com/multigres/multigres/go/tools/retry"
 )
 
-// Reading admission fences (every pooler but a static leader)
+// Reading the catalog snapshot (every pooler but a static leader)
 //
-// A pooler learns whether its scope is fenced by reading its database's
-// catalog snapshot from the catalog primary, the way gateways read it, and
-// applies the answer to its query server's fence gate (poolerserver
-// fence_gate.go). It reads:
+// A pooler reads its database's catalog snapshot from the catalog primary,
+// the way gateways read it, and applies what it holds for the pooler to its
+// query server (poolerserver ApplyCatalogRead): today, whether its scope is
+// fenced, which the fence gate (poolerserver fence_gate.go) acts on. Any
+// catalog change a pooler must see before its writer relies on it is applied
+// through this one read, which orders all of them. It reads:
 //
-//   - on RefreshFences, which the operation that fences a scope calls on every
-//     pooler of it;
+//   - on RefreshCatalog, which a catalog writer calls on the poolers that must
+//     see its change: the operation that fences a scope calls it on every
+//     pooler of the scope;
 //   - when the gate is unread: when the pooler starts, and each time it
 //     becomes primary. Until then it refuses new work with MTF02, which the
 //     gateway retries with backoff;
@@ -85,7 +88,7 @@ import (
 // A pooler whose shard the snapshot does not hold has no shard to ack for.
 //
 // The read succeeds only once its acks are recorded: a failed ack fails
-// RefreshFences, with the gate left closed, and the background reader, which
+// RefreshCatalog, with the gate left closed, and the background reader, which
 // re-reads a closed gate every fenceRecheckInterval and a failed read with
 // backoff, sends it again. So that a recheck does not write the catalog each
 // time, the pooler remembers what it acknowledged in the current epoch
@@ -102,19 +105,20 @@ import (
 // tests can shorten it.
 var fenceRecheckInterval = 30 * time.Second
 
-// Backoff of the background fence read after a failure.
+// Backoff of the background catalog read after a failure.
 var (
 	fenceUnreadErrorAfter = 10 * time.Second
-	fenceReadRetryBase    = 100 * time.Millisecond
-	fenceReadRetryMax     = 10 * time.Second
+	catalogReadRetryBase  = 100 * time.Millisecond
+	catalogReadRetryMax   = 10 * time.Second
 )
 
-// fenceReadTimeout bounds one read of the catalog snapshot.
-const fenceReadTimeout = 10 * time.Second
+// catalogReadTimeout bounds one read of the catalog snapshot.
+const catalogReadTimeout = 10 * time.Second
 
-// RefreshFences reads the fences on this pooler's scope from the catalog
-// primary and applies them to the fence gate. See the RPC's proto comment.
-func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+// RefreshCatalog reads the catalog snapshot from the catalog primary and
+// applies it: the fences on this pooler's scope, to the fence gate. See the
+// RPC's proto comment.
+func (pm *MultipoolerManager) RefreshCatalog(ctx context.Context, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	if !pm.fenceGateEnabled {
 		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "this pooler serves a single unsharded database and has no admission fences")
 	}
@@ -125,14 +129,14 @@ func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoole
 	if err != nil {
 		return nil, err
 	}
-	version, fenced, err := pm.refreshFences(ctx, req.GetMinRoutingVersion(), drainTimeout)
+	version, fenced, err := pm.refreshCatalog(ctx, req.GetMinRoutingVersion(), drainTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return &multipoolermanagerdatapb.RefreshFencesResponse{RoutingVersion: version, Fenced: fenced}, nil
+	return &multipoolermanagerdatapb.RefreshCatalogResponse{RoutingVersion: version, Fenced: fenced}, nil
 }
 
-// refreshFences reads the catalog snapshot, checks it is at minRoutingVersion
+// refreshCatalog reads the catalog snapshot, checks it is at minRoutingVersion
 // or later, and applies whether it fences this pooler's scope, draining the
 // pooler when it has just become fenced. When that leaves a primary's gate
 // closed in the read's epoch, it acknowledges the fences covering the
@@ -142,13 +146,13 @@ func (pm *MultipoolerManager) RefreshFences(ctx context.Context, req *multipoole
 // the gate refuses because a promotion reset it, or because the drain it ran
 // or joined was cancelled, is read again; one it refuses as older than a
 // snapshot already applied fails with UNAVAILABLE.
-func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersion int64, drainTimeout time.Duration) (int64, bool, error) {
+func (pm *MultipoolerManager) refreshCatalog(ctx context.Context, minRoutingVersion int64, drainTimeout time.Duration) (int64, bool, error) {
 	for {
 		epoch := pm.qsc.FenceEpoch()
 		if err := pm.awaitShardPrimaryRegistration(ctx); err != nil {
 			return 0, false, err
 		}
-		read, err := pm.readFences(ctx)
+		read, err := pm.readCatalog(ctx)
 		if err != nil {
 			return 0, false, err
 		}
@@ -156,7 +160,7 @@ func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersi
 			return 0, false, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 				"the catalog primary's routing version is %d, below the requested %d", read.pos.RoutingVersion, minRoutingVersion)
 		}
-		err = pm.qsc.ApplyFence(ctx, poolerserver.FenceRead{Epoch: epoch, Position: read.pos, Fenced: read.fenced}, drainTimeout)
+		err = pm.qsc.ApplyCatalogRead(ctx, poolerserver.CatalogRead{Epoch: epoch, Position: read.pos, Fenced: read.fenced}, drainTimeout)
 		if mterrors.Code(err) == mtrpcpb.Code_ABORTED && ctx.Err() == nil {
 			continue
 		}
@@ -172,8 +176,8 @@ func (pm *MultipoolerManager) refreshFences(ctx context.Context, minRoutingVersi
 	}
 }
 
-// fenceRead is what one read of the catalog snapshot found for this pooler.
-type fenceRead struct {
+// catalogRead is what one read of the catalog snapshot found for this pooler.
+type catalogRead struct {
 	// pos is the snapshot's position: the zero Position when the database has
 	// no catalog yet.
 	pos shardingcatalog.Position
@@ -188,22 +192,22 @@ type fenceRead struct {
 	fences []*shardingcatalog.Fence
 }
 
-// readFences reads the catalog snapshot and returns what it holds for this
+// readCatalog reads the catalog snapshot and returns what it holds for this
 // pooler's scope. A database with no catalog yet reads as the zero position
 // with no fences.
-func (pm *MultipoolerManager) readFences(ctx context.Context) (fenceRead, error) {
-	ctx, cancel := context.WithTimeout(ctx, fenceReadTimeout)
+func (pm *MultipoolerManager) readCatalog(ctx context.Context) (catalogRead, error) {
+	ctx, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	defer cancel()
 	resp, err := pm.readCatalogSnapshot(ctx)
 	if mterrors.Code(err) == mtrpcpb.Code_NOT_FOUND {
-		return fenceRead{}, nil
+		return catalogRead{}, nil
 	}
 	if err != nil {
-		return fenceRead{}, err
+		return catalogRead{}, err
 	}
 	snap, err := shardingcatalog.New(resp.GetSnapshot())
 	if err != nil {
-		return fenceRead{}, mterrors.WithCode(mterrors.Wrap(err, "the catalog primary served an invalid routing snapshot"), mtrpcpb.Code_UNAVAILABLE)
+		return catalogRead{}, mterrors.WithCode(mterrors.Wrap(err, "the catalog primary served an invalid routing snapshot"), mtrpcpb.Code_UNAVAILABLE)
 	}
 	read := pm.scopeFences(snap)
 	read.pos = shardingcatalog.Position{Rule: resp.GetConsensusRule(), RoutingVersion: snap.RoutingVersion()}
@@ -222,7 +226,7 @@ func (pm *MultipoolerManager) readFences(ctx context.Context) (fenceRead, error)
 // snapshot does not hold has no fences; a shard it does not hold has no id
 // and no fences to acknowledge, though a fence on its whole tablegroup still
 // fences it.
-func (pm *MultipoolerManager) scopeFences(snap *shardingcatalog.Snapshot) fenceRead {
+func (pm *MultipoolerManager) scopeFences(snap *shardingcatalog.Snapshot) catalogRead {
 	ref := pm.record.ShardRef()
 	var g *shardingcatalog.TableGroup
 	var ok bool
@@ -232,9 +236,9 @@ func (pm *MultipoolerManager) scopeFences(snap *shardingcatalog.Snapshot) fenceR
 		g, ok = snap.TableGroupByName(ref.GetTableGroup())
 	}
 	if !ok {
-		return fenceRead{}
+		return catalogRead{}
 	}
-	read := fenceRead{fenced: g.Fenced(ref.GetShard())}
+	read := catalogRead{fenced: g.Fenced(ref.GetShard())}
 	for _, sh := range g.Shards() {
 		if sh.Name() != ref.GetShard() {
 			continue
@@ -251,7 +255,7 @@ func (pm *MultipoolerManager) scopeFences(snap *shardingcatalog.Snapshot) fenceR
 // remembers them once recorded. An ack the catalog primary refuses fails with
 // its INVALID_ARGUMENT or FAILED_PRECONDITION; any other failure is
 // UNAVAILABLE.
-func (pm *MultipoolerManager) ackFences(ctx context.Context, epoch uint64, read fenceRead) error {
+func (pm *MultipoolerManager) ackFences(ctx context.Context, epoch uint64, read catalogRead) error {
 	fences := pm.fenceAcks.unacked(epoch, read.fences)
 	if len(fences) == 0 {
 		return nil
@@ -268,7 +272,7 @@ func (pm *MultipoolerManager) ackFences(ctx context.Context, epoch uint64, read 
 			FenceId: f.ID(), ShardId: read.shardID, PoolerId: poolerID, ConsensusRule: rule,
 		})
 	}
-	ctx, cancel := context.WithTimeout(ctx, fenceReadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	defer cancel()
 	if err := pm.sendFenceAcks(ctx, req); err != nil {
 		err = mterrors.Wrap(err, "failed to record the fence acks on the catalog primary")
@@ -387,40 +391,40 @@ func (pm *MultipoolerManager) findCatalogPrimary(ctx context.Context) (*clusterm
 	})
 }
 
-// startFenceReads starts the background fence reader once, on the manager's
+// startCatalogReads starts the background catalog reader once, on the manager's
 // lifetime context. It runs from StartTopoRegistration, once the pooler
 // serves.
-func (pm *MultipoolerManager) startFenceReads() {
+func (pm *MultipoolerManager) startCatalogReads() {
 	if !pm.fenceGateEnabled {
 		return
 	}
-	pm.fenceReadsOnce.Do(func() {
-		go pm.runFenceReads(pm.shutdownCtx)
+	pm.catalogReadsOnce.Do(func() {
+		go pm.runCatalogReads(pm.shutdownCtx)
 	})
 }
 
-// runFenceReads reads the fences whenever the gate of a primary is unread, and
+// runCatalogReads reads the fences whenever the gate of a primary is unread, and
 // every fenceRecheckInterval while it is fenced, until ctx ends. A failed read
 // is retried with backoff, logging its reason; nothing but application work on
 // a primary waits for it.
-func (pm *MultipoolerManager) runFenceReads(ctx context.Context) {
+func (pm *MultipoolerManager) runCatalogReads(ctx context.Context) {
 	needed := pm.qsc.FenceGateChanged()
-	backoff := retry.NewExponentialBackoff(fenceReadRetryBase, fenceReadRetryMax)
+	backoff := retry.NewExponentialBackoff(catalogReadRetryBase, catalogReadRetryMax)
 	recheck := false
 	var lastErr string
 	var reportedEpoch uint64
 	for {
-		since, closed, epoch := pm.qsc.FenceReadState()
+		since, closed, epoch := pm.qsc.CatalogReadState()
 		unread := !since.IsZero()
 		var wait <-chan time.Time
 		if unread || (recheck && closed) {
-			version, fenced, err := pm.refreshFences(ctx, 0, 0)
+			version, fenced, err := pm.refreshCatalog(ctx, 0, 0)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
 				// Another refresh or role change can finish while this read is in flight.
-				currentSince, _, currentEpoch := pm.qsc.FenceReadState()
+				currentSince, _, currentEpoch := pm.qsc.CatalogReadState()
 				if unread && !currentSince.IsZero() && epoch == currentEpoch && epoch != reportedEpoch && time.Since(currentSince) >= fenceUnreadErrorAfter {
 					pm.logger.ErrorContext(ctx, "primary cannot admit traffic: admission fences remain unread", "error", err, "elapsed", time.Since(currentSince))
 					reportedEpoch = epoch

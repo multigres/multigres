@@ -41,7 +41,7 @@ import (
 // registered: after a failover, the old one until the new one registers.
 // Every routing primary registers, from the time the pooler starts
 // registering in the topology, whether or not it has a fence gate, and
-// nothing waits on a fence read for it: the registration is for any reader
+// nothing waits on a catalog read for it: the registration is for any reader
 // of the catalog that needs a shard's newest primary, and fencing is one.
 //
 // Fencing needs it to close a race. A promotion resets the new primary's fence gate
@@ -52,9 +52,9 @@ import (
 // the old primary A. If A was deposed without knowing it, it acks the fence,
 // and the fence would be committed FENCED with B open.
 //
-// So B registers when it becomes primary, and its fence reader reads the
+// So B registers when it becomes primary, and its catalog reader reads the
 // fences only once that registration has committed (awaitShardPrimary
-// Registration, before every fence read). The commit of FenceScopes reads
+// Registration, before every catalog read). The commit of FenceScopes reads
 // the registrations under the catalog_state lock, which a registration also
 // takes, and counts a shard's ack only if it was sent under the registered
 // rule or a newer one (fenceAckState):
@@ -68,12 +68,12 @@ import (
 //     safe to count.
 //
 // A registration that fails is retried until it succeeds or the pooler stops
-// being primary; until then the fence reads wait, so the gate stays unread. A
+// being primary; until then the catalog reads wait, so the gate stays unread. A
 // replica registers nothing, and nor does a pooler with no consensus rule (an
 // unmanaged one). Three answers mean the catalog cannot take the registration
-// yet, and release the fence reads while the registration keeps being tried:
+// yet, and release the catalog reads while the registration keeps being tried:
 // NOT_FOUND from a catalog primary on which the catalog was never created (no
-// fence exists, and a fence read takes NOT_FOUND as no fences too), NOT_FOUND
+// fence exists, and a catalog read takes NOT_FOUND as no fences too), NOT_FOUND
 // for a shard the catalog does not hold (no fence covers it), and UNIMPLEMENTED
 // from a catalog primary from before RegisterShardPrimary, so a rolling
 // upgrade does not keep new primaries closed until it is upgraded. Until the
@@ -111,12 +111,12 @@ RETURNING p.shard_id`
 	selectShardPrimariesSQL = `SELECT shard_id, coordinator_term, leader_subterm, pooler_id FROM multigres.shard_primary`
 )
 
-// shardPrimaryWaitTimeout bounds how long a fence read waits for the
-// registration before it fails. The background fence reader's context has no
+// shardPrimaryWaitTimeout bounds how long a catalog read waits for the
+// registration before it fails. The background catalog reader's context has no
 // deadline, so without it the reader would report nothing while a
 // registration keeps failing, and would wait forever on a registration that a
 // demotion stopped, missing the next promotion. A var so tests can shorten it.
-var shardPrimaryWaitTimeout = fenceReadTimeout
+var shardPrimaryWaitTimeout = catalogReadTimeout
 
 // RegisterShardPrimary records that the sender is its shard's primary. See
 // the file comment and the RPC's proto comment for the contract.
@@ -226,7 +226,7 @@ type shardPrimaryRegistration struct {
 	// cancel stops the registration of rule.
 	cancel context.CancelFunc
 	// lastErr is the latest failure of the registration of rule, for the
-	// error of a fence read that waited on it.
+	// error of a catalog read that waited on it.
 	lastErr error
 }
 
@@ -293,11 +293,11 @@ func (pm *MultipoolerManager) stopShardPrimaryRegistration() {
 // until it succeeds or ctx ends, and closes done once it has. A registration
 // the catalog cannot take yet, because the catalog or the shard is not there
 // (NOT_FOUND) or the catalog primary is from before the registration
-// (UNIMPLEMENTED), closes done at once, so fence reads go on without it, and
+// (UNIMPLEMENTED), closes done at once, so catalog reads go on without it, and
 // is tried again until it succeeds: the shard is covered from the time it
 // does (see the file comment).
 func (pm *MultipoolerManager) runShardPrimaryRegistration(ctx context.Context, rule *clustermetadatapb.RuleNumber, done chan struct{}) {
-	backoff := retry.NewExponentialBackoff(fenceReadRetryBase, fenceReadRetryMax)
+	backoff := retry.NewExponentialBackoff(catalogReadRetryBase, catalogReadRetryMax)
 	released := false
 	release := func() {
 		if !released {
@@ -354,7 +354,7 @@ func (reg *shardPrimaryRegistration) setLastErr(done chan struct{}, err error) {
 // catalog primary, the way readCatalogSnapshot reads it: the catalog primary
 // registers in its own catalog in process.
 func (pm *MultipoolerManager) sendShardPrimaryRegistration(ctx context.Context, rule *clustermetadatapb.RuleNumber) error {
-	ctx, cancel := context.WithTimeout(ctx, fenceReadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, catalogReadTimeout)
 	defer cancel()
 	ref := pm.record.ShardRef()
 	req := &multipoolermanagerdatapb.RegisterShardPrimaryRequest{
@@ -380,7 +380,7 @@ func (pm *MultipoolerManager) sendShardPrimaryRegistration(ctx context.Context, 
 
 // awaitShardPrimaryRegistration waits, for at most shardPrimaryWaitTimeout, until
 // this pooler is registered as its shard's primary under the rule it is
-// primary under, when it is routing primary under a rule. A fence read waits
+// primary under, when it is routing primary under a rule. A catalog read waits
 // on it before it reads (see the file comment). It starts the registration
 // itself if the state fan-out has not: the rule is derived live, so it can
 // be newer than the one the fan-out last saw.

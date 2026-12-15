@@ -85,7 +85,7 @@ func TestFenceScopes_AckFromADeposedPrimaryDoesNotCount(t *testing.T) {
 		env.store.registerPrimary(shardOrders, ruleOf(2, 0), b) // B, before the fence
 		var mu sync.Mutex
 		calls := 0
-		env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+		env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 			if pooler != "orders-0-inf-b" {
 				env.store.ackShard(env.shardOf[pooler])
 				return nil
@@ -141,7 +141,7 @@ func TestFenceScopes_RefreshesTheRegisteredPrimaryWhileTheTopologyLags(t *testin
 		clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, clustermetadatapb.PoolerServingStatus_SERVING, clustermetadatapb.PoolerLifecycleStatus_LIFECYCLE_ACTIVE)
 	b := string(topoclient.ComponentIDString(&clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell2", Name: "orders-0-inf-b"}))
 	env.store.registerPrimary(shardOrders, ruleOf(2, 0), b)
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		switch pooler {
 		case "orders-0-inf-b":
 			env.store.ackShardUnder(shardOrders, ruleOf(2, 0))
@@ -259,9 +259,9 @@ func TestCheckShardPrimaryRegistration(t *testing.T) {
 
 // shortRegistrationBackoff makes a failed registration retry quickly.
 func shortRegistrationBackoff(t *testing.T) {
-	base, maxDelay := fenceReadRetryBase, fenceReadRetryMax
-	fenceReadRetryBase, fenceReadRetryMax = 5*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() { fenceReadRetryBase, fenceReadRetryMax = base, maxDelay })
+	base, maxDelay := catalogReadRetryBase, catalogReadRetryMax
+	catalogReadRetryBase, catalogReadRetryMax = 5*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { catalogReadRetryBase, catalogReadRetryMax = base, maxDelay })
 }
 
 // callIndex returns the index of the first call in the log with prefix, or -1.
@@ -276,7 +276,7 @@ func callIndex(log []string, prefix string) int {
 
 // A routing primary reads its fences only once it is registered as its
 // shard's primary, which it does once per rule.
-func TestRefreshFences_WaitsForTheShardPrimaryRegistration(t *testing.T) {
+func TestRefreshCatalog_WaitsForTheShardPrimaryRegistration(t *testing.T) {
 	t.Run("registers before the first read, once per rule", func(t *testing.T) {
 		env := newFenceTestEnv(t, fenceTestCommerceID)
 		env.serve(fenceTestSnapshot(7))
@@ -303,7 +303,7 @@ func TestRefreshFences_WaitsForTheShardPrimaryRegistration(t *testing.T) {
 		env.client.SetRegisterShardPrimaryError(mterrors.New(mtrpcpb.Code_UNAVAILABLE, "catalog primary unreachable"))
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
-		_, err := env.pm.RefreshFences(ctx, &multipoolermanagerdatapb.RefreshFencesRequest{})
+		_, err := env.pm.RefreshCatalog(ctx, &multipoolermanagerdatapb.RefreshCatalogRequest{})
 		require.Error(t, err)
 		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 		assert.Contains(t, err.Error(), "catalog primary unreachable", "names the registration's failure")

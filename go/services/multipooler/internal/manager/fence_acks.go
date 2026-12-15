@@ -29,7 +29,7 @@ import (
 // Admission fence acks (catalog shard only)
 //
 // An ack (multigres.admission_fence_ack) records that a shard's primary was
-// drained for a fence (fence_refresh.go): one row per fence and shard. One ack
+// drained for a fence (catalog_refresh.go): one row per fence and shard. One ack
 // per shard is enough, since every later primary of the shard starts with its
 // gate unread and refuses work until it reads the fence. FenceScopes counts
 // it only if it was sent under the rule of the shard's registered primary or

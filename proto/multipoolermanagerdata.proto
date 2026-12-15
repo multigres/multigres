@@ -1115,7 +1115,7 @@ message FenceScopesRequest {
   // FENCED or still FENCING, succeeds or resumes whatever its value.
   int64 expected_routing_version = 4;
   // drain_timeout bounds the drain of each primary pooler in scope, at most
-  // 10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+  // 10 minutes, as RefreshCatalogRequest.drain_timeout does. Unset or zero
   // uses the catalog primary's drain grace period, or 30 seconds when that is
   // zero, and every pooler is asked for that same bound. The call waits for
   // the acks for the drain timeout plus a fixed margin (see FenceScopes).
@@ -1155,11 +1155,11 @@ message UnfenceScopesResponse {
   int64 routing_version = 1;
 }
 
-// RefreshFencesRequest makes a pooler read and apply the admission fences on
-// its scope.
-message RefreshFencesRequest {
+// RefreshCatalogRequest makes a pooler read and apply its database's catalog
+// snapshot.
+message RefreshCatalogRequest {
   // min_routing_version is the lowest routing version the snapshot read may
-  // be at: the version of the fence change the caller wants applied.
+  // be at: the version of the catalog change the caller wants applied.
   int64 min_routing_version = 1;
   // drain_timeout bounds the drain of a pooler the refresh fences, at most
   // 10 minutes. Unset or zero uses the pooler's drain grace period, or 30
@@ -1167,8 +1167,8 @@ message RefreshFencesRequest {
   google.protobuf.Duration drain_timeout = 2;
 }
 
-// RefreshFencesResponse returns the routing version the pooler applied.
-message RefreshFencesResponse {
+// RefreshCatalogResponse returns the routing version the pooler applied.
+message RefreshCatalogResponse {
   int64 routing_version = 1;
   // fenced reports whether the snapshot fences the pooler's scope.
   bool fenced = 2;

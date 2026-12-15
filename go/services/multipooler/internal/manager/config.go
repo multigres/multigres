@@ -113,7 +113,7 @@ type Config struct {
 
 	// ManagerClient calls other poolers' manager services: the catalog
 	// primary's GetRoutingSnapshot, from which a pooler reads its admission
-	// fences (see fence_refresh.go). Nil for a static leader (Minigres), which
+	// fences (see catalog_refresh.go). Nil for a static leader (Minigres), which
 	// has nothing to fence; a pooler without one cannot read fences from
 	// another pooler and fails closed.
 	ManagerClient rpcclient.MultipoolerClient

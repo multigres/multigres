@@ -129,7 +129,7 @@ func TestDrain_NoKill(t *testing.T) {
 }
 
 // A fence drain that fails leaves the gate draining with no drain running:
-// it refuses all new work, the pools stay sealed, and the fence reader keeps
+// it refuses all new work, the pools stay sealed, and the catalog reader keeps
 // re-reading. The next read that finds the fence drains again and takes the
 // failed drain's seal hold over, releasing it once it succeeds.
 func TestFenceGate_FailedDrainStaysDrainingUntilADrainSucceeds(t *testing.T) {
@@ -139,13 +139,13 @@ func TestFenceGate_FailedDrainStaysDrainingUntilADrainSucceeds(t *testing.T) {
 	applyFence(t, s, false)
 	mock.reservedAdd(1)
 
-	requireDrainIncomplete(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
+	requireDrainIncomplete(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
 	s.mu.Lock()
 	assert.Equal(t, fenceGateDraining, s.fence.state)
 	assert.Nil(t, s.fence.drain)
 	s.mu.Unlock()
 	requireMTF02(t, admit(s.StartRequest(nil, RequestSingleQuery)), "a failed drain refuses everything")
-	_, closed, _ := s.FenceReadState()
+	_, closed, _ := s.CatalogReadState()
 	assert.True(t, closed, "the reader keeps re-reading")
 	assert.True(t, mock.isSealed())
 
@@ -153,7 +153,7 @@ func TestFenceGate_FailedDrainStaysDrainingUntilADrainSucceeds(t *testing.T) {
 	mock.killErr = nil
 	mock.onKill = endLent
 	mock.mu.Unlock()
-	require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
+	require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
 	s.mu.Lock()
 	assert.Equal(t, fenceGateClosed, s.fence.state)
 	assert.Nil(t, s.fence.failedSeal)
@@ -172,7 +172,7 @@ func TestFenceGate_UnfenceAfterAFailedDrainUnseals(t *testing.T) {
 	mock.reservedAdd(1)
 	defer mock.reservedAdd(-1)
 
-	requireDrainIncomplete(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
+	requireDrainIncomplete(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 50*time.Millisecond))
 	require.True(t, mock.isSealed())
 	applyFence(t, s, false)
 	assert.False(t, mock.isSealed())
@@ -190,10 +190,10 @@ func TestFenceGate_JoinerGetsTheFailedDrainsError(t *testing.T) {
 
 	running := make(chan error, 1)
 	go func() {
-		running <- s.ApplyFence(context.Background(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 100*time.Millisecond)
+		running <- s.ApplyCatalogRead(context.Background(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 100*time.Millisecond)
 	}()
 	waitForFenceDrainPhase(t, s, drainReserved)
-	joined := s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, time.Second)
+	joined := s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, time.Second)
 	requireDrainIncomplete(t, joined)
 	requireDrainIncomplete(t, requireReturns(t, running, "the failing drain"))
 }
@@ -209,7 +209,7 @@ func TestFenceGate_UnfenceWhileEndingTheDrainCancelsIt(t *testing.T) {
 
 	running := make(chan error, 1)
 	go func() {
-		running <- s.ApplyFence(context.Background(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 20*time.Millisecond)
+		running <- s.ApplyCatalogRead(context.Background(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 20*time.Millisecond)
 	}()
 	require.Eventually(t, func() bool { return mock.killCallCount() == 1 }, time.Second, 5*time.Millisecond,
 		"the drain is ending the work left")
@@ -252,7 +252,7 @@ func TestDrain_SealsWithTheDrainsError(t *testing.T) {
 		s := newFencedTestPooler(t, mock, servingstate.RoutingRolePrimary)
 		applyFence(t, s, false)
 		mock.reservedAdd(1)
-		require.NoError(t, s.ApplyFence(t.Context(), FenceRead{Epoch: s.FenceEpoch(), Fenced: true}, 20*time.Millisecond))
+		require.NoError(t, s.ApplyCatalogRead(t.Context(), CatalogRead{Epoch: s.FenceEpoch(), Fenced: true}, 20*time.Millisecond))
 		assert.True(t, mterrors.IsErrorCode(mock.sealErr, mterrors.MTF02.ID), "got %v", mock.sealErr)
 	})
 	t.Run("not serving", func(t *testing.T) {

@@ -68,8 +68,8 @@ import (
 // query service would deadlock an unfence of the catalog shard.
 //
 // Primary poolers enforce fences (see the fence gate in poolerserver and
-// fence_refresh.go): a pooler whose scope is fenced refuses new application
-// work with MTF02 once it has read the fence, which it does on RefreshFences,
+// catalog_refresh.go): a pooler whose scope is fenced refuses new application
+// work with MTF02 once it has read the fence, which it does on RefreshCatalog,
 // on start and on promotion, and once drained it acknowledges the fence. A
 // fence in either state closes the gate; FENCED says, in addition, that every
 // shard of the scope has acknowledged it, which is what a rule change needs

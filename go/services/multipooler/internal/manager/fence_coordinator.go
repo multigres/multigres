@@ -44,8 +44,8 @@ import (
 //     version V. Scopes the operation holds FENCED are skipped; scopes it
 //     holds FENCING, from an earlier call that did not finish, are kept with
 //     the acks they already have. A FENCING fence already closes its scope:
-//     every pooler that reads it refuses new work (fence_refresh.go).
-//  2. Nudge and wait. Holding no lock, it calls RefreshFences(V,
+//     every pooler that reads it refuses new work (catalog_refresh.go).
+//  2. Nudge and wait. Holding no lock, it calls RefreshCatalog(V,
 //     drain_timeout) on the routing primary of every shard that still owes an
 //     ack, in parallel, and polls the catalog until each has acknowledged its
 //     fence (fence_acks.go). A refresh is a hint: its result is only logged,
@@ -127,7 +127,7 @@ import (
 var (
 	// fenceAckMargin is how much longer than the drain timeout FenceScopes
 	// waits for the acks: each primary also reads the snapshot and records
-	// its ack (fenceReadTimeout each), and a refresh that failed is retried
+	// its ack (catalogReadTimeout each), and a refresh that failed is retried
 	// with backoff.
 	fenceAckMargin = 30 * time.Second
 	// fenceAckPollInterval is how often FenceScopes reads the acks while it
@@ -313,7 +313,7 @@ func (pm *MultipoolerManager) fenceScopes(ctx context.Context, store fenceStore,
 	wait := drainTimeout + fenceAckMargin
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	refresh := &multipoolermanagerdatapb.RefreshFencesRequest{
+	refresh := &multipoolermanagerdatapb.RefreshCatalogRequest{
 		MinRoutingVersion: raised.versions.routingVersion,
 		DrainTimeout:      durationpb.New(drainTimeout),
 	}
@@ -380,7 +380,7 @@ func describeFenceShards(shards []*shardingcatalog.Shard) string {
 // refresh still running when it returns is left to end on its own: its RPC
 // is bounded by ctx, and an in-process refresh of this pooler by its drain
 // timeout.
-func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceStore, operationID string, fences []catalogFence, refresh *multipoolermanagerdatapb.RefreshFencesRequest) (catalogVersions, []*shardingcatalog.Shard, error) {
+func (pm *MultipoolerManager) awaitFenceAcks(ctx context.Context, store fenceStore, operationID string, fences []catalogFence, refresh *multipoolermanagerdatapb.RefreshCatalogRequest) (catalogVersions, []*shardingcatalog.Shard, error) {
 	type nudge struct {
 		running bool
 		next    time.Time
@@ -488,17 +488,17 @@ func fenceWaitFinal(err error) bool {
 	return false
 }
 
-// nudgeFenceShard calls RefreshFences with req on the pooler of shard that
+// nudgeFenceShard calls RefreshCatalog with req on the pooler of shard that
 // fenceNudgeTarget picks, given reg, the shard's registered primary (zero when
 // unknown), from the shard's topology records, which it reads again on every
 // call.
 // The pick ignores serving status: an unmanaged pooler whose postgres is down
 // stays routing primary and still answers. The catalog primary refreshes its
 // own shard in process.
-func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingcatalog.Shard, reg shardRegistration, req *multipoolermanagerdatapb.RefreshFencesRequest) error {
+func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingcatalog.Shard, reg shardRegistration, req *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 	own := pm.record.ShardRef()
 	if sh.TableGroup().Name() == own.GetTableGroup() && sh.Name() == own.GetShard() {
-		_, err := pm.RefreshFences(ctx, req)
+		_, err := pm.RefreshCatalog(ctx, req)
 		return err
 	}
 	if pm.config.ManagerClient == nil {
@@ -518,7 +518,7 @@ func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingc
 		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "no routing primary of %s/%s/%s is registered",
 			own.GetDatabase(), sh.TableGroup().Name(), sh.Name())
 	}
-	if _, err := pm.config.ManagerClient.RefreshFences(ctx, target, req); err != nil {
+	if _, err := pm.config.ManagerClient.RefreshCatalog(ctx, target, req); err != nil {
 		return mterrors.Wrapf(mterrors.FromGRPC(err), "pooler %s", topoclient.ComponentIDString(target.GetId()))
 	}
 	return nil
@@ -568,7 +568,7 @@ func registeredPooler(poolers []*clustermetadatapb.Multipooler, reg shardRegistr
 	return nil
 }
 
-// nudgeUnfencedShards calls RefreshFences, at least at version, on the routing
+// nudgeUnfencedShards calls RefreshCatalog, at least at version, on the routing
 // primary of each of shards, in parallel, so a pooler an unfence reopened
 // opens now rather than at its next periodic re-read. Best effort: failures
 // are logged, and it returns after unfenceNudgeTimeout whatever is left
@@ -579,7 +579,7 @@ func (pm *MultipoolerManager) nudgeUnfencedShards(ctx context.Context, shards []
 	}
 	ctx, cancel := context.WithTimeout(ctx, unfenceNudgeTimeout)
 	defer cancel()
-	req := &multipoolermanagerdatapb.RefreshFencesRequest{MinRoutingVersion: version}
+	req := &multipoolermanagerdatapb.RefreshCatalogRequest{MinRoutingVersion: version}
 	done := make(chan struct{}, len(shards))
 	for _, sh := range shards {
 		go func() {

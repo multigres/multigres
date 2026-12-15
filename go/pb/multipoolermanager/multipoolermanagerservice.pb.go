@@ -39,7 +39,7 @@ var File_multipoolermanagerservice_proto protoreflect.FileDescriptor
 
 const file_multipoolermanagerservice_proto_rawDesc = "" +
 	"\n" +
-	"\x1fmultipoolermanagerservice.proto\x12\x12multipoolermanager\x1a\x1cmultipoolermanagerdata.proto2\xc1\x19\n" +
+	"\x1fmultipoolermanagerservice.proto\x12\x12multipoolermanager\x1a\x1cmultipoolermanagerdata.proto2\xc4\x19\n" +
 	"\x12MultipoolerManager\x12c\n" +
 	"\n" +
 	"WaitForLSN\x12).multipoolermanagerdata.WaitForLSNRequest\x1a*.multipoolermanagerdata.WaitForLSNResponse\x12u\n" +
@@ -58,8 +58,8 @@ const file_multipoolermanagerservice_proto_rawDesc = "" +
 	"\x0fSetRoutingRules\x12..multipoolermanagerdata.SetRoutingRulesRequest\x1a/.multipoolermanagerdata.SetRoutingRulesResponse\x12{\n" +
 	"\x12DeleteRoutingRules\x121.multipoolermanagerdata.DeleteRoutingRulesRequest\x1a2.multipoolermanagerdata.DeleteRoutingRulesResponse\x12f\n" +
 	"\vFenceScopes\x12*.multipoolermanagerdata.FenceScopesRequest\x1a+.multipoolermanagerdata.FenceScopesResponse\x12l\n" +
-	"\rUnfenceScopes\x12,.multipoolermanagerdata.UnfenceScopesRequest\x1a-.multipoolermanagerdata.UnfenceScopesResponse\x12l\n" +
-	"\rRefreshFences\x12,.multipoolermanagerdata.RefreshFencesRequest\x1a-.multipoolermanagerdata.RefreshFencesResponse\x12`\n" +
+	"\rUnfenceScopes\x12,.multipoolermanagerdata.UnfenceScopesRequest\x1a-.multipoolermanagerdata.UnfenceScopesResponse\x12o\n" +
+	"\x0eRefreshCatalog\x12-.multipoolermanagerdata.RefreshCatalogRequest\x1a..multipoolermanagerdata.RefreshCatalogResponse\x12`\n" +
 	"\tAckFences\x12(.multipoolermanagerdata.AckFencesRequest\x1a).multipoolermanagerdata.AckFencesResponse\x12\x81\x01\n" +
 	"\x14RegisterShardPrimary\x123.multipoolermanagerdata.RegisterShardPrimaryRequest\x1a4.multipoolermanagerdata.RegisterShardPrimaryResponse\x12i\n" +
 	"\fReloadConfig\x12+.multipoolermanagerdata.ReloadConfigRequest\x1a,.multipoolermanagerdata.ReloadConfigResponse\x12u\n" +
@@ -89,7 +89,7 @@ var file_multipoolermanagerservice_proto_goTypes = []any{
 	(*multipoolermanagerdata.DeleteRoutingRulesRequest)(nil),          // 13: multipoolermanagerdata.DeleteRoutingRulesRequest
 	(*multipoolermanagerdata.FenceScopesRequest)(nil),                 // 14: multipoolermanagerdata.FenceScopesRequest
 	(*multipoolermanagerdata.UnfenceScopesRequest)(nil),               // 15: multipoolermanagerdata.UnfenceScopesRequest
-	(*multipoolermanagerdata.RefreshFencesRequest)(nil),               // 16: multipoolermanagerdata.RefreshFencesRequest
+	(*multipoolermanagerdata.RefreshCatalogRequest)(nil),              // 16: multipoolermanagerdata.RefreshCatalogRequest
 	(*multipoolermanagerdata.AckFencesRequest)(nil),                   // 17: multipoolermanagerdata.AckFencesRequest
 	(*multipoolermanagerdata.RegisterShardPrimaryRequest)(nil),        // 18: multipoolermanagerdata.RegisterShardPrimaryRequest
 	(*multipoolermanagerdata.ReloadConfigRequest)(nil),                // 19: multipoolermanagerdata.ReloadConfigRequest
@@ -117,7 +117,7 @@ var file_multipoolermanagerservice_proto_goTypes = []any{
 	(*multipoolermanagerdata.DeleteRoutingRulesResponse)(nil),         // 41: multipoolermanagerdata.DeleteRoutingRulesResponse
 	(*multipoolermanagerdata.FenceScopesResponse)(nil),                // 42: multipoolermanagerdata.FenceScopesResponse
 	(*multipoolermanagerdata.UnfenceScopesResponse)(nil),              // 43: multipoolermanagerdata.UnfenceScopesResponse
-	(*multipoolermanagerdata.RefreshFencesResponse)(nil),              // 44: multipoolermanagerdata.RefreshFencesResponse
+	(*multipoolermanagerdata.RefreshCatalogResponse)(nil),             // 44: multipoolermanagerdata.RefreshCatalogResponse
 	(*multipoolermanagerdata.AckFencesResponse)(nil),                  // 45: multipoolermanagerdata.AckFencesResponse
 	(*multipoolermanagerdata.RegisterShardPrimaryResponse)(nil),       // 46: multipoolermanagerdata.RegisterShardPrimaryResponse
 	(*multipoolermanagerdata.ReloadConfigResponse)(nil),               // 47: multipoolermanagerdata.ReloadConfigResponse
@@ -147,7 +147,7 @@ var file_multipoolermanagerservice_proto_depIdxs = []int32{
 	13, // 13: multipoolermanager.MultipoolerManager.DeleteRoutingRules:input_type -> multipoolermanagerdata.DeleteRoutingRulesRequest
 	14, // 14: multipoolermanager.MultipoolerManager.FenceScopes:input_type -> multipoolermanagerdata.FenceScopesRequest
 	15, // 15: multipoolermanager.MultipoolerManager.UnfenceScopes:input_type -> multipoolermanagerdata.UnfenceScopesRequest
-	16, // 16: multipoolermanager.MultipoolerManager.RefreshFences:input_type -> multipoolermanagerdata.RefreshFencesRequest
+	16, // 16: multipoolermanager.MultipoolerManager.RefreshCatalog:input_type -> multipoolermanagerdata.RefreshCatalogRequest
 	17, // 17: multipoolermanager.MultipoolerManager.AckFences:input_type -> multipoolermanagerdata.AckFencesRequest
 	18, // 18: multipoolermanager.MultipoolerManager.RegisterShardPrimary:input_type -> multipoolermanagerdata.RegisterShardPrimaryRequest
 	19, // 19: multipoolermanager.MultipoolerManager.ReloadConfig:input_type -> multipoolermanagerdata.ReloadConfigRequest
@@ -175,7 +175,7 @@ var file_multipoolermanagerservice_proto_depIdxs = []int32{
 	41, // 41: multipoolermanager.MultipoolerManager.DeleteRoutingRules:output_type -> multipoolermanagerdata.DeleteRoutingRulesResponse
 	42, // 42: multipoolermanager.MultipoolerManager.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
 	43, // 43: multipoolermanager.MultipoolerManager.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
-	44, // 44: multipoolermanager.MultipoolerManager.RefreshFences:output_type -> multipoolermanagerdata.RefreshFencesResponse
+	44, // 44: multipoolermanager.MultipoolerManager.RefreshCatalog:output_type -> multipoolermanagerdata.RefreshCatalogResponse
 	45, // 45: multipoolermanager.MultipoolerManager.AckFences:output_type -> multipoolermanagerdata.AckFencesResponse
 	46, // 46: multipoolermanager.MultipoolerManager.RegisterShardPrimary:output_type -> multipoolermanagerdata.RegisterShardPrimaryResponse
 	47, // 47: multipoolermanager.MultipoolerManager.ReloadConfig:output_type -> multipoolermanagerdata.ReloadConfigResponse
