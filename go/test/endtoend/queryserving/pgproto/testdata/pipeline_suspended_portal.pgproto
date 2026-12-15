@@ -1,0 +1,61 @@
+#
+# Extended-query pipeline with a suspended portal (Execute with maxRows).
+#
+# An Execute with a row limit that does not drain the portal answers with
+# PortalSuspended instead of CommandComplete, and later Executes on the same
+# portal resume where it stopped. Inside a pipelined batch this interleaves
+# with the implicit transaction: the suspended portal's rows stream while the
+# batch's other statements remain uncommitted until Sync.
+#
+# The trace pins the chunking (2 + 2 + 1 DataRows with PortalSuspended after
+# the first two Executes and CommandComplete after the last) and the
+# transaction semantics around it: the successful batch's inserts commit at
+# Sync, and in the failing batch the INSERT issued before the suspended
+# portal rolls back with everything else.
+#
+
+'Q'	"CREATE TABLE pgproto_susp (id int primary key)"
+'Y'
+
+# One batch, one Sync: INSERT, then a portal drained in maxRows chunks across
+# three Executes (2 rows + suspend, 2 rows + suspend, 1 row + complete), then
+# another INSERT. Both inserts commit at Sync.
+'P'	"ins_a"	"INSERT INTO pgproto_susp VALUES (1)"	0
+'B'	"b_a"	"ins_a"	0	0	0
+'E'	"b_a"	0
+'P'	"sel"	"SELECT * FROM generate_series(1, 5)"	0
+'B'	"b_sel"	"sel"	0	0	0
+'E'	"b_sel"	2
+'E'	"b_sel"	2
+'E'	"b_sel"	0
+'P'	"ins_b"	"INSERT INTO pgproto_susp VALUES (2)"	0
+'B'	"b_b"	"ins_b"	0	0	0
+'E'	"b_b"	0
+'S'
+'Y'
+
+# Exactly two DataRow frames: both inserts of the batch committed at Sync.
+'Q'	"SELECT id FROM pgproto_susp"
+'Y'
+
+# A failing batch around a suspended portal: INSERT 3 succeeds (uncommitted),
+# the portal suspends after 2 of its 5 rows, then a duplicate INSERT 1 errors
+# with 23505 — the rest of the batch is skipped, the suspended portal is never
+# resumed, and at Sync the implicit transaction aborts: INSERT 3 rolls back.
+'P'	"ins_c"	"INSERT INTO pgproto_susp VALUES (3)"	0
+'B'	"b_c"	"ins_c"	0	0	0
+'E'	"b_c"	0
+'P'	"sel2"	"SELECT * FROM generate_series(1, 5)"	0
+'B'	"b_sel2"	"sel2"	0	0	0
+'E'	"b_sel2"	2
+'P'	"ins_dup"	"INSERT INTO pgproto_susp VALUES (1)"	0
+'B'	"b_dup"	"ins_dup"	0	0	0
+'E'	"b_dup"	0
+'S'
+'Y'
+
+# Still exactly two DataRow frames: the failed batch committed nothing.
+'Q'	"SELECT id FROM pgproto_susp"
+'Y'
+
+'X'

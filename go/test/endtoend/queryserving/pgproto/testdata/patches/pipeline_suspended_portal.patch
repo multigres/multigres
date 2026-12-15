@@ -1,0 +1,58 @@
+# Known divergence: suspended portals (Execute with maxRows) are not yet
+# supported through the multigateway. This predates the pipeline implicit-
+# transaction work; the corpus file was added at review time to pin the gap.
+#
+# PostgreSQL answers a row-limited Execute with PortalSuspended and lets a
+# later Execute on the same portal resume where it stopped. The multigateway
+# has no resume path: the protocol server never emits PortalSuspended, and a
+# second Execute re-Binds the portal, which PostgreSQL rejects with 42P03
+# ("portal ... already exists"). The multipooler already has the resume
+# primitive (reserved.Conn.Execute) and pins the backend via ReserveForPortal;
+# what is missing is the gateway-side plumbing (track the suspended portal,
+# skip the re-Bind, emit PortalSuspended to the client).
+#
+# The downstream consequences inside this trace are consistent with the
+# gateway's own transaction semantics: the 42P03 aborts the first batch, so
+# its inserts roll back (SELECT 0 where PostgreSQL has SELECT 2), and the
+# second batch's duplicate-key INSERT then succeeds instead of erroring.
+#
+# When portal resumption is implemented, this patch must be deleted — the
+# verify run will fail until it is, which is the signal to remove it.
+--- a
++++ b
+@@ -20,21 +20,11 @@
+ <= BE BindComplete
+ <= BE DataRow
+ <= BE DataRow
+-<= BE PortalSuspended
+-<= BE DataRow
+-<= BE DataRow
+-<= BE PortalSuspended
+-<= BE DataRow
+-<= BE CommandComplete(SELECT 1)
+-<= BE ParseComplete
+-<= BE BindComplete
+-<= BE CommandComplete(INSERT 0 1)
++<= BE ErrorResponse(C 42P03)
+ <= BE ReadyForQuery(I)
+ FE=> Query (query="SELECT id FROM pgproto_susp")
+ <= BE RowDescription
+-<= BE DataRow
+-<= BE DataRow
+-<= BE CommandComplete(SELECT 2)
++<= BE CommandComplete(SELECT 0)
+ <= BE ReadyForQuery(I)
+ FE=> Parse(stmt="ins_c", query="INSERT INTO pgproto_susp VALUES (3)")
+ FE=> Bind(stmt="ins_c", portal="b_c")
+@@ -53,10 +43,9 @@
+ <= BE BindComplete
+ <= BE DataRow
+ <= BE DataRow
+-<= BE PortalSuspended
+ <= BE ParseComplete
+ <= BE BindComplete
+-<= BE ErrorResponse(C 23505)
++<= BE CommandComplete(INSERT 0 1)
+ <= BE ReadyForQuery(I)
+ FE=> Query (query="SELECT id FROM pgproto_susp")
+ <= BE RowDescription

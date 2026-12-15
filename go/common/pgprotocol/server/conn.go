@@ -255,6 +255,23 @@ type Conn struct {
 	deferredPortalDescribe     bool
 	deferredPortalDescribeName string
 
+	// pipelineContinues tells the handler, for the duration of one
+	// HandleExecute call, whether more extended-protocol messages follow this
+	// Execute before the next Sync — i.e. whether PostgreSQL would run the
+	// statement inside the batch's implicit transaction instead of committing
+	// it while the client waits on the Sync just behind it. Set by
+	// handleExecute from a non-blocking peek at the next buffered message
+	// byte (peekPipelineContinues); reset when the dispatch returns.
+	pipelineContinues bool
+
+	// batchErrored is true once an extended-query ErrorResponse has been
+	// emitted in the current batch. Unlike discardingUntilSync it survives
+	// until the batch boundary in serve(), so HandleSync can still see that
+	// the batch failed (and must roll back, not commit, an implicit
+	// transaction) after maybeDispatchDrain has already cleared the drain
+	// flag for the Sync itself.
+	batchErrored bool
+
 	// discardingUntilSync is the extended-query error-recovery flag. Set
 	// when an ErrorResponse is emitted from any extended-query handler
 	// (Parse, Bind, Describe, Execute, Close); cleared only when
@@ -593,6 +610,41 @@ func (c *Conn) CancelQuery() bool {
 		return true
 	}
 	return false
+}
+
+// PipelineContinues reports whether, during a HandleExecute call, the next
+// inbound message is known to be something other than Sync — i.e. the client
+// is pipelining and PostgreSQL would run this statement inside the batch's
+// implicit transaction rather than committing it while the client waits on
+// the Sync just behind it. True also when the next message has not arrived
+// yet and the answer is unknowable (see peekPipelineContinues). Only
+// meaningful while a HandleExecute dispatched by this server is on the
+// stack; false otherwise.
+func (c *Conn) PipelineContinues() bool {
+	return c.pipelineContinues
+}
+
+// SetPipelineContinuesForTest sets the flag PipelineContinues reports, for
+// handler tests that call HandleExecute directly. Production code must not
+// call it: handleExecute sets the flag from peekPipelineContinues.
+func (c *Conn) SetPipelineContinuesForTest(v bool) {
+	c.pipelineContinues = v
+}
+
+// BatchErrored reports whether an extended-query ErrorResponse has been
+// emitted in the current batch. It stays set through the batch's Sync (unlike
+// the drain flag, which Sync clears before dispatch), so HandleSync can tell
+// a failed batch from a successful one. Reset at the batch boundary in
+// serve().
+func (c *Conn) BatchErrored() bool {
+	return c.batchErrored
+}
+
+// SetBatchErroredForTest sets the flag BatchErrored reports, for handler
+// tests. Production code must not call it: writeExtendedQueryError and
+// handleSync set the flag, and the serve loop's batch boundary clears it.
+func (c *Conn) SetBatchErroredForTest(v bool) {
+	c.batchErrored = v
 }
 
 // queryContextError maps context-related errors to the appropriate PostgreSQL
@@ -974,6 +1026,8 @@ func (c *Conn) serve() error {
 				return err
 			}
 			waitingForCommand = true
+			// The batch is over; an error in it no longer concerns the next one.
+			c.batchErrored = false
 		}
 	}
 }
@@ -1566,6 +1620,55 @@ func (c *Conn) handleExecute() error {
 		}
 	}
 
+	// Decide, before running the statement, whether the pipeline continues
+	// past this Execute: PostgreSQL runs every statement between two Syncs in
+	// one implicit transaction, and the handler must know whether to open one
+	// before the statement executes. A non-blocking peek at the next buffered
+	// message byte answers it; see peekPipelineContinues for why the
+	// unknowable case defaults to true.
+	c.pipelineContinues = c.peekPipelineContinues()
+	defer func() { c.pipelineContinues = false }()
+	return c.dispatchExecute(portalName, maxRows, includeDescribe)
+}
+
+// peekPipelineContinues reports whether the extended-query pipeline continues
+// past the Execute message just read. It never blocks: only bytes already
+// buffered are inspected, and it returns false — "this is the batch's last
+// statement, autocommit is safe" — only when a COMPLETE, VALID Sync frame
+// ('S' with body length exactly 4) is buffered next. Everything else returns
+// true, the safe default: the handler then runs the statement inside the
+// batch's implicit transaction and commits at Sync, which is PostgreSQL's own
+// behavior for every extended-protocol statement (exec_execute_message never
+// commits a plain statement; finish_xact_command at Sync does). Committing at
+// Execute is an optimization; clients send the single-statement
+// Parse/Bind/Execute/Sync cycle in one write, so the full Sync frame is
+// normally buffered and the one-round-trip autocommit path is kept. A split
+// only costs the rare statement a reserved connection and a COMMIT round
+// trip, never correctness.
+//
+// The strictness is load-bearing. A partially-arrived Sync must not count:
+// the client could disconnect before completing it, and PostgreSQL would
+// never commit. A Sync with a non-empty body must not count: it is a protocol
+// violation whose error recovery aborts the implicit transaction in
+// PostgreSQL, so nothing may have committed. And no other message type may be
+// looked through, however harmless it seems — Close's contents can be invalid
+// (error → batch rollback in PostgreSQL), and Flush delivers replies before
+// the Sync where PostgreSQL commits, so committing early would make work
+// durable that PostgreSQL would still discard if the client stopped there.
+func (c *Conn) peekPipelineContinues() bool {
+	if c.bufferedReader.Buffered() < 5 {
+		return true // a complete Sync frame has not arrived: unknowable
+	}
+	next, err := c.bufferedReader.Peek(5)
+	if err != nil {
+		return true
+	}
+	return next[0] != byte(protocol.MsgSync) || binary.BigEndian.Uint32(next[1:5]) != 4
+}
+
+// dispatchExecute runs an Execute through the handler and streams its reply
+// frames.
+func (c *Conn) dispatchExecute(portalName string, maxRows int32, includeDescribe bool) error {
 	// Create a cancelable query context so cancel requests can interrupt this execution.
 	queryCtx := c.BeginQueryCancel()
 	defer c.EndQueryCancel()
@@ -1576,7 +1679,7 @@ func (c *Conn) handleExecute() error {
 
 	// Call the handler to execute the portal with streaming callback.
 	// The handler is responsible for retrieving the portal and executing it.
-	err = c.handler.HandleExecute(queryCtx, c, portalName, maxRows, includeDescribe, func(ctx context.Context, result *sqltypes.Result) error {
+	err := c.handler.HandleExecute(queryCtx, c, portalName, maxRows, includeDescribe, func(ctx context.Context, result *sqltypes.Result) error {
 		// A nil result signals an empty / comment-only query, mirroring the
 		// simple-query path. PostgreSQL answers Execute of an empty-string
 		// portal with EmptyQueryResponse. If a Describe('P') was folded into
@@ -1906,6 +2009,7 @@ func (c *Conn) drainExtendedQueryMessage() error {
 // drain ends at).
 func (c *Conn) writeExtendedQueryError(err error) error {
 	c.discardingUntilSync = true
+	c.batchErrored = true
 	if writeErr := c.writeError(err); writeErr != nil {
 		return writeErr
 	}
@@ -1967,8 +2071,20 @@ func (c *Conn) handleSync() error {
 			return fmt.Errorf("failed to read Sync message body: %w", err)
 		}
 		c.returnReadBuffer()
+		// A malformed Sync is still the batch's conclusion. Mark the batch
+		// errored and give the handler its Sync callback, so an implicit
+		// pipeline transaction is rolled back — PostgreSQL's error recovery
+		// aborts the implicit transaction on any message error. Skipping the
+		// handler here would leave the transaction open for a later Sync to
+		// commit: work the client was just told failed.
+		c.batchErrored = true
 		if err := c.writeError(protocolViolation("invalid Sync message", fmt.Errorf("expected empty body, got %d bytes", bodyLen))); err != nil {
 			return err
+		}
+		if err := c.handler.HandleSync(c.ctx, c); err != nil {
+			if writeErr := c.writeError(preserveExtendedQueryError(err, mterrors.MTD08)); writeErr != nil {
+				return writeErr
+			}
 		}
 		return c.writeReadyForQuery()
 	}
@@ -1978,7 +2094,10 @@ func (c *Conn) handleSync() error {
 	// Call the handler.
 	if err := c.handler.HandleSync(c.ctx, c); err != nil {
 		// Even if handler returns error, we still send ReadyForQuery after Sync.
-		if writeErr := c.writeError(mterrors.MTD08.NewWithDetail(err.Error())); writeErr != nil {
+		// Preserve a PostgreSQL diagnostic (e.g. a deferred-constraint failure
+		// from the implicit pipeline transaction's commit) so the client sees
+		// the real SQLSTATE rather than a generic wrapper.
+		if writeErr := c.writeError(preserveExtendedQueryError(err, mterrors.MTD08)); writeErr != nil {
 			return writeErr
 		}
 	}
