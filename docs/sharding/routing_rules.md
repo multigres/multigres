@@ -11,8 +11,7 @@ This page describes what is implemented today: the rule table, how a rule
 change is validated, the admission fences a rule change requires, how rules
 and fences reach gateways in the catalog snapshot, and the RPCs that set and
 read them, and how primary poolers enforce fences. Gateways don't apply rules
-yet, and `FenceScopes` does not yet refresh the poolers of the scopes it
-fences; both come later.
+yet; that comes later.
 
 No code creates an operation that moves data yet: the only operations the
 catalog primary records are tablegroup creations, so the `import` and reshard
@@ -67,8 +66,10 @@ once. An admission fence belongs to an operation, like a rule, and lives in
 `multigres.admission_fence`. Its scope is a whole tablegroup or one shard of
 it. A scope has at most one fence, in one of two states:
 
-- `FENCING`: the fence is being raised (not written yet; see below).
-- `FENCED`: the scope is closed to application work.
+- `FENCING`: the fence is raised and closes its scope, but not every shard in
+  it has acknowledged it yet.
+- `FENCED`: every shard in the scope was drained for the fence and has
+  acknowledged it.
 
 A fence row exists only while its scope is fenced: lifting a fence deletes it,
 and so does finishing its operation. Every catalog write that moves an
@@ -82,22 +83,103 @@ admission gate and the gateway's wait for a fence to lift. Each row records the
 `routing_version` the fence was set at.
 
 `FenceScopes` raises an operation's fences on a list of scopes and
-`UnfenceScopes` lifts them. Each call is one catalog write through
-`writeCatalog`, all or nothing: every fence it writes takes the same routing
-version, so gateways see the fences appear together in one snapshot, and a
-call it refuses writes none, so a failure never leaves part of a list fenced.
-A reshard fences its target shards and the source shards they split in one
-call; an import fences `default` and its source tablegroup in one call.
+`UnfenceScopes` lifts them. Every catalog write either makes goes through
+`writeCatalog` and is all or nothing: every fence it writes takes the same
+routing version, so gateways see the fences change together in one snapshot,
+and a write it refuses writes none, so a failure never leaves part of a list
+fenced. A reshard fences its target shards and the source shards they split
+in one call; an import fences `default` and its source tablegroup in one call.
 
-Scopes the operation has already fenced (or, for `UnfenceScopes`, holds no
-fence on) are skipped, and a call with nothing left to write returns
-the current version whatever version it passed, so a retry of the same list
-succeeds. `FenceScopes` checks its expected version against the catalog's
-routing version, as rule changes do. `UnfenceScopes` checks it only against
-the fences it lifts: it fails if any of them was set after that version, so a
-delayed unfence cannot lift a fence raised again since, but unrelated catalog
-writes do not force a retry. Lifting is always allowed, even by an operation
-that has finished (which by then holds no fences).
+`FenceScopes` returns only once every shard in its scopes is drained, in
+three steps, and holds no catalog lock between them:
+
+1. **Record.** One write validates the call and inserts a `FENCING` fence on
+   each scope that has none, all at one routing version V. A `FENCING` fence
+   already closes its scope to every pooler that reads it.
+2. **Nudge and wait.** It calls `RefreshFences(V, drain_timeout)` on the
+   routing primary of every shard in scope, in parallel, and polls the
+   catalog until each shard has acknowledged its fence (see
+   [Fence acks](#fence-acks)). The refreshes are only hints: a failure is
+   logged, and a shard still missing its ack is refreshed again with backoff,
+   looking its primary up again in the topology each time, so a switchover
+   during the wait completes through the new primary's ack. The primary is
+   found by routing role alone, whatever its serving status: an unmanaged
+   pooler whose postgres is down is still routing primary and still answers.
+   The catalog primary refreshes its own shard in process.
+3. **Commit.** One write moves every fence of the call to `FENCED`, at one new
+   routing version, which the call returns. Under the `catalog_state` lock it
+   checks that each fence still exists as the operation's `FENCING` fence and
+   that every shard that needs to has acknowledged it. It does not need the
+   catalog to still be at V: other catalog writes go on meanwhile.
+
+A tablegroup fence needs an ack from every shard of the tablegroup that is
+`preparing` or `active`, read each time the acks are checked, not when the
+fence was raised; a shard fence needs one from its shard in those states. A
+`preparing` shard can already have a serving primary: a tablegroup creation
+completes only once each of its `preparing` shards has one. A `retired`
+shard needs none: nothing routes to it, and its poolers may be gone.
+
+**Deadline and failures.** The wait is bounded by `drain_timeout` plus 30
+seconds, for the snapshot reads, refreshes and acks around the drains, and by
+the caller's deadline. `drain_timeout` follows `RefreshFences`: at most 10
+minutes, and unset uses the catalog primary's drain grace period, or 30
+seconds, which is then sent to every pooler. A commit that fails is tried
+again while the wait lasts, and a commit that lands is a success even if the
+deadline passes just after it. The call fails:
+
+- with `DEADLINE_EXCEEDED`, naming the shards that did not acknowledge, or
+  with the caller's own error if its deadline or cancellation came first;
+- with `FAILED_PRECONDITION` if the operation lifts one of the call's fences
+  while it waits: the catalog changed under the caller, as with a stale
+  expected version;
+- with `INTERNAL` if the catalog does not validate.
+
+Whenever it fails after the raise, one write deletes every fence of the call
+that is still `FENCING`, those it inserted and those it resumed from an
+earlier call, with their acks, and their primaries are refreshed, as after an
+unfence. Nobody relies on a `FENCING` fence: only `FENCED` is ever reported as
+fenced. A fence another call of the operation committed meanwhile is `FENCED`
+and stays. The cleanup runs on a detached context even when the caller gave
+up: a `FENCING` fence keeps its scope closed to applications. So a failed call
+leaves none of its scopes `FENCING`, except when the catalog primary changes
+mid-call (`UNAVAILABLE`) or the cleanup itself fails, which the error says.
+
+Whatever the failure, the caller has the same two choices, and both are safe:
+retry `FenceScopes`, which resumes fences left `FENCING` or raises them again,
+or call `UnfenceScopes`, which lifts whatever the operation still holds on
+those scopes and does nothing if there is nothing. The caller doesn't need to
+tell the failures apart; the catalog snapshot shows the fences and their
+states if it wants to know.
+
+**Retries.** Nothing is kept in memory between calls. A call whose every scope
+the operation holds `FENCED` writes nothing and returns the current version,
+whatever expected version it passed. One whose scopes are all held, some still
+`FENCING` (an earlier call lost the catalog primary or its cleanup failed),
+resumes at step 2 with the acks already recorded, whatever its expected
+version. A retry after a cleanup raises the fences again, so it is checked
+against `expected_routing_version`: read the routing version again first,
+since the raise and the cleanup have both advanced it. A second call by the
+same operation that arrives while the first waits is a retry of the first
+kind: whichever commits first makes the fences `FENCED`, and the other then
+succeeds without writing.
+
+A fence row is never reused: a raise only inserts, and a scope another
+operation holds is refused, so the acks recorded for one fence never count
+for another.
+
+Scopes the operation holds no fence on are skipped by `UnfenceScopes`, and an
+unfence with nothing to lift returns the current version whatever version it
+passed. `FenceScopes` checks its expected version against the catalog's
+routing version, as rule changes do, but only when it has a fence to insert.
+`UnfenceScopes` checks it only against the fences it lifts: it fails if any of
+them was set after that version, so a delayed unfence cannot lift a fence
+raised again since, but unrelated catalog writes do not force a retry. Lifting
+is always allowed, even by an operation that has finished (which by then holds
+no fences). Once the delete commits, `UnfenceScopes` calls
+`RefreshFences(new version)` on the routing primary of every shard of the
+lifted scopes, in parallel and for at most 5 seconds, so they reopen at once.
+It succeeds whatever those calls do: a primary that misses the refresh stays
+closed until its next 30-second re-read.
 
 A list must be non-empty, and no two of its scopes may overlap (the same scope
 twice, or a whole tablegroup and one of its shards); otherwise the call
@@ -138,8 +220,9 @@ tablegroup's poolers have no id, and its name is permanent.
 A pooler reads the fences from its database's catalog primary
 (`GetRoutingSnapshot`; the catalog primary reads its own catalog in process):
 
-- on `RefreshFences(min_routing_version, drain_timeout)`, which the operation
-  calls on every pooler of a scope it fences or unfences. The snapshot read
+- on `RefreshFences(min_routing_version, drain_timeout)`, which
+  `FenceScopes` and `UnfenceScopes` call on the routing primary of every
+  shard of the scopes they change. The snapshot read
   must be at `min_routing_version` or later (`FAILED_PRECONDITION`
   otherwise), and a catalog primary that can't be reached fails the call
   (`UNAVAILABLE`) without applying anything. So does a cell whose topology
@@ -169,8 +252,8 @@ promotions. During a failover of the catalog shard the topology may still name
 the deposed catalog primary, which still answers, with an older snapshot; once
 a pooler has applied its successor's snapshot, that answer can't reopen the
 gate. A pooler that has just started has applied nothing, so its first read
-can be such an answer. The operation's refresh at the fence's version is the
-backstop: it must treat a listed pooler it can't refresh as blocking the fence.
+can be such an answer. The backstop is the ack: `FenceScopes` makes a fence
+`FENCED` only once the shard's primary has acknowledged that very fence.
 
 When a refresh fences a primary, the pooler drains before the call returns,
 the way every drain of the pooler runs (see
@@ -295,8 +378,13 @@ row names the new primary even if the old one's ack arrives late.
 One ack per shard is enough: every later primary starts with its gate unread
 and refuses work until it reads the fence. Deleting a fence deletes its acks,
 so a missing ack means no guarantee. Acks aren't in the routing snapshot and
-don't advance `routing_version`. Nothing reads them yet; the change that makes
-`FenceScopes` refresh the scope's poolers will wait for them.
+don't advance `routing_version`. `FenceScopes` reads them to decide when a
+fence is `FENCED`.
+
+**Rollout.** `FenceScopes` waits for every primary in scope to ack, which
+poolers do only from the version that added acks. Against an older pooler it
+fails at its deadline. Nothing in production calls `FenceScopes` yet; an
+operation that does must run only once every pooler of the database acks.
 
 A fence's progress, on the catalog primary:
 
@@ -310,7 +398,7 @@ JOIN multigres.shard s
  AND (f.shard_id IS NULL OR s.shard_id = f.shard_id)
 LEFT JOIN multigres.admission_fence_ack a
   ON a.fence_id = f.fence_id AND a.shard_id = s.shard_id
-WHERE s.state = 'active' OR s.shard_id = f.shard_id
+WHERE s.state <> 'retired'
 ORDER BY f.fence_id, s.shard_name;
 ```
 
@@ -348,7 +436,14 @@ the whole tablegroup:
 }
 ```
 
+`FenceScopes` also takes an optional `drainTimeout` (for example `"20s"`).
+It can run for up to that drain timeout plus 30 seconds. Neither multiadmin
+nor the catalog primary adds a deadline of its own, so a caller should set
+its own above that.
+
 Errors: a pooler that is not the catalog primary answers `UNAVAILABLE` to a
 rule or fence change (find the primary and retry); a stale expected version, a
-missing fence, or a change the catalog does not allow answers
-`FAILED_PRECONDITION`; a malformed request answers `INVALID_ARGUMENT`.
+missing fence, a fence lifted while `FenceScopes` waited, or a change the
+catalog does not allow answers `FAILED_PRECONDITION`; a malformed request
+answers `INVALID_ARGUMENT`; a `FenceScopes` whose shards did not all
+acknowledge in time answers `DEADLINE_EXCEEDED`.

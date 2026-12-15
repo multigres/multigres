@@ -27,8 +27,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
-
-	"github.com/multigres/multigres/go/tools/ctxutil"
 )
 
 func TestNewTelemetry(t *testing.T) {
@@ -548,7 +546,7 @@ func TestWrapSlogHandler_CompositeHandler(t *testing.T) {
 	err := setup.Telemetry.InitTelemetry(ctx, "test-service")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(ctxutil.Detach(ctx), 2*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		require.NoError(t, setup.Telemetry.ShutdownTelemetry(cleanupCtx))
 	})
@@ -612,7 +610,7 @@ func TestInitLogs_DefaultsToNone(t *testing.T) {
 	err := tel.InitTelemetry(ctx, "test-service")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(ctxutil.Detach(ctx), 2*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		require.NoError(t, tel.ShutdownTelemetry(cleanupCtx))
 	})

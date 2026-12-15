@@ -194,33 +194,73 @@ type MultipoolerManagerClient interface {
 	// DeleteRoutingRules deletes every routing rule of an operation, with the
 	// same rules as SetRoutingRules.
 	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
-	// FenceScopes raises an operation's admission fences on a list of scopes
-	// (whole tablegroups or shards) and advances the database's routing
-	// version, in one catalog write: every fence the call writes takes the same
-	// version, and a call it refuses writes none. Served, refused and retried
-	// like SetRoutingRules: scopes the operation has already fenced are
-	// skipped, and a call whose every scope is already fenced returns the
-	// current version and writes nothing. A malformed list (empty, or with two
-	// overlapping scopes) returns INVALID_ARGUMENT; a stale
-	// expected_routing_version, a finished operation, a tablegroup being
-	// dropped, or a fence of another unfinished operation on an
-	// overlapping scope (a whole-tablegroup fence overlaps every shard fence of
-	// the tablegroup) returns FAILED_PRECONDITION.
+	// FenceScopes fences an operation's scopes (whole tablegroups or shards)
+	// and returns once every shard in them is drained. It runs in three steps,
+	// holding no catalog lock between them:
 	//
-	// In this version FenceScopes records the fences as FENCED directly and
-	// refreshes no pooler: a pooler of a fenced scope enforces the fence only
-	// once it reads it (RefreshFences, or on start and promotion), so the
-	// caller must refresh every pooler of every scope before changing routing
-	// rules.
+	//  1. One catalog write records every fence of the call as FENCING, at one
+	//     new routing version V. Scopes the operation already holds FENCED are
+	//     skipped; scopes it holds FENCING (an earlier call that did not
+	//     finish) are kept with the acks they already have.
+	//  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+	//     every shard in scope, in parallel, and waits until each such shard
+	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
+	//     ack from every shard of the tablegroup that is preparing or active,
+	//     read when the acks are checked; a retired shard needs none. Shards
+	//     still missing an ack are refreshed again with backoff, finding their
+	//     primary again each time.
+	//  3. One catalog write moves every fence of the call to FENCED, at one new
+	//     routing version, which the call returns.
+	//
+	// Validation is done in step 1 and is that of SetRoutingRules: a malformed
+	// list (empty, or with two overlapping scopes) or drain_timeout returns
+	// INVALID_ARGUMENT; a stale expected_routing_version, a finished operation,
+	// a tablegroup being dropped, or a fence of another unfinished operation
+	// on an overlapping scope (a whole-tablegroup fence overlaps every shard
+	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
+	// scope is already FENCED returns the current version and writes nothing,
+	// whatever its expected_routing_version; one whose scopes are all held,
+	// some still FENCING, resumes at step 2 from the acks already recorded,
+	// whatever its expected_routing_version. A commit that fails is tried again
+	// while the wait lasts. A commit that lands is a success, even if the
+	// wait's deadline passes just after it.
+	//
+	// The wait is bounded by drain_timeout plus 30 seconds, for the snapshot
+	// reads, refreshes and acks around the drains, and by the caller's
+	// deadline. A caller should set its deadline above drain_timeout plus 30
+	// seconds. If a shard has not acknowledged by then, the call returns
+	// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or its own
+	// context's error if that ended first. It also ends early, with
+	// FAILED_PRECONDITION, if the operation lifts one of the call's fences
+	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
+	// not validate.
+	//
+	// Whenever the call fails after step 1, one catalog write deletes every
+	// fence of the call that is still FENCING, those it inserted and those it
+	// resumed, and their primaries are refreshed as after an unfence; a fence
+	// another call of the operation committed meanwhile is FENCED and stays.
+	// So a failed call leaves none of its scopes FENCING, except when this
+	// pooler stops being the catalog primary (UNAVAILABLE) or the deletion
+	// fails, which the error says. Whatever the failure, the caller then
+	// retries or calls UnfenceScopes, and both are safe: a retry resumes the
+	// fences left FENCING, or raises them again, and an unfence lifts whatever
+	// the operation still holds. A retry that raises again must carry a
+	// routing version read after the failure: the raise and the deletion have
+	// both advanced it.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
-	// it deletes them in one catalog write, at one new routing version. Scopes
-	// the operation holds no fence on are skipped, and a call with none to
-	// lift returns the current version and writes nothing. An operation that
-	// has finished may still lift its fences. The expected version is checked
-	// against the versions the lifted fences were set at, not the catalog's
-	// routing version (see UnfenceScopesRequest); a fence set after it returns
-	// FAILED_PRECONDITION.
+	// it deletes them in one catalog write, at one new routing version, with
+	// their acks. Scopes the operation holds no fence on are skipped, and a
+	// call with none to lift returns the current version and writes nothing.
+	// An operation that has finished may still lift its fences. The expected
+	// version is checked against the versions the lifted fences were set at,
+	// not the catalog's routing version (see UnfenceScopesRequest); a fence set
+	// after it returns FAILED_PRECONDITION.
+	//
+	// Once the delete commits, it calls RefreshFences on the routing primary of
+	// every shard of the lifted scopes, in parallel and for at most 5 seconds,
+	// so they reopen at once. It returns success whatever those calls do: a
+	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *connect.Request[multipoolermanagerdata.UnfenceScopesRequest]) (*connect.Response[multipoolermanagerdata.UnfenceScopesResponse], error)
 	// RefreshFences makes this pooler read the admission fences from its
 	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
@@ -748,33 +788,73 @@ type MultipoolerManagerHandler interface {
 	// DeleteRoutingRules deletes every routing rule of an operation, with the
 	// same rules as SetRoutingRules.
 	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
-	// FenceScopes raises an operation's admission fences on a list of scopes
-	// (whole tablegroups or shards) and advances the database's routing
-	// version, in one catalog write: every fence the call writes takes the same
-	// version, and a call it refuses writes none. Served, refused and retried
-	// like SetRoutingRules: scopes the operation has already fenced are
-	// skipped, and a call whose every scope is already fenced returns the
-	// current version and writes nothing. A malformed list (empty, or with two
-	// overlapping scopes) returns INVALID_ARGUMENT; a stale
-	// expected_routing_version, a finished operation, a tablegroup being
-	// dropped, or a fence of another unfinished operation on an
-	// overlapping scope (a whole-tablegroup fence overlaps every shard fence of
-	// the tablegroup) returns FAILED_PRECONDITION.
+	// FenceScopes fences an operation's scopes (whole tablegroups or shards)
+	// and returns once every shard in them is drained. It runs in three steps,
+	// holding no catalog lock between them:
 	//
-	// In this version FenceScopes records the fences as FENCED directly and
-	// refreshes no pooler: a pooler of a fenced scope enforces the fence only
-	// once it reads it (RefreshFences, or on start and promotion), so the
-	// caller must refresh every pooler of every scope before changing routing
-	// rules.
+	//  1. One catalog write records every fence of the call as FENCING, at one
+	//     new routing version V. Scopes the operation already holds FENCED are
+	//     skipped; scopes it holds FENCING (an earlier call that did not
+	//     finish) are kept with the acks they already have.
+	//  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+	//     every shard in scope, in parallel, and waits until each such shard
+	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
+	//     ack from every shard of the tablegroup that is preparing or active,
+	//     read when the acks are checked; a retired shard needs none. Shards
+	//     still missing an ack are refreshed again with backoff, finding their
+	//     primary again each time.
+	//  3. One catalog write moves every fence of the call to FENCED, at one new
+	//     routing version, which the call returns.
+	//
+	// Validation is done in step 1 and is that of SetRoutingRules: a malformed
+	// list (empty, or with two overlapping scopes) or drain_timeout returns
+	// INVALID_ARGUMENT; a stale expected_routing_version, a finished operation,
+	// a tablegroup being dropped, or a fence of another unfinished operation
+	// on an overlapping scope (a whole-tablegroup fence overlaps every shard
+	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
+	// scope is already FENCED returns the current version and writes nothing,
+	// whatever its expected_routing_version; one whose scopes are all held,
+	// some still FENCING, resumes at step 2 from the acks already recorded,
+	// whatever its expected_routing_version. A commit that fails is tried again
+	// while the wait lasts. A commit that lands is a success, even if the
+	// wait's deadline passes just after it.
+	//
+	// The wait is bounded by drain_timeout plus 30 seconds, for the snapshot
+	// reads, refreshes and acks around the drains, and by the caller's
+	// deadline. A caller should set its deadline above drain_timeout plus 30
+	// seconds. If a shard has not acknowledged by then, the call returns
+	// DEADLINE_EXCEEDED naming the shards that did not acknowledge, or its own
+	// context's error if that ended first. It also ends early, with
+	// FAILED_PRECONDITION, if the operation lifts one of the call's fences
+	// (UnfenceScopes) while it waits, and with INTERNAL if the catalog does
+	// not validate.
+	//
+	// Whenever the call fails after step 1, one catalog write deletes every
+	// fence of the call that is still FENCING, those it inserted and those it
+	// resumed, and their primaries are refreshed as after an unfence; a fence
+	// another call of the operation committed meanwhile is FENCED and stays.
+	// So a failed call leaves none of its scopes FENCING, except when this
+	// pooler stops being the catalog primary (UNAVAILABLE) or the deletion
+	// fails, which the error says. Whatever the failure, the caller then
+	// retries or calls UnfenceScopes, and both are safe: a retry resumes the
+	// fences left FENCING, or raises them again, and an unfence lifts whatever
+	// the operation still holds. A retry that raises again must carry a
+	// routing version read after the failure: the raise and the deletion have
+	// both advanced it.
 	FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error)
 	// UnfenceScopes lifts an operation's admission fences on a list of scopes:
-	// it deletes them in one catalog write, at one new routing version. Scopes
-	// the operation holds no fence on are skipped, and a call with none to
-	// lift returns the current version and writes nothing. An operation that
-	// has finished may still lift its fences. The expected version is checked
-	// against the versions the lifted fences were set at, not the catalog's
-	// routing version (see UnfenceScopesRequest); a fence set after it returns
-	// FAILED_PRECONDITION.
+	// it deletes them in one catalog write, at one new routing version, with
+	// their acks. Scopes the operation holds no fence on are skipped, and a
+	// call with none to lift returns the current version and writes nothing.
+	// An operation that has finished may still lift its fences. The expected
+	// version is checked against the versions the lifted fences were set at,
+	// not the catalog's routing version (see UnfenceScopesRequest); a fence set
+	// after it returns FAILED_PRECONDITION.
+	//
+	// Once the delete commits, it calls RefreshFences on the routing primary of
+	// every shard of the lifted scopes, in parallel and for at most 5 seconds,
+	// so they reopen at once. It returns success whatever those calls do: a
+	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *connect.Request[multipoolermanagerdata.UnfenceScopesRequest]) (*connect.Response[multipoolermanagerdata.UnfenceScopesResponse], error)
 	// RefreshFences makes this pooler read the admission fences from its
 	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads

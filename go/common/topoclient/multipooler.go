@@ -45,10 +45,11 @@ func NewMultipooler(name, cell, host string) *clustermetadatapb.Multipooler {
 		// The pooler process is up but postgres readiness has not yet been
 		// confirmed; the manager transitions this to ACTIVE once the
 		// pgMonitor observes postgres responding. The timestamp is set at
-		// construction time rather than at write time — the caller
-		// (registerFunc) invokes RegisterMultipooler within microseconds
-		// of the factory call, so the difference is negligible and avoids
-		// plumbing a clock through the factory's call sites.
+		// construction time rather than at write time, which avoids plumbing
+		// a clock through the factory's call sites. The record is registered
+		// once the process serves, so the stamp can be older than the first
+		// write by the time startup takes (up to the manager's load timeout);
+		// it marks when the process began starting, not when it registered.
 		LifecycleStatus: &clustermetadatapb.PoolerLifecycle{
 			Status:  clustermetadatapb.PoolerLifecycleStatus_LIFECYCLE_STARTING,
 			Reason:  "process starting",

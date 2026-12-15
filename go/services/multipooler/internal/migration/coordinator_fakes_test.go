@@ -98,7 +98,7 @@ func (f *fakeStore) ListConnections(context.Context) ([]*Connection, error) {
 	return out, nil
 }
 
-func (f *fakeStore) EnsureSchema(context.Context) error { return f.ensureErr }
+func (f *fakeStore) EnsureSchemaForTenure(context.Context) error { return f.ensureErr }
 
 // Forget is a no-op: fakeStore keeps no cache in front of its map.
 func (f *fakeStore) Forget() {}
@@ -242,6 +242,8 @@ type fakeTarget struct {
 
 	status    *SubscriptionStatus
 	statusErr error
+	// statusErrBySub fails SubscriptionStatus for the named subscriptions only.
+	statusErrBySub map[string]error
 
 	subExists     bool
 	subExistsErr  error
@@ -378,7 +380,10 @@ func (t *fakeTarget) DropSubscription(context.Context, string) error {
 	return t.dropSubErr
 }
 
-func (t *fakeTarget) SubscriptionStatus(context.Context, string) (*SubscriptionStatus, error) {
+func (t *fakeTarget) SubscriptionStatus(_ context.Context, sub string) (*SubscriptionStatus, error) {
+	if err := t.statusErrBySub[sub]; err != nil {
+		return nil, err
+	}
 	if t.statusErr != nil {
 		return nil, t.statusErr
 	}

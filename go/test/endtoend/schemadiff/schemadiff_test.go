@@ -25,8 +25,10 @@ package schemadiff
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,6 +193,95 @@ func TestDiffConverges(t *testing.T) {
 				"ALTER TABLE c ALTER COLUMN pid TYPE bigint",
 			},
 		},
+		{
+			name: "equivalent views and functions",
+			have: `CREATE TABLE t (a integer, b text);
+				CREATE VIEW v AS SELECT a, b FROM t WHERE a > 0;
+				CREATE FUNCTION f(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT x + 1'`,
+			want: `CREATE TABLE t (a integer, b text);
+				CREATE   VIEW v AS   select t.a, t.b from t where (t.a > 0);
+				CREATE OR REPLACE FUNCTION f(x int4) RETURNS int4 IMMUTABLE LANGUAGE sql AS 'SELECT x + 1'`,
+		},
+		{
+			name: "new views and functions, dependencies first",
+			have: `CREATE TABLE t (a integer)`,
+			want: `CREATE TABLE t (a integer);
+				CREATE FUNCTION f(x integer) RETURNS integer LANGUAGE sql IMMUTABLE RETURN x + 1;
+				CREATE VIEW a AS SELECT f(a) AS fa FROM t;
+				CREATE VIEW b AS SELECT fa FROM a;
+				CREATE FUNCTION g() RETURNS boolean LANGUAGE plpgsql AS $fn$ BEGIN RETURN true; END $fn$;
+				REVOKE EXECUTE ON FUNCTION g() FROM PUBLIC;
+				CREATE PROCEDURE p() LANGUAGE sql AS $$SELECT 1$$`,
+			changes: []string{
+				"CREATE OR REPLACE FUNCTION f(x integer)\n RETURNS integer\n LANGUAGE sql\n IMMUTABLE\nRETURN (x + 1)",
+				"CREATE OR REPLACE FUNCTION g()\n RETURNS boolean\n LANGUAGE plpgsql\nAS $function$ BEGIN RETURN true; END $function$",
+				"REVOKE EXECUTE ON FUNCTION g() FROM PUBLIC",
+				"CREATE OR REPLACE PROCEDURE p()\n LANGUAGE sql\nAS $procedure$SELECT 1$procedure$",
+				"CREATE VIEW a AS SELECT f(a) AS fa\n   FROM t",
+				"CREATE VIEW b AS SELECT fa\n   FROM a",
+			},
+		},
+		{
+			name: "changed view rebuilds the view on it",
+			have: `CREATE TABLE t (a integer);
+				CREATE VIEW a AS SELECT a FROM t;
+				CREATE VIEW b AS SELECT a FROM a`,
+			want: `CREATE TABLE t (a integer);
+				CREATE VIEW a AS SELECT a, a + 1 AS next FROM t;
+				CREATE VIEW b AS SELECT a FROM a`,
+			changes: []string{
+				"DROP VIEW b",
+				"DROP VIEW a",
+				"CREATE VIEW a AS SELECT a,\n    a + 1 AS next\n   FROM t",
+				"CREATE VIEW b AS SELECT a\n   FROM a",
+			},
+		},
+		{
+			name: "retyped column rebuilds the views and functions on its table",
+			have: `CREATE TABLE t (a integer, b text);
+				CREATE VIEW v AS SELECT a FROM t;
+				CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(a) FROM t; END;
+				INSERT INTO t VALUES (1, 'x')`,
+			want: `CREATE TABLE t (a bigint);
+				CREATE VIEW v AS SELECT a FROM t;
+				CREATE FUNCTION f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(a) FROM t; END`,
+			changes: []string{
+				"DROP VIEW v",
+				"DROP FUNCTION f()",
+				"ALTER TABLE t DROP COLUMN b",
+				"ALTER TABLE t ALTER COLUMN a TYPE bigint",
+				"CREATE VIEW v AS SELECT a\n   FROM t",
+				"CREATE OR REPLACE FUNCTION f()\n RETURNS bigint\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT count(t.a) AS count\n    FROM t;\nEND",
+			},
+		},
+		{
+			name: "a column no view or function uses changes without a rebuild",
+			have: `CREATE TABLE t (a integer, b text, c integer);
+				CREATE VIEW v AS SELECT a FROM t;
+				CREATE FUNCTION rows() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'`,
+			want: `CREATE TABLE t (a integer, c bigint);
+				CREATE VIEW v AS SELECT a FROM t;
+				CREATE FUNCTION rows() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'`,
+			changes: []string{
+				"ALTER TABLE t DROP COLUMN b",
+				"ALTER TABLE t ALTER COLUMN c TYPE bigint",
+			},
+		},
+		{
+			name: "function body and privilege changes",
+			have: `CREATE FUNCTION g() RETURNS boolean LANGUAGE plpgsql AS $fn$ BEGIN RETURN true; END $fn$;
+				CREATE FUNCTION h() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+				CREATE VIEW dropped AS SELECT 1 AS one`,
+			want: `CREATE FUNCTION g() RETURNS boolean LANGUAGE plpgsql AS $fn$ BEGIN RETURN false; END $fn$;
+				CREATE FUNCTION h() RETURNS integer LANGUAGE sql AS 'SELECT 1';
+				REVOKE EXECUTE ON FUNCTION h() FROM PUBLIC`,
+			changes: []string{
+				"DROP VIEW dropped",
+				"DROP FUNCTION g()",
+				"CREATE OR REPLACE FUNCTION g()\n RETURNS boolean\n LANGUAGE plpgsql\nAS $function$ BEGIN RETURN false; END $function$",
+				"REVOKE EXECUTE ON FUNCTION h() FROM PUBLIC",
+			},
+		},
 	}
 
 	ctx := t.Context()
@@ -263,6 +354,89 @@ func TestIntrospectRefusesPartitionedTables(t *testing.T) {
 	run(t, ctx, c, "CREATE SCHEMA s; CREATE TABLE s.t (id int) PARTITION BY RANGE (id)")
 	_, err := schemadiff.Introspect(ctx, c, "s")
 	require.ErrorContains(t, err, "s.t is partitioned")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+}
+
+func TestIntrospectRefusesWhatItCannotModel(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	run(t, ctx, c, "CREATE ROLE reader")
+	for _, tt := range []struct {
+		ddl, err string
+	}{
+		{"CREATE MATERIALIZED VIEW s.m AS SELECT 1 AS one", "s.m is a materialized view"},
+		{"CREATE VIEW s.v WITH (security_barrier) AS SELECT 1 AS one", "view s.v has options (security_barrier=true)"},
+		{"CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT ON s.v TO reader", "view s.v has grants"},
+		{"CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'; GRANT EXECUTE ON FUNCTION s.f() TO reader", "function s.f() has grants"},
+		{"CREATE AGGREGATE s.total(integer) (SFUNC = int4pl, STYPE = integer)", "s.total(integer) is an aggregate or window function"},
+		{"CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'; COMMENT ON FUNCTION s.f() IS 'x'", "function s.f() has a comment"},
+		{"CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT (one) ON s.v TO reader", "view s.v has column grants"},
+		{"CREATE VIEW s.v AS SELECT 1 AS one; COMMENT ON VIEW s.v IS 'x'", "view s.v has comments"},
+		{
+			"CREATE TABLE s.t (a integer); CREATE VIEW s.v AS SELECT a FROM s.t; " +
+				"CREATE RULE r AS ON INSERT TO s.v DO INSTEAD INSERT INTO s.t VALUES (NEW.a)",
+			"view s.v has rules",
+		},
+		{
+			"CREATE FUNCTION s.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; " +
+				"CREATE VIEW s.v AS SELECT 1 AS one; " +
+				"CREATE TRIGGER tr INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION s.tf()",
+			"view s.v has triggers",
+		},
+		{
+			// The GROUP BY is valid only because id is the primary key.
+			"CREATE TABLE s.t (id integer PRIMARY KEY, x integer); CREATE VIEW s.v AS SELECT id, x FROM s.t GROUP BY id",
+			"view s.v depends on constraint t_pkey of table t",
+		},
+	} {
+		t.Run(tt.err, func(t *testing.T) {
+			run(t, ctx, c, "BEGIN")
+			defer run(t, ctx, c, "ROLLBACK")
+			run(t, ctx, c, "CREATE SCHEMA s; "+tt.ddl)
+			_, err := schemadiff.Introspect(ctx, c, "s")
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+}
+
+func TestIntrospectRecordsUses(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	run(t, ctx, c, "BEGIN")
+	defer run(t, ctx, c, "ROLLBACK")
+	run(t, ctx, c, `CREATE SCHEMA s; SET LOCAL search_path = s;
+		CREATE FUNCTION f(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+		CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+		CREATE TABLE t (a integer DEFAULT f(1), b integer CHECK (f(b) > 0), c integer);
+		CREATE INDEX t_c ON t (f(c));
+		CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf();
+		CREATE VIEW v AS SELECT a, b FROM t;
+		CREATE FUNCTION rows() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t';
+		SET LOCAL search_path = public`)
+
+	s, err := schemadiff.Introspect(ctx, c, "s")
+	require.NoError(t, err)
+	// The default, CHECK and index call f, and the trigger tf.
+	assert.Equal(t, []schemadiff.Use{
+		{Kind: schemadiff.UseFunction, Name: "f(integer)"},
+		{Kind: schemadiff.UseFunction, Name: "tf()"},
+	}, s.Tables["t"].Uses)
+	// The view uses the columns it reads; the function the table's row type.
+	assert.Equal(t, []schemadiff.Use{
+		{Kind: schemadiff.UseTable, Name: "t", Column: "a"},
+		{Kind: schemadiff.UseTable, Name: "t", Column: "b"},
+	}, s.Views["v"].Uses)
+	assert.Equal(t, []schemadiff.Use{{Kind: schemadiff.UseTable, Name: "t"}}, s.Functions["rows()"].Uses)
+
+	// Changing f would drop it while t calls it.
+	want := *s
+	want.Functions = maps.Clone(s.Functions)
+	changed := *s.Functions["f(integer)"]
+	changed.Definition = strings.Replace(changed.Definition, "SELECT $1", "SELECT $1 + 1", 1)
+	want.Functions["f(integer)"] = &changed
+	_, err = schemadiff.Diff(s, &want, schemadiff.Options{})
+	require.ErrorContains(t, err, "table t calls function f(integer)")
 	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
 }
 

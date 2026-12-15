@@ -46,7 +46,8 @@ type Snapshot struct {
 	// routingRules is every routing rule, ordered by id.
 	routingRules []*RoutingRule
 	// fences is every admission fence, ordered by id.
-	fences []*Fence
+	fences     []*Fence
+	fencesByID map[int64]*Fence
 }
 
 // tableName keys Snapshot.tables. It is unexported on purpose: callers look a
@@ -294,13 +295,12 @@ func (s *Snapshot) addFences(fences []*shardingcatalogpb.Fence) error {
 			shardsByID[sh.id] = sh
 		}
 	}
-	ids := make(map[int64]struct{}, len(fences))
+	s.fencesByID = make(map[int64]*Fence, len(fences))
 	for _, f := range fences {
 		id := f.GetFenceId()
-		if _, dup := ids[id]; dup {
+		if _, dup := s.fencesByID[id]; dup {
 			return mterrors.NewInvalidShardingCatalogSnapshot("fence id %d is repeated", id)
 		}
-		ids[id] = struct{}{}
 		g, ok := s.tableGroupsByID[f.GetTablegroupId()]
 		if !ok {
 			return mterrors.NewInvalidShardingCatalogSnapshot("fence %d refers to tablegroup %d, which does not exist", id, f.GetTablegroupId())
@@ -333,6 +333,7 @@ func (s *Snapshot) addFences(fences []*shardingcatalogpb.Fence) error {
 			g.fence = fence
 		}
 		s.fences = append(s.fences, fence)
+		s.fencesByID[id] = fence
 	}
 	slices.SortFunc(s.fences, func(a, b *Fence) int { return cmp.Compare(a.id, b.id) })
 	return nil
@@ -519,6 +520,12 @@ func (s *Snapshot) RoutingRules() []*RoutingRule { return s.routingRules }
 // Fences returns every admission fence, in any state and of any scope,
 // ordered by id.
 func (s *Snapshot) Fences() []*Fence { return s.fences }
+
+// FenceByID returns the fence with catalog id id.
+func (s *Snapshot) FenceByID(id int64) (*Fence, bool) {
+	f, ok := s.fencesByID[id]
+	return f, ok
+}
 
 // TableGroupByName returns the tablegroup with the given name, in any state.
 func (s *Snapshot) TableGroupByName(name string) (*TableGroup, bool) {
@@ -725,6 +732,15 @@ func (f *Fence) TableGroup() *TableGroup { return f.tableGroup }
 
 // Shard is the fenced shard, nil for a fence on the whole tablegroup.
 func (f *Fence) Shard() *Shard { return f.shard }
+
+// Shards returns the shards the fence covers, in any state: its shard, or
+// every shard of its tablegroup, ordered by id.
+func (f *Fence) Shards() []*Shard {
+	if f.shard != nil {
+		return []*Shard{f.shard}
+	}
+	return f.tableGroup.shards
+}
 
 // State is the fence's state.
 func (f *Fence) State() shardingcatalogpb.FenceState { return f.state }

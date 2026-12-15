@@ -33,6 +33,7 @@ export PGPROTO_VER
 
 # List of all commands to build
 CMDS = multigateway multipooler pgctld multiorch multigres multiadmin portpoolserver minigres
+CMD_PACKAGES := $(addprefix ./go/cmd/,$(CMDS))
 BIN_DIR = bin
 
 GIT_COMMIT ?= unknown
@@ -67,7 +68,7 @@ PROTO_SRCS = $(shell find proto -name '*.proto')
 PROTO_GO_OUTS = pb
 
 # Proto source files for TypeScript generation (exclude google vendor protos)
-PROTO_TS_SRCS = $(MTROOT)/proto/multiadminservice.proto $(MTROOT)/proto/migratorservice.proto $(MTROOT)/proto/clustermetadata.proto $(MTROOT)/proto/multigatewaymanagerdata.proto $(MTROOT)/proto/multipoolermanagerdata.proto $(MTROOT)/proto/shardingcatalog.proto
+PROTO_TS_SRCS = $(MTROOT)/proto/multiadminservice.proto $(MTROOT)/proto/migratorservice.proto $(MTROOT)/proto/clustermetadata.proto $(MTROOT)/proto/consensus_state.proto $(MTROOT)/proto/pooler_signals.proto $(MTROOT)/proto/multigatewaymanagerdata.proto $(MTROOT)/proto/multipoolermanagerdata.proto $(MTROOT)/proto/shardingcatalog.proto
 TS_PROTO_ES_PLUGIN = $(MTROOT)/web/multiadmin/node_modules/.bin/protoc-gen-es
 TS_CONNECT_ES_PLUGIN = $(MTROOT)/web/multiadmin/node_modules/.bin/protoc-gen-connect-es
 TS_PROTO_OUT = $(MTROOT)/web/multiadmin/lib/api/generated
@@ -161,26 +162,26 @@ TEST_BUILD_TAGS := faultinject
 # Build Go binaries only (debug, with symbols)
 build: ## Build Go binaries (debug, with symbols).
 	mkdir -p $(BIN_DIR)
-	@for cmd in $(CMDS); do \
-		echo "Building $$cmd (debug)"; \
-		go build -tags "$(TEST_BUILD_TAGS)" -o $(BIN_DIR)/$$cmd ./go/cmd/$$cmd; \
-	done
+	go build -tags "$(TEST_BUILD_TAGS)" -o $(BIN_DIR)/ $(CMD_PACKAGES)
+ifneq ($(filter pgctld,$(CMDS)),)
+	./tools/install-wal-commands.sh $(BIN_DIR)
+endif
 
 # Build Go binaries with coverage
 build-coverage:
-	mkdir -p bin/cov/
-	@for cmd in $(CMDS); do \
-		echo "Building $$cmd (coverage)"; \
-		go build -tags "$(TEST_BUILD_TAGS)" -cover -covermode=atomic -coverpkg=./... -o $(BIN_DIR)/cov/$$cmd ./go/cmd/$$cmd; \
-	done
+	mkdir -p $(BIN_DIR)/cov
+	go build -tags "$(TEST_BUILD_TAGS)" -cover -covermode=atomic -coverpkg=./... -o $(BIN_DIR)/cov/ $(CMD_PACKAGES)
+ifneq ($(filter pgctld,$(CMDS)),)
+	./tools/install-wal-commands.sh $(BIN_DIR)/cov
+endif
 
 # Build Go binaries only (release, static, stripped)
 build-release: ## Build Go binaries (release, static, stripped).
 	mkdir -p $(BIN_DIR)
-	@for cmd in $(CMDS); do \
-		echo "Building $$cmd (release)"; \
-		CGO_ENABLED=0 go build -ldflags="$(RELEASE_LDFLAGS)" -o $(BIN_DIR)/$$cmd ./go/cmd/$$cmd; \
-	done
+	CGO_ENABLED=0 go build -ldflags="$(RELEASE_LDFLAGS)" -o $(BIN_DIR)/ $(CMD_PACKAGES)
+ifneq ($(filter pgctld,$(CMDS)),)
+	./tools/install-wal-commands.sh $(BIN_DIR)
+endif
 
 # Build everything (proto + parser + binaries)
 build-all: proto parser metrics pgcatalog build ## Build everything (proto + parser + metrics + pgcatalog + binaries).
@@ -195,10 +196,11 @@ images:
 
 # Install binaries to GOPATH/bin
 install: ## Install binaries to GOPATH/bin.
-	@for cmd in $(CMDS); do \
-		echo "Installing $$cmd"; \
-		go install ./go/cmd/$$cmd; \
-	done
+	go install $(CMD_PACKAGES)
+ifneq ($(filter pgctld,$(CMDS)),)
+	@bin=$$(go env GOBIN); if [ -z "$$bin" ]; then gp=$$(go env GOPATH); bin=$${gp%%:*}/bin; fi; \
+		./tools/install-wal-commands.sh "$$bin"
+endif
 
 ##@ Linting
 
@@ -318,6 +320,7 @@ clean: ## Remove build artifacts and temp files.
 		echo "Removing $(BIN_DIR)/$$cmd"; \
 		rm -f $(BIN_DIR)/$$cmd; \
 	done
+	rm -f $(BIN_DIR)/pgbackrest-archive-wal $(BIN_DIR)/pgbackrest-restore-wal
 
 # Clean build and dependencies
 clean-all: clean ## Remove build dependencies and distribution files.

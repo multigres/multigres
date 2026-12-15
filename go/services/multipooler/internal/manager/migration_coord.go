@@ -18,6 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -26,6 +29,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 	"github.com/multigres/multigres/go/tools/pgutil"
 	"github.com/multigres/multigres/go/tools/retry"
+	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
 // migrationReconcileInterval is the period of the migration reconcile poller.
@@ -56,7 +60,7 @@ func (pm *MultipoolerManager) StartMigrationCoordinator() {
 // StartMigrationCoordinator on initial enable and from openLocked on every
 // re-open.
 func (pm *MultipoolerManager) startMigrationReconcilePollerLocked() {
-	go pm.runMigrationReconcile(pm.ctx, migrationReconcileInterval)
+	go pm.runMigrationReconcile(telemetry.WithTask(pm.ctx, "migration-reconcile"), migrationReconcileInterval)
 }
 
 // defaultGatewayPostgresPort is the multigateway's default Postgres-protocol
@@ -147,7 +151,9 @@ func (pm *MultipoolerManager) MigrationCoordinatorIfPrimary(ctx context.Context)
 	if coord == nil {
 		return nil, errors.New("migration coordinator not available: query service not open")
 	}
-	pm.ensureMigrationSchema(ctx, coord)
+	if err := pm.ensureMigrationSchema(ctx, coord); err != nil {
+		return nil, err
+	}
 	return coord, nil
 }
 
@@ -164,9 +170,25 @@ func (pm *MultipoolerManager) forgetMigrationState() {
 	coord := pm.migrationCoord
 	pm.migrationSchemaEnsured = false
 	pm.mu.Unlock()
+	pm.migrationReconcileLog.reset()
 	if coord != nil {
 		coord.ForgetCachedMigrations()
 	}
+}
+
+// Consecutive failed attempts are tracked separately for serving transitions
+// and tenures. An RPC retry cannot clear or mask a blocked serving transition.
+const schemaFailureAlertEvery = 3
+
+func (pm *MultipoolerManager) reportMigrationEnsure(ctx context.Context, failures *atomic.Uint64, path string, err error) error {
+	if err == nil {
+		failures.Store(0)
+		return nil
+	}
+	if n := failures.Add(1); n%schemaFailureAlertEvery == 0 {
+		pm.logger.ErrorContext(ctx, "migration schema upgrade still pending", "path", path, "attempts", n, "error", err)
+	}
+	return err
 }
 
 // ensureMigrationSchema runs EnsureSchema at most once per primary tenure
@@ -181,23 +203,25 @@ func (pm *MultipoolerManager) forgetMigrationState() {
 // absent. Off the catalog shard that is the normal state, and the schema is
 // ensured. On the catalog shard it means the catalog ensure has not completed,
 // so it is retried on the next call rather than leaving stat_migration
-// uncreated.
-func (pm *MultipoolerManager) ensureMigrationSchema(ctx context.Context, coord *migration.Coordinator) {
+// uncreated. Return the ensure error so RPCs and the reconcile tick stop before reading.
+func (pm *MultipoolerManager) ensureMigrationSchema(ctx context.Context, coord *migration.Coordinator) error {
 	pm.mu.Lock()
 	ensured := pm.migrationSchemaEnsured
 	pm.mu.Unlock()
 	if ensured {
-		return
+		return nil
 	}
-	if err := coord.EnsureSchema(ctx); err != nil {
+	attempt, cancel := context.WithTimeout(ctx, migrationSchemaTimeout)
+	defer cancel()
+	if err := coord.EnsureSchema(attempt); err != nil {
 		if !errors.Is(err, migration.ErrNoConnectionsTable) || pm.isCatalogShard() {
-			pm.logger.WarnContext(ctx, "ensure migration schema failed", "error", err)
-			return // not marked ensured; retried on next call
+			return pm.reportMigrationEnsure(ctx, &pm.tenureSchemaFailures, "primary tenure", err)
 		}
 	}
 	pm.mu.Lock()
 	pm.migrationSchemaEnsured = true
 	pm.mu.Unlock()
+	return pm.reportMigrationEnsure(ctx, &pm.tenureSchemaFailures, "primary tenure", nil)
 }
 
 // migrationHoldState is the three-state result of resolving the migration
@@ -272,19 +296,19 @@ func (pm *MultipoolerManager) migrationServingHold() bool {
 // failure could let a DRAINING pooler reconcile back to SERVING
 // mid-migration. It is a single count over a tiny table and never touches
 // the state-manager lock.
-func (pm *MultipoolerManager) refreshMigrationHold(ctx context.Context) {
+func (pm *MultipoolerManager) refreshMigrationHold(ctx context.Context) error {
 	if pm.IsUnmanaged() {
 		// An unmanaged pooler's database is external: no migration state of ours lives
 		// there, so nothing holds it, and it is never queried for that state.
 		pm.migrationImportHold.Store(int32(migrationHoldNotHeld))
-		return
+		return nil
 	}
 	qs := pm.internalQueryService()
 	if qs == nil {
 		// Connection pools not yet open at startup, or otherwise unavailable: the
 		// same ambiguous-read-failure case the docstring above describes. Leave the
 		// hold at its last known value rather than resolving it.
-		return
+		return errors.New("migration hold: query service unavailable")
 	}
 	res, err := qs.QueryAdmin(ctx,
 		"SELECT count(*) FROM multigres.migration WHERE migration_phase != 'EXPORTING'")
@@ -293,21 +317,23 @@ func (pm *MultipoolerManager) refreshMigrationHold(ctx context.Context) {
 			// multigres.migration absent: the migrator has never been used on this
 			// shard, the common case for most poolers.
 			pm.migrationImportHold.Store(int32(migrationHoldNotHeld))
+			return nil
 		}
-		return
+		return fmt.Errorf("read migration hold: %w", err)
 	}
 	var n int64
 	if err := executor.ScanSingleRow(res, &n); err != nil {
 		// A decode failure here is the same kind of ambiguous read failure the
 		// docstring above describes for QueryAdmin itself: leave the hold at
 		// its last known value rather than resolving it.
-		return
+		return fmt.Errorf("read migration hold: %w", err)
 	}
 	if n > 0 {
 		pm.migrationImportHold.Store(int32(migrationHoldHeld))
 	} else {
 		pm.migrationImportHold.Store(int32(migrationHoldNotHeld))
 	}
+	return nil
 }
 
 // resolveMigrationHoldBeforeServing makes a few quick, local attempts to
@@ -329,7 +355,7 @@ func (pm *MultipoolerManager) refreshMigrationHold(ctx context.Context) {
 // tick resolves it once connections are up, same as before this existed.
 func (pm *MultipoolerManager) resolveMigrationHoldBeforeServing(ctx context.Context) {
 	if pm.internalQueryService() == nil {
-		pm.refreshMigrationHold(ctx)
+		_ = pm.refreshMigrationHold(ctx)
 		return
 	}
 	timeoutCtx, cancel := context.WithTimeout(ctx, migrationHoldResolveTimeout)
@@ -339,7 +365,7 @@ func (pm *MultipoolerManager) resolveMigrationHoldBeforeServing(ctx context.Cont
 		if err != nil {
 			return
 		}
-		pm.refreshMigrationHold(timeoutCtx)
+		_ = pm.refreshMigrationHold(timeoutCtx)
 		if migrationHoldState(pm.migrationImportHold.Load()) != migrationHoldUnknown {
 			return
 		}
@@ -389,7 +415,9 @@ func (pm *MultipoolerManager) drainForMigrationImport(ctx context.Context) error
 func (pm *MultipoolerManager) releaseForMigrationExport(ctx context.Context) error {
 	// Recompute from the table rather than blindly clearing: another migration on
 	// this shard may still be importing and must keep the hold.
-	pm.refreshMigrationHold(ctx)
+	if err := pm.refreshMigrationHold(ctx); err != nil {
+		return err
+	}
 	lockCtx, err := pm.actionLock.Acquire(ctx, "MigrationExportRelease")
 	if err != nil {
 		return err
@@ -398,11 +426,118 @@ func (pm *MultipoolerManager) releaseForMigrationExport(ctx context.Context) err
 	return pm.stateManager.ReconcileMigrationHold(lockCtx, pm.migrationServingHold())
 }
 
-// runMigrationReconcile is the reconcile poller. Each tick, if this pooler is
-// the primary of the catalog shard, it advances in-flight migrations and
-// resumes coordination, which is what picks a migration up on a newly promoted
-// primary. On a standby every tick is a cheap no-op, and it does nothing off the
-// catalog shard, where migrations are not supported.
+// errMigrationCoordinatorNotReady means the query service is not up yet, so
+// the tick is skipped without touching the poller's error history.
+var errMigrationCoordinatorNotReady = errors.New("migration coordinator not ready")
+
+// runMigrationReconcileOnce is one tick of the reconcile poller. If this
+// pooler is the primary of the catalog shard it ensures the migration schema
+// and advances in-flight migrations, which is what picks a migration up on a
+// newly promoted primary. It does nothing off the catalog shard, where
+// migrations are not supported, and returns a role mismatch on a standby.
+//
+// It does not log the outcome. The error covers everything that went wrong in
+// the tick, and the results are the per-migration outcomes of a successful
+// listing. A schema failure ends the tick before anything is read.
+func (pm *MultipoolerManager) runMigrationReconcileOnce(ctx context.Context) (map[int64]migration.ReconcileResult, error) {
+	if err := pm.checkPrimaryGuardrails(ctx); err != nil {
+		return nil, err
+	}
+	coord := pm.migrationCoordinator()
+	if coord == nil {
+		return nil, errMigrationCoordinatorNotReady
+	}
+
+	if err := pm.ensureMigrationSchema(ctx, coord); err != nil {
+		return nil, err
+	}
+	if !pm.isCatalogShard() {
+		// Migrations run on the catalog shard: their connections live in
+		// multigres.connections, which exists there only.
+		return nil, nil
+	}
+	return coord.Reconcile(ctx)
+}
+
+// migrationReconcileLog remembers what the reconcile poller last reported, so
+// a failure that persists across ticks is logged once when it starts or
+// changes, and once at info when it clears. It is reset on promotion so a
+// failure that outlives a primary tenure logs afresh in the next one.
+type migrationReconcileLog struct {
+	mu sync.Mutex
+	// generation counts resets, so a tick that started before one cannot report
+	// into the next tenure.
+	generation  uint64
+	lastErr     string
+	lastResults map[int64]migration.ReconcileResult
+}
+
+func (l *migrationReconcileLog) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.resetLocked()
+}
+
+func (l *migrationReconcileLog) resetLocked() {
+	l.generation++
+	l.lastErr, l.lastResults = "", nil
+}
+
+// current returns the generation a tick must capture before it starts.
+func (l *migrationReconcileLog) current() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.generation
+}
+
+// report logs the outcome of one tick that started in the given generation. A
+// tick from an earlier generation is dropped, a tick that was skipped because
+// the coordinator is not ready leaves the history alone, and a role mismatch
+// ends the tenure, so it resets it.
+func (l *migrationReconcileLog) report(ctx context.Context, logger *slog.Logger, generation uint64, results map[int64]migration.ReconcileResult, err error) {
+	if errors.Is(err, errMigrationCoordinatorNotReady) {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if generation != l.generation {
+		return
+	}
+	if isRoleMismatch(err) {
+		l.resetLocked()
+		return
+	}
+
+	msg := errString(err)
+	switch {
+	case msg != "" && msg != l.lastErr:
+		logger.WarnContext(ctx, "migration reconcile pass failed",
+			"operation", "migration_reconcile", "error", err)
+	case msg == "" && l.lastErr != "":
+		logger.InfoContext(ctx, "migration reconcile pass succeeded again")
+	}
+	l.lastErr = msg
+
+	if results == nil {
+		return // nothing was listed this tick
+	}
+	for id, result := range results {
+		prev := l.lastResults[id]
+		switch {
+		case result.Err != nil && (prev.Err == nil ||
+			prev.Phase != result.Phase || errString(prev.Err) != errString(result.Err)):
+			logger.WarnContext(ctx, "reconcile migration failed",
+				"migration", id, "phase", result.Phase, "error", result.Err)
+		case result.Err == nil && prev.Err != nil:
+			logger.InfoContext(ctx, "reconcile migration succeeded again",
+				"migration", id, "phase", result.Phase)
+		}
+	}
+	l.lastResults = results
+}
+
+// runMigrationReconcile is the reconcile poller: it runs a tick on every
+// interval and logs what changed since the last one.
 func (pm *MultipoolerManager) runMigrationReconcile(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -411,28 +546,9 @@ func (pm *MultipoolerManager) runMigrationReconcile(ctx context.Context, interva
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := pm.checkPrimaryGuardrails(ctx); err != nil {
-				// A role mismatch is an expected timer skip. A failed probe
-				// must remain visible rather than looking like a standby.
-				if !isRoleMismatch(err) {
-					pm.logger.ErrorContext(ctx, "failed to check recovery status for migration reconcile",
-						"operation", "migration_reconcile", "error", err)
-				}
-				continue
-			}
-			coord := pm.migrationCoordinator()
-			if coord == nil {
-				continue // query service not ready
-			}
-			pm.ensureMigrationSchema(ctx, coord)
-			if !pm.isCatalogShard() {
-				// Migrations run on the catalog shard: their connections live in
-				// multigres.connections, which exists there only.
-				continue
-			}
-			if err := coord.Reconcile(ctx); err != nil {
-				pm.logger.WarnContext(ctx, "migration reconcile failed", "error", err)
-			}
 		}
+		generation := pm.migrationReconcileLog.current()
+		results, err := pm.runMigrationReconcileOnce(ctx)
+		pm.migrationReconcileLog.report(ctx, pm.logger, generation, results, err)
 	}
 }

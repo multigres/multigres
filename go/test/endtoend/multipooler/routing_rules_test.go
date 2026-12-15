@@ -15,6 +15,7 @@
 package multipooler
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"sync"
@@ -28,6 +29,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	multipoolermanagerpb "github.com/multigres/multigres/go/pb/multipoolermanager"
@@ -96,14 +99,56 @@ func (c routingClients) snapshot(t *testing.T) *multiadminpb.GetRoutingRulesResp
 }
 
 // fence raises op's fences on scopes in one call at expected, and returns
-// the routing version it leaves.
+// the routing version at which they are FENCED.
+//
+// FenceScopes waits for the primary of every shard in scope to acknowledge.
+// The tests' fixture tablegroups (every tablegroup but default) have no
+// poolers, so while the call runs the test stands in for theirs: it
+// acknowledges each of op's FENCING fences on them for every shard that
+// needs it, as a drained primary would. default's primary acknowledges for
+// itself.
 func (c routingClients) fence(t *testing.T, op string, expected int64, scopes ...*mdpb.FenceScopeSpec) int64 {
 	t.Helper()
-	resp, err := c.manager.FenceScopes(t.Context(), &mdpb.FenceScopesRequest{
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go c.standInAcks(ctx, op)
+	resp, err := c.manager.FenceScopes(ctx, &mdpb.FenceScopesRequest{
 		Database: routingE2EDatabase, OperationId: op, ExpectedRoutingVersion: expected, Scopes: scopes,
 	})
 	require.NoError(t, err, "fence %v for %s", scopes, op)
 	return resp.GetRoutingVersion()
+}
+
+// standInAcks acknowledges, until ctx ends, op's FENCING fences on every
+// tablegroup but default, for each of their shards that is not retired.
+func (c routingClients) standInAcks(ctx context.Context, op string) {
+	for {
+		resp, err := c.manager.GetRoutingSnapshot(ctx, &mdpb.GetRoutingSnapshotRequest{})
+		if err == nil {
+			if s, err := shardingcatalog.New(resp.GetSnapshot()); err == nil {
+				var acks []*mdpb.FenceAck
+				for _, f := range s.Fences() {
+					if f.OperationID() != op || f.State() != shardingcatalogpb.FenceState_FENCE_STATE_FENCING ||
+						f.TableGroup().Name() == constants.DefaultTableGroup {
+						continue
+					}
+					for _, sh := range f.Shards() {
+						if sh.State() != shardingcatalogpb.ShardState_SHARD_STATE_RETIRED {
+							acks = append(acks, &mdpb.FenceAck{FenceId: f.ID(), ShardId: sh.ID(), PoolerId: "test-stand-in"})
+						}
+					}
+				}
+				if len(acks) > 0 {
+					_, _ = c.manager.AckFences(ctx, &mdpb.AckFencesRequest{Acks: acks})
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // unfence lifts op's fences on scopes in one call at expected, and returns
@@ -226,21 +271,22 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 		assert.Contains(t, err.Error(), `shard "0-inf" of tablegroup "default" is not fenced by operation `+routingImportOp)
 
+		// FENCING at version 1, FENCED at 2.
 		version := pc.fence(t, routingImportOp, 0, fenceSpec("default", ""), fenceSpec("srctg", ""))
-		require.Equal(t, int64(1), version, "one call fences both sides at one version")
+		require.Equal(t, int64(2), version, "one call fences both sides, one version for each step")
 		req.ExpectedRoutingVersion = version
 		resp, err := pc.manager.SetRoutingRules(ctx, req)
 		require.NoError(t, err)
-		assert.Equal(t, int64(2), resp.GetRoutingVersion())
+		assert.Equal(t, int64(3), resp.GetRoutingVersion())
 
 		// A retry with the same, now stale, expected version succeeds and
 		// changes nothing.
 		resp, err = pc.manager.SetRoutingRules(ctx, req)
 		require.NoError(t, err)
-		assert.Equal(t, int64(2), resp.GetRoutingVersion())
+		assert.Equal(t, int64(3), resp.GetRoutingVersion())
 
 		snap := pc.snapshot(t)
-		assert.Equal(t, int64(2), snap.GetRoutingVersion())
+		assert.Equal(t, int64(3), snap.GetRoutingVersion())
 		assert.Zero(t, snap.GetPlanEpoch(), "a rule from one shard to one shard keeps plans valid")
 		require.Len(t, snap.GetRules(), 1)
 		rule := snap.GetRules()[0]
@@ -251,7 +297,7 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		assert.Equal(t, "0-inf", rule.GetToShard())
 		assert.Empty(t, rule.GetToKeyRange().GetStart())
 		assert.Empty(t, rule.GetToKeyRange().GetEnd())
-		assert.Equal(t, int64(2), rule.GetCreatedVersion())
+		assert.Equal(t, int64(3), rule.GetCreatedVersion())
 	})
 
 	t.Run("two writers race on the routing version", func(t *testing.T) {
@@ -263,11 +309,11 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		for _, tc := range []struct{ op, tg string }{{routingSplitOpA, "commerce"}, {routingSplitOpB, "orders"}} {
 			version = pc.fence(t, tc.op, version, fenceSpec(tc.tg, "0-80"), fenceSpec(tc.tg, "0-40"), fenceSpec(tc.tg, "40-80"))
 		}
-		require.Equal(t, int64(4), version)
+		require.Equal(t, int64(7), version)
 
 		// Hold the catalog_state lock so both writers block on it, then let
-		// them go: the first to get it commits version 5, the second then
-		// reads version 5 and must fail its expected version of 4.
+		// them go: the first to get it commits version 8, the second then
+		// reads version 8 and must fail its expected version of 7.
 		lockTx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { _ = lockTx.Rollback() }()
@@ -296,13 +342,13 @@ func TestRoutingRules_RPCs(t *testing.T) {
 			}
 			lost++
 			assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-			assert.Contains(t, err.Error(), "routing version is 5, expected 4")
+			assert.Contains(t, err.Error(), "routing version is 8, expected 7")
 		}
 		assert.Equal(t, 1, won, "exactly one writer commits: %v", errs)
 		assert.Equal(t, 1, lost)
 
 		snap := pc.snapshot(t)
-		assert.Equal(t, int64(5), snap.GetRoutingVersion())
+		assert.Equal(t, int64(8), snap.GetRoutingVersion())
 		require.Len(t, snap.GetRules(), 3)
 		ranges := map[string][2][]byte{}
 		for _, r := range snap.GetRules()[1:] {
@@ -325,7 +371,7 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		}
 		snap := pc.snapshot(t)
 		assert.Empty(t, snap.GetRules())
-		assert.Equal(t, int64(7), snap.GetRoutingVersion(), "two deletes changed routing; the losing writer's had nothing to delete")
+		assert.Equal(t, int64(10), snap.GetRoutingVersion(), "two deletes changed routing; the losing writer's had nothing to delete")
 	})
 
 	t.Run("an unfinished operation on a tablegroup blocks routing it", func(t *testing.T) {

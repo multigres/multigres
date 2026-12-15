@@ -15,6 +15,7 @@
 package command
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -30,6 +31,24 @@ import (
 	"github.com/multigres/multigres/go/services/pgctld"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 )
+
+func TestStartDoesNotLaunchPostgresOnInconclusiveWALCheck(t *testing.T) {
+	bin := t.TempDir()
+	launched := filepath.Join(bin, "launched")
+	t.Setenv("TEST_PG_CTL_LAUNCHED", launched)
+	testutil.MockBinary(t, bin, "pg_ctl", `: > "$TEST_PG_CTL_LAUNCHED"`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	config := &pgctld.PostgresCtlConfig{PoolerDir: bin, PostgresDataDir: bin}
+	walEnv := func(ctx context.Context, dir string) ([]string, error) {
+		return walChildEnvForInstall(ctx, func(context.Context, string, bool) (uint32, bool) {
+			return 0, true
+		}, bin, dir)
+	}
+
+	err := startPostgreSQLWithConfig(t.Context(), slog.New(slog.DiscardHandler), config, walEnv)
+	assert.ErrorContains(t, err, "remained inconclusive")
+	assert.NoFileExists(t, launched, "pg_ctl must not be invoked")
+}
 
 func TestRunStart(t *testing.T) {
 	tests := []struct {
@@ -94,12 +113,17 @@ func TestRunStart(t *testing.T) {
 			// rather than the missing-credential error.
 			t.Setenv(constants.PgPasswordEnvVar, "test-password")
 
+			t.Setenv("MULTIGRES_WAL_POOLER_DIR", "")
+			t.Setenv("PGPASSFILE", "")
 			// Setup mock binaries if needed
 			if tt.setupBinaries {
 				binDir := filepath.Join(baseDir, "bin")
 				require.NoError(t, os.MkdirAll(binDir, 0o755))
 				testutil.CreateMockPostgreSQLBinaries(t, binDir)
 
+				if tt.name == "successful start with initialized data dir" {
+					captureWALLaunchEnv(t, binDir, baseDir)
+				}
 				// Add to PATH for test
 				originalPath := os.Getenv("PATH")
 				os.Setenv("PATH", binDir+":"+originalPath)

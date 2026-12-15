@@ -26,6 +26,8 @@ jobs:
   test-short:
     name: Short Tests
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     environment:
       name: ci
       deployment: false
@@ -63,6 +65,8 @@ jobs:
       - name: Upload results and apply Trunk quarantine
         if: ${{ !cancelled() && steps.short-tests.outcome != 'skipped' }}
         uses: ./.github/actions/upload-test-results
+        env:
+          TRUNK_TEST_COLLECTION_ID: ${{ vars.TRUNK_TEST_COLLECTION_ID }}
         with:
           junit-paths: short-test-results.xml
           previous-step-outcome: ${{ steps.short-tests.outcome }}

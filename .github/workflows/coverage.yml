@@ -34,10 +34,16 @@ jobs:
       matrix:
         include:
           # Unit tests plus every end-to-end package not sharded below.
-          - name: rest
+          - name: rest-1
             topology: multigres
             packages: ./...
             skip_packages: /endtoend/(multiorch|queryserving|multipooler)$
+            shard: 1/2
+          - name: rest-2
+            topology: multigres
+            packages: ./...
+            skip_packages: /endtoend/(multiorch|queryserving|multipooler)$
+            shard: 2/2
           - name: multiorch-1
             topology: multigres
             packages: ./go/test/endtoend/multiorch/

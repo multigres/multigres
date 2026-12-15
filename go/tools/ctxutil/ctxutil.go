@@ -21,6 +21,8 @@ import (
 
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
 type parentSpanContextKey struct{}
@@ -36,10 +38,12 @@ type parentSpanContextKey struct{}
 // The returned context preserves:
 //   - All baggage from the parent context
 //   - Parent span context (retrievable via ParentSpanContext for optional linking)
+//   - Log attrs (telemetry.WithTask etc.), since the work continues
 //
 // Unlike context.WithoutCancel() which preserves the parent span (making background
 // work appear as children), Detach() stores the span context separately so callers
-// can optionally link new spans without making them child spans.
+// can optionally link new spans without making them child spans. Other values are
+// not carried: a value such as a held lock must be carried on purpose.
 //
 // Example - starting a linked span:
 //
@@ -61,7 +65,7 @@ func Detach(parent context.Context) context.Context {
 		ctx = context.WithValue(ctx, parentSpanContextKey{}, span.SpanContext())
 	}
 
-	return ctx
+	return telemetry.CopyLogAttrs(ctx, parent)
 }
 
 // ParentSpanContext retrieves the span context from the original parent context,

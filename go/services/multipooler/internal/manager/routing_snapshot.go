@@ -248,6 +248,21 @@ func validateCatalogWrite(ctx context.Context, tx executor.InternalTx) error {
 	return nil
 }
 
+// loadCatalogSnapshot reads the catalog in the caller's transaction and
+// returns it as gateways see it, with no versions. A catalog that does not
+// validate fails with INTERNAL.
+func loadCatalogSnapshot(ctx context.Context, tx executor.InternalTx) (*shardingcatalog.Snapshot, error) {
+	snapshot, err := loadRoutingSnapshot(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := shardingcatalog.New(snapshot)
+	if err != nil {
+		return nil, mterrors.WithCode(mterrors.Wrap(err, "the catalog holds an invalid routing snapshot"), mtrpcpb.Code_INTERNAL)
+	}
+	return snap, nil
+}
+
 // lockCatalogState locks the catalog_state row for the rest of the
 // transaction and returns the versions it holds. Only writeCatalog calls it,
 // before the writer runs.

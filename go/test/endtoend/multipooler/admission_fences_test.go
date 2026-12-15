@@ -96,15 +96,17 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 	importRule := []*mdpb.ShardRoutingRuleSpec{shardSpec("default", "srctg", "0-inf")}
 
 	t.Run("fence the source", func(t *testing.T) {
+		// FENCING at version 1, then FENCED at 2 once default's primary
+		// acknowledged.
 		version = pc.fence(t, routingImportOp, version, fenceSpec("default", ""))
-		assert.Equal(t, int64(1), version)
+		assert.Equal(t, int64(2), version)
 		// A retry with the now stale version is a no-op.
 		assert.Equal(t, version, pc.fence(t, routingImportOp, 0, fenceSpec("default", "")))
 
 		v, fences := pc.fences(t)
 		assert.Equal(t, version, v)
 		assert.Equal(t, []fenceState{
-			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 1},
+			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 2},
 		}, fences)
 
 		// The target is not fenced yet.
@@ -134,7 +136,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Contains(t, err.Error(), "routing version is 1, expected 0")
+		assert.Contains(t, err.Error(), "routing version is 2, expected 1")
 
 		// Two scopes of one list that overlap each other are malformed.
 		_, err = pc.manager.FenceScopes(ctx, &mdpb.FenceScopesRequest{
@@ -155,14 +157,14 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		})
 		require.NoError(t, err)
 		version = resp.GetRoutingVersion()
-		assert.Equal(t, int64(3), version)
+		assert.Equal(t, int64(5), version)
 
 		snap := pc.snapshot(t)
 		require.Len(t, snap.GetRules(), 1)
 		_, fences := pc.fences(t)
 		assert.Equal(t, []fenceState{
-			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 1},
-			{tablegroup: "srctg", shard: "0-inf", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 2},
+			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 2},
+			{tablegroup: "srctg", shard: "0-inf", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 4},
 		}, fences)
 	})
 

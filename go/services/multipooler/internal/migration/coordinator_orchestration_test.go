@@ -509,6 +509,20 @@ func TestDrop_GracefulImportSoftQuiesce(t *testing.T) {
 		"nothing was ever revoked for this migration, so teardown must not grant CONNECT a role may have been denied for an unrelated reason")
 }
 
+func TestDrop_LegacyExportPreservesSourceACL(t *testing.T) {
+	tc := newTestCoord(t)
+	// The schema upgrade defaults PublicHadConnect to true without a snapshot.
+	m := tc.seed(&Migration{Phase: PhaseExporting, PublicHadConnect: true})
+
+	_, err := tc.c.DropMigration(context.Background(), Ref{ID: m.ID}, DropOptions{Force: true})
+	require.NoError(t, err)
+	require.Equal(t, []int64{m.ID}, tc.store.deletes)
+	require.Contains(t, tc.log, "source.DropSubscription")
+	require.Contains(t, tc.log, "target.DropPublication")
+	require.NotContains(t, tc.log, "source.GrantConnect")
+	require.NotContains(t, tc.log, "source.RevokeConnect")
+}
+
 func TestDrop_GracefulDrainFailureRestoresPhase(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.seed(&Migration{Phase: PhaseExporting})
@@ -1155,9 +1169,10 @@ func TestActivate_NotReadyTimeout(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotReady)
 }
 
-func TestDeactivate_ExportToImportFullSwitch(t *testing.T) {
+func TestDeactivate_LegacyExportPreservesSourceACL(t *testing.T) {
 	tc := newTestCoord(t)
-	m := tc.seed(&Migration{Phase: PhaseExporting})
+	// The schema upgrade defaults PublicHadConnect to true without a snapshot.
+	m := tc.seed(&Migration{Phase: PhaseExporting, PublicHadConnect: true})
 	tc.src.subExists = true // export subscription live on the source (currentLinkLive + reverse-link no-op)
 
 	proj, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})
@@ -1166,6 +1181,8 @@ func TestDeactivate_ExportToImportFullSwitch(t *testing.T) {
 	require.Contains(t, tc.log, "source.CreatePublication", "IMPORT makes the source the publisher again")
 	require.Contains(t, tc.log, "target.DropLogicalSlot", "the reverse slot is dropped on the target")
 	require.Contains(t, tc.log, "target.CreateSubscription", "the forward subscription is re-established on the target")
+	require.NotContains(t, tc.log, "source.GrantConnect")
+	require.NotContains(t, tc.log, "source.RevokeConnect")
 }
 
 // TestDeactivate_GrantConnectAfterForwardSubscriptionExists is the regression
@@ -1179,7 +1196,7 @@ func TestDeactivate_ExportToImportFullSwitch(t *testing.T) {
 func TestDeactivate_GrantConnectAfterForwardSubscriptionExists(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.c.drainForImport = func(context.Context) error { return nil }
-	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
+	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
 	tc.src.subExists = true
 
 	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})
@@ -1201,7 +1218,7 @@ func TestDeactivate_DrainsTargetAndRestoresConnect(t *testing.T) {
 	tc := newTestCoord(t)
 	drained := 0
 	tc.c.drainForImport = func(context.Context) error { drained++; return nil }
-	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
+	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
 	tc.src.subExists = true
 
 	proj, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})
@@ -1221,7 +1238,7 @@ func TestDeactivate_GrantConnectRestoresPublicOnlyWhenItHadConnect(t *testing.T)
 	t.Run("PUBLIC never had CONNECT: not restored", func(t *testing.T) {
 		tc := newTestCoord(t)
 		tc.c.drainForImport = func(context.Context) error { return nil }
-		m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, PublicHadConnect: false})
+		m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, PublicHadConnect: false})
 		tc.src.subExists = true
 
 		_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})
@@ -1233,7 +1250,7 @@ func TestDeactivate_GrantConnectRestoresPublicOnlyWhenItHadConnect(t *testing.T)
 	t.Run("PUBLIC had CONNECT: restored", func(t *testing.T) {
 		tc := newTestCoord(t)
 		tc.c.drainForImport = func(context.Context) error { return nil }
-		m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, PublicHadConnect: true})
+		m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, PublicHadConnect: true})
 		tc.src.subExists = true
 
 		_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})
@@ -1251,6 +1268,7 @@ func TestDeactivate_GrantConnectRestoresOriginalConnLimits(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{
+		QuiesceApplied:        true,
 		Phase:                 PhaseExporting,
 		QuiesceRoles:          []string{"app", "reporting"},
 		QuiesceRoleConnLimits: map[string]int32{"app": 5, "reporting": -1},
@@ -1274,6 +1292,7 @@ func TestDeactivate_GrantConnectOnlyRestoresRolesThatHadConnect(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{
+		QuiesceApplied:         true,
 		Phase:                  PhaseExporting,
 		QuiesceRoles:           []string{"app", "reporting"},
 		QuiesceRolesHadConnect: map[string]bool{"app": true, "reporting": false},
@@ -1343,8 +1362,9 @@ func TestDeactivate_StuckDrainFailsWithinCeiling(t *testing.T) {
 func TestActivate_ExportGrantsBackOnTeardown(t *testing.T) {
 	tc := newTestCoord(t)
 	// A fenced EXPORT migration torn down (COMPLETING resume) must restore CONNECT.
-	tc.seed(&Migration{Phase: PhaseCompleting, Direction: DirectionExport, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
-	require.NoError(t, tc.c.Reconcile(context.Background()))
+	tc.seed(&Migration{Phase: PhaseCompleting, Direction: DirectionExport, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
+	_, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
 	require.Contains(t, tc.log, "source.GrantConnect", "EXPORT teardown restores app CONNECT on the standalone source")
 }
 
@@ -1352,7 +1372,8 @@ func TestReconcile_CopyingToImporting(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.seed(&Migration{Phase: PhaseCopying})
 	tc.tgt.status = &SubscriptionStatus{TotalRelations: 2, ReadyRelations: 2}
-	require.NoError(t, tc.c.Reconcile(context.Background()))
+	_, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
 	require.Equal(t, PhaseImporting, tc.store.migs[testMigID].Phase)
 	require.NotNil(t, tc.store.migs[testMigID].StreamingSince)
 }
@@ -1360,7 +1381,8 @@ func TestReconcile_CopyingToImporting(t *testing.T) {
 func TestReconcile_CompletingFinishesTeardown(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.seed(&Migration{Phase: PhaseCompleting, Direction: DirectionExport})
-	require.NoError(t, tc.c.Reconcile(context.Background()))
+	_, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
 	require.Equal(t, []int64{testMigID}, tc.store.deletes)
 	require.Contains(t, tc.log, "target.DropPublication", "EXPORT teardown drops the target publication")
 }
@@ -1370,7 +1392,8 @@ func TestReconcile_ExportingReestablishesReverseLink(t *testing.T) {
 	tc.seed(&Migration{Phase: PhaseExporting})
 	tc.src.subExists = false // reverse subscription missing -> reconcile must recreate it
 	tc.tgt.slotReady = true  // the slot itself is fine; only the attach is missing
-	require.NoError(t, tc.c.Reconcile(context.Background()))
+	_, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
 	require.Contains(t, tc.log, "source.CreateSubscription")
 	require.NotContains(t, tc.log, "target.CreateLogicalSlot", "a ready slot must not be recreated, just attached to")
 }
@@ -1379,7 +1402,8 @@ func TestReconcile_SwitchingToExportResumes(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.seed(&Migration{Phase: PhaseSwitchingToExport})
 	tc.tgt.subExists = true // pre-switch import link still live
-	require.NoError(t, tc.c.Reconcile(context.Background()))
+	_, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
 	require.Equal(t, PhaseExporting, tc.store.migs[testMigID].Phase, "an interrupted switch must roll forward to EXPORTING")
 }
 

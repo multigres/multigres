@@ -90,6 +90,24 @@ func TestNew_Fences(t *testing.T) {
 		assert.Equal(t, []int64{50}, fenceIDs(analytics.FencesFor(nil)))
 		assert.Equal(t, []int64{50}, fenceIDs(analytics.FencesFor(byName(commerce, "0-80"))), "another tablegroup's shard matches only the whole-tablegroup fence")
 	})
+	t.Run("FenceByID", func(t *testing.T) {
+		got, ok := s.FenceByID(51)
+		require.True(t, ok)
+		assert.Same(t, f, got)
+		_, ok = s.FenceByID(99)
+		assert.False(t, ok)
+	})
+	t.Run("Shards", func(t *testing.T) {
+		shardIDs := func(shards []*Shard) []int64 {
+			ids := make([]int64, len(shards))
+			for i, sh := range shards {
+				ids[i] = sh.ID()
+			}
+			return ids
+		}
+		assert.Equal(t, []int64{byName(commerce, "0-80").ID()}, shardIDs(f.Shards()), "a shard fence covers its shard")
+		assert.Equal(t, shardIDs(analytics.Shards()), shardIDs(whole.Shards()), "a whole-tablegroup fence covers every shard, in id order")
+	})
 	t.Run("Fenced", func(t *testing.T) {
 		assert.True(t, commerce.Fenced("0-80"), "a shard fence")
 		assert.True(t, commerce.Fenced("80-inf"), "a FENCING fence fences like a FENCED one")
