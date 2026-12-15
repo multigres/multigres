@@ -191,6 +191,11 @@ type MultigatewayConnectionState struct {
 	// transaction, so a statement that cannot run in a transaction block is
 	// refused there.
 	pipelining bool
+
+	// catalogTx is the catalog transaction the session's transaction holds
+	// open on the catalog primary, and what it has done so far. See
+	// catalog_transaction.go.
+	catalogTx catalogTransaction
 }
 
 // savepointFrame snapshots the SessionSettings map at the moment a savepoint
@@ -838,6 +843,14 @@ func (m *MultigatewayConnectionState) RollbackTransaction() {
 		gmv.ResetLocal()
 	}
 	m.savepoints = nil
+}
+
+// HasActiveSavepoint reports whether the transaction has a savepoint that has
+// not been released: a frame above the BEGIN-level one.
+func (m *MultigatewayConnectionState) HasActiveSavepoint() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.savepoints) > 1
 }
 
 // SavepointDepth returns the current size of the savepoint stack. Exposed for

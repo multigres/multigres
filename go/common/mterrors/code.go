@@ -63,6 +63,7 @@ const (
 // ... TABLEGROUP and DROP TABLE of a sharded table).
 const (
 	PgSSUndefinedColumn        = "42703" // undefined_column
+	PgSSDuplicateColumn        = "42701" // duplicate_column
 	PgSSDuplicateTable         = "42P07" // duplicate_table
 	PgSSInvalidTableDefinition = "42P16" // invalid_table_definition
 	PgSSInvalidSchemaName      = "3F000" // invalid_schema_name

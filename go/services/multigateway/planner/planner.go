@@ -63,6 +63,12 @@ type Planner struct {
 	// rejected rather than recorded and left waiting forever.
 	tableGroups engine.TableGroupAdmin
 
+	// shardedTables records sharded tables in the sharding catalog and holds
+	// the gateway's copy of it. Set via SetShardedTableCatalog; nil (the
+	// default) means sharded table DDL is not enabled, and the sharding
+	// clauses of CREATE TABLE are rejected.
+	shardedTables engine.ShardedTableCatalog
+
 	// migration backs the gateway migration/connection DDL interface. It is
 	// injected after construction via SetMigrationBackend; when nil the DDL
 	// statements still plan but fail at execution with a clear error.
@@ -247,6 +253,10 @@ func (p *Planner) Plan(
 	if unwrappedPlan, err := p.tryUnwrapWrappedExecute(sql, stmt, conn); err != nil {
 		return nil, err
 	} else if unwrappedPlan != nil {
+		// CREATE TABLE ... AS EXECUTE creates a table like any other.
+		if err := p.guardShardedTables(stmt, conn, opts.State, unwrappedPlan); err != nil {
+			return nil, err
+		}
 		// A wrapped CREATE UNLOGGED TABLE ... AS EXECUTE returns here before the
 		// main dispatch, so attach the failover warning on this path too.
 		p.maybeWrapStatementWarning(sql, stmt, unwrappedPlan)
@@ -273,6 +283,10 @@ func (p *Planner) Plan(
 		if err := CheckClusterViewStatement(stmt); err != nil {
 			return nil, err
 		}
+	}
+
+	if err := rejectMisplacedSharding(stmt); err != nil {
+		return nil, err
 	}
 
 	// Dispatch to appropriate planner function based on statement type
@@ -319,6 +333,18 @@ func (p *Planner) Plan(
 		return p.planDiscardStmt(sql, stmt.(*ast.DiscardStmt), conn)
 
 	case ast.T_CreateStmt:
+		if cs := stmt.(*ast.CreateStmt); cs.HasShardingClause() {
+			shardedPlan, regular, err := p.planCreateTableSharding(sql, cs)
+			if err != nil {
+				return nil, err
+			}
+			if shardedPlan != nil {
+				return shardedPlan, nil
+			}
+			// TABLEGROUP "default" and no key: a regular table. PostgreSQL
+			// gets the statement without the clause.
+			stmt, sql = regular, regular.SqlString()
+		}
 		if cs := stmt.(*ast.CreateStmt); cs.Relation != nil && cs.Relation.RelPersistence == ast.RELPERSISTENCE_TEMP {
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
@@ -404,6 +430,9 @@ func (p *Planner) Plan(
 			return p.planDropTableGroup(sql, ds)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)
+		if ds := stmt.(*ast.DropStmt); err == nil && ds.RemoveType == ast.OBJECT_TABLE {
+			p.wrapDropTable(sql, ds, conn, opts.State, plan)
+		}
 
 	default:
 		// Default: simple route to PostgreSQL
@@ -415,6 +444,10 @@ func (p *Planner) Plan(
 	}
 
 	if plan, err = p.wrapClusterViews(sql, stmt, plan); err != nil {
+		return nil, err
+	}
+
+	if err := p.guardShardedTables(stmt, conn, opts.State, plan); err != nil {
 		return nil, err
 	}
 
@@ -770,6 +803,12 @@ func primitiveName(p engine.Primitive) string {
 		return engine.PlanTypeSequence
 	case *engine.TableGroupDDL:
 		return engine.PlanTypeTableGroupDDL
+	case *engine.CreateShardedTable:
+		return engine.PlanTypeCreateShardedTable
+	case *engine.DropShardedTable:
+		return engine.PlanTypeDropShardedTable
+	case *engine.ShardedTableGuard:
+		return engine.PlanTypeShardedTableGuard
 	default:
 		return engine.PlanTypeUnknown
 	}

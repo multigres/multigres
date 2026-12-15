@@ -567,3 +567,65 @@ func TestWaitForUnfenced_OtherTargetsAreUnfenced(t *testing.T) {
 	defer cancel()
 	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard), context.DeadlineExceeded, "the fenced shard")
 }
+
+// waitForPosition runs WaitForPosition in the background.
+func waitForPosition(ctx context.Context, c *Cache, at Position) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- c.WaitForPosition(ctx, testDB, at) }()
+	return done
+}
+
+// A session that wrote the catalog waits until the gateway has installed a
+// snapshot at least as recent as its write.
+func TestWaitForPosition(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(3)}
+	f.setRule(2)
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, rule(2), 3)
+	waitForVersion(t, c, 3)
+	calls := settle(t, f)
+
+	// Already there, or past it: no wait and no fetch.
+	require.NoError(t, c.WaitForPosition(t.Context(), testDB, Position{Rule: rule(2), RoutingVersion: 3}))
+	require.NoError(t, c.WaitForPosition(t.Context(), testDB, Position{Rule: rule(2), RoutingVersion: 2}))
+	require.NoError(t, c.WaitForPosition(t.Context(), testDB, Position{Rule: rule(1), RoutingVersion: 9}), "an older rule is behind")
+	assert.Equal(t, calls, f.callCount())
+
+	// The write is committed before the wait starts, so the fetch the wait
+	// triggers finds it, with no report on the health stream.
+	f.set(snapshotAt(4), nil)
+	require.NoError(t, requireReturned(t, waitForPosition(t.Context(), c, Position{Rule: rule(2), RoutingVersion: 4})))
+	assert.Equal(t, int64(4), snapshotOf(c, testDB).RoutingVersion())
+
+	// A position the primary does not serve yet keeps the wait going through
+	// installs that fall short of it.
+	done := waitForPosition(t.Context(), c, Position{Rule: rule(2), RoutingVersion: 6})
+	requireBlocked(t, done)
+	f.set(snapshotAt(5), nil)
+	c.ObserveCatalogShard(testDB, true, rule(2), 5)
+	waitForVersion(t, c, 5)
+	requireBlocked(t, done)
+	f.set(snapshotAt(6), nil)
+	c.ObserveCatalogShard(testDB, true, rule(2), 6)
+	require.NoError(t, requireReturned(t, done))
+}
+
+func TestWaitForPosition_HonoursItsContext(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(3)}
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	ctx, cancel := context.WithTimeout(t.Context(), quietPeriod)
+	defer cancel()
+	assert.ErrorIs(t, c.WaitForPosition(ctx, testDB, Position{RoutingVersion: 4}), context.DeadlineExceeded)
+}
+
+// A database the cache has never seen starts its fetch loop, as it does for
+// WaitForUnfenced.
+func TestWaitForPosition_UnseenDatabase(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(2)}
+	c := newTestCache(t, f, noPoll)
+	require.NoError(t, requireReturned(t, waitForPosition(t.Context(), c, Position{RoutingVersion: 2})))
+	assert.Equal(t, int64(2), snapshotOf(c, testDB).RoutingVersion())
+}

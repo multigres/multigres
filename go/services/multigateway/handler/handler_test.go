@@ -906,6 +906,24 @@ func TestConnectionClosed_NoReservedConnections(t *testing.T) {
 	require.False(t, executor.releaseAllCalled, "ReleaseAll should not be called when no shard states")
 }
 
+// TestConnectionClosed_ReleasesACatalogTransaction tests that a session that
+// holds a catalog transaction is released even when it holds no backend
+// connection any more: the catalog primary would otherwise keep the catalog
+// locked until the transaction expires.
+func TestConnectionClosed_ReleasesACatalogTransaction(t *testing.T) {
+	executor := &mockExecutor{}
+	h := NewMultigatewayHandler(executor, slog.Default(), 0)
+	conn := server.NewTestConn(&bytes.Buffer{}).Conn
+
+	state := NewMultigatewayConnectionState()
+	conn.SetConnectionState(state)
+	state.SetCatalogTransactionID("tx-1")
+
+	h.ConnectionClosed(conn)
+
+	require.True(t, executor.releaseAllCalled, "ReleaseAll rolls the catalog transaction back")
+}
+
 // TestConnectionClosed_CleansPreparedStatements tests that ConnectionClosed
 // removes prepared statements for the connection.
 func TestConnectionClosed_CleansPreparedStatements(t *testing.T) {

@@ -65,6 +65,12 @@ type TransactionPrimitive struct {
 	// metrics records transaction duration and count. Nil-safe: if nil,
 	// metrics are silently skipped (e.g., in tests without OTel setup).
 	metrics *TransactionMetrics
+
+	// catalog is where the transaction's sharded table changes are recorded:
+	// the statement that ends the transaction also ends its catalog
+	// transaction there (see catalog_transaction.go). Nil when sharded table
+	// DDL is not enabled, in which case no session has a catalog transaction.
+	catalog ShardedTableCatalog
 }
 
 // NewTransactionPrimitive creates a new TransactionPrimitive.
@@ -77,6 +83,13 @@ func NewTransactionPrimitive(kind ast.TransactionStmtKind, savepointName string,
 		TableGroup:    tableGroup,
 		metrics:       metrics,
 	}
+}
+
+// WithShardedTableCatalog sets the catalog the transaction's sharded table
+// changes are recorded in, and returns t.
+func (t *TransactionPrimitive) WithShardedTableCatalog(catalog ShardedTableCatalog) *TransactionPrimitive {
+	t.catalog = catalog
+	return t
 }
 
 // StreamExecute executes the transaction primitive.
@@ -133,6 +146,14 @@ func (t *TransactionPrimitive) executeBegin(
 	state *handler.MultigatewayConnectionState,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
+	// A catalog transaction never outlives the transaction that opened it.
+	// One that is still recorded here was left by a transaction that ended
+	// without COMMIT or ROLLBACK reaching this primitive; joining it would
+	// commit that transaction's catalog changes with this one.
+	if conn.TxnStatus() == protocol.TxnStatusIdle {
+		rollbackCatalogTransaction(ctx, t.catalog, conn, state)
+	}
+
 	// Set transaction state (deferred - no backend call yet)
 	conn.SetTxnStatus(protocol.TxnStatusInBlock)
 
@@ -174,6 +195,12 @@ func (t *TransactionPrimitive) executeCommit(
 	// the synthetic result below — outside a transaction there is never a
 	// backend transaction to conclude, so the synthetic branch always runs.
 	warnNoTxn := conn.TxnStatus() == protocol.TxnStatusIdle
+
+	// A transaction that changed sharded tables has the catalog primary check
+	// that its catalog transaction can commit, before anything is committed.
+	if err := t.prepareCatalogCommit(ctx, exec, conn, state); err != nil {
+		return err
+	}
 
 	chainBeginQuery := inheritedBeginQuery(state)
 
@@ -257,6 +284,11 @@ func (t *TransactionPrimitive) executeCommit(
 		state.DiscardPendingListens()
 		t.recordTxnMetrics(ctx, conn, state, TxnOutcomeRollback)
 		clearFailedChainedTransaction(conn, state)
+		if state.CatalogTransactionID() != "" {
+			// The shards did not all commit, so the catalog must not.
+			rollbackCatalogTransaction(ctx, t.catalog, conn, state)
+			return shardCommitFailedError(err)
+		}
 		return err
 	}
 
@@ -286,6 +318,11 @@ func (t *TransactionPrimitive) executeCommit(
 		state.DiscardPendingListens()
 	} else {
 		syncPendingSubscriptions(conn, state)
+	}
+	// The shards are committed: commit the catalog transaction that recorded
+	// what the transaction did to sharded tables.
+	if err := commitCatalogTransaction(ctx, t.catalog, conn, state); err != nil {
+		return err
 	}
 	if commitResult == nil {
 		commitResult = &sqltypes.Result{CommandTag: commandTag}
@@ -397,6 +434,9 @@ func (t *TransactionPrimitive) executeRollback(
 	// block and still returns the ROLLBACK tag — see executeCommit.
 	warnNoTxn := conn.TxnStatus() == protocol.TxnStatusIdle
 
+	// What the transaction did to sharded tables goes with it.
+	rollbackCatalogTransaction(ctx, t.catalog, conn, state)
+
 	chainBeginQuery := inheritedBeginQuery(state)
 
 	// Clear pending begin query — transaction is ending. ROLLBACK AND CHAIN may
@@ -506,6 +546,14 @@ func (t *TransactionPrimitive) executePrepareTransaction(
 	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
+	// A prepared transaction outlives the session, and the catalog
+	// transaction cannot: refused before PostgreSQL sees it, so the
+	// transaction stays open.
+	if state.CatalogTransactionID() != "" {
+		return mterrors.NewFeatureNotSupported(
+			"PREPARE TRANSACTION is not supported in a transaction that created or dropped a sharded table")
+	}
+
 	state.PendingBeginQuery = ""
 
 	var preparedResult *sqltypes.Result
@@ -624,6 +672,13 @@ func (t *TransactionPrimitive) executeSavepoint(
 	state *handler.MultigatewayConnectionState,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
+	// ROLLBACK TO a savepoint would have to undo part of the catalog
+	// transaction, and the savepoint itself would have to exist on every
+	// shard the transaction touched. Neither is done yet.
+	if state.CatalogTransactionID() != "" {
+		return mterrors.NewFeatureNotSupported(
+			"SAVEPOINT is not supported in a transaction that created or dropped a sharded table")
+	}
 	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback); err != nil {
 		return err
 	}

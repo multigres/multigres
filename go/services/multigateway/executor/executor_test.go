@@ -38,6 +38,7 @@ import (
 	"github.com/multigres/multigres/go/common/queryservice"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
+	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 	querypb "github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
@@ -1010,6 +1011,65 @@ func TestTableGroupDDL_NeverReachesTheBackendForParseOrDescribe(t *testing.T) {
 	desc, err := exec.Describe(context.Background(), testConn(), state, makePortalInfo(t, "SELECT 1"), nil)
 	require.NoError(t, err)
 	assert.Nil(t, desc, "forwarded to the backend mock")
+}
+
+// A CREATE TABLE with a sharding clause is not PostgreSQL syntax either.
+func TestShardedCreateTable_NeverReachesTheBackendForParseOrDescribe(t *testing.T) {
+	mock := &mockExec{}
+	exec := newTestExecutor(mock)
+	defer exec.planCache.Close()
+	state := handler.NewMultigatewayConnectionState()
+
+	for _, sql := range []string{
+		"CREATE TABLE orders (id bigint, PRIMARY SHARD KEY (id)) TABLEGROUP commerce",
+		`create table notes (id bigint) tablegroup "default"`,
+		// Refused when it runs, by the gateway and not by a syntax error.
+		"CREATE TABLE orders (id bigint, PRIMARY SHARD\nKEY (id))",
+	} {
+		require.NoError(t, exec.PrepareInTransaction(context.Background(), testConn(), state, sql, nil))
+		desc, err := exec.Describe(context.Background(), testConn(), state, makePortalInfo(t, sql), nil)
+		require.NoError(t, err)
+		require.NotNil(t, desc, "answered locally: %s", sql)
+		assert.Empty(t, desc.GetFields(), "no rows: %s", sql)
+		assert.Empty(t, desc.GetParameters(), "no parameters: %s", sql)
+	}
+	assert.Zero(t, mock.streamExecuteCalls.Load())
+
+	// A table that only uses the words is PostgreSQL's.
+	require.NoError(t, exec.PrepareInTransaction(context.Background(), testConn(), state, "CREATE TABLE shard (tablegroup text)", nil))
+	assert.Equal(t, int32(1), mock.streamExecuteCalls.Load())
+}
+
+// recordingCatalog records the conclusions of catalog transactions.
+type recordingCatalog struct {
+	engine.ShardedTableCatalog
+	concluded []*multipoolermanagerdatapb.ConcludeCatalogTransactionRequest
+}
+
+func (c *recordingCatalog) ConcludeCatalogTransaction(_ context.Context, _ string, req *multipoolermanagerdatapb.ConcludeCatalogTransactionRequest) (*multipoolermanagerdatapb.ConcludeCatalogTransactionResponse, error) {
+	c.concluded = append(c.concluded, req)
+	return &multipoolermanagerdatapb.ConcludeCatalogTransactionResponse{}, nil
+}
+
+// A session that goes away in a transaction that changed sharded tables
+// leaves nothing open on the catalog primary.
+func TestReleaseAll_RollsBackTheCatalogTransaction(t *testing.T) {
+	exec := newTestExecutor(&mockExec{})
+	defer exec.planCache.Close()
+	catalog := &recordingCatalog{}
+	exec.SetShardedTableCatalog(catalog)
+
+	state := handler.NewMultigatewayConnectionState()
+	state.SetCatalogTransactionID("tx-1")
+	require.NoError(t, exec.ReleaseAll(context.Background(), testConn(), state))
+	require.Len(t, catalog.concluded, 1)
+	assert.Equal(t, "tx-1", catalog.concluded[0].GetCatalogTransactionId())
+	assert.Equal(t, multipoolermanagerdatapb.CatalogTransactionAction_CATALOG_TRANSACTION_ACTION_ROLLBACK, catalog.concluded[0].GetAction())
+	assert.Empty(t, state.CatalogTransactionID())
+
+	// Most sessions have none.
+	require.NoError(t, exec.ReleaseAll(context.Background(), testConn(), handler.NewMultigatewayConnectionState()))
+	assert.Len(t, catalog.concluded, 1)
 }
 
 // Migration/connection DDL is not PostgreSQL syntax either: the backend must
