@@ -28,7 +28,9 @@ import (
 // composing a second tablegroup with the default pooler count.
 var setupManager = shardsetup.NewSharedSetupManager(func(t *testing.T) *shardsetup.ShardSetup {
 	return shardsetup.New(t,
-		shardsetup.WithMultigateway(),
+		// Sharded tables are created through the gateway, which takes their
+		// statements only with tablegroup DDL enabled.
+		shardsetup.WithMultigatewayExtraArgs("--enable-tablegroup-ddl"),
 		shardsetup.WithTableGroupSpec(shardsetup.TableGroupSpec{
 			Name: "commerce", Shards: []string{"0-80", "80-inf"}, PoolersPerShard: 3,
 		}),

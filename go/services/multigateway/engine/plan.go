@@ -45,6 +45,9 @@ const (
 	PlanTypeClusterViewRoute            = "ClusterViewRoute"
 	PlanTypeDiscardAll                  = "DiscardAll"
 	PlanTypeTableGroupDDL               = "TableGroupDDL"
+	PlanTypeCreateShardedTable          = "CreateShardedTable"
+	PlanTypeDropShardedTable            = "DropShardedTable"
+	PlanTypeShardedTableGuard           = "ShardedTableGuard"
 	PlanTypeUnknown                     = "Unknown"
 )
 

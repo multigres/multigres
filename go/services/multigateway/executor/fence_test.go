@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -483,4 +484,59 @@ func TestFence_PrepareInTransactionRunsAgain(t *testing.T) {
 
 	require.NoError(t, e.PrepareInTransaction(t.Context(), conn, handler.NewMultigatewayConnectionState(), "SELECT $1", []uint32{23}))
 	assert.Equal(t, 2, exec.calls())
+}
+
+// fencedOnceExec refuses the first statement as fenced, then answers the
+// session check of a sharded CREATE TABLE: read-write, schema public, the
+// caller may create in it, and a relation of the table's name exists, so IF
+// NOT EXISTS skips the statement without writing the catalog.
+type fencedOnceExec struct {
+	*mockExec
+	calls atomic.Int32
+}
+
+func (f *fencedOnceExec) StreamExecute(
+	ctx context.Context, _ *server.Conn, _, _ string, _ string,
+	_ *querypb.PreparedStatement,
+	_ *handler.MultigatewayConnectionState,
+	_ engine.PlanExecInfo,
+	_ bool,
+	callback func(context.Context, *sqltypes.Result) error,
+) error {
+	if f.calls.Add(1) == 1 {
+		return mterrors.MTF02.New()
+	}
+	return callback(ctx, &sqltypes.Result{Rows: []*sqltypes.Row{
+		sqltypes.MakeRow([][]byte{[]byte("off"), []byte("public"), []byte("t"), []byte("t")}),
+	}})
+}
+
+// A sharded CREATE TABLE that is the first statement of its transaction to
+// reach a pooler, and is refused for a fence, is run again. The refused
+// attempt must not leave the transaction failed under the attempt that
+// succeeds.
+func TestFenceRetry_ShardedCreateTableKeepsItsTransactionUsable(t *testing.T) {
+	exec := &fencedOnceExec{mockExec: &mockExec{}}
+	e := newTestExecutor(exec.mockExec)
+	e.exec = exec
+	t.Cleanup(e.planCache.Close)
+	e.SetFenceRetry(newFakeSnapshots(false), 10*time.Second)
+	e.SetShardedTableCatalog(&recordingCatalog{})
+
+	conn := testConn()
+	conn.SetTxnStatus(protocol.TxnStatusInBlock)
+	state := handler.NewMultigatewayConnectionState()
+
+	sql := "CREATE TABLE IF NOT EXISTS orders (id bigint, PRIMARY SHARD KEY (id)) TABLEGROUP commerce"
+	var tags []string
+	_, err := e.StreamExecute(t.Context(), conn, state, sql, parseOne(t, sql), func(_ context.Context, r *sqltypes.Result) error {
+		if r != nil && r.CommandTag != "" {
+			tags = append(tags, r.CommandTag)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), exec.calls.Load(), "refused once, then run")
+	assert.Equal(t, []string{"CREATE TABLE"}, tags)
+	assert.Equal(t, protocol.TxnStatusInBlock, conn.TxnStatus(), "the statement succeeded: its transaction goes on")
 }

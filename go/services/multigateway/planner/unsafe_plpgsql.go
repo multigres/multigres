@@ -1396,6 +1396,13 @@ func rejectNestedTableGroupDDL(stmt ast.Stmt) error {
 	if ast.IsTableGroupDDL(stmt) {
 		return mterrors.NewFeatureNotSupported("tablegroup DDL is not supported inside a function body")
 	}
+	// The same holds for a table's sharding clauses: the table is created on
+	// every shard of its tablegroup and recorded in the catalog, by the
+	// gateway.
+	if ast.IsShardedCreateTable(stmt) {
+		return mterrors.NewFeatureNotSupported(
+			"PRIMARY SHARD KEY and TABLEGROUP are not supported in a CREATE TABLE inside a function body")
+	}
 	return nil
 }
 

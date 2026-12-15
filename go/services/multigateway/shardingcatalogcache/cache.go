@@ -95,7 +95,7 @@ type database struct {
 	wake chan struct{}
 
 	// installsMu guards installs, which is closed and replaced on every
-	// install to wake WaitForUnfenced's waiters.
+	// install to wake the waiters of WaitForUnfenced and WaitForPosition.
 	installsMu sync.Mutex
 	installs   chan struct{}
 }
@@ -218,6 +218,37 @@ func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard str
 	}
 }
 
+// WaitForPosition waits until the database's installed snapshot is at or
+// after at, the position a catalog write was committed at: the caller made
+// the write and wants its next statement planned against it.
+//
+// It returns at once when the snapshot is already there. Otherwise it
+// triggers a fetch, since the write may not have been reported on the catalog
+// primary's health stream yet, and waits for an install. A database the cache
+// has not seen is treated as ObserveCatalogShard treats one. Any number of
+// callers may wait on one database.
+func (c *Cache) WaitForPosition(ctx context.Context, name string, at Position) error {
+	db := c.database(name)
+	triggered := false
+	for {
+		// Take the channel before reading the snapshot, as WaitForUnfenced
+		// does.
+		installs := db.installsChannel()
+		if cur := db.current.Load(); cur != nil && cur.position.Compare(at) >= 0 {
+			return nil
+		}
+		if !triggered {
+			db.trigger()
+			triggered = true
+		}
+		select {
+		case <-installs:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // fenced reports whether snap has an admission fence on shard of tableGroup,
 // whether on the shard or on the whole tablegroup, as the pooler decides it
 // (shardingcatalog.TableGroup.Fenced).
@@ -233,8 +264,8 @@ func (db *database) installsChannel() chan struct{} {
 }
 
 // notifyInstalled tells everyone who follows the database's snapshots that
-// snap was installed: it wakes every WaitForUnfenced waiter, and gives snap to
-// the cache's InstallFunc.
+// snap was installed: it wakes every waiter of WaitForUnfenced and
+// WaitForPosition, and gives snap to the cache's InstallFunc.
 func (c *Cache) notifyInstalled(db *database, snap *shardingcatalog.Snapshot) {
 	db.installsMu.Lock()
 	close(db.installs)

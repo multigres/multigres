@@ -25,6 +25,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/shardindex"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -223,7 +224,31 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogRoutingChange,
 	},
+	{
+		// Format 3 inserts the built-in hash shard index
+		// (seedHashShardIndexSQL) into a catalog created before the seed had
+		// it. A PRIMARY SHARD KEY uses that index unless it names another.
+		// Shard indexes are in the snapshot, and the seed advances no
+		// version, so the insert into an existing catalog is a migration that
+		// declares the change; the seed then finds the row there. On a fresh
+		// shard the table does not exist yet and the seed inserts the row.
+		version: 3,
+		statements: []string{`DO $do$ BEGIN
+	IF to_regclass('multigres.shard_index') IS NOT NULL THEN
+		` + seedHashShardIndexSQL + `;
+	END IF;
+	END $do$`},
+		change: catalogRoutingChange,
+	},
 }
+
+// seedHashShardIndexSQL inserts the built-in hash shard index under the name
+// of its type. It is the shard index of a primary shard key that names none
+// (docs/sharding/ddl.md).
+const seedHashShardIndexSQL = `INSERT INTO multigres.shard_index (name, type, state)
+	SELECT '` + shardindex.HashType + `', '` + shardindex.HashType + `', 'active'
+	WHERE NOT EXISTS (SELECT 1 FROM multigres.shard_index WHERE name = '` + shardindex.HashType + `')
+	ON CONFLICT (name) DO NOTHING`
 
 // catalogTables declares every catalog table, in foreign-key dependency
 // order. Every statement is idempotent and runs on every full ensure, which is
@@ -450,7 +475,9 @@ var catalogTables = []string{
 // The seed does not advance routing_version (see routing_snapshot.go): its
 // rows are only ever inserted in the transaction that creates catalog_state,
 // so no snapshot can be read without them, and every later ensure changes
-// nothing.
+// nothing. A row appended to the seed later needs a numbered migration that
+// inserts it into existing catalogs and declares the change, as format 3
+// does; otherwise the seed would insert it there without advancing anything.
 var catalogSeed = []string{
 	// format_version starts at 0; ensureCatalogSchema sets the real format
 	// right after the seed.
@@ -464,6 +491,7 @@ var catalogSeed = []string{
 	WHERE tg.name = 'default'
 	  AND NOT EXISTS (SELECT 1 FROM multigres.shard s WHERE s.tablegroup_id = tg.tablegroup_id AND s.shard_name = '0-inf')
 	ON CONFLICT (tablegroup_id, shard_name) DO NOTHING`,
+	seedHashShardIndexSQL,
 }
 
 // latestCatalogFormat returns the newest catalog format this binary knows.

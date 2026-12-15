@@ -204,6 +204,32 @@ func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 	assert.Greater(t, slices.Index(queries, stmt), slices.Index(queries, catalogTables[len(catalogTables)-1]))
 }
 
+// Format 3 inserts the built-in hash shard index into an existing catalog
+// before the seed runs, and advances routing_version for it: shard indexes
+// are in the snapshot. On a fresh shard the statement finds no table and the
+// seed inserts the row, with nothing to advance.
+func TestCatalogFormat3_InsertsTheHashShardIndex(t *testing.T) {
+	m := catalogMigrations[2]
+	require.Equal(t, 3, m.version)
+	require.Len(t, m.statements, 1)
+	assert.Empty(t, m.postStatements)
+	stmt := m.statements[0]
+	assert.Contains(t, stmt, "to_regclass('multigres.shard_index') IS NOT NULL", "a no-op before the table exists")
+	assert.Contains(t, stmt, seedHashShardIndexSQL)
+	assert.Contains(t, catalogSeed, seedHashShardIndexSQL, "a fresh catalog gets the row from the seed")
+	assert.Contains(t, seedHashShardIndexSQL, "SELECT 'hash', 'hash', 'active'")
+	assert.Equal(t, catalogRoutingChange, m.change, "shard indexes are in the snapshot")
+
+	queries := recordCatalogEnsure(t, true, 2)
+	at := slices.Index(queries, stmt)
+	require.GreaterOrEqual(t, at, 0)
+	assert.Less(t, at, slices.Index(queries, seedHashShardIndexSQL), "before the seed, which then finds the row")
+	assert.Len(t, queriesContaining(queries, "SET routing_version = routing_version + 1 RETURNING"), 1)
+
+	assert.Empty(t, queriesContaining(recordCatalogEnsure(t, false, 0), "SET routing_version"))
+	assert.NotContains(t, recordCatalogEnsure(t, true, 3), stmt, "applied once")
+}
+
 func TestEnsureCatalogSchema_AtLatestRunsTablesAndSeed(t *testing.T) {
 	queries := recordCatalogEnsure(t, true, latestCatalogFormat())
 
@@ -553,6 +579,11 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "a data migration fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, 1)
+				for _, mig := range catalogMigrations[1:] {
+					for _, stmt := range mig.statements {
+						m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
+					}
+				}
 				for _, stmt := range slices.Concat(catalogTables, catalogSeed) {
 					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
 				}

@@ -416,6 +416,44 @@ proto3.util.setEnumType(OperationState, "multipoolermanagerdata.OperationState",
 ]);
 
 /**
+ * CatalogTransactionAction is what ConcludeCatalogTransaction does.
+ *
+ * @generated from enum multipoolermanagerdata.CatalogTransactionAction
+ */
+export enum CatalogTransactionAction {
+  /**
+   * @generated from enum value: CATALOG_TRANSACTION_ACTION_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * PREPARE checks that the transaction is open and that the catalog it would
+   * commit is valid, and keeps it from expiring for the short time a commit
+   * takes. The transaction stays open.
+   *
+   * @generated from enum value: CATALOG_TRANSACTION_ACTION_PREPARE = 1;
+   */
+  PREPARE = 1,
+
+  /**
+   * @generated from enum value: CATALOG_TRANSACTION_ACTION_COMMIT = 2;
+   */
+  COMMIT = 2,
+
+  /**
+   * @generated from enum value: CATALOG_TRANSACTION_ACTION_ROLLBACK = 3;
+   */
+  ROLLBACK = 3,
+}
+// Retrieve enum metadata with: proto3.getEnumType(CatalogTransactionAction)
+proto3.util.setEnumType(CatalogTransactionAction, "multipoolermanagerdata.CatalogTransactionAction", [
+  { no: 0, name: "CATALOG_TRANSACTION_ACTION_UNSPECIFIED" },
+  { no: 1, name: "CATALOG_TRANSACTION_ACTION_PREPARE" },
+  { no: 2, name: "CATALOG_TRANSACTION_ACTION_COMMIT" },
+  { no: 3, name: "CATALOG_TRANSACTION_ACTION_ROLLBACK" },
+]);
+
+/**
  * Primary connection information parsed from PostgreSQL's primary_conninfo setting
  *
  * @generated from message multipoolermanagerdata.PrimaryConnInfo
@@ -3551,6 +3589,394 @@ export class DropForeignTableGroupResponse extends Message<DropForeignTableGroup
 
   static equals(a: DropForeignTableGroupResponse | PlainMessage<DropForeignTableGroupResponse> | undefined, b: DropForeignTableGroupResponse | PlainMessage<DropForeignTableGroupResponse> | undefined): boolean {
     return proto3.util.equals(DropForeignTableGroupResponse, a, b);
+  }
+}
+
+/**
+ * RegisterShardedTableRequest records a sharded table in the catalog. See the
+ * RPC's comment for the catalog transaction it runs in.
+ *
+ * @generated from message multipoolermanagerdata.RegisterShardedTableRequest
+ */
+export class RegisterShardedTableRequest extends Message<RegisterShardedTableRequest> {
+  /**
+   * catalog_transaction_id is the open catalog transaction to write in, as an
+   * earlier response returned it. Empty opens a new one.
+   *
+   * @generated from field: string catalog_transaction_id = 1;
+   */
+  catalogTransactionId = "";
+
+  /**
+   * tablegroup is the tablegroup the table is created in. It must be an
+   * active, managed tablegroup other than the default one.
+   *
+   * @generated from field: string tablegroup = 2;
+   */
+  tablegroup = "";
+
+  /**
+   * schema_name and table_name are the table's resolved name. Table names are
+   * unique within a schema across all tablegroups.
+   *
+   * @generated from field: string schema_name = 3;
+   */
+  schemaName = "";
+
+  /**
+   * @generated from field: string table_name = 4;
+   */
+  tableName = "";
+
+  /**
+   * shard_key_name names the primary shard key. Empty generates
+   * <table_name>_shard_key.
+   *
+   * @generated from field: string shard_key_name = 5;
+   */
+  shardKeyName = "";
+
+  /**
+   * shard_key_columns are the key's columns, in key order. The shard index
+   * decides how many it takes; the built-in hash index takes one.
+   *
+   * @generated from field: repeated string shard_key_columns = 6;
+   */
+  shardKeyColumns: string[] = [];
+
+  /**
+   * shard_index names the shard index the key uses. It must be active.
+   *
+   * @generated from field: string shard_index = 7;
+   */
+  shardIndex = "";
+
+  /**
+   * if_not_exists turns a table that is already registered into
+   * already_exists instead of an error.
+   *
+   * @generated from field: bool if_not_exists = 8;
+   */
+  ifNotExists = false;
+
+  constructor(data?: PartialMessage<RegisterShardedTableRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.RegisterShardedTableRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "catalog_transaction_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "schema_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "table_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "shard_key_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 6, name: "shard_key_columns", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 7, name: "shard_index", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 8, name: "if_not_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RegisterShardedTableRequest {
+    return new RegisterShardedTableRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RegisterShardedTableRequest {
+    return new RegisterShardedTableRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RegisterShardedTableRequest {
+    return new RegisterShardedTableRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RegisterShardedTableRequest | PlainMessage<RegisterShardedTableRequest> | undefined, b: RegisterShardedTableRequest | PlainMessage<RegisterShardedTableRequest> | undefined): boolean {
+    return proto3.util.equals(RegisterShardedTableRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.RegisterShardedTableResponse
+ */
+export class RegisterShardedTableResponse extends Message<RegisterShardedTableResponse> {
+  /**
+   * catalog_transaction_id is the catalog transaction the write is in, to
+   * pass to later calls and to ConcludeCatalogTransaction.
+   *
+   * @generated from field: string catalog_transaction_id = 1;
+   */
+  catalogTransactionId = "";
+
+  /**
+   * already_exists is set when if_not_exists found the table registered.
+   * Nothing was written, and the fields after it are unset.
+   *
+   * @generated from field: bool already_exists = 2;
+   */
+  alreadyExists = false;
+
+  /**
+   * shards are the names of the tablegroup's active shards, in range order:
+   * where the gateway creates the table.
+   *
+   * @generated from field: repeated string shards = 3;
+   */
+  shards: string[] = [];
+
+  /**
+   * @generated from field: int64 table_id = 4;
+   */
+  tableId = protoInt64.zero;
+
+  /**
+   * shard_key_name is the name the key was given.
+   *
+   * @generated from field: string shard_key_name = 5;
+   */
+  shardKeyName = "";
+
+  /**
+   * shard_index_type and shard_index_params are the type and the parameters
+   * (a JSON object) of the key's shard index, as the catalog stores them.
+   * The gateway builds the index from them to check the key column's type
+   * against it, so the check does not depend on the gateway's snapshot.
+   *
+   * @generated from field: string shard_index_type = 6;
+   */
+  shardIndexType = "";
+
+  /**
+   * @generated from field: string shard_index_params = 7;
+   */
+  shardIndexParams = "";
+
+  constructor(data?: PartialMessage<RegisterShardedTableResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.RegisterShardedTableResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "catalog_transaction_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "already_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 3, name: "shards", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 4, name: "table_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 5, name: "shard_key_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 6, name: "shard_index_type", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 7, name: "shard_index_params", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RegisterShardedTableResponse {
+    return new RegisterShardedTableResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RegisterShardedTableResponse {
+    return new RegisterShardedTableResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RegisterShardedTableResponse {
+    return new RegisterShardedTableResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RegisterShardedTableResponse | PlainMessage<RegisterShardedTableResponse> | undefined, b: RegisterShardedTableResponse | PlainMessage<RegisterShardedTableResponse> | undefined): boolean {
+    return proto3.util.equals(RegisterShardedTableResponse, a, b);
+  }
+}
+
+/**
+ * UnregisterShardedTableRequest removes a sharded table from the catalog.
+ *
+ * @generated from message multipoolermanagerdata.UnregisterShardedTableRequest
+ */
+export class UnregisterShardedTableRequest extends Message<UnregisterShardedTableRequest> {
+  /**
+   * catalog_transaction_id is as in RegisterShardedTableRequest.
+   *
+   * @generated from field: string catalog_transaction_id = 1;
+   */
+  catalogTransactionId = "";
+
+  /**
+   * @generated from field: string schema_name = 2;
+   */
+  schemaName = "";
+
+  /**
+   * @generated from field: string table_name = 3;
+   */
+  tableName = "";
+
+  /**
+   * tablegroup and shards are the tablegroup the gateway believes the table
+   * is in and the shards it is about to drop the table on. The call is
+   * refused with ABORTED when the catalog disagrees, which means the gateway
+   * read them from a stale snapshot.
+   *
+   * @generated from field: string tablegroup = 4;
+   */
+  tablegroup = "";
+
+  /**
+   * @generated from field: repeated string shards = 5;
+   */
+  shards: string[] = [];
+
+  constructor(data?: PartialMessage<UnregisterShardedTableRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.UnregisterShardedTableRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "catalog_transaction_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "schema_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "table_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "shards", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): UnregisterShardedTableRequest {
+    return new UnregisterShardedTableRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): UnregisterShardedTableRequest {
+    return new UnregisterShardedTableRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): UnregisterShardedTableRequest {
+    return new UnregisterShardedTableRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: UnregisterShardedTableRequest | PlainMessage<UnregisterShardedTableRequest> | undefined, b: UnregisterShardedTableRequest | PlainMessage<UnregisterShardedTableRequest> | undefined): boolean {
+    return proto3.util.equals(UnregisterShardedTableRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.UnregisterShardedTableResponse
+ */
+export class UnregisterShardedTableResponse extends Message<UnregisterShardedTableResponse> {
+  /**
+   * @generated from field: string catalog_transaction_id = 1;
+   */
+  catalogTransactionId = "";
+
+  constructor(data?: PartialMessage<UnregisterShardedTableResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.UnregisterShardedTableResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "catalog_transaction_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): UnregisterShardedTableResponse {
+    return new UnregisterShardedTableResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): UnregisterShardedTableResponse {
+    return new UnregisterShardedTableResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): UnregisterShardedTableResponse {
+    return new UnregisterShardedTableResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: UnregisterShardedTableResponse | PlainMessage<UnregisterShardedTableResponse> | undefined, b: UnregisterShardedTableResponse | PlainMessage<UnregisterShardedTableResponse> | undefined): boolean {
+    return proto3.util.equals(UnregisterShardedTableResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.ConcludeCatalogTransactionRequest
+ */
+export class ConcludeCatalogTransactionRequest extends Message<ConcludeCatalogTransactionRequest> {
+  /**
+   * @generated from field: string catalog_transaction_id = 1;
+   */
+  catalogTransactionId = "";
+
+  /**
+   * @generated from field: multipoolermanagerdata.CatalogTransactionAction action = 2;
+   */
+  action = CatalogTransactionAction.UNSPECIFIED;
+
+  constructor(data?: PartialMessage<ConcludeCatalogTransactionRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.ConcludeCatalogTransactionRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "catalog_transaction_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "action", kind: "enum", T: proto3.getEnumType(CatalogTransactionAction) },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConcludeCatalogTransactionRequest {
+    return new ConcludeCatalogTransactionRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConcludeCatalogTransactionRequest {
+    return new ConcludeCatalogTransactionRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConcludeCatalogTransactionRequest {
+    return new ConcludeCatalogTransactionRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConcludeCatalogTransactionRequest | PlainMessage<ConcludeCatalogTransactionRequest> | undefined, b: ConcludeCatalogTransactionRequest | PlainMessage<ConcludeCatalogTransactionRequest> | undefined): boolean {
+    return proto3.util.equals(ConcludeCatalogTransactionRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.ConcludeCatalogTransactionResponse
+ */
+export class ConcludeCatalogTransactionResponse extends Message<ConcludeCatalogTransactionResponse> {
+  /**
+   * routing_version and consensus_rule are the position the catalog committed
+   * at, set for COMMIT: a gateway whose snapshot is at or after it sees the
+   * transaction's changes.
+   *
+   * @generated from field: int64 routing_version = 1;
+   */
+  routingVersion = protoInt64.zero;
+
+  /**
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 2;
+   */
+  consensusRule?: RuleNumber;
+
+  constructor(data?: PartialMessage<ConcludeCatalogTransactionResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.ConcludeCatalogTransactionResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "routing_version", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "consensus_rule", kind: "message", T: RuleNumber },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ConcludeCatalogTransactionResponse {
+    return new ConcludeCatalogTransactionResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ConcludeCatalogTransactionResponse {
+    return new ConcludeCatalogTransactionResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ConcludeCatalogTransactionResponse {
+    return new ConcludeCatalogTransactionResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ConcludeCatalogTransactionResponse | PlainMessage<ConcludeCatalogTransactionResponse> | undefined, b: ConcludeCatalogTransactionResponse | PlainMessage<ConcludeCatalogTransactionResponse> | undefined): boolean {
+    return proto3.util.equals(ConcludeCatalogTransactionResponse, a, b);
   }
 }
 

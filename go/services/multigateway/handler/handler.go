@@ -861,7 +861,9 @@ func (h *MultigatewayHandler) ConnectionClosed(conn *server.Conn) {
 				state.AsyncNotifCh = nil
 			}
 		}
-		if ok && state != nil && len(state.ShardStates) > 0 {
+		// A catalog transaction is released the same way, also when the
+		// session's transaction has lost its last backend connection.
+		if ok && state != nil && (len(state.ShardStates) > 0 || state.CatalogTransactionID() != "") {
 			// Release all reserved connections regardless of reason (transaction, COPY, portal).
 			// Add a timeout to bound cleanup duration — conn.Context() is still valid here
 			// (cancelled after ConnectionClosed returns) but we don't want cleanup to hang.

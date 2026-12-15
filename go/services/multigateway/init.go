@@ -637,6 +637,12 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	if mg.tableGroupDDLEnabled != nil && mg.tableGroupDDLEnabled.Get() {
 		mg.executor.SetTableGroupAdmin(newTableGroupAdmin(mg.poolerGateway))
 		logger.InfoContext(ctx, "tablegroup DDL enabled")
+		// Sharded tables live in tablegroups made by that DDL, and their
+		// statements are planned against the gateway's copy of the catalog.
+		if mg.shardingCatalog != nil {
+			mg.executor.SetShardedTableCatalog(newShardedTableCatalog(mg.poolerGateway, mg.shardingCatalog))
+			logger.InfoContext(ctx, "sharded table DDL enabled")
+		}
 	}
 	// Started only now that mg.executor is assigned — see CobraPreRunE's doc
 	// comment, which subscribes mg.configReloaded, for why the consumer

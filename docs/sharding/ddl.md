@@ -2,28 +2,27 @@
 
 User-facing SQL for declaring shard layouts. The concepts (tablegroup, shard,
 keyrange-id, sharding function) are defined in [design.md](design.md). This
-document grows with the implementation: it currently covers tablegroups.
-Table placement and shard keys will be added when their syntax lands.
+document grows with the implementation: it currently covers tablegroups and
+sharded tables. Secondary shard keys, reference tables and shard-index DDL
+will be added when their syntax lands.
 
 **Status:** the syntax below is parsed and deparsed by `go/common/parser`
 (grammar in `postgres.y`, nodes in `ast/sharding.go`). `CREATE [FOREIGN]
-TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` execute in the gateway when it runs with
-`--enable-tablegroup-ddl`; how they record intent, provision and complete is
-in [tablegroup-operations.md](tablegroup-operations.md). Only `CREATE
-TABLEGROUP` works end to end today: the catalog primary does not implement the
-`DropTableGroup` RPC yet, so `DROP TABLEGROUP` passes the gateway's checks and
-then fails with `feature_not_supported`. What this document says about
-dropping is the intended behavior. Without the flag,
-and for `ALTER TABLEGROUP`, the gateway rejects the statement with
-`feature_not_supported` rather than forwarding it to postgres, where it would
-fail with a syntax error. The rules below that go beyond syntax (coverage,
-contiguity, protected objects) are not enforced by the grammar; the catalog
-primary enforces them.
+TABLEGROUP`, `DROP [FOREIGN] TABLEGROUP`, and `CREATE TABLE` and `DROP TABLE`
+of a [sharded table](#tables) execute in the gateway when it runs with
+`--enable-tablegroup-ddl`; how tablegroup statements record intent, provision
+and complete is in [tablegroup-operations.md](tablegroup-operations.md).
+Without the flag, and for `ALTER TABLEGROUP`, the gateway rejects the
+statement with `feature_not_supported` rather than forwarding it to postgres,
+where it would fail with a syntax error. The rules below that go beyond syntax
+(coverage, contiguity, protected objects, which shard key fits which table)
+are not enforced by the grammar; the gateway and the catalog primary enforce
+them.
 
 Square brackets mark optional clauses; braces with `|` mark alternatives.
 All existing PostgreSQL syntax remains available. The new keywords
-(`TABLEGROUP`, `SHARDS`, `RESHARD`) are unreserved: they still work as
-column, table, and label names.
+(`TABLEGROUP`, `SHARD`, `SHARDS`, `RESHARD`) are unreserved: they still work
+as column, table, and label names.
 
 ## Tablegroups
 
@@ -78,13 +77,13 @@ function body, nor in a read-only session, which includes every session on the
 gateway's replica-reads port. They return once the change is complete: for
 `CREATE`, every shard has a serving primary; for `DROP`, every shard has been
 torn down. Cancelling the statement only stops the wait; the change continues
-as a row of `multigres.operation` on the catalog shard (the statement's
-notices call it `multigres.operations`, which does not exist yet). The table
-has no `PUBLIC` grant; the operation is read with the catalog primary's
-`GetOperation` RPC. If the statement fails before it
-names its operation, for instance because the catalog primary is failing over,
-the change may still have been recorded: running it again with `IF NOT EXISTS`
-or `IF EXISTS` waits for it.
+as an operation on the catalog shard, which the statement's notices name. The
+view `multigres.operations` shows it, and
+`SELECT multigres.cancel_operation('<id>')` cancels it (see
+[tablegroup-operations.md](tablegroup-operations.md)). If the statement fails
+before it names its operation, for instance because the catalog primary is
+failing over, the change may still have been recorded: running it again with
+`IF NOT EXISTS` or `IF EXISTS` waits for it.
 
 Ranges use `lower-upper` notation, with hexadecimal boundaries and an
 exclusive upper bound. `0-inf` covers the entire keyspace. A shard map must
@@ -106,7 +105,8 @@ special cases.
 no-op with a notice instead of an error.
 
 `DROP TABLEGROUP` defaults to `RESTRICT`, requiring the tablegroup to be
-empty and named by no routing rule. `CASCADE` drops its contained objects and recursively follows their
+empty (no [sharded table](#tables) is in it) and named by no routing rule.
+`CASCADE` drops its contained objects and recursively follows their
 dependencies, using PostgreSQL dependency semantics; the gateway rejects it
 with `feature_not_supported`. All applicable privilege and protected-object
 checks must pass before execution. Dropping a tablegroup that is still being
@@ -116,3 +116,122 @@ free again.
 The default tablegroup is protected: it cannot be renamed, resharded, or
 dropped. It houses the metadata tables and the database catalog (MUL-1783),
 which the implementation locates by name and expects on a single shard.
+
+## Tables
+
+A table is placed in a tablegroup when it is created. Its **primary shard
+key**, an ordered list of its columns given to a
+[shard index](shard-indexes.md), decides which shard of the tablegroup each
+row belongs to.
+
+```sql
+CREATE TABLE [IF NOT EXISTS] table_name (
+    { column_definition | table_constraint } [, ...],
+    PRIMARY SHARD KEY [key_name] (column_name [, ...]) [USING shard_index]
+) TABLEGROUP group_name;
+
+DROP TABLE [IF EXISTS] table_name [, ...] [RESTRICT | CASCADE];
+```
+
+`PRIMARY SHARD KEY` is a table element, written among the columns and
+constraints. `TABLEGROUP` is the statement's last clause, after `WITH`,
+`ON COMMIT` and `TABLESPACE`. The rest of the statement is PostgreSQL's
+`CREATE TABLE`.
+
+```sql
+CREATE TABLE orders (
+    id       bigint PRIMARY KEY,
+    customer bigint NOT NULL,
+    PRIMARY SHARD KEY (id)
+) TABLEGROUP commerce;
+```
+
+The gateway creates `orders` on every shard of `commerce`, running the
+statement there without its two sharding clauses, and records the table, its
+key and the key's columns in the sharding catalog. The table does not exist on
+the default tablegroup's shard.
+
+- **Which tables are sharded.** A table with a `PRIMARY SHARD KEY` must name a
+  tablegroup other than `"default"`, and a table in such a tablegroup must
+  have a `PRIMARY SHARD KEY`, also when the tablegroup has a single shard.
+  Every other table is a regular table in the default tablegroup, with or
+  without `TABLEGROUP "default"`, and has no row in the sharding catalog.
+- **The key's name** defaults to `<table>_shard_key`.
+- **The shard index** defaults to `hash`, the only one a new database has. It
+  takes one column. The index must exist and be active.
+- **The key's columns** must be columns the statement defines. Each must be
+  `NOT NULL` (a `PRIMARY KEY` column is), of a type the shard index maps (for
+  `hash`: `smallint`, `integer`, `bigint`, `text`, `varchar`, `character`,
+  `uuid`, `bytea`, and not a domain over one of them), and, for a text type,
+  of a deterministic collation.
+- **Privileges.** The statement needs what `CREATE TABLE` needs, on the
+  tablegroup's shards as well: the schema and the caller's role must exist
+  there with `CREATE` on the schema. Nothing creates them on a new
+  tablegroup's shards yet.
+- **Names.** A sharded table's name cannot be that of another relation in its
+  schema, and the reverse: `CREATE TABLE`, `CREATE TABLE AS`, `SELECT INTO`,
+  `CREATE VIEW`, `CREATE SEQUENCE`, `CREATE FOREIGN TABLE` and a rename fail
+  with `duplicate_table` on a sharded table's name, or are skipped with a
+  notice when they say `IF NOT EXISTS`. An unqualified name is resolved
+  through the session's `search_path`, as PostgreSQL resolves it, so a
+  temporary table may have a sharded table's name and hides it from its
+  session. The rule is not applied to statements the gateway does not see: a
+  table created inside a function or a `DO` block, or in the moment between
+  another session's sharded `CREATE TABLE` and its `COMMIT`.
+
+A sharded table cannot be `TEMPORARY` or `UNLOGGED`, partitioned
+(`PARTITION BY`, `PARTITION OF`), inherit (`INHERITS`), be typed (`OF`), or
+copy another table (`LIKE`). It cannot have a `serial` or identity column:
+each shard would number its rows on its own. The sharding clauses are refused
+in `CREATE FOREIGN TABLE`, in a `CREATE TABLE` inside `CREATE SCHEMA`, and in
+a function body.
+
+`DROP TABLE` of a sharded table drops it on every shard of its tablegroup and
+removes it from the catalog. One statement drops sharded tables of one
+tablegroup, or other tables, but not both.
+
+### In a transaction
+
+Both statements are transactional, as `CREATE TABLE` and `DROP TABLE` are in
+PostgreSQL: in a transaction block they take effect at `COMMIT` and are undone
+by `ROLLBACK`, by a later error in the transaction, and when the session
+ends. Outside a transaction block each is its own transaction.
+
+A transaction that creates or drops a sharded table holds the sharding
+catalog's write lock from that statement until it ends. Other statements that
+change the catalog (sharded table DDL in other sessions, `CREATE` and `DROP
+TABLEGROUP`) wait for it, for about 10 seconds, and then fail, to be retried:
+sharded table DDL with `cannot_connect_now`. So `DROP TABLEGROUP` cannot
+overtake a table being created in the tablegroup. The catalog primary gives
+such a transaction two minutes: past that it rolls the catalog change back,
+and the transaction's `COMMIT` fails and rolls back everything else.
+
+`COMMIT` first has the catalog primary check that the catalog change can still
+commit, then commits the shards, then commits the catalog change. The three
+steps are not atomic yet. If the session's `COMMIT` returns an error that says
+the shards committed but the catalog may not have, or the commit fails on
+some of several shards, the shards and the catalog can disagree about the
+table. Running the statement again repairs it: `CREATE TABLE IF NOT EXISTS`
+records the table and creates it on the shards that lack it, and `DROP TABLE
+IF EXISTS` removes it from the catalog and from the shards that still have
+it. Two-phase commit across the catalog and the shards will close this window.
+
+Not supported yet in a transaction that creates or drops a sharded table:
+`SAVEPOINT` (and the statement itself after a savepoint), and `PREPARE
+TRANSACTION`. In an extended-protocol pipeline outside a transaction block,
+the statement must be the first one of the pipeline.
+
+### What else works on a sharded table
+
+Nothing yet. The gateway does not route queries to tablegroup shards: a
+`SELECT` or `INSERT` on a sharded table fails on the default tablegroup's
+shard with `undefined_table`. DDL that names a sharded table (`ALTER TABLE`,
+`CREATE INDEX`, `TRUNCATE`, `CREATE TRIGGER`, `DROP TRIGGER`, `GRANT`, a
+foreign key that references it, and so on) is refused with
+`feature_not_supported`, and so are
+`DROP SCHEMA` and `ALTER SCHEMA ... RENAME` of a schema that has sharded
+tables. Indexes and constraints are given in the `CREATE TABLE` statement.
+
+Another gateway learns of a new sharded table when it next refreshes its copy
+of the catalog, usually within a few seconds. Until then it does not apply the
+name rules above to that table.

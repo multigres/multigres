@@ -60,6 +60,10 @@ type Executor struct {
 	fenceWaitWindow  time.Duration
 
 	metrics *executorMetrics
+
+	// shardedTables is the catalog sharded table DDL is recorded in; nil
+	// when it is not enabled. See SetShardedTableCatalog.
+	shardedTables engine.ShardedTableCatalog
 }
 
 // SetSlotBasedReplicationEnabled wires the dynamic getter that gates
@@ -90,6 +94,14 @@ func (e *Executor) SetClusterViewSource(source engine.ClusterViewSource) {
 // Planner.SetTableGroupAdmin.
 func (e *Executor) SetTableGroupAdmin(admin engine.TableGroupAdmin) {
 	e.planner.SetTableGroupAdmin(admin)
+}
+
+// SetShardedTableCatalog enables sharded table DDL; see
+// Planner.SetShardedTableCatalog. The executor keeps the catalog as well, to
+// roll back the catalog transaction of a session that goes away (ReleaseAll).
+func (e *Executor) SetShardedTableCatalog(catalog engine.ShardedTableCatalog) {
+	e.shardedTables = catalog
+	e.planner.SetShardedTableCatalog(catalog)
 }
 
 // InvalidatePlanCache discards every cached plan, so the next request for
@@ -467,7 +479,7 @@ func (e *Executor) Describe(
 	// an empty description: ParameterDescription with no parameters, then
 	// NoData, as PostgreSQL sends for CREATE TABLE. Notices and the command tag
 	// come at Execute.
-	if stmt != nil && ast.IsTableGroupDDL(stmt) {
+	if stmt != nil && (ast.IsTableGroupDDL(stmt) || ast.IsShardedCreateTable(stmt)) {
 		return &query.StatementDescription{}, nil
 	}
 
@@ -628,13 +640,16 @@ func (e *Executor) PrepareInTransaction(
 }
 
 // isTableGroupDDLText reports whether queryStr is a single tablegroup DDL
-// statement. The substring check skips the parse for everything else.
+// statement, or a single CREATE TABLE with a sharding clause, which is no
+// more PostgreSQL syntax than they are. The substring check skips the parse
+// for everything else.
 func isTableGroupDDLText(queryStr string) bool {
-	if !strings.Contains(strings.ToLower(queryStr), "tablegroup") {
+	lower := strings.ToLower(queryStr)
+	if !strings.Contains(lower, "tablegroup") && !strings.Contains(lower, "shard") {
 		return false
 	}
 	stmts, err := parser.ParseSQL(queryStr)
-	return err == nil && len(stmts) == 1 && ast.IsTableGroupDDL(stmts[0])
+	return err == nil && len(stmts) == 1 && (ast.IsTableGroupDDL(stmts[0]) || ast.IsShardedCreateTable(stmts[0]))
 }
 
 // isMigrationDDLText reports whether queryStr is a single migration/connection
@@ -679,6 +694,9 @@ func (e *Executor) ReleaseAll(
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
 ) error {
+	// The session's transaction goes with its connections; so does what it
+	// recorded in the sharding catalog.
+	engine.RollbackCatalogTransaction(ctx, e.shardedTables, conn, state)
 	return e.exec.ReleaseAllReservedConnections(ctx, conn, state, false)
 }
 

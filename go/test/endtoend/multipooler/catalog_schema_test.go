@@ -117,8 +117,9 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 }
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
-// rows only, so its tables keep the format 1 columns.
-const currentCatalogFormat = 2
+// rows only and format 3 added one (the built-in hash shard index), so the
+// tables keep the format 1 columns.
+const currentCatalogFormat = 3
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column
@@ -191,7 +192,16 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 		  AND pg_get_constraintdef(oid) LIKE '%type%'`).Scan(&typeChecks))
 	assert.Zero(t, typeChecks, "shard_index.type must not be limited to a fixed list")
 
-	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "routing_rule", "admission_fence", "foreign_tablegroup"} {
+	// The built-in hash shard index is there from the start, on a fresh
+	// catalog and on an upgraded one: a PRIMARY SHARD KEY uses it by default.
+	var indexName, indexType, indexParams, indexState string
+	var indexes int
+	require.NoError(t, db.QueryRow(`SELECT name, type, params::text, state, count(*) OVER () FROM multigres.shard_index`).
+		Scan(&indexName, &indexType, &indexParams, &indexState, &indexes))
+	assert.Equal(t, []string{"hash", "hash", "{}", "active"}, []string{indexName, indexType, indexParams, indexState})
+	assert.Equal(t, 1, indexes, "multigres.shard_index should hold the hash index and nothing else")
+
+	for _, table := range []string{"tablegroup_table", "shard_key", "shard_key_column", "operation", "connections", "routing_rule", "admission_fence", "foreign_tablegroup"} {
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM multigres.`+table).Scan(&n))
 		assert.Zero(t, n, "multigres.%s should start empty", table)

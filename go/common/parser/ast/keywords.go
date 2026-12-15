@@ -467,6 +467,7 @@ var keywordClasses = []KeywordClass{
 	{"set", UnreservedKeyword, true},
 	{"setof", ColNameKeyword, true},
 	{"sets", UnreservedKeyword, true},
+	{"shard", UnreservedKeyword, true},
 	{"shards", UnreservedKeyword, true},
 	{"share", UnreservedKeyword, true},
 	{"show", UnreservedKeyword, true},

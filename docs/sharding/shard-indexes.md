@@ -8,9 +8,11 @@ it (see [the two functions](./design.md#the-two-functions)).
 
 This page describes what is implemented today: the extension point in
 `go/common/shardindex`, and the built-in `hash` index for integer, text,
-varchar, bpchar, uuid and bytea columns. Nothing calls it yet. Shard-index and
-shard-key DDL, planner integration, and the `range`, `multicol` and `lookup`
-indexes come later.
+varchar, bpchar, uuid and bytea columns. `CREATE TABLE ... PRIMARY SHARD KEY`
+([ddl.md](./ddl.md#tables)) gives a table a key that uses it, and checks the
+key's columns against it; nothing computes a routing identifier for a row
+yet. Shard-index DDL, planner integration, and the `range`, `multicol` and
+`lookup` indexes come later.
 
 ## The model
 
@@ -194,8 +196,8 @@ builtins share.
 - **Collation.** A text shard key column must have a deterministic collation.
   Under a nondeterministic one PostgreSQL hashes a locale sort key instead of
   the bytes, which Multigres cannot compute. Every deterministic collation
-  gives the same routing identifier. Shard-key DDL will reject a
-  nondeterministic collation; nothing enforces it yet.
+  gives the same routing identifier. `CREATE TABLE` rejects a shard key
+  column with a nondeterministic collation.
 - **Encoding.** Text is hashed as its bytes in the database's server
   encoding. A caller holding a value in another encoding, such as the
   client's, must convert it first.

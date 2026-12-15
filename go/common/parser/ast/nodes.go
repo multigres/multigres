@@ -362,6 +362,9 @@ const (
 	T_CreateTableGroupStmt
 	T_AlterTableGroupStmt
 	T_CreateForeignTableGroupStmt
+
+	// Multigres sharded tables (go/common/parser/ast/sharding.go)
+	T_PrimaryShardKey
 )
 
 // String returns the string representation of a NodeTag.
@@ -929,6 +932,8 @@ func (nt NodeTag) String() string {
 		return "T_AlterTableGroupStmt"
 	case T_CreateForeignTableGroupStmt:
 		return "T_CreateForeignTableGroupStmt"
+	case T_PrimaryShardKey:
+		return "T_PrimaryShardKey"
 	case T_CreateConnectionStmt:
 		return "T_CreateConnectionStmt"
 	case T_DropConnectionStmt:
