@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS multigres.shard_primary (
 	pooler_id        text   NOT NULL,
 	registered_at    timestamptz NOT NULL DEFAULT now()
 )
+== table
+ALTER TABLE multigres.catalog_state ADD COLUMN IF NOT EXISTS home_tablegroup_id bigint REFERENCES multigres.tablegroup (tablegroup_id)
 == seed
 INSERT INTO multigres.catalog_state (format_version) VALUES (0) ON CONFLICT (singleton) DO NOTHING
 == seed

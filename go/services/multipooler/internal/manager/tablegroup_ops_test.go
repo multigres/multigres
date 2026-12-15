@@ -84,6 +84,10 @@ func newTableGroupTestEnv(t *testing.T, tableGroup, shard string) *tableGroupTes
 		shutdownCtx:  t.Context(),
 	}
 	env.pm.stateManager.pgMode = pgmode.Primary
+	// Every snapshot read ends with the home, the default tablegroup here.
+	// It is not recorded in env.queries: no test of these writers is about it.
+	env.qs.AddQueryPattern("^"+regexp.QuoteMeta(snapshotHomeQuery)+"$",
+		mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{int64(0)}}))
 	return env
 }
 

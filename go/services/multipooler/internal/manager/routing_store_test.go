@@ -60,7 +60,20 @@ func (f *fakeRoutingTx) QueryArgs(_ context.Context, sql string, args ...any) (*
 	if r, ok := f.results[sql]; ok {
 		return r, nil
 	}
+	switch sql {
+	case snapshotHomeQuery:
+		// The default tablegroup is home unless a test says otherwise.
+		return mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{0}}), nil
+	case selectHomeSQL:
+		return homeResult(1, "default"), nil
+	}
 	return mock.MakeQueryResult(nil, nil), nil
+}
+
+// homeResult is selectHomeSQL's read of a home with catalog id id and name
+// name, the default tablegroup being catalog id 1.
+func homeResult(id int64, name string) *sqltypes.Result {
+	return mock.MakeQueryResult([]string{"tablegroup_id", "name", "default_id"}, [][]any{{id, name, 1}})
 }
 
 func (f *fakeRoutingTx) Commit(context.Context) error   { return nil }
@@ -74,7 +87,7 @@ func (f *fakeRoutingTx) writes() []fakeRoutingCall {
 		case selectTablegroupsSQL, selectShardsSQL, selectRoutingRulesSQL,
 			countDefaultTablesSQL, selectOperationSQL, selectOtherOperationsSQL, selectFencesSQL, selectFenceAcksSQL, selectShardPrimariesSQL,
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery, snapshotShardIndicesQuery,
-			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery:
+			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, snapshotHomeQuery, selectHomeSQL:
 			continue
 		}
 		out = append(out, c)
