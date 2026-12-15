@@ -69,8 +69,10 @@
 // distinct error is logged once.
 //
 // A tablegroup the sharding catalog snapshot does not have is not loaded and
-// not retried: its catalog was dropped with it, or its snapshot has not
-// arrived. Its loader waits, and a snapshot that has the tablegroup wakes it.
+// not retried. One the snapshot drops loses its catalog and its loader, and a
+// load of it in flight is cancelled; a report after it is back starts a new
+// loader. One whose primary reports before any snapshot has it gets a loader
+// that waits, and the snapshot that has it wakes that loader.
 //
 // # One shard stands for the tablegroup
 //
@@ -222,7 +224,8 @@ type Cache struct {
 	metrics *metrics
 
 	mu sync.Mutex
-	// groups is every tablegroup a load was ever scheduled for.
+	// groups is every tablegroup with a loader: one a primary reported for,
+	// until the sharding catalog drops it.
 	groups map[groupKey]*group
 	// databases is every database the cache was given a sharding catalog
 	// snapshot of.
@@ -305,6 +308,10 @@ type loadedCatalog struct {
 // group is one tablegroup's loader.
 type group struct {
 	key groupKey
+	// ctx ends when the cache's does, and when stop is called: when the
+	// sharding catalog drops the tablegroup.
+	ctx  context.Context
+	stop context.CancelFunc
 	// wake asks the loader to load. It holds at most one request, and a
 	// trigger that finds it full is dropped: so however many triggers arrive
 	// while a load runs, exactly one more load follows, and it starts after
@@ -337,7 +344,8 @@ func New(ctx context.Context, opts Options) *Cache {
 // snapshot it installs, in install order. The database's schema is replaced
 // by one on the snapshot: every loaded relation takes its TableGroup, Sharding
 // and Global flags from it, and the catalog of a tablegroup the snapshot does
-// not have is dropped. The work is done on the caller's goroutine.
+// not have is dropped, with its loader when the previous snapshot had the
+// tablegroup. The work is done on the caller's goroutine.
 func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snapshot) {
 	c.mu.Lock()
 	db := c.databases[name]
@@ -361,7 +369,7 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 		tableGroups: make(map[string]*loadedCatalog, len(cur.tableGroups)),
 	}
 	for tableGroup, loaded := range cur.tableGroups {
-		if _, ok := snapshot.TableGroupByName(tableGroup); !ok {
+		if !next.hasTableGroup(tableGroup) {
 			continue
 		}
 		placed := *loaded
@@ -369,23 +377,26 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 		next.tableGroups[tableGroup] = &placed
 	}
 	db.current.Store(next)
-	db.mu.Unlock()
 
 	c.mu.Lock()
-	c.wakeUnloadedLocked(next)
-	c.mu.Unlock()
-}
-
-// wakeUnloadedLocked asks for a load of each tablegroup of d's database that
-// a pooler has reported for, that d's sharding catalog snapshot has, and that
-// has no catalog in d. A loader that found its tablegroup missing from the
-// snapshot stopped; this is what starts it again. The caller holds c.mu.
-func (c *Cache) wakeUnloadedLocked(d *DatabaseSchema) {
 	for key, g := range c.groups {
-		if key.database == d.name && d.hasTableGroup(key.tableGroup) && d.tableGroups[key.tableGroup] == nil {
+		if key.database != name {
+			continue
+		}
+		switch {
+		case cur.hasTableGroup(key.tableGroup) && !next.hasTableGroup(key.tableGroup):
+			// Dropped: its loader goes with its catalog. A report after the
+			// tablegroup is back starts a new one.
+			g.stop()
+			delete(c.groups, key)
+		case next.hasTableGroup(key.tableGroup) && next.tableGroups[key.tableGroup] == nil:
+			// A loader that found its tablegroup missing from the snapshot
+			// is waiting; this snapshot has it.
 			g.trigger()
 		}
 	}
+	c.mu.Unlock()
+	db.mu.Unlock()
 }
 
 // hasTableGroup reports whether the sharding catalog snapshot has the
@@ -484,9 +495,20 @@ func (c *Cache) groupLocked(key groupKey) *group {
 		return g
 	}
 	g = &group{key: key, wake: make(chan struct{}, 1)}
+	g.ctx, g.stop = context.WithCancel(c.ctx)
 	c.groups[key] = g
 	go c.run(g)
 	return g
+}
+
+// stopped reports whether the group's loader was told to end.
+func (g *group) stopped() bool {
+	select {
+	case <-g.ctx.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 func (g *group) trigger() {
@@ -496,21 +518,21 @@ func (g *group) trigger() {
 	}
 }
 
-// run is the group's loader. It ends with the cache's context.
+// run is the group's loader. It ends with the group's context.
 func (c *Cache) run(g *group) {
 	// loggedError is the last error logged, so a retry that fails the same
 	// way is not logged again.
 	loggedError := ""
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-g.ctx.Done():
 			return
 		case <-g.wake:
 		}
 		backoff := minBackoff
 		for {
 			err := c.load(g, &loggedError)
-			if c.ctx.Err() != nil {
+			if g.ctx.Err() != nil {
 				return
 			}
 			if err == nil {
@@ -518,7 +540,7 @@ func (c *Cache) run(g *group) {
 			}
 			timer := time.NewTimer(backoff)
 			select {
-			case <-c.ctx.Done():
+			case <-g.ctx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
@@ -537,14 +559,18 @@ func (c *Cache) run(g *group) {
 // load fetches the group's catalog once and installs it unless it is the
 // installed one. loggedError is the loader's last logged error.
 func (c *Cache) load(g *group, loggedError *string) error {
-	ctx, cancel := context.WithTimeout(c.ctx, loadTimeout)
+	ctx, cancel := context.WithTimeout(g.ctx, loadTimeout)
 	defer cancel()
 
 	start := time.Now()
 	outcome, err := c.fetchAndInstall(ctx, g)
+	if g.ctx.Err() != nil {
+		// The loader was stopped during the load, which is no outcome.
+		return g.ctx.Err()
+	}
 	c.metrics.loaded(ctx, g.key, outcome, time.Since(start))
 	if err != nil {
-		if c.ctx.Err() == nil && err.Error() != *loggedError {
+		if err.Error() != *loggedError {
 			*loggedError = err.Error()
 			c.logger.WarnContext(ctx, "failed to load the schema catalog; keeping the installed one and retrying",
 				"database", g.key.database, "tablegroup", g.key.tableGroup, "error", err)
@@ -557,7 +583,7 @@ func (c *Cache) load(g *group, loggedError *string) error {
 
 // fetchAndInstall is one load. An error is a load to retry. A tablegroup the
 // sharding catalog does not have is not one: SetShardingSnapshot wakes the
-// loader when a snapshot has it.
+// loader when a snapshot has it, or has stopped it.
 func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, err error) {
 	v := c.current(g.key.database)
 	if v != nil && !v.hasTableGroup(g.key.tableGroup) {
@@ -607,8 +633,10 @@ func (c *Cache) fetchAndInstall(ctx context.Context, g *group) (outcome string, 
 	db := c.database(g.key.database)
 	db.mu.Lock()
 	cur := db.current.Load()
-	// The sharding catalog may have dropped the tablegroup during the fetch.
-	if !cur.hasTableGroup(g.key.tableGroup) {
+	// The sharding catalog may have dropped the tablegroup during the fetch,
+	// which stopped this loader; the tablegroup may even be back, with a new
+	// loader. Loaders are stopped under db.mu, so this check is exact.
+	if g.stopped() || !cur.hasTableGroup(g.key.tableGroup) {
 		db.mu.Unlock()
 		return outcomeNoTableGroup, nil
 	}

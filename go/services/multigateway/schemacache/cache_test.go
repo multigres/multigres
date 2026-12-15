@@ -666,13 +666,17 @@ func TestCache_DroppedTableGroup(t *testing.T) {
 		assert.Empty(t, c.Status().TableGroups, "a dropped tablegroup is not listed")
 		assert.Equal(t, uint64(1), generationOf(c, testDB), "a sharding catalog change does not move the generation")
 
-		gate <- struct{}{}
+		// The drop cancelled the load in flight and removed the loader, so
+		// nothing waits on the gate.
 		synctest.Wait()
+		c.mu.Lock()
+		assert.Empty(t, c.groups, "the loader goes with the tablegroup")
+		c.mu.Unlock()
 		_, ok = catalogOf(c, testDB, salesTG)
 		assert.False(t, ok, "the load of a dropped tablegroup is not installed")
 		assert.Equal(t, uint64(1), generationOf(c, testDB))
 
-		// The loader stops: no retry, however long, and none for a report.
+		// Nothing retries, however long, and a report loads nothing.
 		p.mu.Lock()
 		p.gate = nil
 		p.mu.Unlock()
@@ -682,7 +686,8 @@ func TestCache_DroppedTableGroup(t *testing.T) {
 		assert.Equal(t, 2, p.calls(), "a dropped tablegroup is not loaded again")
 		assert.Empty(t, c.Status().TableGroups)
 
-		// A snapshot that has the tablegroup again wakes the loader.
+		// A snapshot that has the tablegroup again wakes the loader that
+		// report started.
 		c.SetShardingSnapshot(testDB, shardingSnapshot(t, shardingFixture{}))
 		synctest.Wait()
 		assert.Equal(t, 3, p.calls())

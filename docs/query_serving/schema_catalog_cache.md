@@ -103,9 +103,11 @@ that arrive during it cause exactly one more. A failed load is retried with
 exponential backoff (500ms doubling to 30s).
 
 A tablegroup the sharding catalog snapshot does not have is not loaded and not
-retried: it was dropped, or its snapshot has not arrived. Its loader waits,
-and a snapshot that has the tablegroup wakes it. `/debug/schema-catalog` does
-not list it.
+retried, and `/debug/schema-catalog` does not list it. One the snapshot drops
+loses its catalog and its loader, and a load of it in flight is cancelled; a
+report after it is back starts a new loader. One whose primary reports before
+any snapshot has it gets a loader that waits, and the snapshot that has it
+wakes that loader.
 
 ### One shard stands for the tablegroup
 
@@ -224,4 +226,7 @@ Metrics:
 - Minigres: the gateway calls its in-process pooler directly and has no
   manager client for it, so the flag does not exist there.
 - A response is one gRPC message, bounded by the gRPC message size limit.
+- Cheaper reloads. Every gateway reads the whole catalog of a tablegroup from
+  the primary each time its token changes, so a migration that changes the
+  schema many times costs the primary that many full reads per gateway.
 - Any consumer: parse analysis and the planner.

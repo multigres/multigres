@@ -54,6 +54,7 @@ import (
 	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 	"github.com/multigres/multigres/go/services/multigateway/shardingcatalogcache"
 	"github.com/multigres/multigres/go/tools/ctxutil"
+	"github.com/multigres/multigres/go/tools/telemetry"
 	"github.com/multigres/multigres/go/tools/viperutil"
 )
 
@@ -566,7 +567,7 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	var onShardingSnapshot shardingcatalogcache.InstallFunc
 	var onSchemaTokenHealth func(*clustermetadatapb.ShardRef, string, bool, *clustermetadatapb.RuleNumber, string)
 	if mg.schemaCatalogEnabled != nil && mg.schemaCatalogEnabled.Get() {
-		mg.schemaCatalog = schemacache.New(mg.shutdownCtx, schemacache.Options{
+		mg.schemaCatalog = schemacache.New(telemetry.WithTask(mg.shutdownCtx, "schema-catalog"), schemacache.Options{
 			Logger: logger,
 			Fetch: func(ctx context.Context, shard *clustermetadatapb.ShardRef) (schemacache.Fetched, error) {
 				return fetchSchemaCatalog(ctx, mg.poolerGateway, shard)
