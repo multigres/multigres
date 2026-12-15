@@ -72,44 +72,53 @@ func TestFenceAckState_Counts(t *testing.T) {
 }
 
 // The race the registration closes: the new primary B registered before the
-// fence, and FenceScopes still reaches the deposed primary A. A's ack does not
-// count; the fence commits only on B's.
+// fence, and the deposed primary A, which the topology still names, acks it
+// anyway (here as if from its own read). A's ack does not count; the fence
+// commits only on B's, which FenceScopes reaches by B's registered pooler_id.
+// A is never refreshed: its rule is older than the registered one.
 func TestFenceScopes_AckFromADeposedPrimaryDoesNotCount(t *testing.T) {
 	setup := func(t *testing.T, newPrimaryAcks bool) *coordinatorEnv {
 		env := newCoordinatorEnv(t)
-		env.store.registerPrimary(shardOrders, ruleOf(2, 0), "") // B, before the fence
+		env.addPooler(t, "cell2", "orders-0-inf-b", "orders", "0-inf", tgOrders,
+			clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, clustermetadatapb.PoolerServingStatus_SERVING, clustermetadatapb.PoolerLifecycleStatus_LIFECYCLE_ACTIVE)
+		b := string(topoclient.ComponentIDString(&clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell2", Name: "orders-0-inf-b"}))
+		env.store.registerPrimary(shardOrders, ruleOf(2, 0), b) // B, before the fence
 		var mu sync.Mutex
 		calls := 0
 		env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
-			if pooler != "orders-0-inf" {
+			if pooler != "orders-0-inf-b" {
 				env.store.ackShard(env.shardOf[pooler])
 				return nil
 			}
 			mu.Lock()
 			defer mu.Unlock()
 			calls++
-			// The topology still names A for the first refreshes; then B.
 			if calls <= 3 || !newPrimaryAcks {
+				// A's ack is in; B cannot ack yet.
 				env.store.ackShardUnder(shardOrders, ruleOf(1, 0))
-			} else {
-				env.store.ackShardUnder(shardOrders, ruleOf(2, 0))
+				return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "not drained yet")
 			}
+			env.store.ackShardUnder(shardOrders, ruleOf(2, 0))
 			return nil
 		})
 		return env
+	}
+	refreshesOf := func(env *coordinatorEnv, pooler string) int {
+		n := 0
+		for _, p := range env.client.callsTo() {
+			if p == pooler {
+				n++
+			}
+		}
+		return n
 	}
 
 	t.Run("the fence commits on the new primary's ack", func(t *testing.T) {
 		env := setup(t, true)
 		o := env.run(t, fence(importOp, "orders", ""))
 		require.NoError(t, o.err)
-		var toOrders int
-		for _, p := range env.client.callsTo() {
-			if p == "orders-0-inf" {
-				toOrders++
-			}
-		}
-		assert.Greater(t, toOrders, 3, "the shard is refreshed again while only the deposed primary's ack is in")
+		assert.Greater(t, refreshesOf(env, "orders-0-inf-b"), 3, "refreshed again while only the deposed primary's ack is in")
+		assert.Zero(t, refreshesOf(env, "orders-0-inf"), "the deposed primary is not refreshed")
 		assert.Equal(t, fenceStateFenced, env.store.fence(whole(tgOrders)).state)
 	})
 	t.Run("without it, the fence fails at its deadline", func(t *testing.T) {
@@ -162,6 +171,7 @@ func TestFenceNudgeTarget(t *testing.T) {
 	a := pooler("a", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, ruleOf(1, 0))
 	b := pooler("b", clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, nil)
 	bPrimary := pooler("b", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, ruleOf(2, 0))
+	c := pooler("c", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY, ruleOf(3, 0))
 	for name, tc := range map[string]struct {
 		poolers []*clustermetadatapb.Multipooler
 		reg     shardRegistration
@@ -172,13 +182,33 @@ func TestFenceNudgeTarget(t *testing.T) {
 		"the topology caught up":                        {[]*clustermetadatapb.Multipooler{a, bPrimary}, shardRegistration{ruleOf(2, 0), idOf(b)}, bPrimary},
 		"the topology lags: the registered pooler":      {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{ruleOf(2, 0), idOf(b)}, b},
 		"no routing primary: the registered pooler":     {[]*clustermetadatapb.Multipooler{b}, shardRegistration{ruleOf(2, 0), idOf(b)}, b},
-		"the registered pooler is not listed":           {[]*clustermetadatapb.Multipooler{a}, shardRegistration{ruleOf(2, 0), idOf(b)}, a},
-		"a registration with no pooler_id":              {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{rule: ruleOf(2, 0)}, a},
+		"a newer primary, not registered yet":           {[]*clustermetadatapb.Multipooler{a, b, c}, shardRegistration{ruleOf(2, 0), idOf(b)}, c},
+		"the registered pooler is not listed":           {[]*clustermetadatapb.Multipooler{a}, shardRegistration{ruleOf(2, 0), idOf(b)}, nil},
+		"a registration with no pooler_id":              {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{rule: ruleOf(2, 0)}, nil},
 		"neither a routing primary nor a listed pooler": {[]*clustermetadatapb.Multipooler{b}, shardRegistration{ruleOf(2, 0), "multipooler-zone1-c"}, nil},
 		"no poolers": {nil, shardRegistration{ruleOf(2, 0), idOf(b)}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Same(t, tc.want, fenceNudgeTarget(tc.poolers, tc.reg))
+			assert.Same(t, tc.want, fenceNudgeTarget(tc.poolers, true, tc.reg))
+		})
+	}
+
+	// A partial read, a cell missing: with a registration, the same picks as
+	// a complete read; without one, none, since the routing primary of the
+	// cells read may be a deposed one whose ack would count.
+	for name, tc := range map[string]struct {
+		poolers []*clustermetadatapb.Multipooler
+		reg     shardRegistration
+		want    *clustermetadatapb.Multipooler
+	}{
+		"the registered pooler is listed":               {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{ruleOf(2, 0), idOf(b)}, b},
+		"only an older routing primary is listed":       {[]*clustermetadatapb.Multipooler{a}, shardRegistration{ruleOf(2, 0), idOf(b)}, nil},
+		"the registered rule is the primary's":          {[]*clustermetadatapb.Multipooler{a}, shardRegistration{ruleOf(1, 0), idOf(a)}, a},
+		"a newer primary is listed, not the registered": {[]*clustermetadatapb.Multipooler{c}, shardRegistration{ruleOf(2, 0), idOf(b)}, c},
+		"no registration: no routing primary pick":      {[]*clustermetadatapb.Multipooler{a, b}, shardRegistration{}, nil},
+	} {
+		t.Run("partial read: "+name, func(t *testing.T) {
+			assert.Same(t, tc.want, fenceNudgeTarget(tc.poolers, false, tc.reg))
 		})
 	}
 }

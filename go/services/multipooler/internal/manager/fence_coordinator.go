@@ -54,7 +54,8 @@ import (
 //     it. When the shard's registered primary (shard_primary.go) registered
 //     under a newer rule than the one the topology's primary advertises, the
 //     topology has not caught up with a failover, and the registered pooler
-//     is refreshed instead (fenceNudgeTarget). Only the acks decide.
+//     is refreshed instead (fenceNudgeTarget), even while a cell of the
+//     topology cannot be read. Only the acks decide.
 //  3. Commit. One catalog write moves every fence of the call to FENCED, at
 //     one new version, after checking under the catalog_state lock that each
 //     still exists as the operation's FENCING fence and that every shard that
@@ -503,14 +504,17 @@ func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingc
 	if pm.config.ManagerClient == nil {
 		return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler has no client to reach the poolers in scope with")
 	}
-	poolers, err := commonconsensus.ShardPoolers(ctx, pm.topoClient, &clustermetadatapb.ShardRef{
+	// A cell that cannot be read still leaves the records of the others,
+	// which may be enough when the shard has a registration
+	// (fenceNudgeTarget).
+	poolers, listErr := commonconsensus.ShardPoolers(ctx, pm.topoClient, &clustermetadatapb.ShardRef{
 		Database: own.GetDatabase(), TableGroup: sh.TableGroup().Name(), Shard: sh.Name(),
 	})
-	if err != nil {
-		return err
-	}
-	target := fenceNudgeTarget(poolers, reg)
-	if target == nil {
+	target := fenceNudgeTarget(poolers, listErr == nil, reg)
+	switch {
+	case target == nil && listErr != nil:
+		return listErr
+	case target == nil:
 		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "no routing primary of %s/%s/%s is registered",
 			own.GetDatabase(), sh.TableGroup().Name(), sh.Name())
 	}
@@ -520,33 +524,48 @@ func (pm *MultipoolerManager) nudgeFenceShard(ctx context.Context, sh *shardingc
 	return nil
 }
 
-// fenceNudgeTarget picks, among a shard's poolers, the one to refresh: the
-// routing primary the topology names (commonconsensus.RoutingPrimaryOf),
-// unless reg, the shard's registered primary, registered under a newer rule
-// than that one advertises. Then the topology has not caught up with a
-// failover, and the routing primary it names was deposed: its ack would not
-// count. The registered pooler is picked instead, found by its pooler_id
-// among the same records: it had a record before its promotion, only the
-// record's routing state lags. If it is not listed, the routing primary is
-// picked, as before the registration existed. Nil when there is neither. A
-// zero reg picks the routing primary: no rule reads as the lowest, and no
-// pooler_id matches no record.
+// fenceNudgeTarget picks, among a shard's poolers, the one to refresh, given
+// reg, the shard's registered primary (zero when it has none), and complete,
+// whether poolers holds every cell's records. Nil when it picks none.
 //
-// The pick only decides where the refresh goes. The pooler it reaches acks
-// only if it is routing primary itself, and the ack counts only under the
-// registered rule or a newer one (fenceAckState), so a wrong pick costs a
-// refresh, never a wrong commit.
-func fenceNudgeTarget(poolers []*clustermetadatapb.Multipooler, reg shardRegistration) *clustermetadatapb.Multipooler {
+// With a registration, only an ack sent under the registered rule or a newer
+// one counts (fenceAckState), so refreshing any pooler that can send such an
+// ack is safe, whatever was read: the routing primary the records name, if it
+// advertises the registered rule or a newer one, and otherwise the registered
+// pooler, found by its pooler_id. Then the topology has not caught up with a
+// failover: the registered pooler had a record before its promotion, only the
+// record's routing state lags. A routing primary under an older rule is never
+// picked: it was deposed, and its ack cannot count.
+//
+// Without a registration, every ack counts, so the pick decides what can be
+// committed: a deposed primary that is refreshed acks, while the new one,
+// which read before the fence, admits work. Only the routing primary of a
+// complete read is picked then (commonconsensus.FindRoutingPrimary's rule),
+// as before the registration existed: the routing primary of a partial read
+// may be a deposed one whose successor is in a cell that could not be read.
+func fenceNudgeTarget(poolers []*clustermetadatapb.Multipooler, complete bool, reg shardRegistration) *clustermetadatapb.Multipooler {
 	primary := commonconsensus.RoutingPrimaryOf(poolers)
+	if reg.rule == nil {
+		if !complete {
+			return nil
+		}
+		return primary
+	}
 	if primary != nil && commonconsensus.CompareRuleNumbers(primary.GetRoutingState().GetRule(), reg.rule) >= 0 {
 		return primary
 	}
+	return registeredPooler(poolers, reg)
+}
+
+// registeredPooler returns the pooler among poolers whose id is reg's
+// pooler_id, or nil.
+func registeredPooler(poolers []*clustermetadatapb.Multipooler, reg shardRegistration) *clustermetadatapb.Multipooler {
 	for _, p := range poolers {
 		if string(topoclient.ComponentIDString(p.GetId())) == reg.poolerID {
 			return p
 		}
 	}
-	return primary
+	return nil
 }
 
 // nudgeUnfencedShards calls RefreshFences, at least at version, on the routing

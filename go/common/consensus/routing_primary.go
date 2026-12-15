@@ -54,7 +54,10 @@ func FindRoutingPrimary(ctx context.Context, ts topoclient.Store, shard *cluster
 
 // ShardPoolers returns the topology records of shard's poolers, from every
 // cell, skipping those that shut down. It fails with UNAVAILABLE when the
-// cells cannot be listed or any cell cannot be read (see FindRoutingPrimary).
+// cells cannot be listed, returning no records, or when any cell cannot be
+// read. Then it also returns the records of the cells it read: they are fine
+// for finding a pooler by its id, but not for picking the routing primary
+// (see FindRoutingPrimary).
 func ShardPoolers(ctx context.Context, ts topoclient.Store, shard *clustermetadatapb.ShardRef) ([]*clustermetadatapb.Multipooler, error) {
 	cells, err := ts.GetCellNames(ctx)
 	if err != nil {
@@ -80,7 +83,7 @@ func ShardPoolers(ctx context.Context, ts topoclient.Store, shard *clustermetada
 		}
 	}
 	if len(unread) > 0 {
-		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
+		return poolers, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
 			"cells %v could not be read, so the routing primary of %s/%s/%s cannot be determined",
 			unread, shard.GetDatabase(), shard.GetTableGroup(), shard.GetShard())
 	}
