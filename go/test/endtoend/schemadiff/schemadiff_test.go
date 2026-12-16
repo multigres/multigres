@@ -28,6 +28,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -344,6 +345,52 @@ func TestIntrospectRequiresATransaction(t *testing.T) {
 	_, err := schemadiff.Introspect(ctx, c, "s")
 	require.ErrorContains(t, err, "must run inside a transaction")
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+}
+
+// TestIntrospectDeclared runs a script into a scratch schema and introspects
+// it there, and leaves nothing behind, whether it succeeds or fails: the
+// scratch schema is rolled back, and the transaction stays usable.
+func TestIntrospectDeclared(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	const script = `CREATE TABLE app.t (id bigint PRIMARY KEY, p bigint REFERENCES app.t (id));
+CREATE VIEW app.v AS SELECT id FROM app.t;`
+	scratchExists := func() bool {
+		t.Helper()
+		res, err := c.QueryArgs(ctx, "SELECT to_regnamespace('scratch') IS NOT NULL")
+		require.NoError(t, err)
+		return string(res.Rows[0].Values[0]) == "t"
+	}
+
+	run(t, ctx, c, "BEGIN")
+	declared, err := schemadiff.IntrospectDeclared(ctx, c, script, "app", "scratch")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"t"}, slices.Sorted(maps.Keys(declared.Tables)))
+	assert.Equal(t, "SELECT id\n   FROM t", declared.Views["v"].Query)
+	assert.Equal(t, "FOREIGN KEY (p) REFERENCES t(id)", declared.Tables["t"].Constraints["t_p_fkey"].Definition, "names in scratch render unqualified")
+	assert.False(t, scratchExists())
+	run(t, ctx, c, "COMMIT")
+	assert.False(t, scratchExists())
+
+	for _, tt := range []struct {
+		name, script, setup, err string
+	}{
+		{"a statement fails", "CREATE TABLE app.t (id bigint); CREATE VIEW app.v AS SELECT missing FROM app.t;", "", "failed to run statement 2 of the declared schema"},
+		{"the scratch schema exists", script, "CREATE SCHEMA scratch", "failed to create schema scratch for the declared schema"},
+		{"a statement it cannot requalify", "CREATE TYPE app.e AS ENUM ('x')", "", "requalify does not support"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			run(t, ctx, c, "BEGIN")
+			defer run(t, ctx, c, "ROLLBACK")
+			if tt.setup != "" {
+				run(t, ctx, c, tt.setup)
+			}
+			_, err := schemadiff.IntrospectDeclared(ctx, c, tt.script, "app", "scratch")
+			require.ErrorContains(t, err, tt.err)
+			run(t, ctx, c, "SELECT 1") // the transaction is usable
+			assert.Equal(t, tt.setup != "", scratchExists())
+		})
+	}
 }
 
 func TestIntrospectRefusesPartitionedTables(t *testing.T) {
