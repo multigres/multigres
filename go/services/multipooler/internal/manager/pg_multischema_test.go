@@ -531,11 +531,11 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 				return
 			}
 			// The catalog ensure runs inside ensureSidecarSchemas, after
-			// backend_vpid, and applies the format 1 migration, every catalog
-			// table and the seed rows.
+			// backend_vpid, and applies the format 1 migration, converges the
+			// catalog and inserts the seed rows.
 			assert.Greater(t, firstCatalog, vpid, "catalog ensure must run as part of ensureSidecarSchemas")
-			for _, stmt := range slices.Concat(catalogMigrations[0].statements, catalogTables, catalogSeed) {
-				assert.Contains(t, queries, catalogTableEnsureSQL(stmt))
+			for _, stmt := range slices.Concat(catalogMigrations[0].statements, []string{convergeCatalogStubSQL}, catalogSeed) {
+				assert.Contains(t, queries, stmt)
 			}
 			// The migrator's foreign key into multigres.connections and its
 			// stat_migration view come right after the catalog commits, so a
