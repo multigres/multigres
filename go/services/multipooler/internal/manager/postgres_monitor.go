@@ -1739,7 +1739,7 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 		proposal := pm.consensusMgr.Rules().CachedPosition().GetPosition().GetProposal()
 		pm.logger.InfoContext(ctx, "MonitorPostgres: deciding this leader's own stuck rule change", //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			"proposal", commonconsensus.FormatRuleNumber(proposal.GetRuleNumber()))
-		if _, err := pm.consensusMgr.Rules().DecideStuckProposal(ctx); err != nil {
+		if _, err := pm.consensusMgr.Rules().DecideStuckProposal(ctx, proposal.GetRuleNumber()); err != nil {
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide own rule change, will retry", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			return nil
 		}

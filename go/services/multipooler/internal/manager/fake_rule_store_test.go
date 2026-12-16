@@ -79,7 +79,7 @@ type fakeRuleStore struct {
 }
 
 // DecideStuckProposal counts the call and makes the proposal the decision.
-func (f *fakeRuleStore) DecideStuckProposal(_ context.Context) (*clustermetadatapb.PoolerPosition, error) {
+func (f *fakeRuleStore) DecideStuckProposal(_ context.Context, _ *clustermetadatapb.RuleNumber) (*clustermetadatapb.PoolerPosition, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.decideStuckCalls++

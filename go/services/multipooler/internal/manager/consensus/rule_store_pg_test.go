@@ -696,7 +696,7 @@ func TestRuleStorePG_DecideStuckProposal_DecidesAsProposed(t *testing.T) {
 	require.NoError(t, err)
 	ssm.policies = nil
 
-	pos, err := rs.DecideStuckProposal(ctx)
+	pos, err := rs.DecideStuckProposal(ctx, stuck)
 	require.NoError(t, err)
 	decision := pos.GetPosition().GetDecision()
 	assert.Nil(t, pos.GetPosition().GetProposal())
@@ -713,10 +713,9 @@ func TestRuleStorePG_DecideStuckProposal_DecidesAsProposed(t *testing.T) {
 	assert.Equal(t, []string{"member-1", "member-2", "member-3"}, idNames(ssm.policies[1].Cohort))
 }
 
-// TestRuleStorePG_DecideStuckProposal_NewLeader checks that a stuck proposal
-// naming a new leader at a new term is decided as proposed too: the rule store
-// decides whatever is stuck once its quorum is confirmed.
-func TestRuleStorePG_DecideStuckProposal_NewLeader(t *testing.T) {
+// TestRuleStorePG_DecideStuckProposal_OtherProposal checks that a stuck proposal
+// other than the one the caller checked is left undecided.
+func TestRuleStorePG_DecideStuckProposal_OtherProposal(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -731,12 +730,13 @@ func TestRuleStorePG_DecideStuckProposal_NewLeader(t *testing.T) {
 		WithLeader(testPoolerID(t, "zone1", "leader-1")).WithCohort(cohort))
 	require.NoError(t, err)
 	stuck := seedStuckProposal(ctx, t, conn, 4, testPoolerID(t, "zone1", "leader-2"), cohort, testBootstrapPolicy())
+	checked := &clustermetadatapb.RuleNumber{CoordinatorTerm: 3, LeaderSubterm: 1}
 
-	pos, err := rs.DecideStuckProposal(ctx)
+	_, err = rs.DecideStuckProposal(ctx, checked)
+	require.ErrorContains(t, err, "undecided proposal is "+commonconsensus.FormatRuleNumber(stuck))
+	observed, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
-	assert.Nil(t, pos.GetPosition().GetProposal())
-	assert.Equal(t, commonconsensus.FormatRuleNumber(stuck), commonconsensus.FormatRuleNumber(pos.GetPosition().GetDecision().GetRuleNumber()))
-	assert.Equal(t, "leader-2", pos.GetPosition().GetDecision().GetLeaderId().GetName())
+	assert.Equal(t, commonconsensus.FormatRuleNumber(stuck), commonconsensus.FormatRuleNumber(observed.GetPosition().GetProposal().GetRuleNumber()))
 }
 
 // TestRuleStorePG_DecideStuckProposal_DecidedIsUnchanged checks that a decided
@@ -753,7 +753,7 @@ func TestRuleStorePG_DecideStuckProposal_DecidedIsUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	ssm.policies = nil
 
-	pos, err := rs.DecideStuckProposal(ctx)
+	pos, err := rs.DecideStuckProposal(ctx, &clustermetadatapb.RuleNumber{CoordinatorTerm: 3, LeaderSubterm: 1})
 	require.NoError(t, err)
 	assert.Equal(t, commonconsensus.FormatRuleNumber(written.GetPosition().GetDecision().GetRuleNumber()),
 		commonconsensus.FormatRuleNumber(pos.GetPosition().GetDecision().GetRuleNumber()))

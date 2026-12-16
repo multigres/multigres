@@ -50,9 +50,9 @@ type RuleStorer interface {
 	// Always returns a non-nil position when err is nil (the initial row guarantees a row exists).
 	ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error)
 	UpdateRule(ctx context.Context, update *RuleUpdateBuilder) (*clustermetadatapb.PoolerPosition, error)
-	// DecideStuckProposal decides an undecided proposal exactly as proposed,
-	// once its quorum is confirmed. Requires the action lock.
-	DecideStuckProposal(ctx context.Context) (*clustermetadatapb.PoolerPosition, error)
+	// DecideStuckProposal decides the undecided proposal numbered proposal exactly
+	// as proposed, once its quorum is confirmed. Requires the action lock.
+	DecideStuckProposal(ctx context.Context, proposal *clustermetadatapb.RuleNumber) (*clustermetadatapb.PoolerPosition, error)
 	// CreateRuleTables creates multigres.current_rule and multigres.rule_history
 	// if they do not already exist, and inserts the initial row for the default
 	// shard, populated with the given durability policy. bootstrapID is recorded
@@ -810,9 +810,11 @@ func (rs *ruleStore) decideAsProposed(
 // proposal's quorum under the policy of the decision and proposal combined, the
 // same GUC the interrupted write used, so it succeeds only if the proposal is
 // durable; then it applies the decided rule's policy. Returns the position
-// unchanged if nothing is undecided. When to try is the caller's choice.
-// Requires the action lock, and postgres to be a primary.
-func (rs *ruleStore) DecideStuckProposal(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
+// unchanged if nothing is undecided, and an error if the undecided proposal is
+// not numbered proposal, so it decides only the proposal the caller checked.
+// When to try is the caller's choice. Requires the action lock, and postgres to
+// be a primary.
+func (rs *ruleStore) DecideStuckProposal(ctx context.Context, proposal *clustermetadatapb.RuleNumber) (*clustermetadatapb.PoolerPosition, error) {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return nil, fmt.Errorf("DecideStuckProposal: %w", err)
 	}
@@ -822,6 +824,10 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context) (*clustermetadatap
 	}
 	if consensus.IsRuleDecided(current.GetPosition()) {
 		return current, nil
+	}
+	if stuck := current.GetPosition().GetProposal().GetRuleNumber(); consensus.CompareRuleNumbers(stuck, proposal) != 0 {
+		return nil, fmt.Errorf("DecideStuckProposal: undecided proposal is %s, not %s",
+			consensus.FormatRuleNumber(stuck), consensus.FormatRuleNumber(proposal))
 	}
 
 	both, err := expectedSyncStandbyPolicy(current.GetPosition())
