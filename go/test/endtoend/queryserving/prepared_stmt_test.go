@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
 	"github.com/stretchr/testify/assert"
@@ -622,6 +623,75 @@ func TestWrappedPreparedStatementExecution(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestWrappedPreparedStatementExecutionProtocols runs wrapped EXECUTE forms
+// (EXPLAIN EXECUTE / CREATE TABLE AS EXECUTE) over both the simple and the
+// extended query protocols. On the extended protocol the gateway forwards the
+// rewritten statement in place of the client's prepared statement, so the
+// backend never sees the gateway-managed name and the result must match direct
+// PostgreSQL on either protocol.
+func TestWrappedPreparedStatementExecutionProtocols(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping wrapped prepared statement protocol test in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("PostgreSQL binaries not found, skipping")
+	}
+
+	setup := getSharedSetup(t)
+
+	for _, target := range setup.ComparisonTargets(t) {
+		for _, mode := range []string{"simple_protocol", "exec"} {
+			t.Run(target.Name+"/"+mode, func(t *testing.T) {
+				ctx := utils.WithTimeout(t, 30*time.Second)
+				connStr := shardsetup.GetTestUserDSN("localhost", target.Port,
+					"sslmode=disable", "connect_timeout=5", "default_query_exec_mode="+mode)
+				conn, err := pgx.Connect(ctx, connStr)
+				require.NoError(t, err)
+				defer conn.Close(context.Background())
+
+				tableName := fmt.Sprintf("wrapexec_proto_%s_%d", mode, time.Now().UnixNano())
+				_, err = conn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id INT, value TEXT)", tableName))
+				require.NoError(t, err)
+				defer func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+tableName) }()
+				_, err = conn.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')", tableName))
+				require.NoError(t, err)
+
+				_, err = conn.Exec(ctx, fmt.Sprintf("PREPARE p_wrap_proto(int) AS SELECT id, value FROM %s WHERE id >= $1", tableName))
+				require.NoError(t, err)
+				defer func() { _, _ = conn.Exec(context.Background(), "DEALLOCATE p_wrap_proto") }()
+
+				t.Run("explain_execute", func(t *testing.T) {
+					rows, err := conn.Query(ctx, "EXPLAIN (COSTS OFF) EXECUTE p_wrap_proto(2)")
+					require.NoError(t, err)
+					var lines []string
+					for rows.Next() {
+						var line string
+						require.NoError(t, rows.Scan(&line))
+						lines = append(lines, line)
+					}
+					require.NoError(t, rows.Err())
+					require.NotEmpty(t, lines, "EXPLAIN EXECUTE must return a plan")
+				})
+
+				t.Run("create_temp_table_as_execute", func(t *testing.T) {
+					tmpTable := "wrapexec_proto_tmp"
+					defer func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+tmpTable) }()
+					// Query, not Exec: pgx's Exec falls back to the simple protocol
+					// when there are no arguments.
+					rows, err := conn.Query(ctx, "CREATE TEMP TABLE "+tmpTable+" AS EXECUTE p_wrap_proto(2)")
+					require.NoError(t, err)
+					rows.Close()
+					require.NoError(t, rows.Err())
+
+					var count int
+					require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM "+tmpTable).Scan(&count))
+					assert.Equal(t, 2, count, "CREATE TEMP TABLE AS EXECUTE must materialize the substituted body")
+				})
+			})
+		}
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
@@ -123,15 +125,21 @@ func rule(term int64) *clustermetadatapb.RuleNumber {
 	return &clustermetadatapb.RuleNumber{CoordinatorTerm: term}
 }
 
+// snapshotOf returns the cache's current snapshot of database.
+func snapshotOf(c *Cache, database string) *shardingcatalog.Snapshot {
+	s, _ := c.Installed(database)
+	return s
+}
+
 func newTestCache(t *testing.T, f *fakePrimary, poll time.Duration) *Cache {
 	t.Helper()
-	return New(t.Context(), slog.New(slog.DiscardHandler), f.fetch, poll)
+	return New(t.Context(), slog.New(slog.DiscardHandler), f.fetch, poll, nil)
 }
 
 func waitForVersion(t *testing.T, c *Cache, want int64) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		s := c.Snapshot(testDB)
+		s := snapshotOf(c, testDB)
 		return s != nil && s.RoutingVersion() == want
 	}, waitFor, waitTick, "snapshot never reached routing_version %d", want)
 }
@@ -144,17 +152,45 @@ func waitForCalls(t *testing.T, f *fakePrimary, want int) {
 func TestCache_FirstSightFetches(t *testing.T) {
 	f := &fakePrimary{catalog: snapshotAt(0)}
 	c := newTestCache(t, f, noPoll)
-	assert.Nil(t, c.Snapshot(testDB), "nothing before the database is seen")
+	assert.Nil(t, snapshotOf(c, testDB), "nothing before the database is seen")
 
 	// The first sight fetches even from a replica's report.
 	c.ObserveCatalogShard(testDB, false, nil, 0)
 	waitForVersion(t, c, 0)
 	assert.Nil(t, f.lastSince(), "no since without a cached snapshot")
-	g, ok := c.Snapshot(testDB).TableGroupByName("default")
+	g, ok := snapshotOf(c, testDB).TableGroupByName("default")
 	require.True(t, ok)
 	assert.Equal(t, "0-inf", g.ActiveShards()[0].Name())
 	assert.Equal(t, []string{testDB}, c.Databases())
-	assert.Nil(t, c.Snapshot("other"))
+	assert.Nil(t, snapshotOf(c, "other"))
+}
+
+// TestCache_PushesInstalledSnapshots: each installed snapshot is given to the
+// install function, in install order, and nothing else is.
+func TestCache_PushesInstalledSnapshots(t *testing.T) {
+	f := &fakePrimary{catalog: snapshotAt(3)}
+	var mu sync.Mutex
+	var pushed []int64
+	c := New(t.Context(), slog.New(slog.DiscardHandler), f.fetch, noPoll, func(database string, snapshot *shardingcatalog.Snapshot) {
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, testDB, database)
+		pushed = append(pushed, snapshot.RoutingVersion())
+	})
+	versions := func() []int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(pushed)
+	}
+
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	require.Eventually(t, func() bool { return len(versions()) == 1 }, waitFor, waitTick)
+
+	f.set(snapshotAt(4, "commerce"), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	require.Eventually(t, func() bool { return len(versions()) == 2 }, waitFor, waitTick)
+	assert.Equal(t, []int64{3, 4}, versions())
+	assert.Equal(t, int64(4), snapshotOf(c, testDB).RoutingVersion(), "a pushed snapshot is already the current one")
 }
 
 func TestCache_VersionBumpFetches(t *testing.T) {
@@ -177,7 +213,7 @@ func TestCache_VersionBumpFetches(t *testing.T) {
 	waitForVersion(t, c, 4)
 	require.NotNil(t, f.lastSince())
 	assert.Equal(t, int64(3), f.lastSince().RoutingVersion, "since is the cached position")
-	_, ok := c.Snapshot(testDB).TableGroupByName("commerce")
+	_, ok := snapshotOf(c, testDB).TableGroupByName("commerce")
 	assert.True(t, ok)
 }
 
@@ -197,21 +233,21 @@ func TestCache_NeverGoesBackwards(t *testing.T) {
 	c := newTestCache(t, f, noPoll)
 	c.ObserveCatalogShard(testDB, true, nil, 5)
 	waitForVersion(t, c, 5)
-	installed := c.Snapshot(testDB)
+	installed := snapshotOf(c, testDB)
 
 	// A lagging primary serves an older catalog.
 	f.set(snapshotAt(4), nil)
 	c.ObserveCatalogShard(testDB, true, nil, 6)
 	waitForCalls(t, f, 2)
 	time.Sleep(quietPeriod)
-	assert.Same(t, installed, c.Snapshot(testDB))
+	assert.Same(t, installed, snapshotOf(c, testDB))
 
 	// The same version again is not reinstalled either.
 	f.set(snapshotAt(5), nil)
 	c.ObserveCatalogShard(testDB, true, nil, 6)
 	waitForCalls(t, f, 3)
 	time.Sleep(quietPeriod)
-	assert.Same(t, installed, c.Snapshot(testDB))
+	assert.Same(t, installed, snapshotOf(c, testDB))
 }
 
 func TestCache_ConcurrentTriggersCoalesce(t *testing.T) {
@@ -243,13 +279,13 @@ func TestCache_FailedFetchKeepsTheSnapshot(t *testing.T) {
 	c := newTestCache(t, f, noPoll)
 	c.ObserveCatalogShard(testDB, true, nil, 2)
 	waitForVersion(t, c, 2)
-	installed := c.Snapshot(testDB)
+	installed := snapshotOf(c, testDB)
 
 	f.set(nil, errors.New("no writable pooler"))
 	c.ObserveCatalogShard(testDB, true, nil, 3)
 	waitForCalls(t, f, 2)
 	time.Sleep(quietPeriod)
-	assert.Same(t, installed, c.Snapshot(testDB))
+	assert.Same(t, installed, snapshotOf(c, testDB))
 
 	// The next trigger retries.
 	f.set(snapshotAt(3), nil)
@@ -262,7 +298,7 @@ func TestCache_InvalidSnapshotKeepsTheSnapshot(t *testing.T) {
 	c := newTestCache(t, f, noPoll)
 	c.ObserveCatalogShard(testDB, true, nil, 2)
 	waitForVersion(t, c, 2)
-	installed := c.Snapshot(testDB)
+	installed := snapshotOf(c, testDB)
 
 	bad := snapshotAt(3)
 	bad.Tablegroups = bad.Tablegroups[1:] // no default tablegroup
@@ -271,7 +307,7 @@ func TestCache_InvalidSnapshotKeepsTheSnapshot(t *testing.T) {
 	c.ObserveCatalogShard(testDB, true, nil, 3)
 	waitForCalls(t, f, 2)
 	time.Sleep(quietPeriod)
-	assert.Same(t, installed, c.Snapshot(testDB))
+	assert.Same(t, installed, snapshotOf(c, testDB))
 }
 
 func TestCache_NoSnapshotYetRetriesOnAPrimaryReport(t *testing.T) {
@@ -280,7 +316,7 @@ func TestCache_NoSnapshotYetRetriesOnAPrimaryReport(t *testing.T) {
 	c := newTestCache(t, f, noPoll)
 	c.ObserveCatalogShard(testDB, false, nil, 0)
 	waitForCalls(t, f, 1)
-	assert.Nil(t, c.Snapshot(testDB))
+	assert.Nil(t, snapshotOf(c, testDB))
 
 	// The primary shows up, reporting the fresh catalog's version 0.
 	f.set(snapshotAt(0), nil)
@@ -291,7 +327,7 @@ func TestCache_NoSnapshotYetRetriesOnAPrimaryReport(t *testing.T) {
 func TestCache_StopsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	f := &fakePrimary{catalog: snapshotAt(1)}
-	c := New(ctx, slog.New(slog.DiscardHandler), f.fetch, 10*time.Millisecond)
+	c := New(ctx, slog.New(slog.DiscardHandler), f.fetch, 10*time.Millisecond, nil)
 	c.ObserveCatalogShard(testDB, true, nil, 1)
 	waitForVersion(t, c, 1)
 	cancel()
@@ -328,7 +364,7 @@ func TestCache_RuleOrdering(t *testing.T) {
 		f.setRule(2)
 		c.ObserveCatalogShard(testDB, true, rule(2), 5)
 		require.Eventually(t, func() bool {
-			_, ok := c.Snapshot(testDB).TableGroupByName("commerce")
+			_, ok := snapshotOf(c, testDB).TableGroupByName("commerce")
 			return ok
 		}, waitFor, waitTick, "the reused version was never refetched")
 	})
@@ -337,7 +373,7 @@ func TestCache_RuleOrdering(t *testing.T) {
 		c := newTestCache(t, f, noPoll)
 		c.ObserveCatalogShard(testDB, true, rule(2), 5)
 		waitForVersion(t, c, 5)
-		installed := c.Snapshot(testDB)
+		installed := snapshotOf(c, testDB)
 
 		// A former primary that has not learned it was superseded.
 		f.set(snapshotAt(9, "commerce"), nil)
@@ -350,7 +386,7 @@ func TestCache_RuleOrdering(t *testing.T) {
 		c.ObserveCatalogShard(testDB, true, rule(3), 0)
 		waitForCalls(t, f, 2)
 		time.Sleep(quietPeriod)
-		assert.Same(t, installed, c.Snapshot(testDB))
+		assert.Same(t, installed, snapshotOf(c, testDB))
 	})
 }
 
@@ -474,7 +510,7 @@ func TestWaitForUnfenced_UnseenDatabase(t *testing.T) {
 	c := newTestCache(t, f, noPoll)
 	require.NoError(t, requireReturned(t, waitResult(t.Context(), c, testDB)))
 	assert.Equal(t, []string{testDB}, c.Databases())
-	assert.Equal(t, int64(2), c.Snapshot(testDB).RoutingVersion())
+	assert.Equal(t, int64(2), snapshotOf(c, testDB).RoutingVersion())
 }
 
 func TestWaitForUnfenced_HonoursItsContext(t *testing.T) {

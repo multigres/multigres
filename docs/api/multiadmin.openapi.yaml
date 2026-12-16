@@ -566,7 +566,7 @@ paths:
                   $ref: '#/components/schemas/google.protobuf.Duration'
                   description: |-
                     drain_timeout bounds the drain of each primary pooler in scope, at most
-                     10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+                     10 minutes, as RefreshCatalogRequest.drain_timeout does. Unset or zero
                      uses the catalog primary's drain grace period, or 30 seconds when that is
                      zero, and every pooler is asked for that same bound. The call waits for
                      the acks for the drain timeout plus a fixed margin (see FenceScopes).

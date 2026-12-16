@@ -82,7 +82,7 @@ type FakeClient struct {
 	DeleteRoutingRulesResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.DeleteRoutingRulesResponse
 	FenceScopesResponses                map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse
 	UnfenceScopesResponses              map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse
-	RefreshFencesResponses              map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshFencesResponse
+	RefreshCatalogResponses             map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse
 	ReloadConfigResponses               map[topoclient.ComponentID]*multipoolermanagerdatapb.ReloadConfigResponse
 	ListTableGroupsResponses            map[topoclient.ComponentID]*multipoolermanagerdatapb.ListTableGroupsResponse
 
@@ -145,7 +145,7 @@ func NewFakeClient() *FakeClient {
 		DeleteRoutingRulesResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.DeleteRoutingRulesResponse),
 		FenceScopesResponses:                make(map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse),
 		UnfenceScopesResponses:              make(map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse),
-		RefreshFencesResponses:              make(map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshFencesResponse),
+		RefreshCatalogResponses:             make(map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse),
 		ReloadConfigResponses:               make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ReloadConfigResponse),
 		ListTableGroupsResponses:            make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ListTableGroupsResponse),
 		Errors:                              make(map[topoclient.ComponentID]error),
@@ -668,9 +668,9 @@ func (f *FakeClient) UnfenceScopes(ctx context.Context, pooler *clustermetadatap
 	return &multipoolermanagerdatapb.UnfenceScopesResponse{}, nil
 }
 
-func (f *FakeClient) RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+func (f *FakeClient) RefreshCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	poolerID := f.getPoolerID(pooler)
-	f.logCall("RefreshFences", poolerID)
+	f.logCall("RefreshCatalog", poolerID)
 
 	if err := f.checkError(poolerID); err != nil {
 		return nil, err
@@ -678,10 +678,10 @@ func (f *FakeClient) RefreshFences(ctx context.Context, pooler *clustermetadatap
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if resp, ok := f.RefreshFencesResponses[poolerID]; ok {
+	if resp, ok := f.RefreshCatalogResponses[poolerID]; ok {
 		return resp, nil
 	}
-	return &multipoolermanagerdatapb.RefreshFencesResponse{}, nil
+	return &multipoolermanagerdatapb.RefreshCatalogResponse{}, nil
 }
 
 func (f *FakeClient) AckFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.AckFencesRequest) (*multipoolermanagerdatapb.AckFencesResponse, error) {

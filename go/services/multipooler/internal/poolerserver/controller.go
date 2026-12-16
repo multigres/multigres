@@ -71,22 +71,22 @@ type PoolerController interface {
 	EnsureDrained(ctx context.Context) error
 
 	// EnableFenceGate arms the admission fence gate: a primary refuses new
-	// application work with MTF02 until a fence read is applied, and again
+	// application work with MTF02 until a catalog read is applied, and again
 	// after each promotion. See fence_gate.go.
 	EnableFenceGate()
 
-	// FenceEpoch returns the fence gate's epoch, which a fence read takes
-	// before it reads the catalog and passes to ApplyFence.
+	// FenceEpoch returns the fence gate's epoch, which a catalog read takes
+	// before it reads the catalog and passes to ApplyCatalogRead.
 	FenceEpoch() uint64
 
-	// ApplyFence applies a fence read: a fence closes the gate, draining a
+	// ApplyCatalogRead applies a catalog read: a fence closes the gate, draining a
 	// primary bounded by drainTimeout, and otherwise it opens. A read taken
 	// before the gate was last reset, or whose drain was cancelled, fails with
 	// ABORTED; a read of a snapshot older than one already applied fails with
 	// UNAVAILABLE. Calls may run concurrently. See fence_gate.go.
-	ApplyFence(ctx context.Context, read FenceRead, drainTimeout time.Duration) error
+	ApplyCatalogRead(ctx context.Context, read CatalogRead, drainTimeout time.Duration) error
 
-	// FenceDrainTimeout returns the bound ApplyFence drains with for a
+	// FenceDrainTimeout returns the bound ApplyCatalogRead drains with for a
 	// requested drainTimeout: it if positive, else the pooler's drain grace
 	// period if positive, else 30 seconds.
 	FenceDrainTimeout(requested time.Duration) time.Duration
@@ -95,10 +95,10 @@ type PoolerController interface {
 	// reset (the pooler became primary) or closed.
 	FenceGateChanged() <-chan struct{}
 
-	// FenceReadState reports the epoch together with what a primary needs: a nonzero unreadSince,
-	// a fence read before it admits work; closed, a periodic re-read for a
+	// CatalogReadState reports the epoch together with what a primary needs: a nonzero unreadSince,
+	// a catalog read before it admits work; closed, a periodic re-read for a
 	// missed unfence. Neither read is needed on a replica.
-	FenceReadState() (unreadSince time.Time, closed bool, epoch uint64)
+	CatalogReadState() (unreadSince time.Time, closed bool, epoch uint64)
 
 	// FenceClosedOnPrimary reports whether the pooler is routing primary and
 	// its fence gate closed, drained, in epoch: when the fences read in epoch

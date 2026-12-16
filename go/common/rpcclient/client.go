@@ -239,10 +239,10 @@ type MultipoolerClient interface {
 	// on the catalog primary pooler.
 	UnfenceScopes(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.UnfenceScopesRequest) (*multipoolermanagerdatapb.UnfenceScopesResponse, error)
 
-	// RefreshFences makes a pooler read the admission fences from its
-	// database's catalog primary and apply the ones on its scope, draining it
-	// when it has just become fenced. Served by every pooler.
-	RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error)
+	// RefreshCatalog makes a pooler read its database's catalog snapshot from
+	// the catalog primary and apply it: the admission fences on its scope,
+	// draining it when it has just become fenced. Served by every pooler.
+	RefreshCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error)
 
 	// AckFences records on the catalog primary pooler that the sender's shard
 	// is drained for each fence.

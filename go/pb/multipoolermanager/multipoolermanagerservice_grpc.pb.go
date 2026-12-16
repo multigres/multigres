@@ -50,7 +50,7 @@ const (
 	MultipoolerManager_DeleteRoutingRules_FullMethodName         = "/multipoolermanager.MultipoolerManager/DeleteRoutingRules"
 	MultipoolerManager_FenceScopes_FullMethodName                = "/multipoolermanager.MultipoolerManager/FenceScopes"
 	MultipoolerManager_UnfenceScopes_FullMethodName              = "/multipoolermanager.MultipoolerManager/UnfenceScopes"
-	MultipoolerManager_RefreshFences_FullMethodName              = "/multipoolermanager.MultipoolerManager/RefreshFences"
+	MultipoolerManager_RefreshCatalog_FullMethodName             = "/multipoolermanager.MultipoolerManager/RefreshCatalog"
 	MultipoolerManager_AckFences_FullMethodName                  = "/multipoolermanager.MultipoolerManager/AckFences"
 	MultipoolerManager_RegisterShardPrimary_FullMethodName       = "/multipoolermanager.MultipoolerManager/RegisterShardPrimary"
 	MultipoolerManager_ReloadConfig_FullMethodName               = "/multipoolermanager.MultipoolerManager/ReloadConfig"
@@ -61,6 +61,7 @@ const (
 	MultipoolerManager_DropForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
 	MultipoolerManager_ListTableGroups_FullMethodName            = "/multipoolermanager.MultipoolerManager/ListTableGroups"
 	MultipoolerManager_GetRoutingSnapshot_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+	MultipoolerManager_GetSchemaCatalog_FullMethodName           = "/multipoolermanager.MultipoolerManager/GetSchemaCatalog"
 	MultipoolerManager_ManagerHealthStream_FullMethodName        = "/multipoolermanager.MultipoolerManager/ManagerHealthStream"
 )
 
@@ -139,7 +140,7 @@ type MultipoolerManagerClient interface {
 	//     new routing version V. Scopes the operation already holds FENCED are
 	//     skipped; scopes it holds FENCING (an earlier call that did not
 	//     finish) are kept with the acks they already have.
-	//  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+	//  2. It calls RefreshCatalog(V, drain_timeout) on the routing primary of
 	//     every shard in scope, in parallel, and waits until each such shard
 	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
 	//     ack from every shard of the tablegroup that is preparing or active,
@@ -148,7 +149,9 @@ type MultipoolerManagerClient interface {
 	//     primary registered (RegisterShardPrimary), or a newer one, so a
 	//     primary deposed before a newer one registered cannot ack for the
 	//     shard. Shards still missing an ack are refreshed again with backoff,
-	//     finding their primary again each time.
+	//     finding their primary again each time: the routing primary the
+	//     topology names, or, when it advertises an older rule than the
+	//     registered one, the registered pooler.
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
@@ -197,15 +200,17 @@ type MultipoolerManagerClient interface {
 	// not the catalog's routing version (see UnfenceScopesRequest); a fence set
 	// after it returns FAILED_PRECONDITION.
 	//
-	// Once the delete commits, it calls RefreshFences on the routing primary of
+	// Once the delete commits, it calls RefreshCatalog on the routing primary of
 	// every shard of the lifted scopes, in parallel and for at most 5 seconds,
 	// so they reopen at once. It returns success whatever those calls do: a
 	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(ctx context.Context, in *multipoolermanagerdata.UnfenceScopesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.UnfenceScopesResponse, error)
-	// RefreshFences makes this pooler read the admission fences from its
-	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
-	// its own catalog) and apply the ones on its scope: its whole tablegroup,
-	// or its shard. Served by every pooler, managed or unmanaged.
+	// RefreshCatalog makes this pooler read its database's catalog snapshot
+	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+	// its own catalog) and apply what it holds for the pooler: the admission
+	// fences on its scope (its whole tablegroup, or its shard). A catalog
+	// writer calls it on the poolers that must see its change before it relies
+	// on it. Served by every pooler, managed or unmanaged.
 	//
 	// A primary pooler that the read finds fenced refuses new application
 	// work with MTF02, keeps serving existing reserved connections and drains:
@@ -237,10 +242,10 @@ type MultipoolerManagerClient interface {
 	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
 	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
 	// ack.
-	RefreshFences(ctx context.Context, in *multipoolermanagerdata.RefreshFencesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.RefreshFencesResponse, error)
+	RefreshCatalog(ctx context.Context, in *multipoolermanagerdata.RefreshCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.RefreshCatalogResponse, error)
 	// AckFences records that the sender's shard is drained for each fence: the
 	// sender is a routing-primary pooler whose fence gate closed after a drain,
-	// in the gate epoch in which it read the fences (see RefreshFences).
+	// in the gate epoch in which it read the fences (see RefreshCatalog).
 	// Served only by the catalog primary; a pooler of the catalog shard that is
 	// not its elected primary answers UNAVAILABLE, for the sender to find the
 	// primary and ask again, and a pooler off the catalog shard answers
@@ -258,7 +263,7 @@ type MultipoolerManagerClient interface {
 	// primary that has registered, which after a failover is the old one until
 	// the new one registers. A shard the catalog does not hold answers
 	// NOT_FOUND. A routing primary registers when it becomes primary, and reads
-	// its fences only once it has (RefreshFences), or once the catalog has
+	// its fences only once it has (RefreshCatalog), or once the catalog has
 	// answered NOT_FOUND or UNIMPLEMENTED, while it keeps trying. Served only by
 	// the catalog primary, as AckFences; a catalog primary on which the catalog
 	// was never created answers NOT_FOUND.
@@ -316,6 +321,23 @@ type MultipoolerManagerClient interface {
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
 	GetRoutingSnapshot(ctx context.Context, in *multipoolermanagerdata.GetRoutingSnapshotRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error)
+	// GetSchemaCatalog returns the user schema of this pooler's database: every
+	// relation the schema token covers, with its columns, indexes and
+	// constraints, together with the schema token of the same read. Gateways
+	// keep the result cached and call it again when the health stream reports a
+	// schema_token that differs from the last one this pooler reported.
+	//
+	// The token is computed as the health stream's is, so it equals the token
+	// the stream reports once the stream has caught up with the schema, and
+	// like it is comparable only with other tokens from this pooler. Everything
+	// is identified by name, never by relation OID.
+	//
+	// Served by a managed pooler that is the elected primary of its shard: only
+	// the primary accepts DDL, so only its schema is current. Any other managed
+	// pooler answers FAILED_PRECONDITION, for the caller to find the primary and
+	// ask again. An unmanaged pooler computes no schema token and does not serve
+	// the call (UNIMPLEMENTED).
+	GetSchemaCatalog(ctx context.Context, in *multipoolermanagerdata.GetSchemaCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetSchemaCatalogResponse, error)
 	// ManagerHealthStream is a bidirectional health stream between orchestrator
 	// and pooler.
 	//
@@ -501,10 +523,10 @@ func (c *multipoolerManagerClient) UnfenceScopes(ctx context.Context, in *multip
 	return out, nil
 }
 
-func (c *multipoolerManagerClient) RefreshFences(ctx context.Context, in *multipoolermanagerdata.RefreshFencesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.RefreshFencesResponse, error) {
+func (c *multipoolerManagerClient) RefreshCatalog(ctx context.Context, in *multipoolermanagerdata.RefreshCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.RefreshCatalogResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(multipoolermanagerdata.RefreshFencesResponse)
-	err := c.cc.Invoke(ctx, MultipoolerManager_RefreshFences_FullMethodName, in, out, cOpts...)
+	out := new(multipoolermanagerdata.RefreshCatalogResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_RefreshCatalog_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -611,6 +633,16 @@ func (c *multipoolerManagerClient) GetRoutingSnapshot(ctx context.Context, in *m
 	return out, nil
 }
 
+func (c *multipoolerManagerClient) GetSchemaCatalog(ctx context.Context, in *multipoolermanagerdata.GetSchemaCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetSchemaCatalogResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.GetSchemaCatalogResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_GetSchemaCatalog_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerManagerClient) ManagerHealthStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &MultipoolerManager_ServiceDesc.Streams[0], MultipoolerManager_ManagerHealthStream_FullMethodName, cOpts...)
@@ -699,7 +731,7 @@ type MultipoolerManagerServer interface {
 	//     new routing version V. Scopes the operation already holds FENCED are
 	//     skipped; scopes it holds FENCING (an earlier call that did not
 	//     finish) are kept with the acks they already have.
-	//  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+	//  2. It calls RefreshCatalog(V, drain_timeout) on the routing primary of
 	//     every shard in scope, in parallel, and waits until each such shard
 	//     has acknowledged its fence (AckFences). A tablegroup fence needs an
 	//     ack from every shard of the tablegroup that is preparing or active,
@@ -708,7 +740,9 @@ type MultipoolerManagerServer interface {
 	//     primary registered (RegisterShardPrimary), or a newer one, so a
 	//     primary deposed before a newer one registered cannot ack for the
 	//     shard. Shards still missing an ack are refreshed again with backoff,
-	//     finding their primary again each time.
+	//     finding their primary again each time: the routing primary the
+	//     topology names, or, when it advertises an older rule than the
+	//     registered one, the registered pooler.
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
@@ -757,15 +791,17 @@ type MultipoolerManagerServer interface {
 	// not the catalog's routing version (see UnfenceScopesRequest); a fence set
 	// after it returns FAILED_PRECONDITION.
 	//
-	// Once the delete commits, it calls RefreshFences on the routing primary of
+	// Once the delete commits, it calls RefreshCatalog on the routing primary of
 	// every shard of the lifted scopes, in parallel and for at most 5 seconds,
 	// so they reopen at once. It returns success whatever those calls do: a
 	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *multipoolermanagerdata.UnfenceScopesRequest) (*multipoolermanagerdata.UnfenceScopesResponse, error)
-	// RefreshFences makes this pooler read the admission fences from its
-	// database's catalog primary (GetRoutingSnapshot; the catalog primary reads
-	// its own catalog) and apply the ones on its scope: its whole tablegroup,
-	// or its shard. Served by every pooler, managed or unmanaged.
+	// RefreshCatalog makes this pooler read its database's catalog snapshot
+	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+	// its own catalog) and apply what it holds for the pooler: the admission
+	// fences on its scope (its whole tablegroup, or its shard). A catalog
+	// writer calls it on the poolers that must see its change before it relies
+	// on it. Served by every pooler, managed or unmanaged.
 	//
 	// A primary pooler that the read finds fenced refuses new application
 	// work with MTF02, keeps serving existing reserved connections and drains:
@@ -797,10 +833,10 @@ type MultipoolerManagerServer interface {
 	// UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
 	// FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
 	// ack.
-	RefreshFences(context.Context, *multipoolermanagerdata.RefreshFencesRequest) (*multipoolermanagerdata.RefreshFencesResponse, error)
+	RefreshCatalog(context.Context, *multipoolermanagerdata.RefreshCatalogRequest) (*multipoolermanagerdata.RefreshCatalogResponse, error)
 	// AckFences records that the sender's shard is drained for each fence: the
 	// sender is a routing-primary pooler whose fence gate closed after a drain,
-	// in the gate epoch in which it read the fences (see RefreshFences).
+	// in the gate epoch in which it read the fences (see RefreshCatalog).
 	// Served only by the catalog primary; a pooler of the catalog shard that is
 	// not its elected primary answers UNAVAILABLE, for the sender to find the
 	// primary and ask again, and a pooler off the catalog shard answers
@@ -818,7 +854,7 @@ type MultipoolerManagerServer interface {
 	// primary that has registered, which after a failover is the old one until
 	// the new one registers. A shard the catalog does not hold answers
 	// NOT_FOUND. A routing primary registers when it becomes primary, and reads
-	// its fences only once it has (RefreshFences), or once the catalog has
+	// its fences only once it has (RefreshCatalog), or once the catalog has
 	// answered NOT_FOUND or UNIMPLEMENTED, while it keeps trying. Served only by
 	// the catalog primary, as AckFences; a catalog primary on which the catalog
 	// was never created answers NOT_FOUND.
@@ -876,6 +912,23 @@ type MultipoolerManagerServer interface {
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
 	GetRoutingSnapshot(context.Context, *multipoolermanagerdata.GetRoutingSnapshotRequest) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error)
+	// GetSchemaCatalog returns the user schema of this pooler's database: every
+	// relation the schema token covers, with its columns, indexes and
+	// constraints, together with the schema token of the same read. Gateways
+	// keep the result cached and call it again when the health stream reports a
+	// schema_token that differs from the last one this pooler reported.
+	//
+	// The token is computed as the health stream's is, so it equals the token
+	// the stream reports once the stream has caught up with the schema, and
+	// like it is comparable only with other tokens from this pooler. Everything
+	// is identified by name, never by relation OID.
+	//
+	// Served by a managed pooler that is the elected primary of its shard: only
+	// the primary accepts DDL, so only its schema is current. Any other managed
+	// pooler answers FAILED_PRECONDITION, for the caller to find the primary and
+	// ask again. An unmanaged pooler computes no schema token and does not serve
+	// the call (UNIMPLEMENTED).
+	GetSchemaCatalog(context.Context, *multipoolermanagerdata.GetSchemaCatalogRequest) (*multipoolermanagerdata.GetSchemaCatalogResponse, error)
 	// ManagerHealthStream is a bidirectional health stream between orchestrator
 	// and pooler.
 	//
@@ -949,8 +1002,8 @@ func (UnimplementedMultipoolerManagerServer) FenceScopes(context.Context, *multi
 func (UnimplementedMultipoolerManagerServer) UnfenceScopes(context.Context, *multipoolermanagerdata.UnfenceScopesRequest) (*multipoolermanagerdata.UnfenceScopesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method UnfenceScopes not implemented")
 }
-func (UnimplementedMultipoolerManagerServer) RefreshFences(context.Context, *multipoolermanagerdata.RefreshFencesRequest) (*multipoolermanagerdata.RefreshFencesResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method RefreshFences not implemented")
+func (UnimplementedMultipoolerManagerServer) RefreshCatalog(context.Context, *multipoolermanagerdata.RefreshCatalogRequest) (*multipoolermanagerdata.RefreshCatalogResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RefreshCatalog not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) AckFences(context.Context, *multipoolermanagerdata.AckFencesRequest) (*multipoolermanagerdata.AckFencesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AckFences not implemented")
@@ -981,6 +1034,9 @@ func (UnimplementedMultipoolerManagerServer) ListTableGroups(context.Context, *m
 }
 func (UnimplementedMultipoolerManagerServer) GetRoutingSnapshot(context.Context, *multipoolermanagerdata.GetRoutingSnapshotRequest) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetRoutingSnapshot not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) GetSchemaCatalog(context.Context, *multipoolermanagerdata.GetSchemaCatalogRequest) (*multipoolermanagerdata.GetSchemaCatalogResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetSchemaCatalog not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) ManagerHealthStream(grpc.BidiStreamingServer[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]) error {
 	return status.Errorf(codes.Unimplemented, "method ManagerHealthStream not implemented")
@@ -1294,20 +1350,20 @@ func _MultipoolerManager_UnfenceScopes_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
-func _MultipoolerManager_RefreshFences_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(multipoolermanagerdata.RefreshFencesRequest)
+func _MultipoolerManager_RefreshCatalog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.RefreshCatalogRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(MultipoolerManagerServer).RefreshFences(ctx, in)
+		return srv.(MultipoolerManagerServer).RefreshCatalog(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: MultipoolerManager_RefreshFences_FullMethodName,
+		FullMethod: MultipoolerManager_RefreshCatalog_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(MultipoolerManagerServer).RefreshFences(ctx, req.(*multipoolermanagerdata.RefreshFencesRequest))
+		return srv.(MultipoolerManagerServer).RefreshCatalog(ctx, req.(*multipoolermanagerdata.RefreshCatalogRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1492,6 +1548,24 @@ func _MultipoolerManager_GetRoutingSnapshot_Handler(srv interface{}, ctx context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerManager_GetSchemaCatalog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.GetSchemaCatalogRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).GetSchemaCatalog(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_GetSchemaCatalog_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).GetSchemaCatalog(ctx, req.(*multipoolermanagerdata.GetSchemaCatalogRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerManager_ManagerHealthStream_Handler(srv interface{}, stream grpc.ServerStream) error {
 	return srv.(MultipoolerManagerServer).ManagerHealthStream(&grpc.GenericServerStream[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]{ServerStream: stream})
 }
@@ -1571,8 +1645,8 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MultipoolerManager_UnfenceScopes_Handler,
 		},
 		{
-			MethodName: "RefreshFences",
-			Handler:    _MultipoolerManager_RefreshFences_Handler,
+			MethodName: "RefreshCatalog",
+			Handler:    _MultipoolerManager_RefreshCatalog_Handler,
 		},
 		{
 			MethodName: "AckFences",
@@ -1613,6 +1687,10 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetRoutingSnapshot",
 			Handler:    _MultipoolerManager_GetRoutingSnapshot_Handler,
+		},
+		{
+			MethodName: "GetSchemaCatalog",
+			Handler:    _MultipoolerManager_GetSchemaCatalog_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

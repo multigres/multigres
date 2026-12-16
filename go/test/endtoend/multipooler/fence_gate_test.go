@@ -66,13 +66,13 @@ func sqlState(err error) string {
 	return ""
 }
 
-// refresh calls RefreshFences on the pooler and returns its answer.
-func (c routingClients) refresh(t *testing.T, minVersion int64, drainTimeout time.Duration) *mdpb.RefreshFencesResponse {
+// refresh calls RefreshCatalog on the pooler and returns its answer.
+func (c routingClients) refresh(t *testing.T, minVersion int64, drainTimeout time.Duration) *mdpb.RefreshCatalogResponse {
 	t.Helper()
-	resp, err := c.manager.RefreshFences(t.Context(), &mdpb.RefreshFencesRequest{
+	resp, err := c.manager.RefreshCatalog(t.Context(), &mdpb.RefreshCatalogRequest{
 		MinRoutingVersion: minVersion, DrainTimeout: durationpb.New(drainTimeout),
 	})
-	require.NoError(t, err, "RefreshFences")
+	require.NoError(t, err, "RefreshCatalog")
 	return resp
 }
 

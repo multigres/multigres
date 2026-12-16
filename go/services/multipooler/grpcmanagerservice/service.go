@@ -50,7 +50,7 @@ func RegisterPoolerManagerServices(senv *servenv.ServEnv, grpc *servenv.GrpcServ
 
 // registerManagerService registers the service for a pooler that has a postgres to manage. An
 // unmanaged pooler has no lifecycle RPCs: it gets unmanagedService instead, which serves only
-// RefreshFences, so every other method, any added later included, answers Unimplemented and none
+// RefreshCatalog, so every other method, any added later included, answers Unimplemented and none
 // can reach the external database. The mode is immutable for the process, so deciding once, here,
 // is enough.
 func registerManagerService(server grpc.ServiceRegistrar, pm *manager.MultipoolerManager) {
@@ -61,7 +61,7 @@ func registerManagerService(server grpc.ServiceRegistrar, pm *manager.Multipoole
 	multipoolermanagerpb.RegisterMultipoolerManagerServer(server, &managerService{manager: pm})
 }
 
-// unmanagedService is the manager service of an unmanaged pooler: only RefreshFences, which an
+// unmanagedService is the manager service of an unmanaged pooler: only RefreshCatalog, which an
 // unmanaged pooler answers like a managed one, since it serves application traffic that an
 // operation may fence. It reads the catalog primary and touches nothing of the external database.
 type unmanagedService struct {
@@ -69,9 +69,9 @@ type unmanagedService struct {
 	manager *manager.MultipoolerManager
 }
 
-// RefreshFences reads and applies the admission fences on the pooler's scope.
-func (s *unmanagedService) RefreshFences(ctx context.Context, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
-	return refreshFences(ctx, s.manager, req)
+// RefreshCatalog reads and applies the catalog snapshot (see the RPC).
+func (s *unmanagedService) RefreshCatalog(ctx context.Context, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
+	return refreshCatalog(ctx, s.manager, req)
 }
 
 // WaitForLSN waits for PostgreSQL server to reach a specific LSN position
@@ -235,14 +235,14 @@ func (s *managerService) UnfenceScopes(ctx context.Context, req *multipoolermana
 	return resp, nil
 }
 
-// RefreshFences reads and applies the admission fences on the pooler's scope.
+// RefreshCatalog reads and applies the catalog snapshot (see the RPC).
 // Every pooler serves it.
-func (s *managerService) RefreshFences(ctx context.Context, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
-	return refreshFences(ctx, s.manager, req)
+func (s *managerService) RefreshCatalog(ctx context.Context, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
+	return refreshCatalog(ctx, s.manager, req)
 }
 
-func refreshFences(ctx context.Context, pm *manager.MultipoolerManager, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
-	resp, err := pm.RefreshFences(ctx, req)
+func refreshCatalog(ctx context.Context, pm *manager.MultipoolerManager, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
+	resp, err := pm.RefreshCatalog(ctx, req)
 	if err != nil {
 		return nil, mterrors.ToGRPC(err)
 	}
@@ -501,6 +501,17 @@ func (s *managerService) ListTableGroups(ctx context.Context, req *multipoolerma
 // GetRoutingSnapshot returns the sharding catalog snapshot.
 func (s *managerService) GetRoutingSnapshot(ctx context.Context, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
 	resp, err := s.manager.GetRoutingSnapshot(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// GetSchemaCatalog returns the user schema and its schema token. An unmanaged
+// pooler does not serve it: it runs no schema tracker, so it has no token for
+// a gateway to follow.
+func (s *managerService) GetSchemaCatalog(ctx context.Context, req *multipoolermanagerdatapb.GetSchemaCatalogRequest) (*multipoolermanagerdatapb.GetSchemaCatalogResponse, error) {
+	resp, err := s.manager.GetSchemaCatalog(ctx, req)
 	if err != nil {
 		return nil, mterrors.ToGRPC(err)
 	}

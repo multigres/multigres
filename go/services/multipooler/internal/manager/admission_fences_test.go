@@ -470,7 +470,7 @@ func TestPlanRoutingRuleChange_NoopNeedsNoFences(t *testing.T) {
 	assert.True(t, plan.noop, "deleting the rules of an operation that has none")
 }
 
-func TestApplyFenceChange(t *testing.T) {
+func TestApplyCatalogReadChange(t *testing.T) {
 	// A next that is not current+1 shows the fence is stamped with the
 	// version writeCatalog passes.
 	const next = int64(9)

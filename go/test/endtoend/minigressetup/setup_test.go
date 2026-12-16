@@ -226,6 +226,40 @@ func TestMinigres_ServesWithoutEtcd(t *testing.T) {
 	setup.WaitForQueryServing(t)
 }
 
+// TestMinigres_HeartbeatWrittenOncePerStart checks that the static leader
+// writes its heartbeat row when it starts and not again while it runs, and
+// writes it again after a restart. The availability probe reads this row and
+// counts an empty result as a failure.
+func TestMinigres_HeartbeatWrittenOncePerStart(t *testing.T) {
+	skipIfShort(t)
+	setup, cleanup := NewIsolated(t)
+	defer cleanup()
+	setup.WaitForQueryServing(t)
+
+	db, err := sql.Open("postgres", clustersetup.GetTestUserDSN("localhost", setup.ClientPort(), "sslmode=disable", "connect_timeout=5"))
+	require.NoError(t, err)
+	defer db.Close()
+	heartbeatTs := func() int64 {
+		var ts int64
+		if err := db.QueryRowContext(t.Context(), "SELECT ts FROM multigres.heartbeat").Scan(&ts); err != nil {
+			return 0
+		}
+		return ts
+	}
+
+	var first int64
+	require.Eventually(t, func() bool { first = heartbeatTs(); return first != 0 }, 10*time.Second, 100*time.Millisecond,
+		"the heartbeat row is written at startup")
+	time.Sleep(3 * time.Second) // three default heartbeat intervals
+	assert.Equal(t, first, heartbeatTs(), "the heartbeat is not written again while the pooler runs")
+
+	setup.Minigres.TerminateGracefully(t.Logf, 10*time.Second)
+	require.NoError(t, setup.Minigres.Start(t.Context(), t))
+	setup.WaitForQueryServing(t)
+	require.Eventually(t, func() bool { return heartbeatTs() > first }, 10*time.Second, 100*time.Millisecond,
+		"the heartbeat is written again after a restart")
+}
+
 // TestMinigres_ConfigFile starts Minigres with a config file and checks that a
 // gateway setting in it, written behind the gateway's name, reaches the
 // gateway.

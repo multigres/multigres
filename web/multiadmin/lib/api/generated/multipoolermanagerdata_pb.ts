@@ -23,6 +23,7 @@ import { ID, PoolerType, RoutingRole, RuleNumber } from "./clustermetadata_pb";
 import { AvailabilityStatus } from "./pooler_signals_pb";
 import { ConsensusStatus, PoolerPosition } from "./consensus_state_pb";
 import { Snapshot, TableGroupState } from "./shardingcatalog_pb";
+import { Relation } from "./schemacatalog_pb";
 
 /**
  * PostgresStatus is the observed state of the PostgreSQL server process.
@@ -3845,6 +3846,114 @@ export class GetRoutingSnapshotResponse extends Message<GetRoutingSnapshotRespon
 }
 
 /**
+ * GetSchemaCatalogRequest asks a shard's primary for the user schema of its
+ * database.
+ *
+ * @generated from message multipoolermanagerdata.GetSchemaCatalogRequest
+ */
+export class GetSchemaCatalogRequest extends Message<GetSchemaCatalogRequest> {
+  constructor(data?: PartialMessage<GetSchemaCatalogRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.GetSchemaCatalogRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetSchemaCatalogRequest {
+    return new GetSchemaCatalogRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetSchemaCatalogRequest {
+    return new GetSchemaCatalogRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetSchemaCatalogRequest {
+    return new GetSchemaCatalogRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetSchemaCatalogRequest | PlainMessage<GetSchemaCatalogRequest> | undefined, b: GetSchemaCatalogRequest | PlainMessage<GetSchemaCatalogRequest> | undefined): boolean {
+    return proto3.util.equals(GetSchemaCatalogRequest, a, b);
+  }
+}
+
+/**
+ * GetSchemaCatalogResponse is the user schema and the schema token it
+ * corresponds to.
+ *
+ * The relations are read in one REPEATABLE READ transaction, the one the token
+ * is computed in. The texts PostgreSQL deparses (definitions, expressions) are
+ * read from its catalog caches, which see every commit, so DDL that commits
+ * during the read can show in them without being in schema_token. The primary
+ * then reports a different token on its health stream, and the caller reads
+ * again.
+ *
+ * @generated from message multipoolermanagerdata.GetSchemaCatalogResponse
+ */
+export class GetSchemaCatalogResponse extends Message<GetSchemaCatalogResponse> {
+  /**
+   * schema_token is the schema token of this read, never empty. It is
+   * comparable only with other tokens from the same pooler: the ones on its
+   * health stream (StreamPoolerHealthResponse.schema_token) and in its earlier
+   * responses.
+   *
+   * @generated from field: string schema_token = 1;
+   */
+  schemaToken = "";
+
+  /**
+   * relations is every relation of the user schema, ordered by schema name and
+   * then name, both bytewise. It has the relation kinds and schemas the token
+   * covers: tables, partitioned tables, views, materialized views and foreign
+   * tables, outside the pg_* schemas, information_schema and the multigres
+   * schema.
+   *
+   * @generated from field: repeated schemacatalog.Relation relations = 2;
+   */
+  relations: Relation[] = [];
+
+  /**
+   * consensus_rule is the rule under which this pooler was its shard's primary
+   * when the read began. Catalogs of one shard are ordered by it first: one
+   * read under a higher rule supersedes any read under a lower one.
+   *
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 3;
+   */
+  consensusRule?: RuleNumber;
+
+  constructor(data?: PartialMessage<GetSchemaCatalogResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.GetSchemaCatalogResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "schema_token", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "relations", kind: "message", T: Relation, repeated: true },
+    { no: 3, name: "consensus_rule", kind: "message", T: RuleNumber },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetSchemaCatalogResponse {
+    return new GetSchemaCatalogResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetSchemaCatalogResponse {
+    return new GetSchemaCatalogResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetSchemaCatalogResponse {
+    return new GetSchemaCatalogResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetSchemaCatalogResponse | PlainMessage<GetSchemaCatalogResponse> | undefined, b: GetSchemaCatalogResponse | PlainMessage<GetSchemaCatalogResponse> | undefined): boolean {
+    return proto3.util.equals(GetSchemaCatalogResponse, a, b);
+  }
+}
+
+/**
  * ShardRoutingRuleSpec requests a shard rule by name: the routing identifiers
  * of from_tablegroup in to_shard's range are served by to_shard of
  * to_tablegroup.
@@ -4197,7 +4306,7 @@ export class FenceScopesRequest extends Message<FenceScopesRequest> {
 
   /**
    * drain_timeout bounds the drain of each primary pooler in scope, at most
-   * 10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+   * 10 minutes, as RefreshCatalogRequest.drain_timeout does. Unset or zero
    * uses the catalog primary's drain grace period, or 30 seconds when that is
    * zero, and every pooler is asked for that same bound. The call waits for
    * the acks for the drain timeout plus a fixed margin (see FenceScopes).
@@ -4394,15 +4503,15 @@ export class UnfenceScopesResponse extends Message<UnfenceScopesResponse> {
 }
 
 /**
- * RefreshFencesRequest makes a pooler read and apply the admission fences on
- * its scope.
+ * RefreshCatalogRequest makes a pooler read and apply its database's catalog
+ * snapshot.
  *
- * @generated from message multipoolermanagerdata.RefreshFencesRequest
+ * @generated from message multipoolermanagerdata.RefreshCatalogRequest
  */
-export class RefreshFencesRequest extends Message<RefreshFencesRequest> {
+export class RefreshCatalogRequest extends Message<RefreshCatalogRequest> {
   /**
    * min_routing_version is the lowest routing version the snapshot read may
-   * be at: the version of the fence change the caller wants applied.
+   * be at: the version of the catalog change the caller wants applied.
    *
    * @generated from field: int64 min_routing_version = 1;
    */
@@ -4417,41 +4526,41 @@ export class RefreshFencesRequest extends Message<RefreshFencesRequest> {
    */
   drainTimeout?: Duration;
 
-  constructor(data?: PartialMessage<RefreshFencesRequest>) {
+  constructor(data?: PartialMessage<RefreshCatalogRequest>) {
     super();
     proto3.util.initPartial(data, this);
   }
 
   static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "multipoolermanagerdata.RefreshFencesRequest";
+  static readonly typeName = "multipoolermanagerdata.RefreshCatalogRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "min_routing_version", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 2, name: "drain_timeout", kind: "message", T: Duration },
   ]);
 
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RefreshFencesRequest {
-    return new RefreshFencesRequest().fromBinary(bytes, options);
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RefreshCatalogRequest {
+    return new RefreshCatalogRequest().fromBinary(bytes, options);
   }
 
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RefreshFencesRequest {
-    return new RefreshFencesRequest().fromJson(jsonValue, options);
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RefreshCatalogRequest {
+    return new RefreshCatalogRequest().fromJson(jsonValue, options);
   }
 
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RefreshFencesRequest {
-    return new RefreshFencesRequest().fromJsonString(jsonString, options);
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RefreshCatalogRequest {
+    return new RefreshCatalogRequest().fromJsonString(jsonString, options);
   }
 
-  static equals(a: RefreshFencesRequest | PlainMessage<RefreshFencesRequest> | undefined, b: RefreshFencesRequest | PlainMessage<RefreshFencesRequest> | undefined): boolean {
-    return proto3.util.equals(RefreshFencesRequest, a, b);
+  static equals(a: RefreshCatalogRequest | PlainMessage<RefreshCatalogRequest> | undefined, b: RefreshCatalogRequest | PlainMessage<RefreshCatalogRequest> | undefined): boolean {
+    return proto3.util.equals(RefreshCatalogRequest, a, b);
   }
 }
 
 /**
- * RefreshFencesResponse returns the routing version the pooler applied.
+ * RefreshCatalogResponse returns the routing version the pooler applied.
  *
- * @generated from message multipoolermanagerdata.RefreshFencesResponse
+ * @generated from message multipoolermanagerdata.RefreshCatalogResponse
  */
-export class RefreshFencesResponse extends Message<RefreshFencesResponse> {
+export class RefreshCatalogResponse extends Message<RefreshCatalogResponse> {
   /**
    * @generated from field: int64 routing_version = 1;
    */
@@ -4464,32 +4573,32 @@ export class RefreshFencesResponse extends Message<RefreshFencesResponse> {
    */
   fenced = false;
 
-  constructor(data?: PartialMessage<RefreshFencesResponse>) {
+  constructor(data?: PartialMessage<RefreshCatalogResponse>) {
     super();
     proto3.util.initPartial(data, this);
   }
 
   static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "multipoolermanagerdata.RefreshFencesResponse";
+  static readonly typeName = "multipoolermanagerdata.RefreshCatalogResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "routing_version", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 2, name: "fenced", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RefreshFencesResponse {
-    return new RefreshFencesResponse().fromBinary(bytes, options);
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RefreshCatalogResponse {
+    return new RefreshCatalogResponse().fromBinary(bytes, options);
   }
 
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RefreshFencesResponse {
-    return new RefreshFencesResponse().fromJson(jsonValue, options);
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RefreshCatalogResponse {
+    return new RefreshCatalogResponse().fromJson(jsonValue, options);
   }
 
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RefreshFencesResponse {
-    return new RefreshFencesResponse().fromJsonString(jsonString, options);
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RefreshCatalogResponse {
+    return new RefreshCatalogResponse().fromJsonString(jsonString, options);
   }
 
-  static equals(a: RefreshFencesResponse | PlainMessage<RefreshFencesResponse> | undefined, b: RefreshFencesResponse | PlainMessage<RefreshFencesResponse> | undefined): boolean {
-    return proto3.util.equals(RefreshFencesResponse, a, b);
+  static equals(a: RefreshCatalogResponse | PlainMessage<RefreshCatalogResponse> | undefined, b: RefreshCatalogResponse | PlainMessage<RefreshCatalogResponse> | undefined): boolean {
+    return proto3.util.equals(RefreshCatalogResponse, a, b);
   }
 }
 
