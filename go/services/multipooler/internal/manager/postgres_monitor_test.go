@@ -668,6 +668,7 @@ func TestDetermineRemedialAction_DecideOwnProposal(t *testing.T) {
 		pos             *clustermetadatapb.PoolerPosition
 		provenAt        time.Time // zero: no proven heartbeat yet
 		inconsistentGUC bool
+		resignedAtTerm  int64
 		want            remedialAction
 	}{
 		{name: "quorum-acked heartbeat since the proposal", state: runningPrimary, pos: stuck(5, minuteAgo), provenAt: now, want: remedialActionDecideOwnProposal},
@@ -678,6 +679,7 @@ func TestDetermineRemedialAction_DecideOwnProposal(t *testing.T) {
 		{name: "no heartbeat proven yet", state: runningPrimary, pos: stuck(5, minuteAgo), want: remedialActionNone},
 		{name: "proposal at a new term is a promotion's", state: runningPrimary, pos: stuck(6, minuteAgo), provenAt: now, want: remedialActionNone},
 		{name: "a stale GUC is reconciled first", state: runningPrimary, pos: stuck(5, minuteAgo), provenAt: now, inconsistentGUC: true, want: remedialActionReconcileGUC},
+		{name: "a resigning leader leaves it", state: runningPrimary, pos: stuck(5, minuteAgo), provenAt: now, resignedAtTerm: 5, want: remedialActionNone},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -688,12 +690,30 @@ func TestDetermineRemedialAction_DecideOwnProposal(t *testing.T) {
 					Type:         clustermetadatapb.PoolerType_PRIMARY,
 					RoutingState: &clustermetadatapb.RoutingState{Role: clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY},
 				})),
+				withResignedLeaderAtTerm(tt.resignedAtTerm),
 				withRuleStore(&fakeRuleStore{pos: tt.pos, inconsistentGUC: tt.inconsistentGUC}),
 			)
 			pm.lastProvenHeartbeatFn = func() (time.Time, bool) { return tt.provenAt, !tt.provenAt.IsZero() }
 			assert.Equal(t, tt.want, pm.determineRemedialAction(t.Context(), tt.state))
 		})
 	}
+
+	// The monitor reconciles a revoked leader before it reaches this gate; the gate refuses on its own too.
+	t.Run("a revoked term is never decided", func(t *testing.T) {
+		dir := t.TempDir()
+		consensustest.SeedTerm(t, dir, &clustermetadatapb.TermRevocation{RevokedBelowTerm: 6, OutgoingRule: stuck(5, minuteAgo).GetPosition().GetDecision().GetRuleNumber()})
+		promises := consensus.NewConsensusPromises(dir, selfID)
+		_, err := promises.Load()
+		require.NoError(t, err)
+		pm := newTestManager(t, withServiceID(selfID), withPromises(promises), withRuleStore(&fakeRuleStore{pos: stuck(5, minuteAgo)}))
+		pm.lastProvenHeartbeatFn = func() (time.Time, bool) { return now, true }
+		assert.False(t, pm.shouldDecideOwnProposal(runningPrimary, now))
+	})
+	t.Run("a standby never decides", func(t *testing.T) {
+		pm := newTestManager(t, withServiceID(selfID), withRuleStore(&fakeRuleStore{pos: stuck(5, minuteAgo)}))
+		pm.lastProvenHeartbeatFn = func() (time.Time, bool) { return now, true }
+		assert.False(t, pm.shouldDecideOwnProposal(postgresState{pgctldAvailable: true, postgresRunning: true, pgMode: pgmode.InRecovery}, now))
+	})
 }
 
 func TestIsLeaderOwnProposal(t *testing.T) {
