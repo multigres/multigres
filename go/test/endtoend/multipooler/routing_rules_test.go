@@ -226,11 +226,14 @@ func TestRoutingRules_RPCs(t *testing.T) {
 	db := connectToPostgresViaSocket(t, getPostgresSocketPath(primary.Pgctld.PoolerDir), primary.Pgctld.PgPort)
 	defer db.Close()
 	ctx := t.Context()
+	// base is the routing version the catalog starts at: 0 on a fresh
+	// catalog, and higher on one that an upgrade's catalog migration
+	// advanced. The versions below are counted from it.
+	start := pc.snapshot(t)
+	base := start.GetRoutingVersion()
 
 	t.Run("empty routing", func(t *testing.T) {
-		snap := pc.snapshot(t)
-		assert.Zero(t, snap.GetRoutingVersion())
-		assert.Empty(t, snap.GetRules())
+		assert.Empty(t, pc.snapshot(t).GetRules())
 	})
 
 	t.Run("only the catalog primary serves routing", func(t *testing.T) {
@@ -263,7 +266,7 @@ func TestRoutingRules_RPCs(t *testing.T) {
 
 		req := &mdpb.SetRoutingRulesRequest{
 			Database: routingE2EDatabase, OperationId: routingImportOp,
-			Rules: []*mdpb.ShardRoutingRuleSpec{shardSpec("default", "srctg", "0-inf")}, ExpectedRoutingVersion: 0,
+			Rules: []*mdpb.ShardRoutingRuleSpec{shardSpec("default", "srctg", "0-inf")}, ExpectedRoutingVersion: base,
 		}
 		// Neither side is fenced yet.
 		_, err = pc.manager.SetRoutingRules(ctx, req)
@@ -271,23 +274,23 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 		assert.Contains(t, err.Error(), `shard "0-inf" of tablegroup "default" is not fenced by operation `+routingImportOp)
 
-		// FENCING at version 1, FENCED at 2.
-		version := pc.fence(t, routingImportOp, 0, fenceSpec("default", ""), fenceSpec("srctg", ""))
-		require.Equal(t, int64(2), version, "one call fences both sides, one version for each step")
+		// FENCING at base+1, FENCED at base+2.
+		version := pc.fence(t, routingImportOp, base, fenceSpec("default", ""), fenceSpec("srctg", ""))
+		require.Equal(t, base+2, version, "one call fences both sides, one version for each step")
 		req.ExpectedRoutingVersion = version
 		resp, err := pc.manager.SetRoutingRules(ctx, req)
 		require.NoError(t, err)
-		assert.Equal(t, int64(3), resp.GetRoutingVersion())
+		assert.Equal(t, base+3, resp.GetRoutingVersion())
 
 		// A retry with the same, now stale, expected version succeeds and
 		// changes nothing.
 		resp, err = pc.manager.SetRoutingRules(ctx, req)
 		require.NoError(t, err)
-		assert.Equal(t, int64(3), resp.GetRoutingVersion())
+		assert.Equal(t, base+3, resp.GetRoutingVersion())
 
 		snap := pc.snapshot(t)
-		assert.Equal(t, int64(3), snap.GetRoutingVersion())
-		assert.Equal(t, int64(1), snap.GetPlanEpoch(), "a rule from one shard to one shard keeps plans valid: the catalog's first plan_epoch")
+		assert.Equal(t, base+3, snap.GetRoutingVersion())
+		assert.Equal(t, start.GetPlanEpoch(), snap.GetPlanEpoch(), "a rule from one shard to one shard keeps plans valid")
 		require.Len(t, snap.GetRules(), 1)
 		rule := snap.GetRules()[0]
 		assert.Equal(t, routingImportOp, rule.GetOperationId())
@@ -297,7 +300,7 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		assert.Equal(t, "0-inf", rule.GetToShard())
 		assert.Empty(t, rule.GetToKeyRange().GetStart())
 		assert.Empty(t, rule.GetToKeyRange().GetEnd())
-		assert.Equal(t, int64(3), rule.GetCreatedVersion())
+		assert.Equal(t, base+3, rule.GetCreatedVersion())
 	})
 
 	t.Run("two writers race on the routing version", func(t *testing.T) {
@@ -309,11 +312,11 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		for _, tc := range []struct{ op, tg string }{{routingSplitOpA, "commerce"}, {routingSplitOpB, "orders"}} {
 			version = pc.fence(t, tc.op, version, fenceSpec(tc.tg, "0-80"), fenceSpec(tc.tg, "0-40"), fenceSpec(tc.tg, "40-80"))
 		}
-		require.Equal(t, int64(7), version)
+		require.Equal(t, base+7, version)
 
 		// Hold the catalog_state lock so both writers block on it, then let
-		// them go: the first to get it commits version 8, the second then
-		// reads version 8 and must fail its expected version of 7.
+		// them go: the first to get it commits version base+8, the second
+		// then reads base+8 and must fail its expected version of base+7.
 		lockTx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { _ = lockTx.Rollback() }()
@@ -342,13 +345,13 @@ func TestRoutingRules_RPCs(t *testing.T) {
 			}
 			lost++
 			assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-			assert.Contains(t, err.Error(), "routing version is 8, expected 7")
+			assert.Contains(t, err.Error(), fmt.Sprintf("routing version is %d, expected %d", base+8, base+7))
 		}
 		assert.Equal(t, 1, won, "exactly one writer commits: %v", errs)
 		assert.Equal(t, 1, lost)
 
 		snap := pc.snapshot(t)
-		assert.Equal(t, int64(8), snap.GetRoutingVersion())
+		assert.Equal(t, base+8, snap.GetRoutingVersion())
 		require.Len(t, snap.GetRules(), 3)
 		ranges := map[string][2][]byte{}
 		for _, r := range snap.GetRules()[1:] {
@@ -371,7 +374,7 @@ func TestRoutingRules_RPCs(t *testing.T) {
 		}
 		snap := pc.snapshot(t)
 		assert.Empty(t, snap.GetRules())
-		assert.Equal(t, int64(10), snap.GetRoutingVersion(), "two deletes changed routing; the losing writer's had nothing to delete")
+		assert.Equal(t, base+10, snap.GetRoutingVersion(), "two deletes changed routing; the losing writer's had nothing to delete")
 	})
 
 	t.Run("an unfinished operation on a tablegroup blocks routing it", func(t *testing.T) {

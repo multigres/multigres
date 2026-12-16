@@ -160,12 +160,15 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 	}, foreignKeys)
 
 	var formatVersion int
-	var routingVersion, planEpoch int64
-	require.NoError(t, db.QueryRow(`SELECT format_version, routing_version, plan_epoch FROM multigres.catalog_state`).
-		Scan(&formatVersion, &routingVersion, &planEpoch))
+	var planEpoch int64
+	require.NoError(t, db.QueryRow(`SELECT format_version, plan_epoch FROM multigres.catalog_state`).
+		Scan(&formatVersion, &planEpoch))
 	assert.Equal(t, currentCatalogFormat, formatVersion)
-	assert.Zero(t, routingVersion)
-	assert.Equal(t, int64(1), planEpoch, "a catalog's plan_epoch starts at 1, so 0 can mean no claim")
+	// routing_version and plan_epoch are not part of the catalog's shape:
+	// a catalog migration that changes the snapshot advances them, so an
+	// upgraded catalog is past where a fresh one starts. plan_epoch is never
+	// 0, which a request's plan_epoch reserves for claiming none.
+	assert.GreaterOrEqual(t, planEpoch, int64(1), "a catalog's plan_epoch starts at 1, so 0 can mean no claim")
 
 	var tgName, tgState string
 	require.NoError(t, db.QueryRow(`SELECT name, state FROM multigres.tablegroup`).Scan(&tgName, &tgState))
