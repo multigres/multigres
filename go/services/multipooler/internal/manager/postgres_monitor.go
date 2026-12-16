@@ -1171,9 +1171,9 @@ const ownProposalProofFreshness = 5 * time.Second
 // undecided rule change (see remedialActionDecideOwnProposal). Deciding takes
 // the action lock and a quorum-acked write, so it is attempted only when a
 // heartbeat that started after the proposal was created has since been
-// quorum-acked, within ownProposalProofFreshness. Until the proposal is decided
-// the GUC requires the old and new cohorts' quorums, so that heartbeat shows
-// the write will succeed; while writes stall, the monitor doesn't try.
+// quorum-acked, within ownProposalProofFreshness: a sign the old and new cohorts'
+// quorums are back, so the attempt is likely to succeed, and while writes stall
+// the monitor doesn't try. It is only a hint; deciding confirms the quorum itself.
 func (pm *MultipoolerManager) shouldDecideOwnProposal(state postgresState, now time.Time) bool {
 	if !state.pgMode.OutOfRecovery() || pm.consensusMgr.ResignedLeaderAtTerm() != 0 {
 		return false

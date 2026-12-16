@@ -805,6 +805,11 @@ func (rs *ruleStore) decideAsProposed(
 	return decidedPos, nil
 }
 
+// stuckProposalDecideTimeout bounds DecideStuckProposal. Its caller tries only
+// once quorum writes are flowing, so a healthy attempt is quick; a stalled one
+// gives up the action lock soon instead of holding it for RuleWriteTimeout.
+const stuckProposalDecideTimeout = 5 * time.Second
+
 // DecideStuckProposal decides an undecided proposal exactly as proposed, as
 // when the write that made it timed out waiting on standbys. It confirms the
 // proposal's quorum under the policy of the decision and proposal combined, the
@@ -818,6 +823,8 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context, proposal *clusterm
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return nil, fmt.Errorf("DecideStuckProposal: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, stuckProposalDecideTimeout)
+	defer cancel()
 	current, lockedCtx, err := rs.readCurrentRuleLocked(ctx, false)
 	if err != nil {
 		return nil, err
