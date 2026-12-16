@@ -457,6 +457,7 @@ var Keywords = []KeywordInfo{
 	{Name: "set", TokenType: SET},
 	{Name: "setof", TokenType: SETOF},
 	{Name: "sets", TokenType: SETS},
+	{Name: "shard", TokenType: SHARD},
 	{Name: "shards", TokenType: SHARDS},
 	{Name: "share", TokenType: SHARE},
 	{Name: "show", TokenType: SHOW},
