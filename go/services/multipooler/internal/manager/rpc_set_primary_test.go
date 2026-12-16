@@ -783,30 +783,55 @@ func TestSetPrimary_ApplyPathErrors(t *testing.T) {
 
 // A failed primary_conninfo change must not leave WAL replay paused: the standby
 // would stop applying WAL (and stall a later Recruit's replay wait) until
-// multiorch notices. SetPrimary never pauses replay, so there is nothing to strand.
-func TestSetPrimary_FailedConnInfoWriteDoesNotPauseReplay(t *testing.T) {
-	mockQueryService := mock.NewQueryService()
-	// Route to the standby branch, then setPrimaryConnInfoEventuallyLocked's own guardrail.
-	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
-		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-	mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
-		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
-	mockQueryService.AddQueryPatternOnceWithError("ALTER SYSTEM SET primary_conninfo", errors.New("disk full"))
-	paused := false
-	mockQueryService.AddQueryPatternWithCallback("pg_wal_replay_pause", mock.MakeQueryResult(nil, nil),
-		func(string) { paused = true })
-	pm, _ := setupManagerWithMockDB(t, mockQueryService, &fakeRuleStore{pos: makeRulePosition(3)})
-
-	leader := newLeaderAddress("new-primary", "primary-host", 5432)
-	_, err := pm.SetPrimary(t.Context(), &consensusdatapb.SetPrimaryRequest{
-		ReplicationPrimary: &clustermetadatapb.ReplicationPrimary{
-			Position: &clustermetadatapb.RulePosition{Decision: ruleAtTermForLeader(leader, 10)},
-			Primary:  leader,
+// something resumed it. SetPrimary never pauses replay, so there is nothing to strand.
+func TestSetPrimary_FailedConnInfoChangeDoesNotPauseReplay(t *testing.T) {
+	tests := []struct {
+		name    string
+		fail    func(*mock.QueryService)
+		wantErr string
+	}{
+		{
+			name: "the primary_conninfo write fails",
+			fail: func(m *mock.QueryService) {
+				m.AddQueryPatternOnceWithError("ALTER SYSTEM SET primary_conninfo", errors.New("disk full"))
+			},
+			wantErr: "disk full",
 		},
-	})
+		{
+			name: "the config reload fails",
+			fail: func(m *mock.QueryService) {
+				m.AddQueryPatternOnce("ALTER SYSTEM SET primary_conninfo", mock.MakeQueryResult(nil, nil))
+				expectReloadConfigFailure(m, errors.New("reload refused"))
+			},
+			wantErr: "reload refused",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockQueryService := mock.NewQueryService()
+			// Route to the standby branch, then setPrimaryConnInfoEventuallyLocked's own guardrail.
+			mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
+				mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
+			mockQueryService.AddQueryPatternOnce("SELECT pg_is_in_recovery",
+				mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"t"}}))
+			tt.fail(mockQueryService)
+			paused := false
+			mockQueryService.AddQueryPatternWithCallback("pg_wal_replay_pause", mock.MakeQueryResult(nil, nil),
+				func(string) { paused = true })
+			pm, _ := setupManagerWithMockDB(t, mockQueryService, &fakeRuleStore{pos: makeRulePosition(3)})
 
-	require.ErrorContains(t, err, "disk full")
-	assert.False(t, paused, "SetPrimary paused WAL replay while swapping primary_conninfo")
+			leader := newLeaderAddress("new-primary", "primary-host", 5432)
+			_, err := pm.SetPrimary(t.Context(), &consensusdatapb.SetPrimaryRequest{
+				ReplicationPrimary: &clustermetadatapb.ReplicationPrimary{
+					Position: &clustermetadatapb.RulePosition{Decision: ruleAtTermForLeader(leader, 10)},
+					Primary:  leader,
+				},
+			})
+
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.False(t, paused, "SetPrimary paused WAL replay while swapping primary_conninfo")
+		})
+	}
 }
 
 // TestSetPrimary_ClearsRestoreCommandForCohortMember verifies that when the
