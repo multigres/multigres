@@ -162,7 +162,7 @@ type Deps struct {
 	// ConsensusManager.staticLeader).
 	StaticLeader bool
 	// OnProposalAcked, if set, is called before a quorum-acked rule proposal is
-	// finalized as a decision, with the acked write's LSN and when it started. See
+	// decided, with the acked write's LSN and when it started. See
 	// ruleStore.onProposalAcked.
 	OnProposalAcked func(ctx context.Context, lsn pgutil.LSN, startedAt time.Time)
 }

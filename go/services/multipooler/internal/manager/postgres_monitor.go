@@ -336,6 +336,13 @@ const (
 	// rewind_sentinel.go.
 	remedialActionQuarantineTaintedRewind
 
+	// remedialActionDecideOwnProposal means this primary's own rule change (a
+	// cohort or policy change, same term and leader) was left undecided, as when
+	// the write timed out waiting on standbys, and heartbeats show quorum writes
+	// committing since. Nothing else decides it, and later rule changes refuse
+	// to run until it is, so the monitor finishes it as proposed.
+	remedialActionDecideOwnProposal
+
 	// numRemedialActions must stay last; tests use it to cover every action.
 	numRemedialActions
 )
@@ -375,6 +382,8 @@ func (a remedialAction) String() string {
 		return "mark-rewind-interrupted"
 	case remedialActionQuarantineTaintedRewind:
 		return "quarantine-tainted-rewind"
+	case remedialActionDecideOwnProposal:
+		return "decide-own-proposal"
 	default:
 		return fmt.Sprintf("unknown-%d", int(a))
 	}
@@ -1147,7 +1156,63 @@ func (pm *MultipoolerManager) determineReplicationSettingsAction(ctx context.Con
 		return remedialActionReconcileGUC
 	}
 
+	if pm.shouldDecideOwnProposal(state, time.Now()) {
+		return remedialActionDecideOwnProposal
+	}
+
 	return remedialActionNone
+}
+
+// ownProposalProofFreshness is how recent the heartbeat writer's last
+// quorum-acked write must be for the monitor to decide its own stuck rule change.
+const ownProposalProofFreshness = 5 * time.Second
+
+// shouldDecideOwnProposal reports whether this primary should finish its own
+// undecided rule change (see remedialActionDecideOwnProposal). Deciding takes
+// the action lock and a quorum-acked write, so it is attempted only when a
+// heartbeat that started after the proposal was created has since been
+// quorum-acked, within ownProposalProofFreshness: a sign the old and new cohorts'
+// quorums are back, so the attempt is likely to succeed, and while writes stall
+// the monitor doesn't try. It is only a hint; deciding confirms the quorum itself.
+func (pm *MultipoolerManager) shouldDecideOwnProposal(state postgresState, now time.Time) bool {
+	if !state.pgMode.OutOfRecovery() || pm.consensusMgr.ResignedLeaderAtTerm() != 0 {
+		return false
+	}
+	pos := pm.consensusMgr.Rules().CachedPosition().GetPosition()
+	if !isLeaderOwnProposal(pos, pm.serviceID) {
+		return false
+	}
+	if commonconsensus.IsSelfRevoked(pm.consensusMgr.CachedConsensusStatus()) {
+		return false
+	}
+	provenAt, ok := pm.lastProvenHeartbeat()
+	return ok && provenAt.After(pos.GetProposal().GetCreationTime().AsTime()) &&
+		now.Sub(provenAt) <= ownProposalProofFreshness
+}
+
+// isLeaderOwnProposal reports whether pos holds an undecided proposal that
+// leader made to its own rule: the decision and the proposal both name leader,
+// at the same coordinator term, as for a cohort or policy change.
+func isLeaderOwnProposal(pos *clustermetadatapb.RulePosition, leader *clustermetadatapb.ID) bool {
+	if commonconsensus.IsRuleDecided(pos) {
+		return false
+	}
+	decision, proposal := pos.GetDecision(), pos.GetProposal()
+	return commonconsensus.RuleNamesLeader(decision, leader) && commonconsensus.RuleNamesLeader(proposal, leader) &&
+		proposal.GetRuleNumber().GetCoordinatorTerm() == decision.GetRuleNumber().GetCoordinatorTerm()
+}
+
+// lastProvenHeartbeat returns when the heartbeat writer's most recent
+// quorum-acked write started, and false if it has none.
+func (pm *MultipoolerManager) lastProvenHeartbeat() (time.Time, bool) {
+	if pm.lastProvenHeartbeatFn != nil {
+		return pm.lastProvenHeartbeatFn()
+	}
+	if pm.replTracker == nil || pm.replTracker.HeartbeatWriter() == nil {
+		return time.Time{}, false
+	}
+	_, ts, ok := pm.replTracker.HeartbeatWriter().LastProven()
+	return ts, ok
 }
 
 // determineRemedialAction decides what action to take based on discovered state.
@@ -1668,6 +1733,29 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 		if err := pm.consensusMgr.Rules().ReconcileGUC(ctx, !state.pgMode.OutOfRecovery()); err != nil {
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: GUC reconciliation failed", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
+
+	case remedialActionDecideOwnProposal:
+		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
+		stuck := pm.consensusMgr.Rules().CachedPosition().GetPosition()
+		proposal := stuck.GetProposal()
+		pm.logger.InfoContext(ctx, "MonitorPostgres: deciding this leader's own stuck rule change", //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			"proposal", commonconsensus.FormatRuleNumber(proposal.GetRuleNumber()))
+		decided, err := pm.consensusMgr.Rules().DecideStuckProposal(ctx, proposal.GetRuleNumber())
+		if err != nil {
+			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide own rule change, will retry", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			return nil
+		}
+		// A cohort change needs the slot follow-up UpdateConsensusRule would have done.
+		cohort := decided.GetPosition().GetDecision().GetCohortMembers()
+		if added, removed := cohortChange(stuck.GetDecision().GetCohortMembers(), cohort); len(added)+len(removed) > 0 {
+			pm.syncCohortSlots(ctx, added, removed, cohort)
+		}
+		if pm.stateManager != nil {
+			if err := pm.stateManager.Recalc(ctx); err != nil {
+				pm.logger.WarnContext(ctx, "MonitorPostgres: failed to recalc serving state after deciding own rule change", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			}
+		}
+		pm.broadcastHealth()
 
 	case remedialActionMarkRewindReady:
 		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
