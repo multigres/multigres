@@ -575,27 +575,39 @@ func (sc *ScatterConn) PortalStreamExecute(
 		eo.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
 		qs, err = sc.gateway.QueryServiceByID(ctx, ss.ReservedState.GetPoolerId(), target)
 
-		// A portal reaching an already-reserved connection is never a fresh
-		// deferred-BEGIN promotion (unlike StreamExecute's Case 1, this portal
-		// path does not promote a non-transactional reservation, see the
-		// comment below), so any PendingBeginQuery surviving to here is only
-		// ever the COMMIT/ROLLBACK AND CHAIN signal that the new transaction
-		// has not run a statement yet; there is nothing to send, just clear it.
-		state.PendingBeginQuery = ""
+		// A deferred BEGIN (user or synthetic) reaching an already-reserved
+		// backend — pinned by a temp table, advisory lock, or holdable portal —
+		// must start the transaction on that same backend, exactly as
+		// StreamExecute's Case 1 does: promote the reservation to a transaction
+		// and carry the BEGIN text on this portal RPC. The multipooler applies
+		// it atomically before running the portal (portalExecuteWithReserved).
+		//
+		// A non-empty PendingBeginQuery with HasTransactionReason already set is
+		// only the COMMIT/ROLLBACK AND CHAIN signal that the chained transaction
+		// has not run a statement yet — PostgreSQL started it as part of the
+		// CHAIN itself, so there is nothing to send; only clear it.
+		var reasons uint32
+		var beginQuery string
+		if state.PendingBeginQuery != "" {
+			if !protoutil.HasTransactionReason(ss.ReservedState.GetReservationReasons()) {
+				sc.logger.DebugContext(ctx, "adding deferred BEGIN via portal reservation options",
+					"pending_begin", state.PendingBeginQuery,
+					"existing_reasons", protoutil.ReasonsString(ss.ReservedState.GetReservationReasons()))
+				reasons |= protoutil.ReasonTransaction
+				beginQuery = state.PendingBeginQuery
+			}
+			state.PendingBeginQuery = ""
+		}
 
 		// If this portal touches a session-level advisory lock or a logical
 		// replication slot, OR the reason(s) onto the existing reservation so
 		// the backend stays pinned and survives another reason ending (e.g. a
-		// COMMIT). The multipooler applies the reason atomically, before
-		// running the portal, so unlike a separate promotion step there's no
-		// window for the unpin probe to see no lock and tear the reservation
-		// down — see portalExecuteWithReserved.
+		// COMMIT).
 		//
 		// Deliberately narrower than reservationReasonsForExecInfo: unlike
 		// StreamExecute's Case 1, a temp table on an already-reserved portal
-		// connection does not promote the reservation here (pre-existing
-		// behavior, unrelated to this helper's introduction).
-		var reasons uint32
+		// connection does not re-add its reason here (pre-existing behavior,
+		// unrelated to this helper's introduction).
 		if info.AdvisoryLock {
 			reasons |= protoutil.ReasonSessionAdvisoryLock
 		}
@@ -611,7 +623,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 			reasons |= protoutil.ReasonUnsafeConnection
 		}
 		if reasons != 0 {
-			reservationOpts = &querypb.ReservationOptions{Reasons: reasons}
+			reservationOpts = &querypb.ReservationOptions{Reasons: reasons, BeginQuery: beginQuery}
 		}
 	} else if conn.IsInTransaction() || conn.UnsafeConnection() || info.TempTable || info.AdvisoryLock || info.LogicalReplicationSlot || info.SetSeed {
 		// Case 2: Need a new reserved connection — for transaction, temp table,

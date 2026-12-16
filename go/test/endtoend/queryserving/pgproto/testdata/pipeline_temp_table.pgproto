@@ -1,0 +1,49 @@
+#
+# Extended-query pipeline on a session pinned by a temp table.
+#
+# CREATE TEMP TABLE pins the session to one backend (a temp-table
+# reservation). A pipelined batch arriving later must start its implicit
+# transaction on that same pinned backend: the gateway promotes the existing
+# reservation to a transaction and sends the deferred BEGIN with the batch's
+# first statement. A proxy that drops the deferred BEGIN on an
+# already-reserved backend runs the batch's statements in autocommit — the
+# failing batch below would then keep its first INSERT, where PostgreSQL
+# rolls the whole batch back.
+#
+
+'Q'	"CREATE TEMP TABLE pgproto_tt (id int primary key)"
+'Y'
+
+# A failing batch on the pinned session: INSERT 1 succeeds (uncommitted),
+# the duplicate INSERT 1 errors with 23505, and at Sync the implicit
+# transaction aborts — nothing commits.
+'P'	"ins_a"	"INSERT INTO pgproto_tt VALUES (1)"	0
+'B'	"b_a"	"ins_a"	0	0	0
+'E'	"b_a"	0
+'P'	"ins_dup"	"INSERT INTO pgproto_tt VALUES (1)"	0
+'B'	"b_dup"	"ins_dup"	0	0	0
+'E'	"b_dup"	0
+'S'
+'Y'
+
+# Zero DataRow frames: the failed batch's first INSERT must not have
+# committed. One DataRow here means the implicit transaction never started on
+# the pinned backend and the INSERT ran in autocommit.
+'Q'	"SELECT id FROM pgproto_tt"
+'Y'
+
+# A successful batch on the pinned session commits at Sync as usual.
+'P'	"ins_b"	"INSERT INTO pgproto_tt VALUES (2)"	0
+'B'	"b_b"	"ins_b"	0	0	0
+'E'	"b_b"	0
+'P'	"ins_c"	"INSERT INTO pgproto_tt VALUES (3)"	0
+'B'	"b_c"	"ins_c"	0	0	0
+'E'	"b_c"	0
+'S'
+'Y'
+
+# Exactly two DataRow frames: both inserts of the successful batch.
+'Q'	"SELECT id FROM pgproto_tt"
+'Y'
+
+'X'

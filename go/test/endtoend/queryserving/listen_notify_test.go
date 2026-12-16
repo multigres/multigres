@@ -553,6 +553,60 @@ func TestListenNotify(t *testing.T) {
 				assert.Equal(t, "extended_payload", notification.Payload)
 			})
 
+			// notification_after_pipelined_batch: a NOTIFY that lands while
+			// the listener is inside a pipelined batch's implicit transaction
+			// is held until the transaction concludes (PostgreSQL delivers
+			// notifications only between transactions). When Sync commits the
+			// batch, the queued notification must be flushed right away — the
+			// listener sends nothing further, so a gateway that only flushes
+			// at the end of a query would leave the client deaf until its
+			// next statement.
+			t.Run("notification_after_pipelined_batch", func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+
+				listenerCfg, err := pgx.ParseConfig(connStr)
+				require.NoError(t, err)
+				// Extended protocol, so the batch below pipelines
+				// Parse/Bind/Execute groups before a single Sync.
+				listenerCfg.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
+
+				listener, err := pgx.ConnectConfig(ctx, listenerCfg)
+				require.NoError(t, err)
+				defer listener.Close(ctx)
+
+				notifier, err := pgx.Connect(ctx, connStr)
+				require.NoError(t, err)
+				defer notifier.Close(ctx)
+
+				_, err = listener.Exec(ctx, "LISTEN sync_flush")
+				require.NoError(t, err)
+
+				// The NOTIFY fires while the listener's batch is held open on
+				// pg_sleep — mid implicit transaction, so it gets queued.
+				notifyErr := make(chan error, 1)
+				go func() {
+					time.Sleep(500 * time.Millisecond)
+					_, err := notifier.Exec(ctx, "NOTIFY sync_flush, 'queued_during_batch'")
+					notifyErr <- err
+				}()
+
+				batch := &pgx.Batch{}
+				batch.Queue("SELECT 1")
+				batch.Queue("SELECT pg_sleep(2)")
+				require.NoError(t, listener.SendBatch(ctx, batch).Close())
+				require.NoError(t, <-notifyErr)
+
+				// No further statement from the listener: the notification
+				// must arrive while the session sits idle after the Sync.
+				waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+				defer waitCancel()
+				notification, err := listener.WaitForNotification(waitCtx)
+				require.NoError(t, err, "notification queued during the batch must be delivered when Sync concludes the implicit transaction")
+				assert.Equal(t, "sync_flush", notification.Channel)
+				assert.Equal(t, "queued_during_batch", notification.Payload)
+			})
+
 			// listen_with_concurrent_queries exercises the contention
 			// shape the bufMu race fix targets. The race is on the
 			// SERVER side: the listener conn's synchronous query

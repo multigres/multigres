@@ -13,8 +13,10 @@
 # BindComplete/CommandComplete for the first INSERT, then ParseComplete/
 # BindComplete/ErrorResponse(23505) for the duplicate, and then NOTHING for the
 # third group — its Parse/Bind/Execute are skipped, so no third ParseComplete
-# appears before ReadyForQuery. (The row count itself is invisible: pgproto
-# prints DataRow without its payload, so 0 vs 1 look identical in the trace.)
+# appears before ReadyForQuery. The closing SELECT of the rows themselves also
+# pins down the *rollback*: pgproto prints DataRow without its payload, but the
+# NUMBER of DataRow frames is in the trace — PostgreSQL keeps zero rows, so a
+# proxy that let the first INSERT commit would show one extra DataRow here.
 #
 
 'Q'	"CREATE TABLE pgproto_pipe (id int primary key)"
@@ -40,6 +42,11 @@
 # Recovery after the aborted batch: a plain simple query runs normally,
 # proving the session resynced to ReadyForQuery on the simple-query path.
 'Q'	"SELECT count(*) FROM pgproto_pipe"
+'Y'
+
+# The whole implicit transaction rolled back: zero DataRow frames here. One
+# DataRow would mean the first INSERT of the failed batch was committed.
+'Q'	"SELECT id FROM pgproto_pipe"
 'Y'
 
 'X'
