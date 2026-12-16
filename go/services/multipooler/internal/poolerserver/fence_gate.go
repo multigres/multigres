@@ -263,6 +263,23 @@ func (s *QueryPoolerServer) checkFenceLocked(kind RequestKind) error {
 	return mterrors.MTF02.New()
 }
 
+// checkRaisedFenceLocked refuses with MTF02 a new request that a draining or
+// closed fence gate refuses on a primary, before the not-serving drain is
+// consulted (see StartRequest). An unread gate is left to checkFenceLocked.
+// Caller must hold s.mu.
+func (s *QueryPoolerServer) checkRaisedFenceLocked(kind RequestKind) error {
+	if s.routingRole != servingstate.RoutingRolePrimary {
+		return nil
+	}
+	if s.fence.state != fenceGateDraining && s.fence.state != fenceGateClosed {
+		return nil
+	}
+	if s.fence.admits(kind) {
+		return nil
+	}
+	return mterrors.MTF02.New()
+}
+
 // startUnfencedRequest admits a request as StartRequest does, except that the
 // fence gate does not apply: for requests that run no application work. A
 // fence closes its scope to work that reads or writes the data being moved;

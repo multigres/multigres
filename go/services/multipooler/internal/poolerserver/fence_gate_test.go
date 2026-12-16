@@ -64,8 +64,8 @@ func applyFence(t *testing.T, s *QueryPoolerServer, fenced bool) {
 }
 
 // TestStartRequest_FenceMatrix checks every request kind against every fence
-// gate state, on a primary and on a replica, with and without a not-serving
-// drain under way.
+// gate state, on a primary and on a replica, serving, not serving, and with a
+// not-serving drain under way.
 func TestStartRequest_FenceMatrix(t *testing.T) {
 	const (
 		allow = "allow"
@@ -94,15 +94,20 @@ func TestStartRequest_FenceMatrix(t *testing.T) {
 		"off (nothing fenced)": {RequestExistingReserved: allow, RequestSingleQuery: allow, RequestNewReservation: allow},
 	}
 	kinds := map[RequestKind]string{RequestExistingReserved: "existing reserved", RequestSingleQuery: "single query", RequestNewReservation: "new reservation"}
-	// The not-serving drain decides first: what it refuses is MTF01 whatever
-	// the gate, and what it admits goes on to the gate.
+	// On a primary, a draining or closed gate decides first: what it refuses is
+	// MTF02 whatever the serving status. Otherwise the not-serving drain
+	// decides: what it refuses is MTF01, and what it admits goes on to the
+	// gate.
+	raised := map[string]bool{"draining, stage 1": true, "draining, stage 2": true, "closed": true}
 	failoverPhases := map[string]struct {
-		phase   drainPhase
-		refuses map[RequestKind]bool
+		phase      drainPhase
+		notServing bool
+		refuses    map[RequestKind]bool
 	}{
-		"not draining":               {drainNone, nil},
-		"not-serving drain, stage 1": {drainReserved, map[RequestKind]bool{RequestNewReservation: true}},
-		"not-serving drain, stage 2": {drainRegular, map[RequestKind]bool{RequestSingleQuery: true, RequestNewReservation: true}},
+		"not draining":               {drainNone, false, nil},
+		"not-serving drain, stage 1": {drainReserved, false, map[RequestKind]bool{RequestNewReservation: true}},
+		"not-serving drain, stage 2": {drainRegular, false, map[RequestKind]bool{RequestSingleQuery: true, RequestNewReservation: true}},
+		"not serving":                {drainNone, true, map[RequestKind]bool{RequestSingleQuery: true, RequestNewReservation: true}},
 	}
 
 	for gateName, g := range gates {
@@ -112,6 +117,9 @@ func TestStartRequest_FenceMatrix(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%s/%s/%s", role, gateName, fpName, kindName), func(t *testing.T) {
 						s := newStartRequestTestServer()
 						s.servingStatus = clustermetadatapb.PoolerServingStatus_SERVING
+						if fp.notServing {
+							s.servingStatus = clustermetadatapb.PoolerServingStatus_DISABLED
+						}
 						s.routingRole = role
 						s.fence.state, s.fence.drainPhase = g.gate, g.phase
 						s.drainPhase = fp.phase
@@ -119,6 +127,8 @@ func TestStartRequest_FenceMatrix(t *testing.T) {
 						want := allow
 						switch {
 						case kind == RequestExistingReserved:
+						case role == servingstate.RoutingRolePrimary && raised[gateName] && primary[gateName][kind] == mtf02:
+							want = mtf02
 						case fp.refuses[kind]:
 							want = mtf01
 						case role == servingstate.RoutingRolePrimary:
@@ -335,7 +345,7 @@ func TestFenceGate_DrainsDoNotInterfere(t *testing.T) {
 	assert.Equal(t, drainReserved, s.fence.drainPhase, "the not-serving drain leaves the fence drain alone")
 	s.mu.Unlock()
 	require.NoError(t, admit(s.StartRequest(nil, RequestSingleQuery)), "both drains are in stage 1")
-	requireMTF01(t, admit(s.StartRequest(nil, RequestNewReservation))) // the not-serving drain refuses first
+	requireMTF02(t, admit(s.StartRequest(nil, RequestNewReservation))) // the draining fence refuses first
 
 	mock.reservedAdd(-1)
 	for name, done := range map[string]chan error{"fence": fenceDone, "not-serving": stateDone} {
