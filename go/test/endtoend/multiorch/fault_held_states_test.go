@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/faultinject"
@@ -84,10 +86,7 @@ func TestLeaderOwnRuleChangeStuckIsDecided(t *testing.T) {
 		}},
 		ExpectedOutgoingRule: decided,
 	})
-	require.Error(t, err, "the held rule change should time out")
-	// Release later writes: multiorch re-adds the removed standby once the
-	// change is decided, and that write must not be held too.
-	setup.SetFaults(t, leaderName, "")
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "the held rule change should time out: %v", err)
 
 	// The proposal the held write left behind is the next rule in this term.
 	proposed := &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: decided.GetLeaderSubterm() + 1}
@@ -98,6 +97,9 @@ func TestLeaderOwnRuleChangeStuckIsDecided(t *testing.T) {
 		}
 		return resp.GetConsensusStatus().GetCurrentPosition().GetPosition()
 	}
+	// Release later writes: multiorch re-adds the removed standby once the
+	// change is decided, and that write must not be held too.
+	setup.SetFaults(t, leaderName, "")
 
 	require.Eventually(t, func() bool {
 		pos := position()
