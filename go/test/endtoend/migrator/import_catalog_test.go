@@ -128,7 +128,7 @@ func TestImportCatalogOperation(t *testing.T) {
 		}{
 			{"nope", codes.NotFound},         // undefined_object
 			{"default", codes.Unimplemented}, // a managed tablegroup: feature_not_supported
-			{"", codes.Unknown},              // no source
+			{"", codes.InvalidArgument},      // no source
 		} {
 			_, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 				Migration: &migratorpb.MigrationRecord{
@@ -139,9 +139,9 @@ func TestImportCatalogOperation(t *testing.T) {
 			require.Equal(t, tt.code, status.Code(err), "%s: %v", tt.source, err)
 		}
 		_, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
-			Migration: &migratorpb.MigrationRecord{Target: importTarget(targetDB), SourceTablegroup: source, ConnectionName: "src", Objects: sel("*")},
+			Migration: &migratorpb.MigrationRecord{Target: importTarget(targetDB), ConnectionName: "src", Objects: sel("*")},
 		})
-		require.Equal(t, codes.InvalidArgument, status.Code(err), "a source tablegroup and a connection: %v", err)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), "a connection is not a source: %v", err)
 		_, err = mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 			Migration: &migratorpb.MigrationRecord{Target: importTarget(targetDB), SourceTablegroup: source, Objects: sel("public.orders")},
 		})

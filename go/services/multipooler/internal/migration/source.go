@@ -715,12 +715,11 @@ func (s *source) readTableMetadata(allTables bool, schemas, explicit []string) (
 //     DDL. A dot inside either part makes that split ambiguous — e.g. schema
 //     "my.schema" with table "orders" joins to "my.schema.orders" and splits
 //     back as schema "my", table "schema.orders", silently misidentifying the
-//     relation (and, for DropTables's CASCADE, risking an unrelated existing
-//     target table).
+//     relation.
 //   - An embedded newline: pg_dump emits a quoted identifier's raw bytes
-//     verbatim, and DumpSchema itself does line-based processing on that
-//     output (stripping psql meta-commands) — a crafted identifier could
-//     split a legitimate DDL statement across lines in a way that processing
+//     verbatim, and DumpSchemas does line-based processing on that output
+//     (stripping psql meta-commands) — a crafted identifier could split a
+//     legitimate DDL statement across lines in a way that processing
 //     mishandles.
 func checkQualifiedNamePartsSupported(nspname, relname string) error {
 	if strings.ContainsAny(nspname, ".\n\r") || strings.ContainsAny(relname, ".\n\r") {
@@ -739,48 +738,16 @@ func checkQualifiedNamePartsSupported(nspname, relname string) error {
 	return nil
 }
 
-// DumpSchema runs pg_dump --schema-only against the source for the named tables
-// and strips psql backslash meta-commands (pg_dump emits a few that only psql
-// understands). pg_dump accepts a libpq conninfo as its dbname argument, but
-// any password in it must not travel that way: positional/flag arguments are
-// visible to any local user or co-resident process that can read this
-// process's argv. The password is left out of the conninfo passed as the
-// argument and supplied instead via the PGPASSWORD environment variable,
-// which libpq checks when the conninfo has no password of its own.
-//
-// The returned dump is applied by ApplySchema exactly as pg_dump wrote it,
-// including any trigger fire-mode statement a source trigger carries — this
-// package does not try to textually identify and strip it from pg_dump's
-// output. DisableUserTriggers, called right after ApplySchema, neutralizes it
-// instead.
-func (s *source) DumpSchema(tables []string) (string, error) {
-	args := dumpSchemaArgs(tables)
-	// The dbname argument is the string a libpq client is dialed with (Conn.LibpqString), without
-	// the password (see above).
-	noPassword := s.src.Clone()
-	noPassword.Password = ""
-	args = append(args, noPassword.LibpqString())
-	cmd := executil.Command(s.ctx, "pg_dump", args...)
-	cmd.AddEnv("PGPASSWORD=" + s.src.Password)
-	out, err := cmd.Output()
-	if err != nil {
-		// pg_dump's standard error says why; it never repeats the password, which was not an argument.
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return "", fmt.Errorf("pg_dump: %w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
-		}
-		return "", fmt.Errorf("pg_dump: %w", err)
-	}
-	return stripMetaCommands(string(out)), nil
-}
-
 // DumpSchemas dumps the definitions of schemas from the source, owners and
 // privileges included, as a script ApplySchema runs. Each schema's own
 // statements, its CREATE SCHEMA, owner, privileges and comment, are kept only
 // for the schemas in create, which do not exist on the target yet; for the
 // others they are left out, and the target's schema is left as it is. The
-// script goes through rewriteDump (see dumpImportRules). The password travels
-// as for DumpSchema.
+// script goes through rewriteDump (see dumpImportRules). pg_dump accepts a
+// libpq conninfo as its dbname argument, but the password must not travel
+// that way: arguments are visible to any local user that can read this
+// process's argv. It is left out of the conninfo and supplied through
+// PGPASSWORD, which libpq reads when the conninfo has none.
 func (s *source) DumpSchemas(schemas, create []string) (string, error) {
 	args := []string{"--schema-only", "--no-publications", "--no-subscriptions"}
 	for _, schema := range schemas {
@@ -860,21 +827,6 @@ func leadingDigits(s string) string {
 		i++
 	}
 	return s[:i]
-}
-
-// dumpSchemaArgs builds the fixed pg_dump flags plus one --table= per table.
-// pg_dump's --table treats its argument as a pattern, not a literal name — an
-// unquoted table name containing a pattern metacharacter (*, ?, [...], all
-// valid in a quoted Postgres identifier) would match beyond the exact table
-// resolved for this migration, dumping schema this migration never selected.
-// quoteQualifiedName double-quotes each identifier part, which pg_dump takes
-// as an exact, case-sensitive literal rather than a pattern.
-func dumpSchemaArgs(tables []string) []string {
-	args := []string{"--schema-only", "--no-owner", "--no-privileges", "--no-publications", "--no-subscriptions"}
-	for _, tbl := range tables {
-		args = append(args, "--table="+quoteQualifiedName(tbl))
-	}
-	return args
 }
 
 // CreatePublication creates a publication FOR TABLE the given tables on the

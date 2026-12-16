@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
@@ -32,7 +30,7 @@ import (
 //   - a user-supplied unique name that addresses the migration (start/get/drop by
 //     name) in place of the generated id, and a duplicate-name rejection;
 //   - skip_copy_data: the import copies the schema but runs no initial COPY,
-//     so only streamed changes apply; skip_schema_copy is refused for an import.
+//     so only streamed changes apply.
 func TestNamedMigrationAndOptions(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -57,17 +55,6 @@ func TestNamedMigrationAndOptions(t *testing.T) {
 
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
-
-	// An import copies its schemas: skip_schema_copy is refused.
-	_, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
-		Migration: &migratorpb.MigrationRecord{
-			Target:           importTarget(targetDB),
-			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
-			Objects:          sel("*"),
-		},
-		Options: &migratorpb.MigrationOptions{SkipSchemaCopy: true},
-	})
-	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{

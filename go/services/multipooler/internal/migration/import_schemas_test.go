@@ -185,16 +185,6 @@ func TestCreateMigration_DryRunsTheSchemaCopy(t *testing.T) {
 	})
 }
 
-func TestCreateMigration_RefusesSkipSchemaCopyForAnImport(t *testing.T) {
-	tc := importCoord(t)
-	params := importParams()
-	params.SkipSchemaCopy = true
-	_, err := tc.c.CreateMigration(context.Background(), params)
-	diag := requirePgCode(t, err, mtrpcpb.Code_UNIMPLEMENTED, mterrors.PgSSFeatureNotSupported)
-	assert.Contains(t, diag.Message, "skip_schema_copy is not supported")
-	assert.Empty(t, tc.catalog.created)
-}
-
 // The connection's role must have USAGE on every schema the import copies,
 // at CREATE MIGRATION and again before the drain.
 func TestImport_RefusesSchemasWithoutUsage(t *testing.T) {
@@ -343,12 +333,6 @@ func TestImportSetup_CopiesTheSchemasWhole(t *testing.T) {
 	assert.Equal(t, []string{"app", "public"}, tc.src.dumpedSchemas)
 	assert.Equal(t, []string{"app"}, tc.src.dumpCreate, "only the absent schema's own entries are kept")
 	assert.Equal(t, "CREATE TABLE app.items ();", tc.tgt.appliedSchema)
-	for _, step := range []string{
-		"DropTables", "DisableUserTriggers", "DropUserCheckConstraints", "DropUserDomainChecks",
-		"DisableUserRewriteRules", "DropUserExpressionIndexes", "DropUserGeneratedColumns", "CheckDropPrivilege",
-	} {
-		assert.NotContains(t, tc.log, "target."+step)
-	}
 	dump, apply := slices.Index(tc.log, "source.DumpSchemas"), slices.Index(tc.log, "target.ApplySchema")
 	require.GreaterOrEqual(t, dump, 0)
 	assert.Less(t, dump, apply, "the definitions are applied after the dump")

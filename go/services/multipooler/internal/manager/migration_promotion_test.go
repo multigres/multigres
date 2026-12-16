@@ -46,7 +46,6 @@ func migrationRow(id string) *sqltypes.Row {
 		sqltypes.Value("default"),              // (migration_target).table_group
 		sqltypes.Value("0"),                    // sequence_margin
 		sqltypes.Value("true"),                 // copy_data
-		sqltypes.Value("false"),                // skip_schema_copy
 		sqltypes.Value("IMPORT"),               // direction
 		sqltypes.Value("[]"),                   // quiesce_roles
 		sqltypes.Value("true"),                 // public_had_connect

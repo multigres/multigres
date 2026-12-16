@@ -199,9 +199,9 @@ const connectionsPresentSQL = `SELECT to_regclass('multigres.connections') IS NO
 // composite's fields not sharing one order.
 const insertMigrationSQL = `INSERT INTO multigres.migration
 	(migration_id, migration_phase, migration_name, connection_id, migration_target,
-	 sequence_margin, copy_data, skip_schema_copy, direction, quiesce_roles, public_had_connect, quiesce_role_conn_limits, quiesce_roles_had_connect, owner_role,
+	 sequence_margin, copy_data, direction, quiesce_roles, public_had_connect, quiesce_role_conn_limits, quiesce_roles_had_connect, owner_role,
 	 operation_id, source_tablegroup, source_shard)
-	VALUES ($1,$2,$3,$4,ROW($5,$7,$6)::multigres.shard_ref,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::uuid,$18,$19)`
+	VALUES ($1,$2,$3,$4,ROW($5,$7,$6)::multigres.shard_ref,$8,$9,$10,$11,$12,$13,$14,$15,$16::uuid,$17,$18)`
 
 // Insert writes a new migration row and its table list atomically. created_at
 // defaults to now(); streaming_since starts NULL.
@@ -238,7 +238,7 @@ func insertMigration(ctx context.Context, tx executor.InternalTx, m *Migration) 
 	if _, err := tx.QueryArgs(
 		ctx, insertMigrationSQL,
 		m.ID, string(m.Phase), nullableString(m.Name), m.ConnectionID,
-		m.TargetDatabase, m.TargetShard, m.TargetTableGroup, m.SequenceMargin, m.CopyData, m.SkipSchemaCopy,
+		m.TargetDatabase, m.TargetShard, m.TargetTableGroup, m.SequenceMargin, m.CopyData,
 		string(m.effectiveDirection()), quiesceRolesJSON, m.PublicHadConnect, connLimitsJSON, hadConnectJSON, m.OwnerRole,
 		nullableString(m.OperationID), m.SourceTableGroup, m.SourceShard,
 	); err != nil {
@@ -416,7 +416,7 @@ func scanJournalEntry(row *sqltypes.Row) (*JournalEntry, error) {
 const selectMigrationSQL = `SELECT m.migration_id, m.migration_phase, COALESCE(m.migration_name, ''),
 	m.connection_id, (m.migration_target).database, (m.migration_target).shard, (m.migration_target).table_group,
 	m.sequence_margin,
-	m.copy_data, m.skip_schema_copy, m.direction, m.quiesce_roles, m.public_had_connect,
+	m.copy_data, m.direction, m.quiesce_roles, m.public_had_connect,
 	m.quiesce_applied, m.quiesce_role_conn_limits, m.quiesce_roles_had_connect, m.last_error, m.reverse_link_error,
 	m.created_at, m.streaming_since, m.owner_role,
 	COALESCE(m.operation_id::text, ''), m.source_tablegroup, m.source_shard, m.created_schemas,
@@ -791,7 +791,7 @@ func scanMigration(row *sqltypes.Row) (*Migration, error) {
 		recoveryJSON     *string
 		createdJSON      string
 	)
-	err := executor.ScanRow(row, &m.ID, &phase, &m.Name, &m.ConnectionID, &m.TargetDatabase, &m.TargetShard, &m.TargetTableGroup, &m.SequenceMargin, &m.CopyData, &m.SkipSchemaCopy, &direction, &quiesceRolesJSON, &m.PublicHadConnect, &m.QuiesceApplied, &connLimitsJSON, &hadConnectJSON, &m.LastError, &m.ReverseLinkError, &m.CreatedAt, &streaming, &m.OwnerRole, &m.OperationID, &m.SourceTableGroup, &m.SourceShard, &createdJSON, &tablesJSON, &recoveryJSON)
+	err := executor.ScanRow(row, &m.ID, &phase, &m.Name, &m.ConnectionID, &m.TargetDatabase, &m.TargetShard, &m.TargetTableGroup, &m.SequenceMargin, &m.CopyData, &direction, &quiesceRolesJSON, &m.PublicHadConnect, &m.QuiesceApplied, &connLimitsJSON, &hadConnectJSON, &m.LastError, &m.ReverseLinkError, &m.CreatedAt, &streaming, &m.OwnerRole, &m.OperationID, &m.SourceTableGroup, &m.SourceShard, &createdJSON, &tablesJSON, &recoveryJSON)
 	if err != nil {
 		return nil, fmt.Errorf("scan migration: %w", err)
 	}

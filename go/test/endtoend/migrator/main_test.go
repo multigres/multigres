@@ -53,14 +53,6 @@ func nameRef(name string) *migratorpb.MigrationRef {
 	return &migratorpb.MigrationRef{Ref: &migratorpb.MigrationRef_Name{Name: name}}
 }
 
-// objs builds a structured table selection from plain "schema.table" names — the
-// common case for the migration tests. For "*" / "schema.*" markers use sel.
-func objs(names ...string) *migratorpb.SelectionObject {
-	return &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_Table{
-		Table: &migratorpb.TableSpec{QualifiedNames: names},
-	}}
-}
-
 // sel converts flat markers ("*", "schema.*", "schema.table") into the single
 // structured CreateMigrationRequest.objects selection, mirroring what the CLI
 // and gateway send. The markers must agree on one form (a migration selects a

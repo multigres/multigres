@@ -32,48 +32,6 @@ import (
 	"github.com/multigres/multigres/go/tools/units"
 )
 
-// markersToSelection converts the CLI's flat --tables markers into the
-// request's single SelectionObject: "*" selects all tables, "schema.*"
-// selects a whole schema, and a plain "schema.table" selects that table.
-// Mixing forms is rejected.
-func markersToSelection(markers []string) (*migratorpb.SelectionObject, error) {
-	var all bool
-	var tables, schemas []string
-	for _, m := range markers {
-		switch {
-		case m == "*":
-			all = true
-		case strings.HasSuffix(m, ".*"):
-			schemas = append(schemas, strings.TrimSuffix(m, ".*"))
-		default:
-			tables = append(tables, m)
-		}
-	}
-	kinds := 0
-	for _, present := range []bool{all, len(tables) > 0, len(schemas) > 0} {
-		if present {
-			kinds++
-		}
-	}
-	if kinds > 1 {
-		return nil, errors.New("--tables cannot mix '*', 'schema.*', and 'schema.table' markers")
-	}
-	switch {
-	case all:
-		return &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_All{All: true}}, nil
-	case len(tables) > 0:
-		return &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_Table{
-			Table: &migratorpb.TableSpec{QualifiedNames: tables},
-		}}, nil
-	case len(schemas) > 0:
-		return &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_Schema{
-			Schema: &migratorpb.SchemaSpec{Schemata: schemas},
-		}}, nil
-	default:
-		return nil, nil
-	}
-}
-
 // splitRef interprets the --id flag, which accepts either a numeric migration id
 // or a name: a value that parses as an integer is the id, otherwise it is a name.
 func splitRef(ref string) (id int64, name string) {
@@ -112,8 +70,6 @@ func AddCreateMigrationCommand() *cobra.Command {
 			targetDB, _ := f.GetString("target-database")
 			targetTableGroup, _ := f.GetString("target-table-group")
 			name, _ := f.GetString("name")
-			tables, _ := f.GetStringSlice("tables")
-			skipSchemaCopy, _ := f.GetBool("skip-schema-copy")
 			quiesceRoles, _ := f.GetStringSlice("quiesce-roles")
 
 			client, err := admin.NewClient(cmd)
@@ -122,10 +78,6 @@ func AddCreateMigrationCommand() *cobra.Command {
 			}
 			defer client.Close()
 
-			objects, err := markersToSelection(tables)
-			if err != nil {
-				return err
-			}
 			req := &migratorpb.CreateMigrationRequest{
 				Migration: &migratorpb.MigrationRecord{
 					Target: &clustermetadatapb.ShardRef{
@@ -134,11 +86,10 @@ func AddCreateMigrationCommand() *cobra.Command {
 					},
 					Name:             name,
 					SourceTablegroup: source,
-					Objects:          objects,
+					// A migration takes all the foreign tablegroup's tables.
+					Objects: &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_All{All: true}},
 				},
-				Options: &migratorpb.MigrationOptions{
-					SkipSchemaCopy: skipSchemaCopy,
-				},
+				Options:      &migratorpb.MigrationOptions{},
 				QuiesceRoles: quiesceRoles,
 			}
 			// Only touch skip_copy_data when the operator set --copy-data, so an
@@ -159,9 +110,7 @@ func AddCreateMigrationCommand() *cobra.Command {
 	cmd.Flags().String("target-database", "", "target multigres database")
 	cmd.Flags().String("target-table-group", "", "target table group (optional; only the default tablegroup is supported). The migration takes its shard from it")
 	cmd.Flags().String("name", "", "optional migration name, unique per target database (addresses the migration in place of its id)")
-	cmd.Flags().StringSlice("tables", nil, "tables to migrate (comma-separated); use '*' for all owned tables or 'schema.*' for all owned tables in a schema")
 	cmd.Flags().Bool("copy-data", true, "run the initial COPY at subscription setup (false subscribes without a copy; target seeded out-of-band)")
-	cmd.Flags().Bool("skip-schema-copy", false, "skip pg_dump --schema-only (the target schema already exists)")
 	cmd.Flags().StringSlice("quiesce-roles", nil, "source application role(s) (comma-separated) whose CONNECT is revoked during the ACTIVATE cutover so they cannot write to the source once it becomes a subscriber")
 	return cmd
 }

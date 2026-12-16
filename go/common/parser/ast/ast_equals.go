@@ -3208,7 +3208,6 @@ func EqualsRefOfCreateMigrationStmt(a, b *CreateMigrationStmt) bool {
 		return false
 	}
 	return a.Name == b.Name &&
-		a.Connection == b.Connection &&
 		a.Source == b.Source &&
 		a.Target == b.Target &&
 		a.ForAllTables == b.ForAllTables &&

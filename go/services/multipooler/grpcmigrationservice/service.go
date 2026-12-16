@@ -79,23 +79,20 @@ func (s *migrationService) CreateMigration(ctx context.Context, req *migratorpb.
 	if err != nil {
 		return nil, toGRPC(err)
 	}
-	// A migration names its source tablegroup, or, in the deprecated form, a
-	// connection. For a source tablegroup, connection_name is the connection
-	// that serves it, resolved from the catalog and reported back.
-	if req.GetMigration().GetConnectionName() != "" && req.GetMigration().GetSourceTablegroup() != "" {
-		return nil, status.Error(codes.InvalidArgument,
-			"name the migration's source with source_tablegroup or connection_name, not both")
+	// A migration comes from a foreign tablegroup. connection_name is output
+	// only: the connection that serves the tablegroup, resolved from the
+	// catalog and reported back.
+	if req.GetMigration().GetSourceTablegroup() == "" {
+		return nil, status.Error(codes.InvalidArgument, "source_tablegroup is required")
 	}
 	proj, err := coord.CreateMigration(ctx, migration.CreateParams{
 		SourceTableGroup: req.GetMigration().GetSourceTablegroup(),
-		ConnectionName:   req.GetMigration().GetConnectionName(),
 		TargetDatabase:   req.GetMigration().GetTarget().GetDatabase(),
 		TargetShard:      req.GetMigration().GetTarget().GetShard(),
 		TargetTableGroup: req.GetMigration().GetTarget().GetTableGroup(),
 		Name:             req.GetMigration().GetName(),
 		Tables:           foldTableSelection(req.GetMigration().GetObjects()),
 		CopyData:         !req.GetOptions().GetSkipCopyData(),
-		SkipSchemaCopy:   req.GetOptions().GetSkipSchemaCopy(),
 		SequenceMargin:   req.GetMigration().GetSequenceMargin(),
 		QuiesceRoles:     req.QuiesceRoles,
 		CallerRole:       req.GetCallerRole(),

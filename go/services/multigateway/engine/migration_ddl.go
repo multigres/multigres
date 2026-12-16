@@ -267,9 +267,6 @@ func (m *MigrationDDL) execute(ctx context.Context, includeFields bool, callerRo
 }
 
 func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrationStmt, callerRole string) (*sqltypes.Result, error) {
-	if s.Connection != "" {
-		return m.createMigrationFromConnection(ctx, s, callerRole)
-	}
 	if err := checkSupportedMigration(s, m.backend.targetTableGroup()); err != nil {
 		return nil, err
 	}
@@ -297,56 +294,6 @@ func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrati
 		return nil, err
 	}
 	return commandTag("CREATE MIGRATION"), nil
-}
-
-// createMigrationFromConnection runs the deprecated CREATE MIGRATION ...
-// CONNECTION form: a migration from a connection, of the tables its FOR list
-// names, into the backend's target. It has no catalog operation. It succeeds
-// with a deprecation notice.
-func (m *MigrationDDL) createMigrationFromConnection(ctx context.Context, s *ast.CreateMigrationStmt, callerRole string) (*sqltypes.Result, error) {
-	client, err := m.backend.client()
-	if err != nil {
-		return nil, err
-	}
-	req := &migratorpb.CreateMigrationRequest{
-		Migration: &migratorpb.MigrationRecord{
-			Name:           s.Name,
-			ConnectionName: s.Connection,
-			Target: &clustermetadatapb.ShardRef{
-				Database:   m.backend.TargetDatabase,
-				TableGroup: m.backend.targetTableGroup(),
-			},
-		},
-		Options:    &migratorpb.MigrationOptions{},
-		CallerRole: callerRole,
-	}
-	if s.ForAllTables {
-		req.Migration.Objects = &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_All{All: true}}
-	} else {
-		obj, err := selectionObjects(s.Objects)
-		if err != nil {
-			return nil, err
-		}
-		req.Migration.Objects = obj
-	}
-	if err := applyMigrationOptions(req, s.Options); err != nil {
-		return nil, err
-	}
-	if _, err := client.CreateMigration(ctx, req); err != nil {
-		return nil, err
-	}
-	result := commandTag("CREATE MIGRATION")
-	result.Notices = []*mterrors.PgDiagnostic{connectionMigrationDeprecatedNotice()}
-	return result, nil
-}
-
-// connectionMigrationDeprecatedNotice is the notice of the deprecated CREATE
-// MIGRATION ... CONNECTION form.
-func connectionMigrationDeprecatedNotice() *mterrors.PgDiagnostic {
-	notice := mterrors.NewPgNotice("NOTICE", mterrors.PgSSDeprecatedFeature,
-		"CREATE MIGRATION ... CONNECTION is deprecated", "")
-	notice.Hint = "Use CREATE FOREIGN TABLEGROUP, ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA and CREATE MIGRATION ... FROM ... INTO ... instead."
-	return notice
 }
 
 // checkSupportedMigration refuses, with feature_not_supported, every CREATE
@@ -1042,72 +989,6 @@ func connectionDSN(list *ast.NodeList) (string, error) {
 	return pgutil.ConnInfoString(kv), nil
 }
 
-// selectionObjects converts a pub_obj_list from the CONNECTION form's FOR
-// clause into a single migrator SelectionObject: a table list or a schema
-// list, never a mix, mirroring Postgres's own restriction that CREATE
-// PUBLICATION's FOR clause is one form or the other. Per-table column lists,
-// WHERE filters, and ONLY exclusions are not carried on the wire, so a caller
-// that specifies any of them gets an explicit error rather than a silently
-// dropped clause.
-func selectionObjects(list *ast.NodeList) (*migratorpb.SelectionObject, error) {
-	if list == nil {
-		return nil, nil
-	}
-	var tables, schemas []string
-	for _, it := range list.Items {
-		spec, ok := it.(*ast.PublicationObjSpec)
-		if !ok {
-			continue
-		}
-		switch spec.PubObjType {
-		case ast.PUBLICATIONOBJ_TABLE:
-			if len(schemas) > 0 {
-				return nil, errors.New("migrator: a migration's FOR clause cannot mix tables and schemas")
-			}
-			pt := spec.PubTable
-			if pt.Relation != nil && !pt.Relation.Inh {
-				return nil, mterrors.NewFeatureNotSupported("ONLY (excluding partition descendants) is not yet supported")
-			}
-			if pt.Columns != nil && len(pt.Columns.Items) > 0 {
-				return nil, mterrors.NewFeatureNotSupported("per-table column lists are not yet supported")
-			}
-			if pt.WhereClause != nil {
-				return nil, mterrors.NewFeatureNotSupported("per-table WHERE row filters are not yet supported")
-			}
-			tables = append(tables, rangeVarName(pt.Relation))
-		case ast.PUBLICATIONOBJ_TABLES_IN_SCHEMA:
-			if len(tables) > 0 {
-				return nil, errors.New("migrator: a migration's FOR clause cannot mix tables and schemas")
-			}
-			schemas = append(schemas, spec.Name)
-		default:
-			return nil, mterrors.NewFeatureNotSupported("FOR TABLES IN SCHEMA CURRENT_SCHEMA is not yet supported")
-		}
-	}
-	switch {
-	case len(tables) > 0:
-		return &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_Table{
-			Table: &migratorpb.TableSpec{QualifiedNames: tables},
-		}}, nil
-	case len(schemas) > 0:
-		return &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_Schema{
-			Schema: &migratorpb.SchemaSpec{Schemata: schemas},
-		}}, nil
-	default:
-		return nil, nil
-	}
-}
-
-func rangeVarName(rv *ast.RangeVar) string {
-	if rv == nil {
-		return ""
-	}
-	if rv.SchemaName != "" {
-		return rv.SchemaName + "." + rv.RelName
-	}
-	return rv.RelName
-}
-
 // applyPhaseOptions maps a PHASE ... WITH (...) option list onto
 // SetMigrationDirectionRequest. The only recognized option is wait_timeout.
 // The readiness threshold itself is WHEN (lag_bytes < size)'s job, not WITH's.
@@ -1214,81 +1095,17 @@ func applyMigrationOptions(req *migratorpb.CreateMigrationRequest, list *ast.Nod
 				return err
 			}
 			req.Options.SkipCopyData = !copyData
-		case "skip_schema_copy":
-			skip, err := parseBoolOption("skip_schema_copy", val)
-			if err != nil {
-				return err
-			}
-			req.Options.SkipSchemaCopy = skip
 		case "sequence_margin":
 			n, err := strconv.ParseInt(val, 10, 64)
 			if err != nil {
 				return fmt.Errorf("sequence_margin must be an integer: %q", val)
 			}
 			req.Migration.SequenceMargin = n
-		case "quiesce_roles":
-			roles, err := parseRoleList(val)
-			if err != nil {
-				return err
-			}
-			req.QuiesceRoles = roles
 		default:
 			return fmt.Errorf("unknown migration option %q", d.Defname)
 		}
 	}
 	return nil
-}
-
-// parseRoleList splits a comma-separated quiesce_roles option value into role
-// names, in order and without repeats. An unquoted name is taken as written,
-// trimmed, and case-sensitive. A name wrapped in double quotes may contain
-// commas and surrounding spaces, and "" inside it stands for one quote, as in a
-// SQL identifier. Blank entries are dropped.
-func parseRoleList(v string) ([]string, error) {
-	const space = " \t\r\n"
-	var roles []string
-	seen := make(map[string]bool)
-	for v != "" {
-		v = strings.TrimLeft(v, space)
-		var name string
-		if strings.HasPrefix(v, `"`) {
-			var b strings.Builder
-			i := 1
-			for {
-				if i >= len(v) {
-					return nil, errors.New("quiesce_roles has an unterminated quoted role name")
-				}
-				if v[i] == '"' {
-					if i+1 < len(v) && v[i+1] == '"' {
-						b.WriteByte('"')
-						i += 2
-						continue
-					}
-					break
-				}
-				b.WriteByte(v[i])
-				i++
-			}
-			name = b.String()
-			v = strings.TrimLeft(v[i+1:], space)
-			if v != "" && v[0] != ',' {
-				return nil, fmt.Errorf("quiesce_roles has unexpected text after the quoted role name %q", name)
-			}
-		} else {
-			end := strings.IndexByte(v, ',')
-			if end < 0 {
-				end = len(v)
-			}
-			name = strings.TrimSpace(v[:end])
-			v = v[end:]
-		}
-		v = strings.TrimPrefix(v, ",")
-		if name != "" && !seen[name] {
-			seen[name] = true
-			roles = append(roles, name)
-		}
-	}
-	return roles, nil
 }
 
 // parseBoolOption parses a WITH-option's string value as a boolean, using

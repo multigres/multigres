@@ -283,9 +283,6 @@ type Migration struct {
 	// default) runs the stock tablesync initial COPY at subscription setup; false
 	// subscribes without a copy (target seeded out-of-band).
 	CopyData bool
-	// SkipSchemaCopy skips the pg_dump --schema-only step during setup (the target
-	// schema already exists).
-	SkipSchemaCopy bool
 
 	LastError string
 

@@ -204,17 +204,10 @@ type MigrationEndpoint struct {
 //	    INTO { target [SHARDS ('range', ...)] | SHARDS ('range', ...) }
 //	    [FOR { ALL TABLES | obj [, ...] }] [WITH (...)]
 //
-// An omitted FOR is FOR ALL TABLES. It also represents the deprecated form
-//
-//	CREATE MIGRATION [IF NOT EXISTS] name CONNECTION conn
-//	    FOR { ALL TABLES | obj [, ...] } [WITH (...)]
-//
-// which names a connection instead of the tablegroups: Connection is set, and
-// Source, Target and their shards are empty.
+// An omitted FOR is FOR ALL TABLES.
 type CreateMigrationStmt struct {
 	BaseNode
 	Name         string
-	Connection   string    // the deprecated CONNECTION form's connection
 	Source       string    // FROM's tablegroup
 	SourceShards *NodeList // FROM's SHARDS list, *String items; nil when omitted
 	Target       string    // INTO's tablegroup; empty for INTO SHARDS (...)
@@ -254,14 +247,6 @@ func NewCreateMigrationStmt(name string, source, target *MigrationEndpoint, tabl
 	}
 }
 
-// NewCreateMigrationConnectionStmt builds the deprecated CREATE MIGRATION ...
-// CONNECTION form.
-func NewCreateMigrationConnectionStmt(name, connection string, tables *MigrationTables, options *NodeList, ifNotExists bool) *CreateMigrationStmt {
-	n := NewCreateMigrationStmt(name, nil, nil, tables, options, ifNotExists)
-	n.Connection = connection
-	return n
-}
-
 func (n *CreateMigrationStmt) String() string {
 	return fmt.Sprintf("CreateMigrationStmt(%s)@%d", n.Name, n.Location())
 }
@@ -275,27 +260,22 @@ func (n *CreateMigrationStmt) SqlString() string {
 		b.WriteString("IF NOT EXISTS ")
 	}
 	b.WriteString(QuoteIdentifier(n.Name))
-	if n.Connection != "" {
-		b.WriteString(" CONNECTION ")
-		b.WriteString(QuoteIdentifier(n.Connection))
-	} else {
-		b.WriteString(" FROM ")
-		b.WriteString(migrationTableGroupSQL(n.Source))
-		if n.SourceShards != nil {
-			b.WriteString(" SHARDS ")
-			b.WriteString(shardRangeListSql(n.SourceShards))
+	b.WriteString(" FROM ")
+	b.WriteString(migrationTableGroupSQL(n.Source))
+	if n.SourceShards != nil {
+		b.WriteString(" SHARDS ")
+		b.WriteString(shardRangeListSql(n.SourceShards))
+	}
+	b.WriteString(" INTO ")
+	if n.Target != "" {
+		b.WriteString(migrationTableGroupSQL(n.Target))
+		if n.TargetShards != nil {
+			b.WriteString(" ")
 		}
-		b.WriteString(" INTO ")
-		if n.Target != "" {
-			b.WriteString(migrationTableGroupSQL(n.Target))
-			if n.TargetShards != nil {
-				b.WriteString(" ")
-			}
-		}
-		if n.TargetShards != nil || n.Target == "" {
-			b.WriteString("SHARDS ")
-			b.WriteString(shardRangeListSql(n.TargetShards))
-		}
+	}
+	if n.TargetShards != nil || n.Target == "" {
+		b.WriteString("SHARDS ")
+		b.WriteString(shardRangeListSql(n.TargetShards))
 	}
 	// Reuse the CREATE PUBLICATION object-list renderer since PublicationObjSpec
 	// has no SqlString of its own; calling it directly panics. An empty list,

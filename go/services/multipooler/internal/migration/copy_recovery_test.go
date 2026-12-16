@@ -169,7 +169,7 @@ func TestCopyRecoveryPreservesHealthyTable(t *testing.T) {
 }
 
 func TestCopyRecoveryDiagnosis(t *testing.T) {
-	for _, scenario := range []string{"live_handoff", "state_changed_after_lock", "slot_exists", "copy_data_false", "another_copy", "source_error", "preexisting_schema", "publication_changed", "partition", "missing_table", "persist_error", "multiple_broken"} {
+	for _, scenario := range []string{"live_handoff", "state_changed_after_lock", "slot_exists", "copy_data_false", "another_copy", "source_error", "publication_changed", "partition", "missing_table", "persist_error", "multiple_broken"} {
 		t.Run(scenario, func(t *testing.T) {
 			tc, m, tgt, src := newRecoveryCoord(t)
 			var wantErr bool
@@ -187,9 +187,6 @@ func TestCopyRecoveryDiagnosis(t *testing.T) {
 				m.CopyData = false
 			case "another_copy":
 				tgt.snapshot.Relations[0].State = "d"
-			case "preexisting_schema":
-				m.SkipSchemaCopy = true
-				wantErr = true
 			case "source_error":
 				src.slotsErr = errors.New("unreachable")
 				wantErr = true

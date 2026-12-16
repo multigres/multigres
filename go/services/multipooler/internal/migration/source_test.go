@@ -83,19 +83,6 @@ func TestTerminateClientBackendsSQL(t *testing.T) {
 	require.NotContains(t, strings.ToLower(terminateClientBackendsSQL), "walsender")
 }
 
-// TestDumpSchemaArgs_QuotesTableNamesAgainstPatternExpansion is the regression
-// test for the finding this guards against: pg_dump's --table interprets its
-// argument as a pattern (like psql's \d), not a literal name. An unquoted
-// table name containing a pattern metacharacter could therefore match beyond
-// the exact table this migration resolved, pulling unintended schema into a
-// dump that ApplySchema then runs on the target as admin.
-func TestDumpSchemaArgs_QuotesTableNamesAgainstPatternExpansion(t *testing.T) {
-	args := dumpSchemaArgs([]string{"public.orders", "public.ord*rs"})
-	require.Contains(t, args, "--table=public.orders", "an ordinary identifier needs no quoting")
-	require.Contains(t, args, `--table=public."ord*rs"`,
-		"the metacharacter must be inside a quoted, literal identifier, never an unquoted pattern")
-}
-
 // TestNewSource_RejectsUnixSocketHost is the regression test for the HIGH
 // finding this guards against: the gateway's CREATE CONNECTION DDL has no
 // authorization check restricting who can set a connection's host, so any
@@ -149,8 +136,7 @@ func TestNewSource_AllowsNetworkHost(t *testing.T) {
 // schema "my.schema" with table "orders" joins to "my.schema.orders" and
 // splits back as schema "my", table "schema.orders", silently misidentifying
 // the relation. Rejecting it here, before the ambiguous name is ever built,
-// is what prevents DropTables's DROP TABLE ... CASCADE from later targeting
-// the wrong table.
+// keeps every later statement on the table it names.
 func TestCheckQualifiedNamePartsSupported_RejectsDot(t *testing.T) {
 	require.NoError(t, checkQualifiedNamePartsSupported("public", "orders"))
 
@@ -166,10 +152,10 @@ func TestCheckQualifiedNamePartsSupported_RejectsDot(t *testing.T) {
 // for the finding this guards against: a source table owner can name their
 // table (or schema) with an embedded newline, which pg_dump then emits
 // verbatim, splitting a dumped DDL statement across lines in a way
-// DumpSchema's own line-based processing (stripping psql meta-commands) could
+// DumpSchemas's line-based processing (stripping psql meta-commands) could
 // mishandle. Rejecting the newline here, before the table is ever resolved
 // for migration, closes the bypass before any adversarially-named source
-// table can reach DumpSchema at all.
+// table can reach DumpSchemas at all.
 func TestCheckQualifiedNamePartsSupported_RejectsNewline(t *testing.T) {
 	err := checkQualifiedNamePartsSupported("public", "evil\ntable")
 	require.Error(t, err)

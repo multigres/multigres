@@ -211,15 +211,8 @@ func (f *fakeStore) put(m *Migration) { f.migs[m.ID] = m }
 type fakeTarget struct {
 	log *[]string
 
-	applySchemaErr          error
-	disableTriggersErr      error
-	dropCheckConstraintsErr error
-	dropDomainChecksErr     error
-	disableRulesErr         error
-	dropExprIndexesErr      error
-	dropGeneratedColsErr    error
-	checkDropPrivilegeErr   error
-	lastCallerRole          string
+	applySchemaErr error
+	lastCallerRole string
 	// subscribedWith is the conninfo of every CREATE SUBSCRIPTION handed to the local postgres.
 	subscribedWith []string
 	// checkConnectionOwnershipErr, when set, is wrapped as a stock
@@ -249,7 +242,6 @@ type fakeTarget struct {
 	// rows.
 	deniedConnectionOwnersErr error
 	lastOwnerRole             string
-	dropTablesErr             error
 	// schemaObjects answers SchemaObjects: the existing schemas, each with
 	// the objects in it. schemaObjectsErr fails it.
 	schemaObjects    map[string][]string
@@ -362,42 +354,6 @@ func (t *fakeTarget) DropSchemas(_ context.Context, schemas []string) error {
 	return t.dropSchemasErr
 }
 
-func (t *fakeTarget) DisableUserTriggers(context.Context, []string) error {
-	t.record("DisableUserTriggers")
-	return t.disableTriggersErr
-}
-
-func (t *fakeTarget) DropUserCheckConstraints(context.Context, []string) error {
-	t.record("DropUserCheckConstraints")
-	return t.dropCheckConstraintsErr
-}
-
-func (t *fakeTarget) DropUserDomainChecks(context.Context, []string) error {
-	t.record("DropUserDomainChecks")
-	return t.dropDomainChecksErr
-}
-
-func (t *fakeTarget) DisableUserRewriteRules(context.Context, []string) error {
-	t.record("DisableUserRewriteRules")
-	return t.disableRulesErr
-}
-
-func (t *fakeTarget) DropUserExpressionIndexes(context.Context, []string) error {
-	t.record("DropUserExpressionIndexes")
-	return t.dropExprIndexesErr
-}
-
-func (t *fakeTarget) DropUserGeneratedColumns(context.Context, []string) error {
-	t.record("DropUserGeneratedColumns")
-	return t.dropGeneratedColsErr
-}
-
-func (t *fakeTarget) CheckDropPrivilege(_ context.Context, _ []string, callerRole string) error {
-	t.record("CheckDropPrivilege")
-	t.lastCallerRole = callerRole
-	return t.checkDropPrivilegeErr
-}
-
 func (t *fakeTarget) CheckConnectionOwnership(_ context.Context, callerRole, ownerRole string) error {
 	t.record("CheckConnectionOwnership")
 	t.lastCallerRole = callerRole
@@ -427,11 +383,6 @@ func (t *fakeTarget) DeniedConnectionOwners(_ context.Context, _ string, ownerRo
 		}
 	}
 	return denied, nil
-}
-
-func (t *fakeTarget) DropTables(context.Context, []string) error {
-	t.record("DropTables")
-	return t.dropTablesErr
 }
 
 func (t *fakeTarget) CreatePublication(context.Context, string, []string) error {
@@ -689,7 +640,6 @@ func (s *fakeSource) Info() (*SourceInfo, error) {
 	}
 	return &SourceInfo{ServerVersionNum: 170000, CanCreateSubscription: true}, nil
 }
-func (s *fakeSource) DumpSchema([]string) (string, error) { return s.dumpSchema, s.dumpErr }
 
 func (s *fakeSource) DumpSchemas(schemas, create []string) (string, error) {
 	s.record("DumpSchemas")
@@ -891,6 +841,11 @@ func (s *fakeSource) close() { s.closed++ }
 // testSourceTableGroup is the foreign tablegroup fakeCatalog resolves to the
 // default connection, "src".
 const testSourceTableGroup = "v2"
+
+// testSeedOperationID is the catalog operation of a seeded migration that
+// runs its setup: a migration without one was created by the removed
+// CONNECTION form.
+const testSeedOperationID = "00000000-0000-0000-0000-00000000005e"
 
 // fakeCatalog is the catalog side of an import. It resolves testSourceTableGroup
 // (and any tablegroup in sources) to a connection and its tables, and records

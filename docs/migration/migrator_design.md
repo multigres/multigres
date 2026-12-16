@@ -128,20 +128,19 @@ barrier, and never on saving and restoring slot state.
    leader-election signals rather than pinning to a backend.
 3. **The source is always reached by a DSN, stored in a separate, named Connection.** A `Connection`
    (`multigres.connections` on the catalog shard — created with `CREATE CONNECTION <name> ...` over gateway SQL, or
-   `CreateConnectionRequest` over gRPC) holds the source DSN, and a foreign tablegroup (`CREATE FOREIGN TABLEGROUP
-   <name> CONNECTION <connection>`) wraps it. A migration names that tablegroup (`FROM <name>` /
-   `source_tablegroup`/`--from`) rather than supplying source details itself, takes the tablegroup's registered tables,
-   and reads its DSN from the connection that serves it (reported back as `connection_name`). The deprecated
-   `CREATE MIGRATION … CONNECTION <connection>` form (`connection_name` in the request) still names the connection
-   directly and the tables to migrate, with no catalog operation. Connections are immutable, and a migration's
-   connection is fixed when it is created. For a **multigres-shard source** the stored DSN targets that shard's **gateway**,
-   which routes to the current source primary and re-pins across a source-primary failover; for an **on-prem/standalone
-   Postgres** (no shard/pooler) the DSN connects directly (incl. TLS) — the "logical replication between non-multinode
-   instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
-   failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The connection records an `owner_role` (the gateway
-   SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
-   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration. `SHOW CONNECTION[S]`, `DROP CONNECTION` and
-   `multigres.stat_migration` do not check ownership yet. The gRPC path carries no SQL role and is not checked.
+   `CreateConnectionRequest` over gRPC) holds the source DSN, and a foreign tablegroup
+   (`CREATE FOREIGN TABLEGROUP <name> CONNECTION <connection>`) wraps it. A migration names that tablegroup
+   (`FROM <name>` / `source_tablegroup`/`--from`) rather than supplying source details itself, takes the tablegroup's
+   registered tables, and reads its DSN from the connection that serves it (reported back as `connection_name`).
+   Connections are immutable, and a migration's connection is fixed when it is created. For a **multigres-shard source**
+   the stored DSN targets that shard's **gateway**, which routes to the current source primary and re-pins across a
+   source-primary failover; for an **on-prem/standalone Postgres** (no shard/pooler) the DSN connects directly (incl.
+   TLS) — the "logical replication between non-multinode instances" path. Either way the coordinator never resolves or
+   re-points the source primary itself, so a source failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The
+   connection records an `owner_role` (the gateway SQL-authenticated role that created it). On the gateway's SQL path,
+   only a role that has the owner's privileges (`pg_has_role(..., 'USAGE')`) may use the connection in a migration.
+   `SHOW CONNECTION[S]`, `DROP CONNECTION` and `multigres.stat_migration` do not check ownership yet. The gRPC path
+   carries no SQL role and is not checked.
 4. **multiadmin is a thin user-facing front door** that forwards operator operations to the Multigres Migrator on
    the database's catalog shard; it holds no workflow state and runs no phase engine. A migration's target is that
    catalog shard today, so it is the same pooler that runs the migration.
@@ -233,18 +232,17 @@ stateDiagram-v2
   reachable, tables exist, source `wal_level=logical`, and each table has a usable replica identity — reject a table
   with no PK/unique index and no explicit replica identity; warn on `REPLICA IDENTITY FULL`.
 - **`SCHEMA_COPY`** — for an import from a foreign tablegroup, copy the schemas its tables are in, whole:
-  `pg_dump --schema-only --schema=…` of those schemas, owners and privileges included, rewritten statement by
-  statement (`dump_rewrite.go`: psql meta-commands go; a schema that exists on the target keeps its own `CREATE
-  SCHEMA`, owner, comment and privileges; the `pg_attver` column option that some minor releases record, and that a
-  server that does not know it refuses, is removed), then applied on the target as one transaction, followed by `RESET
-  ALL` so the dump's session settings do not stay on the pooled connection. The schemas must be absent on the target
-  or empty but for extension members and objects PostgreSQL made alongside another one (`pg_depend` `e` and `i`);
-  `CREATE MIGRATION` checks that and applies the dump in a transaction it rolls back, and the setup checks the schemas
-  again before the drain. The schemas the import creates are recorded (`created_schemas`) before the apply, and `DROP
-  MIGRATION … FORCE` drops them; a setup that stopped after recording them is not resumed. The copy drops no table and
-  changes nothing in the definitions. A migration from a connection (deprecated) still drops the named tables on the
-  target (`DROP TABLE IF EXISTS … CASCADE`) and applies `pg_dump --schema-only` of the named tables; skippable
-  (`--skip-schema-copy`), which also skips the drop.
+  `pg_dump --schema-only --schema=…` of those schemas, owners and privileges included, rewritten statement by statement
+  (`dump_rewrite.go`: psql meta-commands go; a schema that exists on the target keeps its own `CREATE SCHEMA`, owner,
+  comment and privileges; the `pg_attver` column option that some minor releases record, and that a server that does not
+  know it refuses, is removed), then applied on the target as one transaction, followed by `RESET ALL` so the dump's
+  session settings do not stay on the pooled connection. The schemas must be absent on the target or empty but for
+  extension members and objects PostgreSQL made alongside another one (`pg_depend` `e` and `i`); `CREATE MIGRATION`
+  checks that and applies the dump in a transaction it rolls back, and the setup checks the schemas again before the
+  drain. The schemas the import creates are recorded (`created_schemas`) before the apply, and `DROP MIGRATION … FORCE`
+  drops them; a setup that stopped after recording them is not resumed. The copy drops no table and changes nothing in
+  the definitions. The copy keeps owners and privileges, and the target runs no sanitizer on what it applied: the
+  subscription's apply worker runs each table's triggers and defaults as the table's owner.
 - **`CREATE_PUBLICATION`** — `CREATE PUBLICATION` on the source `FOR TABLE <tables>` (plus optional `WHERE`/column
   list). Skipped if publication pre-created.
 - **`COPYING`** — `CREATE SUBSCRIPTION` on the target. `copy_data` optional: `true` = stock tablesync initial `COPY`;
@@ -1151,10 +1149,10 @@ switch](#failover-during-a-direction-switch-crash-safe-switch)_ for the crash-sa
 - `--target-database <name>`, `--target-table-group <name>` (optional; only the default tablegroup). There is no shard
   flag: the migration takes its shard from the tablegroup.
 - `--name <name>` — optional, unique per target database; addresses the migration in place of the generated id.
-- `--tables <list>` — `*` for all owned tables, `schema.*` for all owned tables in a schema, or a comma-separated list
-  of qualified table names; whole-table/whole-schema selection only today, no row or column filtering (Roadmap).
+- There is no table selection: a migration takes all the foreign tablegroup's tables, the ones
+  `ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA` registered.
 - `--copy-data=true|false`
-- `--skip-schema-copy`
+- `--quiesce-roles <list>` — source application roles fenced at the cutover to EXPORT (see above).
 
 ## Multiadmin changes
 

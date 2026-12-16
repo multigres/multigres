@@ -267,7 +267,6 @@ func selectRow(id int64, name, createdAt string) *sqltypes.Row {
 		sqltypes.Value("default"),                 // (migration_target).table_group
 		sqltypes.Value("0"),                       // sequence_margin
 		sqltypes.Value("true"),                    // copy_data
-		sqltypes.Value("false"),                   // skip_schema_copy
 		sqltypes.Value("IMPORT"),                  // direction
 		sqltypes.Value("[]"),                      // quiesce_roles
 		sqltypes.Value("true"),                    // public_had_connect
@@ -382,7 +381,7 @@ func TestScanMigration(t *testing.T) {
 // scanning, not just the degenerate "{}" case every other fixture row uses.
 func TestScanMigration_QuiesceRoleConnLimits(t *testing.T) {
 	row := selectRow(9, "daily", "2026-03-04T05:06:07Z")
-	row.Values[14] = sqltypes.Value(`{"app":5,"reporting":-1}`) // quiesce_role_conn_limits
+	row.Values[13] = sqltypes.Value(`{"app":5,"reporting":-1}`) // quiesce_role_conn_limits
 	m, err := scanMigration(row)
 	require.NoError(t, err)
 	require.Equal(t, map[string]int32{"app": 5, "reporting": -1}, m.QuiesceRoleConnLimits)
@@ -395,7 +394,7 @@ func TestScanMigration_QuiesceRoleConnLimits(t *testing.T) {
 // every other fixture row uses.
 func TestScanMigration_QuiesceRolesHadConnect(t *testing.T) {
 	row := selectRow(9, "daily", "2026-03-04T05:06:07Z")
-	row.Values[15] = sqltypes.Value(`{"app":true,"reporting":false}`) // quiesce_roles_had_connect
+	row.Values[14] = sqltypes.Value(`{"app":true,"reporting":false}`) // quiesce_roles_had_connect
 	m, err := scanMigration(row)
 	require.NoError(t, err)
 	require.Equal(t, map[string]bool{"app": true, "reporting": false}, m.QuiesceRolesHadConnect)
@@ -409,9 +408,9 @@ func TestScanMigration_RejectsMalformedQuiesceColumns(t *testing.T) {
 		column string
 		idx    int
 	}{
-		{"quiesce_roles", 11},
-		{"quiesce_role_conn_limits", 14},
-		{"quiesce_roles_had_connect", 15},
+		{"quiesce_roles", 10},
+		{"quiesce_role_conn_limits", 13},
+		{"quiesce_roles_had_connect", 14},
 	} {
 		t.Run(tc.column, func(t *testing.T) {
 			row := selectRow(9, "daily", "2026-03-04T05:06:07Z")
