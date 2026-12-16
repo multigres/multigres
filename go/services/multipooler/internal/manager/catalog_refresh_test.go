@@ -763,3 +763,22 @@ func TestCatalogReads_ReportOnlyCurrentUnreadEpoch(t *testing.T) {
 		}
 	})
 }
+
+// A catalog read gives the gate the snapshot's plan_epoch along with its
+// fences.
+func TestRefreshCatalog_PassesThePlanEpoch(t *testing.T) {
+	env := newFenceTestEnv(t, fenceTestCommerceID)
+	var reads []poolerserver.CatalogRead
+	env.pm.qsc = hookedGate{env.qsc, func(ctx context.Context, read poolerserver.CatalogRead, d time.Duration) error {
+		reads = append(reads, read)
+		return env.qsc.ApplyCatalogRead(ctx, read, d)
+	}}
+	snap := fenceTestSnapshot(4)
+	snap.Snapshot.PlanEpoch = 3
+	env.serve(snap)
+	_, err := env.refresh(t, 0)
+	require.NoError(t, err)
+	require.Len(t, reads, 1)
+	assert.Equal(t, int64(3), reads[0].PlanEpoch)
+	assert.Equal(t, int64(4), reads[0].Position.RoutingVersion)
+}

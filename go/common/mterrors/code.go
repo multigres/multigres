@@ -324,6 +324,20 @@ var (
 		ID: MTF02.ID, Severity: "ERROR", Format: "admission fences have not yet been read",
 		Description: "The primary cannot admit application traffic until it reads its fences. Retry the query.",
 	}
+
+	// MTF03 is returned by multipooler when a request was planned under an
+	// older sharding catalog than the pooler knows: its target's plan_epoch
+	// is lower than the plan_epoch of the newest catalog snapshot the pooler
+	// applied, before any of the work ran. The gateway waits until its
+	// snapshot's plan_epoch is past the one the request claimed, plans the
+	// statement again and retries it. The code is the whole contract: the
+	// pooler's plan_epoch in the message is for people and logs, and nothing
+	// parses it.
+	MTF03 = &MTError{
+		ID: "MTF03", Severity: "ERROR",
+		Format:      "statement planned under an older catalog: the pooler is at plan epoch %d",
+		Description: "The statement was planned before a change to the sharding catalog that the pooler has already seen. The query is retried automatically once the gateway sees the change; if this error reaches the client, retry the query.",
+	}
 )
 
 // NewPgError creates a *PgDiagnostic with a real PostgreSQL SQLSTATE code.
