@@ -38,12 +38,14 @@ func TestCheck(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("a\nb\nc\n"), 0o600))
 
 	t.Run("matching output passes", func(t *testing.T) {
+		t.Setenv(EnvUpdate, "")
 		var r recorder
 		Check(&r, path, []byte("a\nb\nc\n"))
 		assert.Empty(t, r.failure)
 	})
 
 	t.Run("a mismatch shows a unified diff", func(t *testing.T) {
+		t.Setenv(EnvUpdate, "")
 		var r recorder
 		Check(&r, path, []byte("a\nB\nc\nd\n"))
 		assert.Contains(t, r.failure, "@@ -1,3 +1,4 @@")
@@ -53,6 +55,7 @@ func TestCheck(t *testing.T) {
 	})
 
 	t.Run("a missing golden file says how to create it", func(t *testing.T) {
+		t.Setenv(EnvUpdate, "")
 		var r recorder
 		Check(&r, filepath.Join(t.TempDir(), "missing.golden"), []byte("x"))
 		assert.Contains(t, r.failure, "to create it, rerun with UPDATE_GOLDEN=1")
