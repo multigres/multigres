@@ -74,6 +74,13 @@ const migrationSchemaPath = "../../../services/multipooler/internal/migration/te
 // catalogTables.
 const catalogFormat1SQL = "DROP TABLE IF EXISTS multigres.shard, multigres.tablegroup_table, multigres.tablegroup"
 
+// catalogFormat3SQL is the statement of catalog format 3, which a full ensure
+// runs before catalogTables on every catalog older than it: catalogTables
+// creates catalog_state only when it is missing, so it is how an existing
+// catalog gets plan_epoch's default of 1. It changes nothing on a catalog
+// that already has it, or has no catalog_state (legacy).
+const catalogFormat3SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1"
+
 // catalogSnapshot is one parsed snapshot.
 type catalogSnapshot struct {
 	name   string
@@ -419,7 +426,7 @@ func introspectDeclaration(t *testing.T, ctx context.Context, s *catalogServer) 
 // TestCatalogDeclaration_MatchesEveryEnsuredCatalog runs catalogDeclaration,
 // requalified, into a scratch schema, and diffs every catalog a full ensure of
 // today's catalog leaves to it: each snapshot, with today's catalogTables run
-// over it (after format 1 on legacy), as a full ensure upgrades it. Each must
+// over it (after format 1 on legacy, and format 3), as a full ensure upgrades it. Each must
 // diff to nothing, the declaration being the shape catalogTables gives every
 // catalog, however old.
 func TestCatalogDeclaration_MatchesEveryEnsuredCatalog(t *testing.T) {
@@ -437,6 +444,7 @@ func TestCatalogDeclaration_MatchesEveryEnsuredCatalog(t *testing.T) {
 			if snap.name == "legacy" {
 				stmts = append(stmts, catalogFormat1SQL)
 			}
+			stmts = append(stmts, catalogFormat3SQL)
 			stmts = slices.Concat(snap.tables, snap.seed, stmts, current.tables)
 			c := s.createDB(t, ctx, "have", stmts...)
 			changes, err := schemadiff.Diff(introspectCatalog(t, ctx, c), declared, schemadiff.Options{})
