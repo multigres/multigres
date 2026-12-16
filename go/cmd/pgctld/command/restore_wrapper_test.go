@@ -62,13 +62,19 @@ const restoreWrapperHelperEnv = "MULTIGRES_RESTORE_WRAPPER_TEST_HELPER"
 // postgres starts it. The wrapped command survives SIGTERM, SIGINT and SIGQUIT,
 // which exercises the wrapper's SIGKILL escalation, and records each one it
 // receives so a test can tell which signal the wrapper forwarded.
+//
+// A shell runs a trap only after its foreground command finishes. The forwarded
+// SIGTERM usually kills that sleep as well, but a sleep that is still being
+// started when the signal arrives can survive it, and the trap then waits for
+// the whole sleep. The sleep is kept well under restoreWrapperGracePeriod so
+// the signal is recorded before the wrapper escalates to SIGKILL either way.
 func TestRestoreWrapperHelperProcess(t *testing.T) {
 	if os.Getenv(restoreWrapperHelperEnv) != "1" {
 		t.Skip("helper process for the restore-wrapper tests")
 	}
 	err := runRestoreWrapper(nil, []string{
 		os.Getenv("MULTIGRES_RESTORE_WRAPPER_PIDFILE"), "--", "sh", "-c",
-		`for s in TERM INT QUIT; do trap "echo $s >> '$2'" $s; done; echo $$ > "$1"; while :; do sleep 1; done`,
+		`for s in TERM INT QUIT; do trap "echo $s >> '$2'" $s; done; echo $$ > "$1"; while :; do sleep 0.1; done`,
 		"sh", os.Getenv("MULTIGRES_RESTORE_WRAPPER_CHILD_PIDFILE"), os.Getenv("MULTIGRES_RESTORE_WRAPPER_CHILD_SIGNALS"),
 	})
 	require.NoError(t, err)

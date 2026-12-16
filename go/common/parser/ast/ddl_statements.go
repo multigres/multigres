@@ -1520,10 +1520,7 @@ func (c *Constraint) SqlString() string {
 					if indexElem := nodeList.Items[0]; indexElem != nil {
 						elemStr := indexElem.SqlString()
 						if operList, ok := nodeList.Items[1].(*NodeList); ok && operList.Len() > 0 {
-							// Get the operator
-							if operStr, ok := operList.Items[0].(*String); ok {
-								elemStr += " WITH " + operStr.SVal
-							}
+							elemStr += " WITH " + opNameOrOperatorSyntax(operList)
 						}
 						exclusionParts = append(exclusionParts, elemStr)
 					}

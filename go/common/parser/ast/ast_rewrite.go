@@ -460,6 +460,8 @@ func (a *application) rewriteNode(parent Node, node Node, replacer replacerFunc)
 		return a.rewriteRefOfPartitionSpec(parent, node, replacer)
 	case *PrepareStmt:
 		return a.rewriteRefOfPrepareStmt(parent, node, replacer)
+	case *PrimaryShardKey:
+		return a.rewriteRefOfPrimaryShardKey(parent, node, replacer)
 	case *PublicationObjSpec:
 		return a.rewriteRefOfPublicationObjSpec(parent, node, replacer)
 	case *PublicationTable:
@@ -9548,6 +9550,40 @@ func (a *application) rewriteRefOfPrepareStmt(parent Node, node *PrepareStmt, re
 	}
 	if !a.rewriteNode(node, node.Query, func(newNode, parent Node) {
 		parent.(*PrepareStmt).Query = newNode.(Node)
+	}) {
+		return false
+	}
+	if a.post != nil {
+		a.cur.replacer = replacer
+		a.cur.parent = parent
+		a.cur.node = node
+		if !a.post(&a.cur) {
+			return false
+		}
+	}
+	return true
+}
+
+// Function Generation Source: PtrToStructMethod
+func (a *application) rewriteRefOfPrimaryShardKey(parent Node, node *PrimaryShardKey, replacer replacerFunc) bool {
+	if node == nil {
+		return true
+	}
+	if a.pre != nil {
+		a.cur.replacer = replacer
+		a.cur.parent = parent
+		a.cur.node = node
+		kontinue := !a.pre(&a.cur)
+		if a.cur.revisit {
+			a.cur.revisit = false
+			return a.rewriteNode(parent, a.cur.node, replacer)
+		}
+		if kontinue {
+			return true
+		}
+	}
+	if !a.rewriteRefOfNodeList(node, node.Columns, func(newNode, parent Node) {
+		parent.(*PrimaryShardKey).Columns = newNode.(*NodeList)
 	}) {
 		return false
 	}

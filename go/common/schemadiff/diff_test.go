@@ -439,6 +439,44 @@ func TestDiff_RefusesToDropOrCreateAFunctionATableCalls(t *testing.T) {
 	assert.Empty(t, changes)
 }
 
+func TestDiff_Unmodeled(t *testing.T) {
+	tbl := func(typ string) *Table { return table("t", []*Column{{Name: "a", Type: typ}}, nil, nil) }
+	v := func(unmodeled string) *View {
+		v := view("v", "SELECT t.a FROM t", Use{Kind: UseTable, Name: "t", Column: "a"})
+		v.Unmodeled = unmodeled
+		return v
+	}
+	granted := withObjects(schema(tbl("integer")), []*View{v("grants")}, nil)
+	plain := withObjects(schema(tbl("integer")), []*View{v("")}, nil)
+
+	// A view of from keeps its grants when left alone, as an extra, and has
+	// nothing to keep when dropped for good.
+	changes, err := Diff(granted, withObjects(schema(tbl("integer")), nil, nil), Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+	changes, err = Diff(granted, withObjects(schema(tbl("integer")), nil, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"DROP VIEW v"}, sqls(changes))
+
+	// Rebuilt, it would lose them.
+	_, err = Diff(granted, withObjects(schema(tbl("bigint")), []*View{v("")}, nil), Options{})
+	require.ErrorContains(t, err, "view v has grants, which the diff would lose by dropping it to create it again")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+
+	// A view of to with grants fails the diff whatever it does with the view:
+	// it cannot give the view grants, even one it leaves alone.
+	for name, from := range map[string]*Schema{
+		"created":              schema(tbl("integer")),
+		"left without them":    plain,
+		"left with them":       granted,
+		"rebuilt without them": withObjects(schema(tbl("smallint")), []*View{v("")}, nil),
+	} {
+		_, err = Diff(from, granted, Options{})
+		require.ErrorContains(t, err, "view v of the target schema has grants, which schemadiff cannot create", name)
+		assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err), name)
+	}
+}
+
 func TestDiff_PublicExecuteAloneIsAGrantOrRevoke(t *testing.T) {
 	from := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", true)})
 	to := withObjects(schema(), nil, []*Function{function("f", "", "SELECT 1", false)})

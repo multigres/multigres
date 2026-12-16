@@ -1148,6 +1148,7 @@ type CreateStmt struct {
 	TableSpaceName string              // Table space to use, or empty - postgres/src/include/nodes/parsenodes.h:2662
 	AccessMethod   string              // Table access method - postgres/src/include/nodes/parsenodes.h:2663
 	IfNotExists    bool                // Just do nothing if it already exists? - postgres/src/include/nodes/parsenodes.h:2664
+	TableGroup     string              // Multigres: TABLEGROUP name, or empty when the clause is omitted (sharding.go)
 }
 
 // NewCreateStmt creates a new CreateStmt node.
@@ -1803,6 +1804,13 @@ func (c *CreateStmt) SqlString() string {
 	// Add tablespace if specified
 	if c.TableSpaceName != "" {
 		parts = append(parts, "TABLESPACE", QuoteIdentifier(c.TableSpaceName))
+	}
+
+	// Multigres: the tablegroup the table is created in. The grammar takes
+	// the clause only on the form with a column list, so it is not printed
+	// for a partition or a typed table, where it would not parse.
+	if c.TableGroup != "" && !isPartitionTable && !isTypedTable {
+		parts = append(parts, "TABLEGROUP", QuoteIdentifier(c.TableGroup))
 	}
 
 	return strings.Join(parts, " ")

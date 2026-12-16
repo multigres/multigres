@@ -219,7 +219,7 @@ type ImportQual struct {
 /* Missing tokens that are used in keyword rules */
 %token <keyword> ANY BOTH CAST CHECK COLUMN
 /* Multigres tablegroup DDL keywords (docs/sharding/ddl.md) */
-%token <keyword> RESHARD SHARDS TABLEGROUP
+%token <keyword> RESHARD SHARD SHARDS TABLEGROUP
 %token           COLON_EQUALS EQUALS_GREATER
 
 /*
@@ -352,6 +352,8 @@ type ImportQual struct {
 %type <stmt>         CreateStmt IndexStmt AlterTableStmt DropStmt RenameStmt CreateAsStmt CreateAssertionStmt RuleStmt
 %type <stmt>         CreateTableGroupStmt CreateForeignTableGroupStmt AlterTableGroupStmt
 %type <list>         opt_tablegroup_shards shard_range_list
+%type <node>         PrimaryShardKey
+%type <str>          OptTableGroup opt_shard_key_name opt_shard_key_index
 %type <stmt>         ClusterStmt ReindexStmt CheckPointStmt DiscardStmt
 %type <stmt>         DeclareCursorStmt FetchStmt ClosePortalStmt PrepareStmt ExecuteStmt DeallocateStmt
 %type <stmt>         ListenStmt UnlistenStmt NotifyStmt LoadStmt LockStmt TruncateStmt
@@ -1310,6 +1312,7 @@ unreserved_keyword:
 			| SESSION										{ $$ = "session" }
 			| SET										{ $$ = "set" }
 			| SETS										{ $$ = "sets" }
+			| SHARD										{ $$ = "shard" }
 			| SHARDS										{ $$ = "shards" }
 			| SHARE										{ $$ = "share" }
 			| SHOW										{ $$ = "show" }
@@ -1949,6 +1952,7 @@ bare_label_keyword:
 			| SET										{ $$ = "set" }
 			| SETOF										{ $$ = "setof" }
 			| SETS										{ $$ = "sets" }
+			| SHARD										{ $$ = "shard" }
 			| SHARDS										{ $$ = "shards" }
 			| SHARE										{ $$ = "share" }
 			| SHOW										{ $$ = "show" }
@@ -6753,6 +6757,7 @@ returning_clause:
 
 CreateStmt: CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
 			OptInherit OptPartitionSpec table_access_method_clause OptWith OnCommitOption OptTableSpace
+			OptTableGroup
 				{
 					rangeVar := $4
 					rangeVar.RelPersistence = $2
@@ -6764,11 +6769,12 @@ CreateStmt: CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
 					createStmt.Options = $11
 					createStmt.OnCommit = $12
 					createStmt.TableSpaceName = $13
+					createStmt.TableGroup = $14
 					$$ = createStmt
 				}
 		|	CREATE OptTemp TABLE IF_P NOT EXISTS qualified_name '('
 			OptTableElementList ')' OptInherit OptPartitionSpec table_access_method_clause
-			OptWith OnCommitOption OptTableSpace
+			OptWith OnCommitOption OptTableSpace OptTableGroup
 				{
 					rangeVar := $7
 					rangeVar.RelPersistence = $2
@@ -6780,6 +6786,7 @@ CreateStmt: CREATE OptTemp TABLE qualified_name '(' OptTableElementList ')'
 					createStmt.Options = $14
 					createStmt.OnCommit = $15
 					createStmt.TableSpaceName = $16
+					createStmt.TableGroup = $17
 					createStmt.IfNotExists = true
 					$$ = createStmt
 				}
@@ -6886,6 +6893,31 @@ TableElement:
 			columnDef					{ $$ = $1 }
 		|	TableLikeClause				{ $$ = $1 }
 		|	TableConstraint				{ $$ = $1 }
+		|	PrimaryShardKey				{ $$ = $1 }
+		;
+
+/*
+ * Multigres sharded tables (docs/sharding/ddl.md): the primary shard key of
+ * the table being created, written among its elements. The grammar takes a
+ * column list; the gateway refuses more than one column.
+ *
+ *		PRIMARY SHARD KEY [name] (column) [USING shard_index]
+ */
+PrimaryShardKey:
+			PRIMARY SHARD KEY opt_shard_key_name '(' columnList ')' opt_shard_key_index
+				{
+					$$ = ast.NewPrimaryShardKey($4, $6, $8)
+				}
+		;
+
+opt_shard_key_name:
+			name						{ $$ = $1 }
+		|	/* EMPTY */					{ $$ = "" }
+		;
+
+opt_shard_key_index:
+			USING name					{ $$ = $2 }
+		|	/* EMPTY */					{ $$ = "" }
 		;
 
 TableLikeClause:
@@ -7718,6 +7750,12 @@ OnCommitOption:
 
 OptTableSpace:
 			TABLESPACE name				{ $$ = $2 }
+		|	/* EMPTY */					{ $$ = "" }
+		;
+
+/* Multigres: the tablegroup a new table is created in (docs/sharding/ddl.md). */
+OptTableGroup:
+			TABLEGROUP name				{ $$ = $2 }
 		|	/* EMPTY */					{ $$ = "" }
 		;
 

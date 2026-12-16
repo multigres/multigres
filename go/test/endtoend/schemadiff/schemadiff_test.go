@@ -360,29 +360,12 @@ func TestIntrospectRefusesPartitionedTables(t *testing.T) {
 func TestIntrospectRefusesWhatItCannotModel(t *testing.T) {
 	ctx := t.Context()
 	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
-	run(t, ctx, c, "CREATE ROLE reader")
 	for _, tt := range []struct {
 		ddl, err string
 	}{
 		{"CREATE MATERIALIZED VIEW s.m AS SELECT 1 AS one", "s.m is a materialized view"},
 		{"CREATE VIEW s.v WITH (security_barrier) AS SELECT 1 AS one", "view s.v has options (security_barrier=true)"},
-		{"CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT ON s.v TO reader", "view s.v has grants"},
-		{"CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'; GRANT EXECUTE ON FUNCTION s.f() TO reader", "function s.f() has grants"},
 		{"CREATE AGGREGATE s.total(integer) (SFUNC = int4pl, STYPE = integer)", "s.total(integer) is an aggregate or window function"},
-		{"CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'; COMMENT ON FUNCTION s.f() IS 'x'", "function s.f() has a comment"},
-		{"CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT (one) ON s.v TO reader", "view s.v has column grants"},
-		{"CREATE VIEW s.v AS SELECT 1 AS one; COMMENT ON VIEW s.v IS 'x'", "view s.v has comments"},
-		{
-			"CREATE TABLE s.t (a integer); CREATE VIEW s.v AS SELECT a FROM s.t; " +
-				"CREATE RULE r AS ON INSERT TO s.v DO INSTEAD INSERT INTO s.t VALUES (NEW.a)",
-			"view s.v has rules",
-		},
-		{
-			"CREATE FUNCTION s.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; " +
-				"CREATE VIEW s.v AS SELECT 1 AS one; " +
-				"CREATE TRIGGER tr INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION s.tf()",
-			"view s.v has triggers",
-		},
 		{
 			// The GROUP BY is valid only because id is the primary key.
 			"CREATE TABLE s.t (id integer PRIMARY KEY, x integer); CREATE VIEW s.v AS SELECT id, x FROM s.t GROUP BY id",
@@ -396,6 +379,55 @@ func TestIntrospectRefusesWhatItCannotModel(t *testing.T) {
 			_, err := schemadiff.Introspect(ctx, c, "s")
 			require.ErrorContains(t, err, tt.err)
 			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+}
+
+// TestIntrospectRecordsWhatADropWouldLose checks Unmodeled: what a view or
+// function has that the model does not hold. Diff refuses to rebuild such an
+// object (see the unit tests), but Introspect reads it.
+func TestIntrospectRecordsWhatADropWouldLose(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	run(t, ctx, c, "CREATE ROLE reader")
+	for _, tt := range []struct {
+		name, ddl string
+		// view or function is the object, by name or Function.Key.
+		view, function string
+		unmodeled      string
+	}{
+		{"view grants", "CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT ON s.v TO PUBLIC", "v", "", "grants"},
+		{"column grants", "CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT (one) ON s.v TO reader", "v", "", "column grants"},
+		{"comments", "CREATE VIEW s.v AS SELECT 1 AS one; COMMENT ON VIEW s.v IS 'x'", "v", "", "comments"},
+		{
+			"rules and triggers",
+			"CREATE TABLE s.t (a integer); CREATE VIEW s.v AS SELECT a FROM s.t; " +
+				"CREATE RULE r AS ON UPDATE TO s.v DO INSTEAD UPDATE s.t SET a = NEW.a; " +
+				"CREATE FUNCTION s.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; " +
+				"CREATE TRIGGER tr INSTEAD OF INSERT ON s.v FOR EACH ROW EXECUTE FUNCTION s.tf(); " +
+				"GRANT SELECT ON s.v TO reader",
+			"v", "", "grants, rules, triggers",
+		},
+		{
+			"function grants and comment",
+			"CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS 'SELECT 1'; " +
+				"GRANT EXECUTE ON FUNCTION s.f() TO reader; COMMENT ON FUNCTION s.f() IS 'x'",
+			"", "f()", "grants, comments",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			run(t, ctx, c, "BEGIN")
+			defer run(t, ctx, c, "ROLLBACK")
+			run(t, ctx, c, "CREATE SCHEMA s; "+tt.ddl)
+			s, err := schemadiff.Introspect(ctx, c, "s")
+			require.NoError(t, err)
+			if tt.view != "" {
+				require.Contains(t, s.Views, tt.view)
+				assert.Equal(t, tt.unmodeled, s.Views[tt.view].Unmodeled)
+			} else {
+				require.Contains(t, s.Functions, tt.function)
+				assert.Equal(t, tt.unmodeled, s.Functions[tt.function].Unmodeled)
+			}
 		})
 	}
 }
