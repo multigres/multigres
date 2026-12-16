@@ -21,10 +21,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -549,29 +551,11 @@ func (pm *MultipoolerManager) UpdateConsensusRule(ctx context.Context, operation
 		return nil, mterrors.Wrap(err, "failed to record replication config history")
 	}
 
-	// Slot-based replication (flag-gated): keep the per-follower physical slots in
-	// step with the committed cohort change. Best-effort — the rule is already
-	// committed, so a slot hiccup must not fail the cohort update; a later
-	// lifecycle event reconciles. ADD creates the new follower's slot so its
-	// primary_slot_name resolves once multiorch re-issues SetPrimary; REMOVE drops
-	// the departed follower's slot so it stops pinning WAL.
 	switch operation {
 	case multipoolermanagerdatapb.RuleOperation_RULE_OPERATION_COHORT_ADD:
-		if err := pm.ensureFollowerPhysicalSlots(ctx, standbyIDs); err != nil {
-			pm.logger.WarnContext(ctx, "failed to create physical slots for added cohort members (non-fatal)", "error", err)
-		}
+		pm.syncCohortSlots(ctx, standbyIDs, nil, updatedStandbyIDs)
 	case multipoolermanagerdatapb.RuleOperation_RULE_OPERATION_COHORT_REMOVE:
-		if err := pm.dropFollowerPhysicalSlots(ctx, standbyIDs); err != nil {
-			pm.logger.WarnContext(ctx, "failed to drop physical slots for removed cohort members (non-fatal)", "error", err)
-		}
-	}
-	// Recompute synchronized_standby_slots from the full committed cohort so the
-	// hold tracks the current follower set after an add or remove.
-	if operation == multipoolermanagerdatapb.RuleOperation_RULE_OPERATION_COHORT_ADD ||
-		operation == multipoolermanagerdatapb.RuleOperation_RULE_OPERATION_COHORT_REMOVE {
-		if err := pm.setSynchronizedStandbySlots(ctx, updatedStandbyIDs); err != nil {
-			pm.logger.WarnContext(ctx, "failed to update synchronized_standby_slots after cohort change (non-fatal)", "error", err)
-		}
+		pm.syncCohortSlots(ctx, nil, standbyIDs, updatedStandbyIDs)
 	}
 
 	pm.logger.InfoContext(ctx, "UpdateConsensusRule completed successfully", //nolint:sloglint // message intentionally starts with an operation name or proper noun
@@ -1527,4 +1511,45 @@ func (pm *MultipoolerManager) fixPgBackRestPaths(ctx context.Context) error {
 		updated := re.ReplaceAllString(content, poolerDir)
 		return updated, updated != content
 	})
+}
+
+// syncCohortSlots keeps slot-based replication (flag-gated) in step with a
+// committed cohort change. Added members get physical slots, so their
+// primary_slot_name resolves once multiorch re-issues SetPrimary; removed members
+// lose theirs, so they stop pinning WAL; synchronized_standby_slots tracks the new
+// cohort. Best-effort: the rule is already committed, so a slot hiccup must not
+// fail the change, and a later lifecycle event reconciles.
+func (pm *MultipoolerManager) syncCohortSlots(ctx context.Context, added, removed, cohort []*clustermetadatapb.ID) {
+	if len(added) > 0 {
+		if err := pm.ensureFollowerPhysicalSlots(ctx, added); err != nil {
+			pm.logger.WarnContext(ctx, "failed to create physical slots for added cohort members (non-fatal)", "error", err)
+		}
+	}
+	if len(removed) > 0 {
+		if err := pm.dropFollowerPhysicalSlots(ctx, removed); err != nil {
+			pm.logger.WarnContext(ctx, "failed to drop physical slots for removed cohort members (non-fatal)", "error", err)
+		}
+	}
+	if err := pm.setSynchronizedStandbySlots(ctx, cohort); err != nil {
+		pm.logger.WarnContext(ctx, "failed to update synchronized_standby_slots after cohort change (non-fatal)", "error", err)
+	}
+}
+
+// cohortChange returns the members of after that are not in before, and those
+// of before that are not in after.
+func cohortChange(before, after []*clustermetadatapb.ID) (added, removed []*clustermetadatapb.ID) {
+	in := func(ids []*clustermetadatapb.ID, id *clustermetadatapb.ID) bool {
+		return slices.ContainsFunc(ids, func(x *clustermetadatapb.ID) bool { return proto.Equal(x, id) })
+	}
+	for _, id := range after {
+		if !in(before, id) {
+			added = append(added, id)
+		}
+	}
+	for _, id := range before {
+		if !in(after, id) {
+			removed = append(removed, id)
+		}
+	}
+	return added, removed
 }

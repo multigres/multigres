@@ -771,6 +771,32 @@ func TestTakeRemedialAction_DecideOwnProposal(t *testing.T) {
 	assert.Nil(t, frs.CachedPosition().GetPosition().GetProposal(), "the proposal is now the decision")
 }
 
+// TestTakeRemedialAction_DecideOwnProposalSyncsSlots checks that deciding a
+// stuck cohort add creates the new member's slot and updates
+// synchronized_standby_slots, as UpdateConsensusRule does.
+func TestTakeRemedialAction_DecideOwnProposalSyncsSlots(t *testing.T) {
+	selfID := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
+	replicaA := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-a"}
+	frs := &fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+		Decision: &clustermetadatapb.ShardRule{RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5}, LeaderId: selfID, CohortMembers: []*clustermetadatapb.ID{selfID}},
+		Proposal: &clustermetadatapb.ShardRule{RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5, LeaderSubterm: 1}, LeaderId: selfID, CohortMembers: []*clustermetadatapb.ID{selfID, replicaA}},
+	}}}
+	m := mock.NewQueryService()
+	m.AddQueryPatternOnce("SELECT EXISTS", mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
+	m.AddQueryPatternOnce("pg_create_physical_replication_slot", mock.MakeQueryResult(nil, nil))
+	m.AddQueryPatternOnce("ALTER SYSTEM SET synchronized_standby_slots", mock.MakeQueryResult(nil, nil))
+	expectReloadConfig(m)
+	pm, _ := setupManagerWithMockDB(t, m, frs)
+	enableSlotBasedReplication(pm)
+
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+
+	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideOwnProposal, postgresState{pgMode: pgmode.Primary}))
+	assert.NoError(t, m.ExpectationsWereMet())
+}
+
 // TestDetermineRemedialAction_StalePrimaryDemote covers the consensus-authoritative
 // "rogue primary" path: postgres is running as a primary, but consensus has
 // recorded a higher-numbered rule naming a different leader. The monitor must
