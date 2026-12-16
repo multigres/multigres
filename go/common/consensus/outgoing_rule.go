@@ -18,8 +18,6 @@ import (
 	"errors"
 	"fmt"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 )
@@ -124,7 +122,14 @@ func disagreeError(a, b *clustermetadatapb.ConsensusStatus) error {
 func sameRuleContent(a, b *clustermetadatapb.ShardRule) bool {
 	return idsEqual(a.GetLeaderId(), b.GetLeaderId()) &&
 		sameCohort(a.GetCohortMembers(), b.GetCohortMembers()) &&
-		proto.Equal(a.GetDurabilityPolicy(), b.GetDurabilityPolicy())
+		samePolicy(a.GetDurabilityPolicy(), b.GetDurabilityPolicy())
+}
+
+// samePolicy reports whether a and b require the same confirmations. Copies of
+// one policy can differ in name and description: a pooler stores only its
+// type and count.
+func samePolicy(a, b *clustermetadatapb.DurabilityPolicy) bool {
+	return a.GetQuorumType() == b.GetQuorumType() && a.GetRequiredCount() == b.GetRequiredCount()
 }
 
 // transition reads the view as a RuleTransition: the base decision, plus the

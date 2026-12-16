@@ -45,6 +45,7 @@ func DefaultAnalyzers(factory ActionFactory) []Analyzer {
 			&StaleLeaderAnalyzer{factory: factory},
 			&LeaderNeedsReplacementAnalyzer{factory: factory},
 			&RecruitAbandonedAnalyzer{factory: factory},
+			&RuleStateInvalidAnalyzer{factory: factory},
 			&ReplicaNotReplicatingAnalyzer{factory: factory},
 			&CohortMismatchAnalyzer{factory: factory},
 		}
