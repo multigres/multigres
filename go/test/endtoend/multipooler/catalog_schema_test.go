@@ -118,7 +118,7 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
 // rows only, so its tables keep the format 1 columns.
-const currentCatalogFormat = 2
+const currentCatalogFormat = 3
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column
@@ -165,7 +165,7 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 		Scan(&formatVersion, &routingVersion, &planEpoch))
 	assert.Equal(t, currentCatalogFormat, formatVersion)
 	assert.Zero(t, routingVersion)
-	assert.Zero(t, planEpoch)
+	assert.Equal(t, int64(1), planEpoch, "a catalog's plan_epoch starts at 1, so 0 can mean no claim")
 
 	var tgName, tgState string
 	require.NoError(t, db.QueryRow(`SELECT name, state FROM multigres.tablegroup`).Scan(&tgName, &tgState))

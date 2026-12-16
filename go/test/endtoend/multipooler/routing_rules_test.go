@@ -287,7 +287,7 @@ func TestRoutingRules_RPCs(t *testing.T) {
 
 		snap := pc.snapshot(t)
 		assert.Equal(t, int64(3), snap.GetRoutingVersion())
-		assert.Zero(t, snap.GetPlanEpoch(), "a rule from one shard to one shard keeps plans valid")
+		assert.Equal(t, int64(1), snap.GetPlanEpoch(), "a rule from one shard to one shard keeps plans valid: the catalog's first plan_epoch")
 		require.Len(t, snap.GetRules(), 1)
 		rule := snap.GetRules()[0]
 		assert.Equal(t, routingImportOp, rule.GetOperationId())
