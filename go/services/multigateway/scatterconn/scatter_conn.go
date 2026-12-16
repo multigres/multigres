@@ -276,6 +276,7 @@ func (sc *ScatterConn) StreamExecute(
 		"in_transaction", conn.IsInTransaction())
 
 	target := sc.buildTarget(conn.Database(), tableGroup, shard, state)
+	target.PlanEpoch = info.PlanEpoch
 
 	eo := &querypb.ExecuteOptions{
 		UserAuth:                    userAuthFrom(conn),
@@ -531,6 +532,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 
 	// Create target for routing
 	target := sc.buildTarget(conn.Database(), tableGroup, shard, state)
+	target.PlanEpoch = info.PlanEpoch
 
 	eo := &querypb.ExecuteOptions{
 		UserAuth:           userAuthFrom(conn),
@@ -1085,6 +1087,7 @@ func (sc *ScatterConn) CopyOutInitiate(
 	tableGroup string,
 	shard string,
 	queryStr string,
+	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 ) (int16, []int16, []*mterrors.PgDiagnostic, error) {
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.copy_out_initiate",
@@ -1097,8 +1100,9 @@ func (sc *ScatterConn) CopyOutInitiate(
 	defer span.End()
 
 	target := &querypb.Target{
-		ShardRef: &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
-		Mode:     querypb.Mode_MODE_WRITABLE,
+		ShardRef:  &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
+		Mode:      querypb.Mode_MODE_WRITABLE,
+		PlanEpoch: planEpoch,
 	}
 
 	execOptions := &querypb.ExecuteOptions{
@@ -1241,6 +1245,7 @@ func (sc *ScatterConn) CopyInitiate(
 	tableGroup string,
 	shard string,
 	queryStr string,
+	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 	callback func(ctx context.Context, result *sqltypes.Result) error,
 ) (int16, []int16, error) {
@@ -1262,8 +1267,9 @@ func (sc *ScatterConn) CopyInitiate(
 
 	// Create target for routing - COPY always goes to PRIMARY
 	target := &querypb.Target{
-		ShardRef: &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
-		Mode:     querypb.Mode_MODE_WRITABLE,
+		ShardRef:  &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
+		Mode:      querypb.Mode_MODE_WRITABLE,
+		PlanEpoch: planEpoch,
 	}
 
 	// Create execute options

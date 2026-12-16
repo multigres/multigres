@@ -42,6 +42,10 @@ import (
 
 // mockGateway is a mock implementation of poolergateway.Gateway for testing.
 type mockGateway struct {
+	// targets records the target of every StreamExecute, PortalStreamExecute,
+	// CopyReady and CopyOutReady, in order.
+	targets []*querypb.Target
+
 	// StreamExecute tracking
 	streamExecuteCalled         bool
 	streamExecuteSQL            string
@@ -111,7 +115,8 @@ type mockGateway struct {
 }
 
 // StreamExecute implements queryservice.QueryService.
-func (m *mockGateway) StreamExecute(_ context.Context, _ *querypb.Target, sql string, opts *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+func (m *mockGateway) StreamExecute(_ context.Context, target *querypb.Target, sql string, opts *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.streamExecuteCalled = true
 	m.streamExecuteSQL = sql
 	m.streamExecuteOpts = opts
@@ -141,7 +146,8 @@ func (m *mockGateway) ExecuteQuery(context.Context, *querypb.Target, string, *qu
 	return nil, nil, nil
 }
 
-func (m *mockGateway) PortalStreamExecute(_ context.Context, _ *querypb.Target, _ *querypb.PreparedStatement, _ *querypb.Portal, opts *querypb.ExecuteOptions, _ *multipoolerpb.PortalExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+func (m *mockGateway) PortalStreamExecute(_ context.Context, target *querypb.Target, _ *querypb.PreparedStatement, _ *querypb.Portal, opts *querypb.ExecuteOptions, _ *multipoolerpb.PortalExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.portalCalled = true
 	m.portalOpts = opts
 	m.portalReservationOps = reservationOpts
@@ -163,7 +169,8 @@ func (m *mockGateway) Describe(_ context.Context, _ *querypb.Target, _ *querypb.
 
 func (m *mockGateway) Close() error { return nil }
 
-func (m *mockGateway) CopyReady(_ context.Context, _ *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, *querypb.ReservedState, error) {
+func (m *mockGateway) CopyReady(_ context.Context, target *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, *querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.copyReadyReservationOps = reservationOpts
 	return m.copyReadyFormat, m.copyReadyColumnFormats, m.copyReadyReturnState, m.copyReadyErr
 }
@@ -180,7 +187,8 @@ func (m *mockGateway) CopyAbort(_ context.Context, _ *querypb.Target, _ string, 
 	return m.copyAbortReturnState, m.copyAbortErr
 }
 
-func (m *mockGateway) CopyOutReady(_ context.Context, _ *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, []*mterrors.PgDiagnostic, *querypb.ReservedState, error) {
+func (m *mockGateway) CopyOutReady(_ context.Context, target *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, []*mterrors.PgDiagnostic, *querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.copyOutReadyReservationOps = reservationOpts
 	return 0, nil, nil, m.copyOutReadyReturnState, nil
 }
@@ -516,7 +524,7 @@ func TestScatterConn_UnsafeConnection_CopyReserves(t *testing.T) {
 		sc := NewScatterConn(gw, slog.Default())
 		state := handler.NewMultigatewayConnectionState()
 
-		_, _, err := sc.CopyInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t FROM STDIN", state,
+		_, _, err := sc.CopyInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t FROM STDIN", 0, state,
 			func(_ context.Context, _ *sqltypes.Result) error { return nil })
 
 		require.NoError(t, err)
@@ -529,7 +537,7 @@ func TestScatterConn_UnsafeConnection_CopyReserves(t *testing.T) {
 		sc := NewScatterConn(gw, slog.Default())
 		state := handler.NewMultigatewayConnectionState()
 
-		_, _, _, err := sc.CopyOutInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t TO STDOUT", state)
+		_, _, _, err := sc.CopyOutInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t TO STDOUT", 0, state)
 
 		require.NoError(t, err)
 		require.NotNil(t, gw.copyOutReadyReservationOps, "an unsafe connection must reserve for a first COPY TO STDOUT")
@@ -1485,7 +1493,7 @@ func TestScatterConn_CopyInitiate_ErrorPreservesReservedConn(t *testing.T) {
 		ReservationReasons:   protoutil.ReasonTempTable,
 	})
 
-	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x (xyz) FROM stdin", state,
+	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x (xyz) FROM stdin", 0, state,
 		func(_ context.Context, _ *sqltypes.Result) error { return nil })
 
 	require.Error(t, err)
@@ -1523,7 +1531,7 @@ func TestScatterConn_CopyInitiate_ReuseReservedConnClearsPendingBeginQuery(t *te
 		ReservationReasons:   protoutil.ReasonTransaction,
 	})
 
-	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x FROM stdin", state,
+	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x FROM stdin", 0, state,
 		func(_ context.Context, _ *sqltypes.Result) error { return nil })
 
 	require.NoError(t, err)

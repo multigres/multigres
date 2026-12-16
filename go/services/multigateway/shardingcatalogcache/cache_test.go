@@ -567,3 +567,68 @@ func TestWaitForUnfenced_OtherTargetsAreUnfenced(t *testing.T) {
 	defer cancel()
 	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard), context.DeadlineExceeded, "the fenced shard")
 }
+
+// epochAt is snapshotAt with plan_epoch planEpoch.
+func epochAt(routingVersion, planEpoch int64) *shardingcatalogpb.Snapshot {
+	s := snapshotAt(routingVersion)
+	s.PlanEpoch = planEpoch
+	return s
+}
+
+// PlanEpoch reports the installed snapshot's plan_epoch, and nothing for a
+// database with no snapshot, without starting a fetch loop for it.
+func TestPlanEpoch_ReportsTheInstalledSnapshots(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(3, 2)}
+	c := newTestCache(t, f, noPoll)
+	_, ok := c.PlanEpoch(testDB)
+	assert.False(t, ok)
+	assert.Empty(t, c.Databases(), "PlanEpoch starts no fetch loop")
+
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+	epoch, ok := c.PlanEpoch(testDB)
+	require.True(t, ok)
+	assert.Equal(t, int64(2), epoch)
+}
+
+// The wait fetches at once, holds while the installed snapshot's plan_epoch
+// is below the one asked for, and ends with the install that reaches it.
+func TestWaitForPlanEpoch_WaitsForTheSnapshotToCatchUp(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(3, 1)}
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+	calls := settle(t, f)
+
+	done := make(chan error, 1)
+	go func() { done <- c.WaitForPlanEpoch(t.Context(), testDB, 3) }()
+	waitForCalls(t, f, calls+1) // the wait fetched without a health update
+	requireBlocked(t, done)
+
+	f.set(epochAt(4, 2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4)
+	requireBlocked(t, done)
+
+	f.set(epochAt(5, 3), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 5)
+	require.NoError(t, requireReturned(t, done))
+}
+
+// A snapshot already at or past the plan_epoch returns at once, and still
+// fetches; an unseen database starts its loop and returns with its first
+// install that reaches the plan_epoch; the wait honours its context.
+func TestWaitForPlanEpoch_AlreadyThereUnseenAndContext(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(6, 4)}
+	c := newTestCache(t, f, noPoll)
+	require.NoError(t, c.WaitForPlanEpoch(t.Context(), testDB, 4), "an unseen database")
+	assert.Equal(t, []string{testDB}, c.Databases())
+	calls := settle(t, f)
+
+	require.NoError(t, c.WaitForPlanEpoch(t.Context(), testDB, 3), "already past it")
+	waitForCalls(t, f, calls+1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, c.WaitForPlanEpoch(ctx, testDB, 5), context.DeadlineExceeded)
+}
