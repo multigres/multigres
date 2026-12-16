@@ -111,10 +111,9 @@ func (s *MultiadminServer) findPoolerForBackup(ctx context.Context, database, ta
 	return s.findPooler(ctx, database, tableGroup, shard, forceLeader, true)
 }
 
-// findPoolerForMigration finds the leader pooler for a migration RPC, including
-// a DRAINING one, since an in-progress migration holds the leader non-serving.
-// A nil target searches every database, table group and shard, which is
-// correct only while the cluster has a single shard.
+// findPoolerForMigration finds the leader pooler of target for a migration
+// RPC, including a DRAINING one, since an in-progress migration holds the
+// leader non-serving.
 func (s *MultiadminServer) findPoolerForMigration(ctx context.Context, target *clustermetadatapb.ShardRef) (*clustermetadatapb.Multipooler, error) {
 	return s.findPooler(ctx, target.GetDatabase(), target.GetTableGroup(), target.GetShard(), true, false)
 }
