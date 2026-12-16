@@ -57,6 +57,52 @@ func TestRequalify(t *testing.T) {
 			want: "CREATE FUNCTION b.f () RETURNS BIGINT LANGUAGE sql BEGIN ATOMIC SELECT COUNT(*) FROM b.t; END",
 		},
 		{
+			// A reference of fewer than three parts has no schema.
+			name: "qualified column references",
+			stmt: "CREATE VIEW a.v AS SELECT a.t.x, a.t.*, db.a.t.y, t.z FROM a.t",
+			want: "CREATE VIEW b.v AS SELECT b.t.x, b.t.*, db.b.t.y, t.z FROM b.t",
+		},
+		{
+			name: "catalog-qualified names",
+			stmt: "CREATE VIEW a.v AS SELECT db.a.f(x)::db.a.ty AS y FROM db.a.t",
+			want: "CREATE VIEW b.v AS SELECT CAST(db.b.f(x) AS db.b.ty) AS y FROM db.b.t",
+		},
+		{
+			name: "collations",
+			stmt: "CREATE TABLE a.t (x text COLLATE a.c CHECK (x COLLATE a.c > ''))",
+			want: "CREATE TABLE b.t (x TEXT COLLATE b.c CHECK (x COLLATE b.c > ''))",
+		},
+		{
+			name: "index collation and operator class",
+			stmt: "CREATE INDEX i ON a.t (x COLLATE a.c a.ops)",
+			want: "CREATE INDEX i ON b.t USING btree ( x COLLATE b.c b.ops )",
+		},
+		{
+			name: "partition key collation and operator class",
+			stmt: "CREATE TABLE a.t (x text) PARTITION BY RANGE (x COLLATE a.c a.ops)",
+			want: "CREATE TABLE b.t (x TEXT) PARTITION BY range (x COLLATE b.c b.ops)",
+		},
+		{
+			name: "exclusion operator",
+			stmt: "CREATE TABLE a.t (r int4range, EXCLUDE USING gist (r a.ops WITH OPERATOR(a.&&)))",
+			want: "CREATE TABLE b.t (r int4range, EXCLUDE USING gist (r b.ops WITH OPERATOR(b.&&)))",
+		},
+		{
+			name: "operators",
+			stmt: "CREATE VIEW a.v AS SELECT x OPERATOR(a.+) 1 AS y FROM a.t WHERE x OPERATOR(a.=) ANY (SELECT x FROM a.u) ORDER BY x USING OPERATOR(a.<)",
+			want: "CREATE VIEW b.v AS SELECT x OPERATOR(b.+) 1 AS y FROM b.t WHERE x OPERATOR(b.=) ANY (SELECT x FROM b.u) ORDER BY x USING OPERATOR(b.<)",
+		},
+		{
+			name: "tablesample method",
+			stmt: "CREATE VIEW a.v AS SELECT x FROM a.t TABLESAMPLE a.m (10)",
+			want: "CREATE VIEW b.v AS SELECT x FROM b.t TABLESAMPLE b.m (10)",
+		},
+		{
+			name: "support function",
+			stmt: "CREATE FUNCTION a.f(int) RETURNS int LANGUAGE sql SUPPORT a.s AS 'SELECT 1'",
+			want: "CREATE FUNCTION b.f (INT) RETURNS INT LANGUAGE sql SUPPORT b.s AS $$SELECT 1$$",
+		},
+		{
 			name: "revoke",
 			stmt: "REVOKE EXECUTE ON FUNCTION a.f(uuid) FROM PUBLIC",
 			want: "REVOKE EXECUTE ON FUNCTION b.f(UUID) FROM PUBLIC",

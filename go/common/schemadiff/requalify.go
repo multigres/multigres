@@ -24,8 +24,11 @@ import (
 // Requalify returns the statements of script, a SQL script, each with every
 // name qualified with schema from qualified with schema to instead: the names
 // of tables, views, indexes and sequences (as in CREATE TABLE, REFERENCES,
-// CREATE INDEX ... ON, FROM), of functions (as called, created, or named by
-// GRANT or REVOKE), and of types. It parses and deparses the script, so each
+// CREATE INDEX ... ON, FROM, or a column reference table.column), of
+// functions (as called, created, named by GRANT or REVOKE, or as a SUPPORT
+// function or TABLESAMPLE method), of types, of collations, of operator
+// classes, and of operators (OPERATOR(schema.op), in an expression, ORDER BY
+// ... USING or an exclusion constraint). It parses and deparses the script, so each
 // statement is equivalent to its source, not a copy of its text, and the
 // script's comments are dropped.
 //
@@ -57,6 +60,12 @@ func Requalify(script, from, to string) ([]string, error) {
 				if n.SchemaName == from {
 					n.SchemaName = to
 				}
+			case *ast.ColumnRef:
+				// schema.table.column, or catalog.schema.table.column; a
+				// shorter reference has no schema.
+				if f := n.Fields; f != nil && len(f.Items) >= 3 {
+					requalifyPart(f.Items[len(f.Items)-3], from, to)
+				}
 			case *ast.FuncCall:
 				requalifyName(n.Funcname, from, to)
 			case *ast.TypeName:
@@ -65,6 +74,41 @@ func Requalify(script, from, to string) ([]string, error) {
 				requalifyName(n.Objname, from, to)
 			case *ast.CreateFunctionStmt:
 				requalifyName(n.FuncName, from, to)
+				if n.Options != nil {
+					for _, o := range n.Options.Items {
+						if d, ok := o.(*ast.DefElem); ok && d.Defname == "support" {
+							name, _ := d.Arg.(*ast.NodeList)
+							requalifyName(name, from, to)
+						}
+					}
+				}
+			case *ast.CollateClause:
+				requalifyName(n.Collname, from, to)
+			case *ast.IndexElem:
+				requalifyName(n.Collation, from, to)
+				requalifyName(n.Opclass, from, to)
+			case *ast.PartitionElem:
+				requalifyName(n.Collation, from, to)
+				requalifyName(n.Opclass, from, to)
+			case *ast.A_Expr:
+				requalifyName(n.Name, from, to)
+			case *ast.SubLink:
+				requalifyName(n.OperName, from, to)
+			case *ast.SortBy:
+				requalifyName(n.UseOp, from, to)
+			case *ast.RangeTableSample:
+				requalifyName(n.Method, from, to)
+			case *ast.Constraint:
+				// An exclusion is a list of an index element and an
+				// operator name.
+				if n.Exclusions != nil {
+					for _, e := range n.Exclusions.Items {
+						if pair, ok := e.(*ast.NodeList); ok && len(pair.Items) == 2 {
+							op, _ := pair.Items[1].(*ast.NodeList)
+							requalifyName(op, from, to)
+						}
+					}
+				}
 			}
 			return true
 		}, nil)
@@ -90,12 +134,19 @@ func requalifies(stmt ast.Stmt) bool {
 }
 
 // requalifyName changes the schema of name, a qualified name as a list of
-// strings, from from to to. A name of one part has no schema.
+// strings (schema.object or catalog.schema.object), from from to to. A name
+// of one part has no schema.
 func requalifyName(name *ast.NodeList, from, to string) {
 	if name == nil || len(name.Items) < 2 {
 		return
 	}
-	if s, ok := name.Items[0].(*ast.String); ok && s.SVal == from {
+	requalifyPart(name.Items[len(name.Items)-2], from, to)
+}
+
+// requalifyPart changes part, the schema part of a qualified name, from from
+// to to.
+func requalifyPart(part ast.Node, from, to string) {
+	if s, ok := part.(*ast.String); ok && s.SVal == from {
 		s.SVal = to
 	}
 }
