@@ -1,0 +1,36 @@
+#
+# Extended-query: a pipelined batch that succeeds.
+#
+# Several Parse/Bind/Execute groups before a single Sync run in one implicit
+# transaction that COMMITS at the Sync. The trace pins down both halves of
+# that contract:
+#
+#   - The per-group frames (ParseComplete/BindComplete/CommandComplete twice)
+#     arrive before the Sync's ReadyForQuery, in order.
+#   - The closing SELECT shows exactly two DataRow frames: both inserts
+#     committed. A proxy that opened the implicit transaction but forgot to
+#     commit it at Sync (or rolled it back) would show zero.
+#
+# Together with pipeline_error.pgproto (where the same shape must roll back
+# everything), this pins PostgreSQL's one-implicit-transaction-per-Sync
+# semantics from both sides.
+#
+
+'Q'	"CREATE TABLE pgproto_pipe_ok (id int primary key)"
+'Y'
+
+# One pipeline, one Sync: both inserts commit together at the Sync.
+'P'	"ins_a"	"INSERT INTO pgproto_pipe_ok VALUES (1)"	0
+'B'	"b_a"	"ins_a"	0	0	0
+'E'	"b_a"	0
+'P'	"ins_b"	"INSERT INTO pgproto_pipe_ok VALUES (2)"	0
+'B'	"b_b"	"ins_b"	0	0	0
+'E'	"b_b"	0
+'S'
+'Y'
+
+# Two DataRow frames: the batch committed at Sync.
+'Q'	"SELECT id FROM pgproto_pipe_ok ORDER BY id"
+'Y'
+
+'X'

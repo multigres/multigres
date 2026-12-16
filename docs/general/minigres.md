@@ -257,6 +257,7 @@ can turn them on, and their flags are rejected as unknown.
 | Multipooler gRPC TLS (`--multipooler-grpc-*`)                                                          | The gateway calls its pooler directly, and the settings otherwise secure only cancel forwarding                                                                                                                                                   |
 | Cross-gateway cancel forwarding                                                                        | A client sends its cancel request to the address it connected to, which is this gateway. The gateway cancels its own connections and ignores a cancel request for any other, instead of forwarding it to another instance through the shared etcd |
 | Tablegroup DDL (`--enable-tablegroup-ddl`)                                                             | A database served by one pooler has one shard, and no provisioner adds others. `CREATE TABLEGROUP` and `DROP TABLEGROUP` are rejected as not supported                                                                                            |
+| Schema catalog cache (`--enable-schema-catalog`)                                                       | The gateway loads the catalog with a manager RPC over gRPC, and it calls its in-process pooler directly, with no manager client                                                                                                                   |
 
 Without cancel forwarding the gateway claims no connection-ID prefix: connection
 IDs are used as they are, and the limit of 2,047 gateways per etcd and the
@@ -302,6 +303,15 @@ answers every question about its role:
 - **No switchover.** `ResignLeadership` (Multiadmin `SwitchPrimary`) returns
   `FAILED_PRECONDITION`: there is no other pooler, and the monitor would promote
   this one straight back.
+- **Heartbeat written once per start.** A Multigres primary updates its row in
+  `multigres.heartbeat` every second (`--heartbeat-interval-milliseconds`), so
+  replicas can measure lag and Multiorch can see that commits reach a quorum.
+  Neither applies here, so the static leader writes the row once each time it
+  starts as primary, retrying every interval until the write succeeds, and then
+  stops (`heartbeat.NewReplTrackerWriteOnce`). The row is still needed: the
+  availability probe (`multigres_probe`) runs `SELECT ts FROM multigres.heartbeat`
+  and counts an empty result as a failure. It doesn't check how old `ts` is,
+  which here means when the pooler last started, not when it last wrote.
 
 ## Bootstrap and the rule store
 

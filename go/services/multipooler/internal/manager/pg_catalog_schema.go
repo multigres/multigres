@@ -423,6 +423,19 @@ var catalogTables = []string{
 	tablegroup_id bigint PRIMARY KEY REFERENCES multigres.tablegroup (tablegroup_id),
 	connection_id bigint NOT NULL UNIQUE REFERENCES multigres.connections (connection_id)
 )`,
+	// Each shard's newest registered primary: one row per shard, the
+	// registration under the newest consensus rule (shard_primary.go). A
+	// registration under an older rule changes nothing, so after a failover
+	// the row names the old primary until the new one registers. FenceScopes
+	// counts an ack from the shard only if it was sent under this rule or a
+	// newer one. Not in the routing snapshot. Deleted with its shard.
+	`CREATE TABLE IF NOT EXISTS multigres.shard_primary (
+	shard_id         bigint PRIMARY KEY REFERENCES multigres.shard (shard_id) ON DELETE CASCADE,
+	coordinator_term bigint NOT NULL,
+	leader_subterm   bigint NOT NULL,
+	pooler_id        text   NOT NULL,
+	registered_at    timestamptz NOT NULL DEFAULT now()
+)`,
 }
 
 // catalogSeed inserts the catalog's initial rows. Every insert is idempotent

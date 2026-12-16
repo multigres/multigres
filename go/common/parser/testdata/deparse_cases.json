@@ -204,6 +204,12 @@
     "query": "SELECT * FROM x WHERE x = ANY (SELECT x FROM y WHERE z = 20)"
   },
   {
+    "query": "SELECT * FROM x WHERE x OPERATOR(pg_catalog.=) ANY (SELECT x FROM y)"
+  },
+  {
+    "query": "SELECT * FROM x WHERE x OPERATOR(pg_catalog.<) ALL (SELECT x FROM y)"
+  },
+  {
     "query": "SELECT * FROM x WHERE x = COALESCE(y, z)"
   },
   {

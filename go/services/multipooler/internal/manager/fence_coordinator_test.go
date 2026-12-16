@@ -42,10 +42,14 @@ import (
 // writes run the same planning as the catalog's (planFenceChange,
 // planFenceCommit, planFenceAbandon), each at the next routing version.
 type fakeFenceStore struct {
-	mu     sync.Mutex
-	cat    *routingCatalog
-	acks   map[fenceAckKey]bool
-	nextID int64
+	mu   sync.Mutex
+	cat  *routingCatalog
+	acks map[fenceAckKey]bool
+	// ackRules are the rules acks were sent under; an ack with none is sent
+	// under no rule. primaries are the shards' registered primaries.
+	ackRules  map[fenceAckKey]*clustermetadatapb.RuleNumber
+	primaries map[int64]shardRegistration
+	nextID    int64
 	// writes records every write that changed the catalog, in order.
 	writes []fakeFenceWrite
 	// reads counts readFenceProgress calls.
@@ -69,7 +73,10 @@ type fakeFenceWrite struct {
 }
 
 func newFakeFenceStore(fences ...catalogFence) *fakeFenceStore {
-	return &fakeFenceStore{cat: unfencedCatalog(fences...), acks: map[fenceAckKey]bool{}, nextID: 500}
+	return &fakeFenceStore{
+		cat: unfencedCatalog(fences...), acks: map[fenceAckKey]bool{}, nextID: 500,
+		ackRules: map[fenceAckKey]*clustermetadatapb.RuleNumber{}, primaries: map[int64]shardRegistration{},
+	}
 }
 
 func (s *fakeFenceStore) raiseFences(_ context.Context, change fenceChange) (fenceChangeResult, error) {
@@ -106,7 +113,7 @@ func (s *fakeFenceStore) readFenceProgress(_ context.Context, operationID string
 		s.readErrs = s.readErrs[1:]
 		return fenceProgress{}, err
 	}
-	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.acks), nil
+	return fenceAckProgress(snapshotOf(s.cat), operationID, fences, s.ackState()), nil
 }
 
 func (s *fakeFenceStore) commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
@@ -117,7 +124,7 @@ func (s *fakeFenceStore) commitFences(ctx context.Context, operationID string, f
 		s.mu.Unlock()
 		return catalogVersions{}, nil, err
 	}
-	ids, missing, err := planFenceCommit(snapshotOf(s.cat), operationID, fences, s.acks)
+	ids, missing, err := planFenceCommit(snapshotOf(s.cat), operationID, fences, s.ackState())
 	if err != nil || len(ids) == 0 {
 		defer s.mu.Unlock()
 		return catalogVersions{routingVersion: s.cat.routingVersion}, missing, err
@@ -210,6 +217,7 @@ func (s *fakeFenceStore) deleteLocked(kind string, ids ...int64) {
 	for k := range s.acks {
 		if slices.Contains(ids, k.fenceID) {
 			delete(s.acks, k)
+			delete(s.ackRules, k)
 		}
 	}
 	s.cat.routingVersion = next
@@ -224,16 +232,55 @@ func (s *fakeFenceStore) unfence(id int64) {
 }
 
 // ackShard records, as AckFences does, an ack by shardID of every fence
-// covering it.
-func (s *fakeFenceStore) ackShard(shardID int64) {
+// covering it, sent under no rule.
+func (s *fakeFenceStore) ackShard(shardID int64) { s.ackShardUnder(shardID, nil) }
+
+// ackShardUnder is ackShard by a primary under rule.
+func (s *fakeFenceStore) ackShardUnder(shardID int64, rule *clustermetadatapb.RuleNumber) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sh := s.cat.shards[shardID]
 	for _, f := range s.cat.fences {
 		if f.scope.tablegroupID == sh.tablegroupID && (f.scope.shardID == 0 || f.scope.shardID == shardID) {
-			s.acks[fenceAckKey{fenceID: f.fenceID, shardID: shardID}] = true
+			k := fenceAckKey{fenceID: f.fenceID, shardID: shardID}
+			s.acks[k] = true
+			s.ackRules[k] = rule
 		}
 	}
+}
+
+// registerPrimary registers, as RegisterShardPrimary does, pooler as the
+// primary of shardID under rule. pooler is a topology component id, or empty.
+func (s *fakeFenceStore) registerPrimary(shardID int64, rule *clustermetadatapb.RuleNumber, pooler string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.primaries[shardID] = shardRegistration{rule: rule, poolerID: pooler}
+}
+
+// ackState is the store's acks and registered primaries as the catalog reads
+// them.
+// Caller holds mu.
+func (s *fakeFenceStore) ackState() fenceAckState {
+	st := ackedBy(s.acks)
+	for k, rule := range s.ackRules {
+		if _, ok := st.acks[k]; ok {
+			st.acks[k] = rule
+		}
+	}
+	st.primaries = s.primaries
+	return st
+}
+
+// ackedBy is the ack state of acks, each sent under no rule, with no
+// registered primaries: every ack counts.
+func ackedBy(acks map[fenceAckKey]bool) fenceAckState {
+	st := fenceAckState{acks: map[fenceAckKey]*clustermetadatapb.RuleNumber{}}
+	for k, ok := range acks {
+		if ok {
+			st.acks[k] = nil
+		}
+	}
+	return st
 }
 
 // fence returns the fence row on scope, or nil.
@@ -263,21 +310,21 @@ func (s *fakeFenceStore) readCount() int {
 	return s.reads
 }
 
-// nudgeClient is a FakeClient whose RefreshFences records its calls and runs
+// nudgeClient is a FakeClient whose RefreshCatalog records its calls and runs
 // refresh, keyed by the pooler's name.
 type nudgeClient struct {
 	*rpcclient.FakeClient
 	mu      sync.Mutex
 	calls   []nudgeCall
-	refresh func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshFencesRequest) error
+	refresh func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshCatalogRequest) error
 }
 
 type nudgeCall struct {
 	pooler string
-	req    *multipoolermanagerdatapb.RefreshFencesRequest
+	req    *multipoolermanagerdatapb.RefreshCatalogRequest
 }
 
-func (c *nudgeClient) RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+func (c *nudgeClient) RefreshCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	name := pooler.GetId().GetName()
 	c.mu.Lock()
 	c.calls = append(c.calls, nudgeCall{pooler: name, req: req})
@@ -288,10 +335,10 @@ func (c *nudgeClient) RefreshFences(ctx context.Context, pooler *clustermetadata
 			return nil, err
 		}
 	}
-	return &multipoolermanagerdatapb.RefreshFencesResponse{}, nil
+	return &multipoolermanagerdatapb.RefreshCatalogResponse{}, nil
 }
 
-func (c *nudgeClient) setRefresh(f func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshFencesRequest) error) {
+func (c *nudgeClient) setRefresh(f func(ctx context.Context, pooler string, req *multipoolermanagerdatapb.RefreshCatalogRequest) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.refresh = f
@@ -307,10 +354,10 @@ func (c *nudgeClient) callsTo() []string {
 	return out
 }
 
-func (c *nudgeClient) requests() []*multipoolermanagerdatapb.RefreshFencesRequest {
+func (c *nudgeClient) requests() []*multipoolermanagerdatapb.RefreshCatalogRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []*multipoolermanagerdatapb.RefreshFencesRequest
+	var out []*multipoolermanagerdatapb.RefreshCatalogRequest
 	for _, call := range c.calls {
 		out = append(out, call.req)
 	}
@@ -344,7 +391,7 @@ func newCoordinatorEnv(t *testing.T, fences ...catalogFence) *coordinatorEnv {
 			env.addPrimary(t, sh, clustermetadatapb.PoolerServingStatus_SERVING)
 		}
 	}
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		env.store.ackShard(env.shardOf[pooler])
 		return nil
 	})
@@ -439,22 +486,22 @@ func TestFenceAckProgress(t *testing.T) {
 
 	t.Run("a tablegroup fence needs every preparing and active shard", func(t *testing.T) {
 		cat := unfencedCatalog(orders, shard)
-		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders, shard}, map[fenceAckKey]bool{{7, shardOrders}: true})
+		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders, shard}, ackedBy(map[fenceAckKey]bool{{7, shardOrders}: true}))
 		require.NoError(t, p.lifted)
 		assert.Equal(t, []string{"orders/0-80", "orders/80-inf", "commerce/0-40"}, names(p))
 	})
 	t.Run("a retired shard needs none", func(t *testing.T) {
 		cat := unfencedCatalog(orders)
 		cat.shards[shardO80Inf].state = shardStateRetired
-		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, map[fenceAckKey]bool{{7, shardOrders}: true})
+		p := fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(map[fenceAckKey]bool{{7, shardOrders}: true}))
 		assert.Equal(t, []string{"orders/0-80"}, names(p))
 	})
 	t.Run("the shards are those of the catalog read, not of the raise", func(t *testing.T) {
 		cat := unfencedCatalog(orders)
 		acks := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
-		assert.Empty(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, acks).missing)
+		assert.Empty(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(acks)).missing)
 		cat.shards[90] = &catalogShard{id: 90, tablegroupID: tgOrders, name: "80-c0", state: shardStatePreparing}
-		assert.Equal(t, []string{"orders/80-c0"}, names(fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, acks)))
+		assert.Equal(t, []string{"orders/80-c0"}, names(fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(acks))))
 	})
 	t.Run("acks of another fence on the scope never count", func(t *testing.T) {
 		// Fence 7 was lifted, and 9 raised on the same scope: 7's acks, had
@@ -462,15 +509,15 @@ func TestFenceAckProgress(t *testing.T) {
 		again := fenceRow(9, importOp, tgOrders, 0, fenceStateFencing)
 		cat := unfencedCatalog(again)
 		acks := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
-		assert.Len(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{again}, acks).missing, 3)
+		assert.Len(t, fenceAckProgress(snapshotOf(cat), importOp, []catalogFence{again}, ackedBy(acks)).missing, 3)
 	})
 	t.Run("a FENCED fence owes nothing", func(t *testing.T) {
 		done := orders
 		done.state = fenceStateFenced
-		assert.Empty(t, fenceAckProgress(snapshotOf(unfencedCatalog(done)), importOp, []catalogFence{orders}, nil).missing)
+		assert.Empty(t, fenceAckProgress(snapshotOf(unfencedCatalog(done)), importOp, []catalogFence{orders}, fenceAckState{}).missing)
 	})
 	t.Run("a lifted fence fails", func(t *testing.T) {
-		p := fenceAckProgress(snapshotOf(unfencedCatalog(shard)), importOp, []catalogFence{orders, shard}, nil)
+		p := fenceAckProgress(snapshotOf(unfencedCatalog(shard)), importOp, []catalogFence{orders, shard}, fenceAckState{})
 		requireRoutingCode(t, p.lifted, mtrpcpb.Code_FAILED_PRECONDITION,
 			`the fence of operation `+importOp+` on tablegroup "orders" was lifted while FenceScopes waited for its acks`)
 	})
@@ -481,20 +528,20 @@ func TestPlanFenceCommit(t *testing.T) {
 	done := fenceRow(8, importOp, tgSrc, 0, fenceStateFenced)
 	all := map[fenceAckKey]bool{{7, shardOrders}: true, {7, shardO0080}: true, {7, shardO80Inf}: true}
 
-	ids, missing, err := planFenceCommit(snapshotOf(unfencedCatalog(orders, done)), importOp, []catalogFence{orders, done}, all)
+	ids, missing, err := planFenceCommit(snapshotOf(unfencedCatalog(orders, done)), importOp, []catalogFence{orders, done}, ackedBy(all))
 	require.NoError(t, err)
 	assert.Empty(t, missing)
 	assert.Equal(t, []int64{7}, ids, "only FENCING fences are written")
 
 	cat := unfencedCatalog(orders)
 	delete(all, fenceAckKey{7, shardO80Inf})
-	ids, missing, err = planFenceCommit(snapshotOf(cat), importOp, []catalogFence{orders}, all)
+	ids, missing, err = planFenceCommit(snapshotOf(cat), importOp, []catalogFence{orders}, ackedBy(all))
 	require.NoError(t, err)
 	assert.Empty(t, ids)
 	require.Len(t, missing, 1)
 	assert.Equal(t, int64(shardO80Inf), missing[0].ID())
 
-	_, _, err = planFenceCommit(snapshotOf(unfencedCatalog()), importOp, []catalogFence{orders}, all)
+	_, _, err = planFenceCommit(snapshotOf(unfencedCatalog()), importOp, []catalogFence{orders}, ackedBy(all))
 	requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, "was lifted")
 }
 
@@ -526,7 +573,7 @@ func TestFenceScopes_FencedOnlyOnceEveryShardAcked(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	acked := map[string]bool{}
 	var mu sync.Mutex
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if acked[pooler] {
@@ -571,7 +618,7 @@ func TestFenceScopes_NudgesInParallel(t *testing.T) {
 	var mu sync.Mutex
 	inFlight, most := 0, 0
 	all := make(chan struct{})
-	env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		mu.Lock()
 		inFlight++
 		most = max(most, inFlight)
@@ -638,7 +685,7 @@ func TestFenceScopes_RefreshesAgainUntilAcked(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	var mu sync.Mutex
 	failures := 0
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if pooler == "srctg-0-inf" && failures < 3 {
@@ -671,7 +718,7 @@ func TestFenceScopes_Deadline(t *testing.T) {
 	env := newCoordinatorEnv(t, held)
 	env.store.acks[fenceAckKey{7, shardC0080}] = true
 	fenceAckMargin = 50 * time.Millisecond
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		if pooler == "orders-80-inf" {
 			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "unreachable")
 		}
@@ -709,7 +756,7 @@ func TestFenceScopes_RetryOfResumedFencesCleansUp(t *testing.T) {
 	env := newCoordinatorEnv(t, fenceRow(7, importOp, tgOrders, 0, fenceStateFencing))
 	env.store.acks[fenceAckKey{7, shardOrders}] = true
 	fenceAckMargin = 50 * time.Millisecond
-	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 
 	c := fence(importOp, "orders", "")
 	c.expectedRoutingVersion = 1 // stale: a resume does not check it
@@ -721,7 +768,7 @@ func TestFenceScopes_RetryOfResumedFencesCleansUp(t *testing.T) {
 
 func TestFenceScopes_CancelledCallerStillCleansUp(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 	ctx, cancel := context.WithCancel(t.Context())
 	out := env.start(ctx, fence(importOp, "orders", ""), time.Minute)
 	require.Eventually(t, func() bool { return len(env.client.callsTo()) > 0 }, 5*time.Second, time.Millisecond)
@@ -764,7 +811,7 @@ func TestFenceScopes_HeldFencedScopeWithANewOne(t *testing.T) {
 	t.Run("a cleanup lifts only the new scope", func(t *testing.T) {
 		env := newCoordinatorEnv(t, held)
 		fenceAckMargin = 50 * time.Millisecond
-		env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+		env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 
 		o := await(t, env.start(t.Context(), call, 10*time.Millisecond))
 		requireRoutingCode(t, o.err, mtrpcpb.Code_DEADLINE_EXCEEDED, "shards [srctg/0-inf] did not acknowledge")
@@ -822,7 +869,7 @@ func TestFenceScopes_Retries(t *testing.T) {
 	t.Run("a second call during the wait behaves as a retry", func(t *testing.T) {
 		env := newCoordinatorEnv(t)
 		block := make(chan struct{})
-		env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+		env.client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 			select {
 			case <-block:
 			case <-ctx.Done():
@@ -846,7 +893,7 @@ func TestFenceScopes_Retries(t *testing.T) {
 
 func TestFenceScopes_UnfenceDuringWait(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshFencesRequest) error { return nil })
+	env.client.setRefresh(func(context.Context, string, *multipoolermanagerdatapb.RefreshCatalogRequest) error { return nil })
 	out := env.start(t.Context(), fence(importOp, "orders", ""), time.Second)
 	require.Eventually(t, func() bool { return len(env.client.callsTo()) > 0 }, 5*time.Second, time.Millisecond)
 	env.store.unfence(env.store.fence(whole(tgOrders)).fenceID)
@@ -943,7 +990,7 @@ func guardrailTimeout() error {
 // lifts the other fences it raised.
 func TestFenceScopes_OneOfSeveralScopesLifted(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		if pooler != "orders-80-inf" {
 			env.store.ackShard(env.shardOf[pooler])
 		}
@@ -961,7 +1008,7 @@ func TestFenceScopes_OneOfSeveralScopesLifted(t *testing.T) {
 
 func TestFenceScopes_ShardSetReadAtCheckTime(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	env.client.setRefresh(func(_ context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		if pooler != "orders-80-inf" {
 			env.store.ackShard(env.shardOf[pooler])
 		}
@@ -1052,7 +1099,10 @@ func TestFenceScopes_ThroughTheCatalog(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expect("^SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY$", nil, nil)
 	// Every read of the acks finds commerce 80-inf's.
-	env.expect("^"+regexp.QuoteMeta(selectFenceAcksSQL)+"$", []string{"fence_id", "shard_id"}, [][]any{{int64(500), int64(12)}})
+	env.expect("^"+regexp.QuoteMeta(selectFenceAcksSQL)+"$", []string{"fence_id", "shard_id", "coordinator_term", "leader_subterm"},
+		[][]any{{int64(500), int64(12), int64(1), int64(0)}})
+	env.expect("^"+regexp.QuoteMeta(selectShardPrimariesSQL)+"$", []string{"shard_id", "coordinator_term", "leader_subterm", "pooler_id"},
+		[][]any{{int64(12), int64(1), int64(0), "multipooler-cell2-commerce-80-inf"}})
 	env.expectCatalogWrite(fenceWriteResults([]any{500, importOp, 3, 12, fenceStateFencing, 6}))
 	// The raise reads the catalog before its insert, with no fence yet.
 	env.qs.PrependQueryPatternOnce("^"+regexp.QuoteMeta(selectFencesSQL)+"$", fenceResult())
@@ -1081,7 +1131,7 @@ func TestUnfenceScopes_NudgesTheLiftedShards(t *testing.T) {
 	env.addServingPrimary(t, "cell1", "srctg", "0-inf", tgSrc)
 	hang := make(chan struct{})
 	defer close(hang)
-	client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshFencesRequest) error {
+	client.setRefresh(func(ctx context.Context, pooler string, _ *multipoolermanagerdatapb.RefreshCatalogRequest) error {
 		switch pooler {
 		case "commerce-80-inf":
 			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "unreachable")

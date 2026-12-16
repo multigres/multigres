@@ -126,6 +126,120 @@
     "expected": "ALTER TABLE tablegroup DROP COLUMN shards, ADD COLUMN reshard INT"
   },
   {
+    "comment": "sharded table: primary shard key and tablegroup",
+    "query": "CREATE TABLE orders (id BIGINT NOT NULL, total INT, PRIMARY SHARD KEY (id)) TABLEGROUP commerce"
+  },
+  {
+    "comment": "primary shard key with a name and a shard index",
+    "query": "CREATE TABLE orders (id BIGINT NOT NULL, PRIMARY SHARD KEY orders_key (id) USING hash) TABLEGROUP commerce"
+  },
+  {
+    "comment": "primary shard key with a shard index and no name",
+    "query": "CREATE TABLE orders (id BIGINT NOT NULL, PRIMARY SHARD KEY (id) USING hash) TABLEGROUP commerce"
+  },
+  {
+    "comment": "sharded table with IF NOT EXISTS and a schema",
+    "query": "CREATE TABLE IF NOT EXISTS app.orders (id BIGINT NOT NULL, PRIMARY SHARD KEY (id)) TABLEGROUP commerce"
+  },
+  {
+    "comment": "the grammar takes a column list; the gateway refuses more than one column",
+    "query": "CREATE TABLE orders (a INT NOT NULL, b INT NOT NULL, PRIMARY SHARD KEY (a, b)) TABLEGROUP commerce"
+  },
+  {
+    "comment": "quoted key, column, index and tablegroup names",
+    "query": "CREATE TABLE orders (\"Id\" BIGINT NOT NULL, PRIMARY SHARD KEY \"Orders Key\" (\"Id\") USING \"Hash\") TABLEGROUP \"Commerce Group\""
+  },
+  {
+    "comment": "the primary shard key is an element like any other and need not be last",
+    "query": "CREATE TABLE orders (PRIMARY SHARD KEY (id), id BIGINT PRIMARY KEY, CONSTRAINT positive CHECK (id > 0)) TABLEGROUP commerce"
+  },
+  {
+    "comment": "TABLEGROUP follows every other trailing clause",
+    "query": "CREATE TABLE orders (id BIGINT NOT NULL, PRIMARY SHARD KEY (id)) WITH (fillfactor = 70) TABLESPACE fast TABLEGROUP commerce",
+    "expected": "CREATE TABLE orders (id BIGINT NOT NULL, PRIMARY SHARD KEY (id)) WITH (fillfactor = 70) TABLESPACE fast TABLEGROUP commerce"
+  },
+  {
+    "comment": "TABLEGROUP alone parses; the gateway decides whether it is allowed",
+    "query": "CREATE TABLE notes (id INT) TABLEGROUP \"default\""
+  },
+  {
+    "comment": "a primary shard key alone parses; the gateway decides whether it is allowed",
+    "query": "CREATE TABLE orders (id BIGINT NOT NULL, PRIMARY SHARD KEY (id))"
+  },
+  {
+    "comment": "SHARD stays usable as an identifier, a column label and a key name",
+    "query": "CREATE TABLE shard (shard INT NOT NULL, PRIMARY SHARD KEY shard (shard) USING shard) TABLEGROUP shard"
+  },
+  {
+    "comment": "SHARD stays usable as a bare column label",
+    "query": "SELECT 1 shard FROM shard",
+    "expected": "SELECT 1 AS shard FROM shard"
+  },
+  {
+    "comment": "PRIMARY KEY is unaffected by the new element",
+    "query": "CREATE TABLE orders (id BIGINT, PRIMARY KEY (id))"
+  },
+  {
+    "comment": "TABLEGROUP must be the last clause",
+    "query": "CREATE TABLE orders (id BIGINT NOT NULL, PRIMARY SHARD KEY (id)) TABLEGROUP commerce TABLESPACE fast",
+    "error": "syntax error at or near \"TABLESPACE\""
+  },
+  {
+    "comment": "TABLEGROUP needs a name",
+    "query": "CREATE TABLE orders (id BIGINT) TABLEGROUP",
+    "error": "syntax error"
+  },
+  {
+    "comment": "a primary shard key needs a column list",
+    "query": "CREATE TABLE orders (id BIGINT, PRIMARY SHARD KEY) TABLEGROUP commerce",
+    "error": "syntax error"
+  },
+  {
+    "comment": "a primary shard key needs at least one column",
+    "query": "CREATE TABLE orders (id BIGINT, PRIMARY SHARD KEY ()) TABLEGROUP commerce",
+    "error": "syntax error"
+  },
+  {
+    "comment": "USING needs a shard index name",
+    "query": "CREATE TABLE orders (id BIGINT, PRIMARY SHARD KEY (id) USING) TABLEGROUP commerce",
+    "error": "syntax error"
+  },
+  {
+    "comment": "a primary shard key is not a named constraint",
+    "query": "CREATE TABLE orders (id BIGINT, CONSTRAINT k PRIMARY SHARD KEY (id)) TABLEGROUP commerce",
+    "error": "syntax error at or near \"SHARD\""
+  },
+  {
+    "comment": "a primary shard key is a table element, not a column constraint",
+    "query": "CREATE TABLE orders (id BIGINT PRIMARY SHARD KEY) TABLEGROUP commerce",
+    "error": "syntax error at or near \"SHARD\""
+  },
+  {
+    "comment": "secondary shard keys are not supported yet",
+    "query": "CREATE TABLE orders (id BIGINT, SHARD KEY by_id (id)) TABLEGROUP commerce",
+    "error": "syntax error"
+  },
+  {
+    "comment": "CREATE TABLE AS takes no tablegroup",
+    "query": "CREATE TABLE orders TABLEGROUP commerce AS SELECT 1",
+    "error": "syntax error"
+  },
+  {
+    "comment": "a partition takes no tablegroup of its own",
+    "query": "CREATE TABLE orders_1 PARTITION OF orders FOR VALUES IN (1) TABLEGROUP commerce",
+    "error": "syntax error at or near \"TABLEGROUP\""
+  },
+  {
+    "comment": "a typed table takes no tablegroup",
+    "query": "CREATE TABLE orders OF order_type TABLEGROUP commerce",
+    "error": "syntax error at or near \"TABLEGROUP\""
+  },
+  {
+    "comment": "ALTER TABLE cannot add a primary shard key",
+    "query": "ALTER TABLE orders ADD PRIMARY SHARD KEY (id)",
+    "error": "syntax error"
+  },
+  {
     "comment": "SHARDS needs at least one range",
     "query": "CREATE TABLEGROUP commerce SHARDS ()",
     "error": "syntax error"

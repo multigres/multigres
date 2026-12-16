@@ -142,13 +142,18 @@ service MultipoolerManager {
   //     new routing version V. Scopes the operation already holds FENCED are
   //     skipped; scopes it holds FENCING (an earlier call that did not
   //     finish) are kept with the acks they already have.
-  //  2. It calls RefreshFences(V, drain_timeout) on the routing primary of
+  //  2. It calls RefreshCatalog(V, drain_timeout) on the routing primary of
   //     every shard in scope, in parallel, and waits until each such shard
   //     has acknowledged its fence (AckFences). A tablegroup fence needs an
   //     ack from every shard of the tablegroup that is preparing or active,
-  //     read when the acks are checked; a retired shard needs none. Shards
-  //     still missing an ack are refreshed again with backoff, finding their
-  //     primary again each time.
+  //     read when the acks are checked; a retired shard needs none. An ack
+  //     counts only if it was sent under the consensus rule the shard's
+  //     primary registered (RegisterShardPrimary), or a newer one, so a
+  //     primary deposed before a newer one registered cannot ack for the
+  //     shard. Shards still missing an ack are refreshed again with backoff,
+  //     finding their primary again each time: the routing primary the
+  //     topology names, or, when it advertises an older rule than the
+  //     registered one, the registered pooler.
   //  3. One catalog write moves every fence of the call to FENCED, at one new
   //     routing version, which the call returns.
   //
@@ -199,17 +204,19 @@ service MultipoolerManager {
   // not the catalog's routing version (see UnfenceScopesRequest); a fence set
   // after it returns FAILED_PRECONDITION.
   //
-  // Once the delete commits, it calls RefreshFences on the routing primary of
+  // Once the delete commits, it calls RefreshCatalog on the routing primary of
   // every shard of the lifted scopes, in parallel and for at most 5 seconds,
   // so they reopen at once. It returns success whatever those calls do: a
   // primary that misses it stays closed until its next periodic re-read.
   rpc UnfenceScopes(multipoolermanagerdata.UnfenceScopesRequest)
       returns (multipoolermanagerdata.UnfenceScopesResponse);
 
-  // RefreshFences makes this pooler read the admission fences from its
-  // database's catalog primary (GetRoutingSnapshot; the catalog primary reads
-  // its own catalog) and apply the ones on its scope: its whole tablegroup,
-  // or its shard. Served by every pooler, managed or unmanaged.
+  // RefreshCatalog makes this pooler read its database's catalog snapshot
+  // from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+  // its own catalog) and apply what it holds for the pooler: the admission
+  // fences on its scope (its whole tablegroup, or its shard). A catalog
+  // writer calls it on the poolers that must see its change before it relies
+  // on it. Served by every pooler, managed or unmanaged.
   //
   // A primary pooler that the read finds fenced refuses new application
   // work with MTF02, keeps serving existing reserved connections and drains:
@@ -241,12 +248,12 @@ service MultipoolerManager {
   // UNAVAILABLE; if it refuses an ack, with its INVALID_ARGUMENT or
   // FAILED_PRECONDITION. Either way the gate stays closed. Replicas record no
   // ack.
-  rpc RefreshFences(multipoolermanagerdata.RefreshFencesRequest)
-      returns (multipoolermanagerdata.RefreshFencesResponse);
+  rpc RefreshCatalog(multipoolermanagerdata.RefreshCatalogRequest)
+      returns (multipoolermanagerdata.RefreshCatalogResponse);
 
   // AckFences records that the sender's shard is drained for each fence: the
   // sender is a routing-primary pooler whose fence gate closed after a drain,
-  // in the gate epoch in which it read the fences (see RefreshFences).
+  // in the gate epoch in which it read the fences (see RefreshCatalog).
   // Served only by the catalog primary; a pooler of the catalog shard that is
   // not its elected primary answers UNAVAILABLE, for the sender to find the
   // primary and ask again, and a pooler off the catalog shard answers
@@ -258,6 +265,20 @@ service MultipoolerManager {
   // fence's scope fails the call with FAILED_PRECONDITION.
   rpc AckFences(multipoolermanagerdata.AckFencesRequest)
       returns (multipoolermanagerdata.AckFencesResponse);
+
+  // RegisterShardPrimary records in the catalog that the sender is its
+  // shard's primary under consensus_rule. The catalog keeps one registration
+  // per shard, the one under the newest rule: a registration under an older
+  // rule than the recorded one changes nothing, so the row names the newest
+  // primary that has registered, which after a failover is the old one until
+  // the new one registers. A shard the catalog does not hold answers
+  // NOT_FOUND. A routing primary registers when it becomes primary, and reads
+  // its fences only once it has (RefreshCatalog), or once the catalog has
+  // answered NOT_FOUND or UNIMPLEMENTED, while it keeps trying. Served only by
+  // the catalog primary, as AckFences; a catalog primary on which the catalog
+  // was never created answers NOT_FOUND.
+  rpc RegisterShardPrimary(multipoolermanagerdata.RegisterShardPrimaryRequest)
+      returns (multipoolermanagerdata.RegisterShardPrimaryResponse);
 
   //
   // PostgreSQL Configuration Reload
@@ -340,6 +361,25 @@ service MultipoolerManager {
   // off the catalog shard answers FAILED_PRECONDITION.
   rpc GetRoutingSnapshot(multipoolermanagerdata.GetRoutingSnapshotRequest)
       returns (multipoolermanagerdata.GetRoutingSnapshotResponse);
+
+  // GetSchemaCatalog returns the user schema of this pooler's database: every
+  // relation the schema token covers, with its columns, indexes and
+  // constraints, together with the schema token of the same read. Gateways
+  // keep the result cached and call it again when the health stream reports a
+  // schema_token that differs from the last one this pooler reported.
+  //
+  // The token is computed as the health stream's is, so it equals the token
+  // the stream reports once the stream has caught up with the schema, and
+  // like it is comparable only with other tokens from this pooler. Everything
+  // is identified by name, never by relation OID.
+  //
+  // Served by a managed pooler that is the elected primary of its shard: only
+  // the primary accepts DDL, so only its schema is current. Any other managed
+  // pooler answers FAILED_PRECONDITION, for the caller to find the primary and
+  // ask again. An unmanaged pooler computes no schema token and does not serve
+  // the call (UNIMPLEMENTED).
+  rpc GetSchemaCatalog(multipoolermanagerdata.GetSchemaCatalogRequest)
+      returns (multipoolermanagerdata.GetSchemaCatalogResponse);
 
   // ManagerHealthStream is a bidirectional health stream between orchestrator
   // and pooler.

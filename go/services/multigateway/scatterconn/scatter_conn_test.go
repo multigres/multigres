@@ -715,6 +715,52 @@ func TestScatterConn_Portal_ExistingReservedConnNoReserveReasons(t *testing.T) {
 		"a portal reaching the backend on the reused reservation answers it, even though it was not sent as a real BeginQuery")
 }
 
+// TestScatterConn_Portal_ExistingReservationPromotedByDeferredBegin: a
+// deferred BEGIN (user or the pipeline's synthetic one) whose first routed
+// statement is a portal reaching a backend already pinned for a
+// non-transactional reason (temp table, advisory lock) must promote that
+// reservation to a transaction and carry the BEGIN text on the portal RPC —
+// mirroring StreamExecute's Case 1. Dropping it would run the statement in
+// autocommit on the pinned backend and silently lose the transaction.
+func TestScatterConn_Portal_ExistingReservationPromotedByDeferredBegin(t *testing.T) {
+	gw := &mockGateway{
+		callbackResult: &sqltypes.Result{CommandTag: "SELECT 1"},
+		portalReturnState: &querypb.ReservedState{
+			ReservedConnectionId: 42,
+			PoolerId:             &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"},
+			ReservationReasons:   protoutil.ReasonTempTable | protoutil.ReasonTransaction,
+		},
+	}
+	sc := NewScatterConn(gw, slog.Default())
+	state := handler.NewMultigatewayConnectionState()
+	conn := newTestConn()
+	conn.SetTxnStatus(protocol.TxnStatusInBlock) // BEGIN accepted, deferred
+	state.PendingBeginQuery = "BEGIN ISOLATION LEVEL SERIALIZABLE"
+
+	target := protoutil.NewTarget("", "tg1", "", querypb.Mode_MODE_WRITABLE)
+	state.SetReservedConnection(target, &querypb.ReservedState{
+		ReservedConnectionId: 42,
+		PoolerId:             &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"},
+		ReservationReasons:   protoutil.ReasonTempTable, // pinned, but not transactional
+	})
+
+	err := sc.PortalStreamExecute(context.Background(), "tg1", "", conn, state,
+		testPortalInfo(), 0, false,
+		engine.PlanExecInfo{}, false,
+		func(_ context.Context, _ *sqltypes.Result) error { return nil })
+
+	require.NoError(t, err)
+	require.True(t, gw.portalCalled)
+	require.Equal(t, uint64(42), gw.portalOpts.GetReservedConnectionId(),
+		"the transaction must start on the already-pinned backend")
+	require.NotNil(t, gw.portalReservationOps, "the deferred BEGIN must ride the portal RPC")
+	require.True(t, protoutil.HasTransactionReason(gw.portalReservationOps.GetReasons()),
+		"the reservation must be promoted to a transaction")
+	require.Equal(t, "BEGIN ISOLATION LEVEL SERIALIZABLE", gw.portalReservationOps.GetBeginQuery(),
+		"the user's BEGIN text (options included) must be sent, not dropped")
+	require.Empty(t, state.PendingBeginQuery)
+}
+
 // TestScatterConn_Portal_LogicalReplicationSlotReservesViaPortalRPC verifies
 // the logical-replication reservation reason is carried on the portal RPC
 // when a portal creating a logical replication slot is the first statement

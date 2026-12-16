@@ -40,15 +40,15 @@ import (
 // the catalog shard included, must run while that shard is fenced.
 //
 // The manager decides whether the pooler is fenced, from a catalog snapshot it
-// reads, and applies the answer with ApplyFence. The gate is fail-closed: once
+// reads, and applies the answer with ApplyCatalogRead. The gate is fail-closed: once
 // armed (EnableFenceGate), and again each time the pooler becomes primary, it
-// is unread, refusing new work until the next fence read is applied, because a
+// is unread, refusing new work until the next catalog read is applied, because a
 // fence may have been raised while the pooler was not reading. Replicas are
 // not fenced: the gate is consulted only while the routing role is PRIMARY.
 //
-// Fence reads may run concurrently (a RefreshFences call and the manager's
+// Catalog reads may run concurrently (a RefreshCatalog call and the manager's
 // background reader); the gate orders them. Every transition is made under
-// s.mu, and ApplyFence makes two checks before it applies a read, each
+// s.mu, and ApplyCatalogRead makes two checks before it applies a read, each
 // against a stale read of its own kind:
 //
 //   - The epoch refuses a read that began before the pooler last became
@@ -85,7 +85,7 @@ import (
 // sealed, and the next read that finds the fence drains again. Because a
 // closed gate on a primary is a drained one, it is what the manager records
 // in the catalog as an ack of the fence (FenceClosedOnPrimary; manager
-// fence_refresh.go); a draining gate, or a replica's closed one, is not.
+// catalog_refresh.go); a draining gate, or a replica's closed one, is not.
 //
 // Transitions, each under s.mu:
 //
@@ -124,17 +124,17 @@ const (
 	// fenceGateOff: the gate never refuses anything. A server is built with
 	// it off, and minigres, which has nothing to fence, leaves it off.
 	fenceGateOff fenceGateState = iota
-	// fenceGateUnread: no fence read has been applied since the gate was
+	// fenceGateUnread: no catalog read has been applied since the gate was
 	// armed or the pooler last became primary. A primary refuses new work.
 	fenceGateUnread
-	// fenceGateOpen: the last fence read applied found no fence on the
+	// fenceGateOpen: the last catalog read applied found no fence on the
 	// pooler's scope.
 	fenceGateOpen
-	// fenceGateDraining: the last fence read applied found a fence, and the
+	// fenceGateDraining: the last catalog read applied found a fence, and the
 	// fence drain it started is running. A primary refuses new work, except
 	// single queries during stage 1 of the drain.
 	fenceGateDraining
-	// fenceGateClosed: the last fence read applied found a fence, and the
+	// fenceGateClosed: the last catalog read applied found a fence, and the
 	// pooler is drained (or was a replica when the gate closed). A primary
 	// refuses new work.
 	fenceGateClosed
@@ -158,16 +158,16 @@ type fenceGate struct {
 	failedSeal *bool
 	// epoch advances on every reset to unread, which is when the pooler
 	// becomes primary. A read takes it before it reads the catalog, and
-	// ApplyFence refuses the read (ABORTED) when it has changed: the read
+	// ApplyCatalogRead refuses the read (ABORTED) when it has changed: the read
 	// began before the promotion (see the checks at the top of this file).
 	epoch       uint64
 	unreadSince time.Time // set at the reset, not the first failed retry
-	// floor is the position of the newest snapshot a read applied. ApplyFence
+	// floor is the position of the newest snapshot a read applied. ApplyCatalogRead
 	// refuses a read of an older one (UNAVAILABLE): a deposed catalog primary
 	// may still answer (see the checks at the top of this file). Resets keep
 	// it.
 	floor shardingcatalog.Position
-	// changed receives a value when the fence reader has something to do: the
+	// changed receives a value when the catalog reader has something to do: the
 	// gate was armed or reset, or it closed. Buffered, so a signal is never
 	// lost and never blocks.
 	changed chan struct{}
@@ -213,7 +213,7 @@ func (g *fenceGate) endDrain() {
 }
 
 // reset makes the gate unread, cancelling any drain, advances its epoch and
-// wakes the fence reader.
+// wakes the catalog reader.
 func (g *fenceGate) reset() {
 	g.endDrain()
 	g.state = fenceGateUnread
@@ -222,7 +222,7 @@ func (g *fenceGate) reset() {
 	g.notify()
 }
 
-// notify wakes the fence reader (see QueryPoolerServer.FenceGateChanged).
+// notify wakes the catalog reader (see QueryPoolerServer.FenceGateChanged).
 func (g *fenceGate) notify() {
 	select {
 	case g.changed <- struct{}{}:
@@ -263,6 +263,23 @@ func (s *QueryPoolerServer) checkFenceLocked(kind RequestKind) error {
 	return mterrors.MTF02.New()
 }
 
+// checkRaisedFenceLocked refuses with MTF02 a new request that a draining or
+// closed fence gate refuses on a primary, before the not-serving drain is
+// consulted (see StartRequest). An unread gate is left to checkFenceLocked.
+// Caller must hold s.mu.
+func (s *QueryPoolerServer) checkRaisedFenceLocked(kind RequestKind) error {
+	if s.routingRole != servingstate.RoutingRolePrimary {
+		return nil
+	}
+	if s.fence.state != fenceGateDraining && s.fence.state != fenceGateClosed {
+		return nil
+	}
+	if s.fence.admits(kind) {
+		return nil
+	}
+	return mterrors.MTF02.New()
+}
+
 // startUnfencedRequest admits a request as StartRequest does, except that the
 // fence gate does not apply: for requests that run no application work. A
 // fence closes its scope to work that reads or writes the data being moved;
@@ -286,7 +303,7 @@ func (s *QueryPoolerServer) startUnfencedRequest(target *query.Target, kind Requ
 }
 
 // EnableFenceGate arms the fence gate, unread, so a primary refuses new
-// application work until the first fence read is applied. The manager calls it
+// application work until the first catalog read is applied. The manager calls it
 // once, at construction, unless the pooler has nothing to fence (minigres).
 func (s *QueryPoolerServer) EnableFenceGate() {
 	s.mu.Lock()
@@ -333,8 +350,8 @@ func (s *QueryPoolerServer) releaseFailedSealLocked() {
 	}
 }
 
-// FenceEpoch returns the gate's epoch. A fence read takes it before it reads
-// the catalog and passes it to ApplyFence.
+// FenceEpoch returns the gate's epoch. A catalog read takes it before it reads
+// the catalog and passes it to ApplyCatalogRead.
 func (s *QueryPoolerServer) FenceEpoch() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -342,17 +359,17 @@ func (s *QueryPoolerServer) FenceEpoch() uint64 {
 }
 
 // FenceGateChanged returns the channel that receives a value whenever the gate
-// becomes unread or closes, which is when the fence reader has a read to do or
+// becomes unread or closes, which is when the catalog reader has a read to do or
 // a re-read to schedule.
 func (s *QueryPoolerServer) FenceGateChanged() <-chan struct{} {
 	return s.fence.changed
 }
 
-// FenceReadState reports what the gate of a primary needs from the fence
+// CatalogReadState reports what the gate of a primary needs from the fence
 // reader: unread, a read before it admits work again; closed (draining or
 // closed), a periodic re-read, so an unfence it missed is eventually applied.
 // Both are false on a replica and on a gate that is off or open.
-func (s *QueryPoolerServer) FenceReadState() (unreadSince time.Time, closed bool, epoch uint64) {
+func (s *QueryPoolerServer) CatalogReadState() (unreadSince time.Time, closed bool, epoch uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.routingRole != servingstate.RoutingRolePrimary {
@@ -378,8 +395,8 @@ func (s *QueryPoolerServer) FenceClosedOnPrimary(epoch uint64) bool {
 	return s.routingRole == servingstate.RoutingRolePrimary && s.fence.state == fenceGateClosed && s.fence.epoch == epoch
 }
 
-// FenceRead is one read of the fences on the pooler's scope, for ApplyFence.
-type FenceRead struct {
+// CatalogRead is one read of the fences on the pooler's scope, for ApplyCatalogRead.
+type CatalogRead struct {
 	// Epoch is the gate's epoch (FenceEpoch), taken before the catalog was
 	// read.
 	Epoch uint64
@@ -390,7 +407,7 @@ type FenceRead struct {
 	Fenced bool
 }
 
-// ApplyFence applies a fence read (see the transitions at the top of this
+// ApplyCatalogRead applies a catalog read (see the transitions at the top of this
 // file): a fence closes the gate, otherwise it opens. It fails, applying
 // nothing, with ABORTED when the read was taken before the gate was last
 // reset, and with UNAVAILABLE when the snapshot read is older than the floor;
@@ -402,12 +419,12 @@ type FenceRead struct {
 // The drain is not bound to ctx: a caller that gives up must not leave
 // reserved connections open on a pooler that refuses new work. A read that
 // finds a drain running waits for it to end, bounded by ctx. When the drain
-// ApplyFence ran or waited for is cancelled, ApplyFence fails with ABORTED;
+// ApplyCatalogRead ran or waited for is cancelled, ApplyCatalogRead fails with ABORTED;
 // when it failed, with its ErrDrainIncomplete (UNAVAILABLE), and the gate
 // stays draining: it refuses all new work, and the next read that finds the
-// fence drains again. ApplyFence returns nil once the gate is open, or closed
+// fence drains again. ApplyCatalogRead returns nil once the gate is open, or closed
 // and drained.
-func (s *QueryPoolerServer) ApplyFence(ctx context.Context, read FenceRead, drainTimeout time.Duration) error {
+func (s *QueryPoolerServer) ApplyCatalogRead(ctx context.Context, read CatalogRead, drainTimeout time.Duration) error {
 	s.mu.Lock()
 	g := &s.fence
 	if g.state == fenceGateOff {
@@ -506,7 +523,7 @@ func (s *QueryPoolerServer) ApplyFence(ctx context.Context, read FenceRead, drai
 	return nil
 }
 
-// errFenceDrainCancelled is ApplyFence's answer when the drain it ran or
+// errFenceDrainCancelled is ApplyCatalogRead's answer when the drain it ran or
 // joined was cancelled: the caller reads the fences again.
 func errFenceDrainCancelled() error {
 	return mterrors.New(mtrpcpb.Code_ABORTED, "the fence drain was cancelled: the pooler's role changed or its fence was lifted; read the fences again")

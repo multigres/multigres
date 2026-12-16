@@ -132,7 +132,13 @@ func (h *MultigatewayHandler) executeWithImplicitTransaction(
 
 	// If already in a transaction, don't inject BEGIN at start
 	needsBegin := !conn.IsInTransaction()
-	isImplicitTx := false
+	// An implicit pipeline transaction opened by the extended protocol IS the
+	// implicit block this machine manages — adopt it as such, so the batch's
+	// transaction statements get their implicit-block semantics at the moment
+	// they execute (BEGIN adopts, COMMIT/ROLLBACK warn, savepoints refuse) and
+	// the batch's end commits it, exactly as exec_simple_query does for a
+	// simple query arriving mid-pipeline.
+	isImplicitTx := state.InImplicitPipelineTxn()
 
 	// heldCommandTag stores the CommandTag (e.g., "SELECT 42", "INSERT 0 1") from the
 	// last statement's final callback when we're in an implicit transaction. We hold it
@@ -182,6 +188,11 @@ func (h *MultigatewayHandler) executeWithImplicitTransaction(
 		if ast.IsBeginStatement(stmt) {
 			wasImplicitTx := isImplicitTx
 			isImplicitTx = false
+			// The block is explicit from here on; neither this batch's end nor
+			// a pipeline's Sync may commit it. Cleared here, at execution time:
+			// a BEGIN later in the batch that an earlier failure prevents from
+			// running must leave the pipeline transaction's conclusion intact.
+			state.SetImplicitPipelineTxn(false)
 			if txStmt, ok := stmt.(*ast.TransactionStmt); ok && txStmt.Options != nil && len(txStmt.Options.Items) > 0 {
 				if state.PendingBeginQuery != "" {
 					// BEGIN still deferred — adopt the user's isolation level / access mode.

@@ -148,7 +148,7 @@ func TestMultigateway_UnsafeStatementRejection_ExtendedProtocol(t *testing.T) {
 
 	// pgx uses the extended query protocol by default for parameterized
 	// queries. Using pgx.QueryExecModeDescribeExec forces Parse/Describe
-	// before Execute, exercising the extended-protocol (IsPortal) Plan path.
+	// before Execute, exercising the extended-protocol (portal) Plan path.
 	tests := []struct {
 		name    string
 		sql     string

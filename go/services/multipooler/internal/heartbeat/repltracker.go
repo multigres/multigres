@@ -43,6 +43,18 @@ func NewReplTracker(queryService executor.InternalQueryService, logger *slog.Log
 	return &ReplTracker{hw: hw, hr: hr, sw: switcher.NewRoleSwitcher(hw, hr)}
 }
 
+// NewReplTrackerWriteOnce creates a ReplTracker whose writer writes the
+// heartbeat row once each time this pooler becomes the writable leader,
+// retrying until it succeeds, instead of every interval. The reader runs
+// otherwise, as with NewReplTracker.
+//
+// It is for a static leader (Minigres); see NewWriteOnceWriter.
+func NewReplTrackerWriteOnce(queryService executor.InternalQueryService, logger *slog.Logger, shardID []byte, poolerID string, intervalMs int) *ReplTracker {
+	hw := NewWriteOnceWriter(queryService, logger, shardID, poolerID, intervalMs)
+	hr := NewReader(queryService, logger, shardID)
+	return &ReplTracker{hw: hw, hr: hr, sw: switcher.NewRoleSwitcher(hw, hr)}
+}
+
 // newReplTrackerWithReaderInterval creates a ReplTracker with a custom reader interval for testing.
 func newReplTrackerWithReaderInterval(queryService executor.InternalQueryService, logger *slog.Logger, shardID []byte, poolerID string, intervalMs int, readerInterval time.Duration) *ReplTracker {
 	hw := NewWriter(queryService, logger, shardID, poolerID, intervalMs)

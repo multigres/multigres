@@ -363,8 +363,8 @@ func (c *Client) UnfenceScopes(ctx context.Context, pooler *clustermetadatapb.Mu
 	return conn.managerClient.UnfenceScopes(ctx, request)
 }
 
-// RefreshFences makes a pooler read and apply the admission fences on its scope.
-func (c *Client) RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+// RefreshCatalog makes a pooler read and apply the admission fences on its scope.
+func (c *Client) RefreshCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	conn, closer, err := c.dialPersistent(ctx, pooler)
 	if err != nil {
 		return nil, err
@@ -373,7 +373,7 @@ func (c *Client) RefreshFences(ctx context.Context, pooler *clustermetadatapb.Mu
 		_ = closer()
 	}()
 
-	return conn.managerClient.RefreshFences(ctx, request)
+	return conn.managerClient.RefreshCatalog(ctx, request)
 }
 
 // AckFences records on the catalog primary pooler that the sender's shard is drained for each fence.
@@ -387,6 +387,19 @@ func (c *Client) AckFences(ctx context.Context, pooler *clustermetadatapb.Multip
 	}()
 
 	return conn.managerClient.AckFences(ctx, request)
+}
+
+// RegisterShardPrimary records on the catalog primary pooler that the sender is its shard's primary.
+func (c *Client) RegisterShardPrimary(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error) {
+	conn, closer, err := c.dialPersistent(ctx, pooler)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = closer()
+	}()
+
+	return conn.managerClient.RegisterShardPrimary(ctx, request)
 }
 
 //

@@ -82,7 +82,7 @@ type FakeClient struct {
 	DeleteRoutingRulesResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.DeleteRoutingRulesResponse
 	FenceScopesResponses                map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse
 	UnfenceScopesResponses              map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse
-	RefreshFencesResponses              map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshFencesResponse
+	RefreshCatalogResponses             map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse
 	ReloadConfigResponses               map[topoclient.ComponentID]*multipoolermanagerdatapb.ReloadConfigResponse
 	ListTableGroupsResponses            map[topoclient.ComponentID]*multipoolermanagerdatapb.ListTableGroupsResponse
 
@@ -112,6 +112,11 @@ type FakeClient struct {
 	// AckFencesErr, if set, fails every AckFences call, while the pooler's
 	// other methods still answer.
 	AckFencesErr error
+	// RegisterShardPrimaryRequests records every RegisterShardPrimary
+	// request, failed ones included, in call order.
+	RegisterShardPrimaryRequests []*multipoolermanagerdatapb.RegisterShardPrimaryRequest
+	// RegisterShardPrimaryErr, if set, fails every RegisterShardPrimary call.
+	RegisterShardPrimaryErr error
 
 	// OnManagerHealthStream, if set, is called after each FakeManagerHealthStream
 	// is created. Tests use this to capture the stream and inject snapshots.
@@ -140,7 +145,7 @@ func NewFakeClient() *FakeClient {
 		DeleteRoutingRulesResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.DeleteRoutingRulesResponse),
 		FenceScopesResponses:                make(map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse),
 		UnfenceScopesResponses:              make(map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse),
-		RefreshFencesResponses:              make(map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshFencesResponse),
+		RefreshCatalogResponses:             make(map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse),
 		ReloadConfigResponses:               make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ReloadConfigResponse),
 		ListTableGroupsResponses:            make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ListTableGroupsResponse),
 		Errors:                              make(map[topoclient.ComponentID]error),
@@ -663,9 +668,9 @@ func (f *FakeClient) UnfenceScopes(ctx context.Context, pooler *clustermetadatap
 	return &multipoolermanagerdatapb.UnfenceScopesResponse{}, nil
 }
 
-func (f *FakeClient) RefreshFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshFencesRequest) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+func (f *FakeClient) RefreshCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RefreshCatalogRequest) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	poolerID := f.getPoolerID(pooler)
-	f.logCall("RefreshFences", poolerID)
+	f.logCall("RefreshCatalog", poolerID)
 
 	if err := f.checkError(poolerID); err != nil {
 		return nil, err
@@ -673,10 +678,10 @@ func (f *FakeClient) RefreshFences(ctx context.Context, pooler *clustermetadatap
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if resp, ok := f.RefreshFencesResponses[poolerID]; ok {
+	if resp, ok := f.RefreshCatalogResponses[poolerID]; ok {
 		return resp, nil
 	}
-	return &multipoolermanagerdatapb.RefreshFencesResponse{}, nil
+	return &multipoolermanagerdatapb.RefreshCatalogResponse{}, nil
 }
 
 func (f *FakeClient) AckFences(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.AckFencesRequest) (*multipoolermanagerdatapb.AckFencesResponse, error) {
@@ -694,6 +699,40 @@ func (f *FakeClient) AckFences(ctx context.Context, pooler *clustermetadatapb.Mu
 		return nil, err
 	}
 	return &multipoolermanagerdatapb.AckFencesResponse{}, nil
+}
+
+// RegisterShardPrimary records the request and answers success, unless
+// RegisterShardPrimaryErr or an error injected for the pooler is set.
+func (f *FakeClient) RegisterShardPrimary(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error) {
+	poolerID := f.getPoolerID(pooler)
+	f.logCall("RegisterShardPrimary", poolerID)
+	f.mu.Lock()
+	f.RegisterShardPrimaryRequests = append(f.RegisterShardPrimaryRequests, req)
+	regErr := f.RegisterShardPrimaryErr
+	f.mu.Unlock()
+	if regErr != nil {
+		return nil, regErr
+	}
+	if err := f.checkError(poolerID); err != nil {
+		return nil, err
+	}
+	return &multipoolermanagerdatapb.RegisterShardPrimaryResponse{}, nil
+}
+
+// SetRegisterShardPrimaryError sets the error every RegisterShardPrimary call
+// returns; nil clears it.
+func (f *FakeClient) SetRegisterShardPrimaryError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.RegisterShardPrimaryErr = err
+}
+
+// GetRegisterShardPrimaryRequests returns a copy of the RegisterShardPrimary
+// requests made so far.
+func (f *FakeClient) GetRegisterShardPrimaryRequests() []*multipoolermanagerdatapb.RegisterShardPrimaryRequest {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return slices.Clone(f.RegisterShardPrimaryRequests)
 }
 
 // SetAckFencesError sets the error every AckFences call returns; nil clears it.

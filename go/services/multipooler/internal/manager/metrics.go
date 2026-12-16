@@ -142,6 +142,14 @@ type managerMetrics struct {
 	// every monitor tick, so a failure count that keeps rising is a primary
 	// refusing to serve.
 	servingPrimaryEnsures metric.Int64Counter
+
+	// shardPrimaryRegistrationWait is how long a routing primary's catalog read
+	// waited for its registration as its shard's primary in the catalog,
+	// labelled by status: registered, or timed_out when the wait hit its
+	// bound. The registration is a catalog write, so a catalog shard that
+	// cannot commit keeps every new primary unread (MTF02); that shows here as
+	// timed_out samples, one per wait bound, for as long as it lasts.
+	shardPrimaryRegistrationWait metric.Float64Histogram
 }
 
 // failoverSlotReadiness is a (ready, total) pair published atomically as a
@@ -258,16 +266,23 @@ func newManagerMetrics() (*managerMetrics, error) {
 		metric.WithUnit("{ensure}"),
 	)
 
+	registrationWait, registrationWaitErr := meter.Float64Histogram(
+		"mg.pooler.fence.shard_primary_registration_wait.duration",
+		metric.WithDescription("Time a routing primary's fence read waited for its registration as its shard's primary in the catalog, labelled by status (registered, timed_out)"),
+		metric.WithUnit("s"),
+	)
+
 	m := &managerMetrics{
-		rewindCheckpointWait:        wait,
-		rewindExecutionDuration:     exec,
-		logicalFailoverDuration:     failoverDuration,
-		logicalFailoverCount:        failoverCount,
-		logicalFailoverSlotsDropped: slotsDropped,
-		routingRules:                routingRules,
-		servingPrimaryEnsures:       ensures,
+		rewindCheckpointWait:         wait,
+		rewindExecutionDuration:      exec,
+		logicalFailoverDuration:      failoverDuration,
+		logicalFailoverCount:         failoverCount,
+		logicalFailoverSlotsDropped:  slotsDropped,
+		routingRules:                 routingRules,
+		servingPrimaryEnsures:        ensures,
+		shardPrimaryRegistrationWait: registrationWait,
 	}
-	errs := []error{waitErr, execErr, failoverDurationErr, failoverCountErr, slotsDroppedErr, routingRulesErr, ensuresErr}
+	errs := []error{waitErr, execErr, failoverDurationErr, failoverCountErr, slotsDroppedErr, routingRulesErr, ensuresErr, registrationWaitErr}
 
 	// Steady-state failover-slot readiness, labelled by status (ready/unready),
 	// so an operator can see whether a node is failover-ready before it is ever
@@ -381,4 +396,18 @@ func (m *managerMetrics) recordServingPrimaryEnsure(ctx context.Context, err err
 		status = "failure"
 	}
 	m.servingPrimaryEnsures.Add(ctx, 1, metric.WithAttributes(attribute.String("status", status)))
+}
+
+// recordShardPrimaryRegistrationWait records how long a catalog read waited for
+// the shard primary registration, and whether it was registered or the wait
+// timed out. Nil-receiver safe.
+func (m *managerMetrics) recordShardPrimaryRegistrationWait(ctx context.Context, registered bool, d time.Duration) {
+	if m == nil || m.shardPrimaryRegistrationWait == nil {
+		return
+	}
+	status := "registered"
+	if !registered {
+		status = "timed_out"
+	}
+	m.shardPrimaryRegistrationWait.Record(ctx, d.Seconds(), metric.WithAttributes(attribute.String("status", status)))
 }

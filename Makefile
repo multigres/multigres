@@ -68,7 +68,7 @@ PROTO_SRCS = $(shell find proto -name '*.proto')
 PROTO_GO_OUTS = pb
 
 # Proto source files for TypeScript generation (exclude google vendor protos)
-PROTO_TS_SRCS = $(MTROOT)/proto/multiadminservice.proto $(MTROOT)/proto/migratorservice.proto $(MTROOT)/proto/clustermetadata.proto $(MTROOT)/proto/consensus_state.proto $(MTROOT)/proto/pooler_signals.proto $(MTROOT)/proto/multigatewaymanagerdata.proto $(MTROOT)/proto/multipoolermanagerdata.proto $(MTROOT)/proto/shardingcatalog.proto
+PROTO_TS_SRCS = $(MTROOT)/proto/multiadminservice.proto $(MTROOT)/proto/migratorservice.proto $(MTROOT)/proto/clustermetadata.proto $(MTROOT)/proto/consensus_state.proto $(MTROOT)/proto/pooler_signals.proto $(MTROOT)/proto/multigatewaymanagerdata.proto $(MTROOT)/proto/multipoolermanagerdata.proto $(MTROOT)/proto/schemacatalog.proto $(MTROOT)/proto/shardingcatalog.proto
 TS_PROTO_ES_PLUGIN = $(MTROOT)/web/multiadmin/node_modules/.bin/protoc-gen-es
 TS_CONNECT_ES_PLUGIN = $(MTROOT)/web/multiadmin/node_modules/.bin/protoc-gen-connect-es
 TS_PROTO_OUT = $(MTROOT)/web/multiadmin/lib/api/generated
@@ -158,6 +158,11 @@ pgcatalog: ## Generate the builtin PostgreSQL catalog tables.
 # builds leave them out. faultinject lets end-to-end tests inject faults (see
 # go/common/faultinject; without the tag its calls compile away).
 TEST_BUILD_TAGS := faultinject
+
+# Regenerate golden files: tests using go/tools/testgolden rewrite them instead
+# of comparing. Review the diff before committing.
+update-golden: ## Regenerate golden test files (review the diff afterwards).
+	UPDATE_GOLDEN=1 go test -short $$(grep -rl --include='*_test.go' 'testgolden.Check' go | xargs -n1 dirname | sort -u | sed 's|^|./|')
 
 # Build Go binaries only (debug, with symbols)
 build: ## Build Go binaries (debug, with symbols).

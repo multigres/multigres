@@ -21,6 +21,7 @@ import "consensus_state.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "pooler_signals.proto";
+import "schemacatalog.proto";
 import "shardingcatalog.proto";
 
 option go_package = "github.com/multigres/multigres/go/pb/multipoolermanagerdata";
@@ -1031,6 +1032,38 @@ message GetRoutingSnapshotResponse {
   clustermetadata.RuleNumber consensus_rule = 5;
 }
 
+// GetSchemaCatalogRequest asks a shard's primary for the user schema of its
+// database.
+message GetSchemaCatalogRequest {
+}
+
+// GetSchemaCatalogResponse is the user schema and the schema token it
+// corresponds to.
+//
+// The relations are read in one REPEATABLE READ transaction, the one the token
+// is computed in. The texts PostgreSQL deparses (definitions, expressions) are
+// read from its catalog caches, which see every commit, so DDL that commits
+// during the read can show in them without being in schema_token. The primary
+// then reports a different token on its health stream, and the caller reads
+// again.
+message GetSchemaCatalogResponse {
+  // schema_token is the schema token of this read, never empty. It is
+  // comparable only with other tokens from the same pooler: the ones on its
+  // health stream (StreamPoolerHealthResponse.schema_token) and in its earlier
+  // responses.
+  string schema_token = 1;
+  // relations is every relation of the user schema, ordered by schema name and
+  // then name, both bytewise. It has the relation kinds and schemas the token
+  // covers: tables, partitioned tables, views, materialized views and foreign
+  // tables, outside the pg_* schemas, information_schema and the multigres
+  // schema.
+  repeated schemacatalog.Relation relations = 2;
+  // consensus_rule is the rule under which this pooler was its shard's primary
+  // when the read began. Catalogs of one shard are ordered by it first: one
+  // read under a higher rule supersedes any read under a lower one.
+  clustermetadata.RuleNumber consensus_rule = 3;
+}
+
 // =============================================================================
 // Routing rules
 // =============================================================================
@@ -1115,7 +1148,7 @@ message FenceScopesRequest {
   // FENCED or still FENCING, succeeds or resumes whatever its value.
   int64 expected_routing_version = 4;
   // drain_timeout bounds the drain of each primary pooler in scope, at most
-  // 10 minutes, as RefreshFencesRequest.drain_timeout does. Unset or zero
+  // 10 minutes, as RefreshCatalogRequest.drain_timeout does. Unset or zero
   // uses the catalog primary's drain grace period, or 30 seconds when that is
   // zero, and every pooler is asked for that same bound. The call waits for
   // the acks for the drain timeout plus a fixed margin (see FenceScopes).
@@ -1155,11 +1188,11 @@ message UnfenceScopesResponse {
   int64 routing_version = 1;
 }
 
-// RefreshFencesRequest makes a pooler read and apply the admission fences on
-// its scope.
-message RefreshFencesRequest {
+// RefreshCatalogRequest makes a pooler read and apply its database's catalog
+// snapshot.
+message RefreshCatalogRequest {
   // min_routing_version is the lowest routing version the snapshot read may
-  // be at: the version of the fence change the caller wants applied.
+  // be at: the version of the catalog change the caller wants applied.
   int64 min_routing_version = 1;
   // drain_timeout bounds the drain of a pooler the refresh fences, at most
   // 10 minutes. Unset or zero uses the pooler's drain grace period, or 30
@@ -1167,8 +1200,8 @@ message RefreshFencesRequest {
   google.protobuf.Duration drain_timeout = 2;
 }
 
-// RefreshFencesResponse returns the routing version the pooler applied.
-message RefreshFencesResponse {
+// RefreshCatalogResponse returns the routing version the pooler applied.
+message RefreshCatalogResponse {
   int64 routing_version = 1;
   // fenced reports whether the snapshot fences the pooler's scope.
   bool fenced = 2;
@@ -1199,4 +1232,26 @@ message AckFencesRequest {
 // AckFencesResponse is empty: success means every ack of a fence that still
 // exists is recorded.
 message AckFencesResponse {
+}
+
+// RegisterShardPrimaryRequest registers the sender as its shard's primary in
+// the catalog (see RegisterShardPrimary). The shard is matched as the pooler
+// matches its own fences: by tablegroup id when it has one, else by
+// tablegroup name, then by shard name.
+message RegisterShardPrimaryRequest {
+  // tablegroup_id is the catalog id of the pooler's tablegroup, 0 when it has
+  // none (the default tablegroup).
+  int64 tablegroup_id = 1;
+  // tablegroup is the name of the pooler's tablegroup, used when
+  // tablegroup_id is 0.
+  string tablegroup = 2;
+  // shard is the name of the pooler's shard, e.g. "0-80".
+  string shard = 3;
+  // consensus_rule is the routing rule the pooler is primary under.
+  clustermetadata.RuleNumber consensus_rule = 4;
+  // pooler_id is the pooler's component id.
+  string pooler_id = 5;
+}
+
+message RegisterShardPrimaryResponse {
 }

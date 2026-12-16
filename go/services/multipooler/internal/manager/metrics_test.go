@@ -184,6 +184,36 @@ func TestRecordRoutingRules(t *testing.T) {
 	(&managerMetrics{}).recordRoutingRules(t.Context(), "db1", 1)
 }
 
+// TestRecordShardPrimaryRegistrationWait verifies the registration wait is
+// recorded by status, and that a nil receiver and a zero-value managerMetrics
+// are no-ops.
+func TestRecordShardPrimaryRegistrationWait(t *testing.T) {
+	setup := telemetry.SetupTestTelemetry(t)
+	require.NoError(t, setup.Telemetry.InitTelemetry(t.Context(), "test-multipooler"))
+
+	m, err := newManagerMetrics()
+	require.NoError(t, err)
+	m.recordShardPrimaryRegistrationWait(t.Context(), true, 200*time.Millisecond)
+	m.recordShardPrimaryRegistrationWait(t.Context(), false, 10*time.Second)
+	m.recordShardPrimaryRegistrationWait(t.Context(), false, 10*time.Second)
+
+	h, ok := findMetric(t, setup.MetricReader, "mg.pooler.fence.shard_primary_registration_wait.duration").Data.(metricdata.Histogram[float64])
+	require.True(t, ok)
+	counts := map[string]uint64{}
+	sums := map[string]float64{}
+	for _, dp := range h.DataPoints {
+		status := attrValue(t, dp.Attributes, "status")
+		counts[status], sums[status] = dp.Count, dp.Sum
+	}
+	assert.Equal(t, map[string]uint64{"registered": 1, "timed_out": 2}, counts)
+	assert.InDelta(t, 0.2, sums["registered"], 1e-9)
+	assert.InDelta(t, 20, sums["timed_out"], 1e-9)
+
+	var nilM *managerMetrics
+	nilM.recordShardPrimaryRegistrationWait(t.Context(), true, time.Second)
+	(&managerMetrics{}).recordShardPrimaryRegistrationWait(t.Context(), false, time.Second)
+}
+
 // TestRecordLogicalFailover verifies the logical-replication slot-management
 // span's duration and count are recorded per outcome.
 func TestRecordLogicalFailover(t *testing.T) {

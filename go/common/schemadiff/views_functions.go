@@ -30,6 +30,15 @@ type object struct {
 	function *Function
 }
 
+// unmodeled returns what o has that the model does not hold (see
+// View.Unmodeled).
+func (o *object) unmodeled() string {
+	if o.view != nil {
+		return o.view.Unmodeled
+	}
+	return o.function.Unmodeled
+}
+
 // uses returns what o uses.
 func (o *object) uses() []Use {
 	if o.view != nil {
@@ -106,7 +115,9 @@ func changedColumns(from, to *Schema, opts Options) map[string]map[string]bool {
 // has that would have to be dropped fails the diff. So does a function a
 // table's default, constraint, index or trigger calls that would have to be
 // dropped (PostgreSQL refuses) or created (functions come after every table
-// change, too late for the table).
+// change, too late for the table), and a view or function of to with
+// something the model does not hold (Unmodeled), or one of from with it that
+// would have to be dropped and created again.
 func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Change, err error) {
 	have, want := objects(from), objects(to)
 	columns := changedColumns(from, to, opts)
@@ -147,6 +158,20 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 		}
 	}
 
+	// The diff cannot give an object what the model does not hold, whether it
+	// creates the object or leaves it: to cannot declare any. An object it
+	// creates again was dropped, losing what from's had.
+	for _, u := range sortedUses(want) {
+		if want[u].unmodeled() != "" {
+			return nil, nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+				"%s %s of the target schema has %s, which schemadiff cannot create", kindName(u.Kind), u.Name, want[u].unmodeled())
+		}
+		if o, had := have[u]; had && created[u] && o.unmodeled() != "" {
+			return nil, nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+				"%s %s has %s, which the diff would lose by dropping it to create it again; schemadiff does not support that",
+				kindName(u.Kind), u.Name, o.unmodeled())
+		}
+	}
 	if err := checkTableUses(from, dropped, "drops"); err != nil {
 		return nil, nil, err
 	}

@@ -31,7 +31,7 @@ import (
 )
 
 // TestManagerServiceOnAnUnmanagedPooler: an unmanaged pooler has no lifecycle RPCs. Its service
-// serves only RefreshFences, so every other method, any added later included, answers
+// serves only RefreshCatalog, so every other method, any added later included, answers
 // Unimplemented, and a managed pooler serves them all.
 func TestManagerServiceOnAnUnmanagedPooler(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -62,9 +62,9 @@ func TestManagerServiceOnAnUnmanagedPooler(t *testing.T) {
 			} else {
 				require.Equal(t, codes.Unimplemented, status.Code(err))
 			}
-			// Every pooler serves RefreshFences.
-			_, err = client.RefreshFences(t.Context(), &multipoolermanagerdata.RefreshFencesRequest{})
-			require.NotEqual(t, codes.Unimplemented, status.Code(err), "every pooler serves RefreshFences: %v", err)
+			// Every pooler serves RefreshCatalog.
+			_, err = client.RefreshCatalog(t.Context(), &multipoolermanagerdata.RefreshCatalogRequest{})
+			require.NotEqual(t, codes.Unimplemented, status.Code(err), "every pooler serves RefreshCatalog: %v", err)
 		})
 	}
 }

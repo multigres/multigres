@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -133,9 +134,9 @@ func (env *fenceTestEnv) serve(resp *multipoolermanagerdatapb.GetRoutingSnapshot
 	env.client.SetGetRoutingSnapshotResponse(env.catalog, resp)
 }
 
-func (env *fenceTestEnv) refresh(t *testing.T, minVersion int64) (*multipoolermanagerdatapb.RefreshFencesResponse, error) {
+func (env *fenceTestEnv) refresh(t *testing.T, minVersion int64) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
 	t.Helper()
-	return env.pm.RefreshFences(t.Context(), &multipoolermanagerdatapb.RefreshFencesRequest{
+	return env.pm.RefreshCatalog(t.Context(), &multipoolermanagerdatapb.RefreshCatalogRequest{
 		MinRoutingVersion: minVersion, DrainTimeout: durationpb.New(time.Second),
 	})
 }
@@ -156,7 +157,7 @@ func (env *fenceTestEnv) requireFenced(t *testing.T) {
 	require.NoError(t, admit(env.qsc.StartRequest(nil, poolerserver.RequestExistingReserved)))
 }
 
-func TestRefreshFences_AppliesAndLifts(t *testing.T) {
+func TestRefreshCatalog_AppliesAndLifts(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		tableGroupID int64 // 0 matches by name
@@ -195,7 +196,7 @@ func TestRefreshFences_AppliesAndLifts(t *testing.T) {
 	}
 }
 
-func TestRefreshFences_Scopes(t *testing.T) {
+func TestRefreshCatalog_Scopes(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fence  *shardingcatalogpb.Fence
 		fenced bool
@@ -229,7 +230,7 @@ func TestRefreshFences_Scopes(t *testing.T) {
 	})
 }
 
-func TestRefreshFences_RefusesAnOlderSnapshot(t *testing.T) {
+func TestRefreshCatalog_RefusesAnOlderSnapshot(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	env.serve(fenceTestSnapshot(3))
 	_, err := env.refresh(t, 4)
@@ -243,7 +244,7 @@ func TestRefreshFences_RefusesAnOlderSnapshot(t *testing.T) {
 // primary's answer is refused whatever its routing version, also after the
 // pooler is promoted again, so it never reopens a gate a newer snapshot
 // closed.
-func TestRefreshFences_RefusesASnapshotOlderThanOneApplied(t *testing.T) {
+func TestRefreshCatalog_RefusesASnapshotOlderThanOneApplied(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	fenced := testFence(9, fenceTestCommerceID, nil, shardingcatalogpb.FenceState_FENCE_STATE_FENCED)
 	env.serve(servedUnder(2, fenceTestSnapshot(4, fenced)))
@@ -276,7 +277,7 @@ func TestRefreshFences_RefusesASnapshotOlderThanOneApplied(t *testing.T) {
 	env.requireAdmits(t)
 }
 
-func TestRefreshFences_FailsWhenTheCatalogPrimaryIsUnreachable(t *testing.T) {
+func TestRefreshCatalog_FailsWhenTheCatalogPrimaryIsUnreachable(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	env.serve(fenceTestSnapshot(3))
 	applied, err := env.refresh(t, 0)
@@ -301,7 +302,7 @@ func TestRefreshFences_FailsWhenTheCatalogPrimaryIsUnreachable(t *testing.T) {
 	})
 }
 
-func TestRefreshFences_NoCatalogIsNoFences(t *testing.T) {
+func TestRefreshCatalog_NoCatalogIsNoFences(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	env.client.SetError(env.catalog, status.Error(codes.NotFound, "the sharding catalog was never created on this primary"))
 	resp, err := env.refresh(t, 0)
@@ -311,17 +312,17 @@ func TestRefreshFences_NoCatalogIsNoFences(t *testing.T) {
 	env.requireAdmits(t)
 }
 
-func TestRefreshFences_StaticLeaderHasNoFences(t *testing.T) {
+func TestRefreshCatalog_StaticLeaderHasNoFences(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	env.pm.fenceGateEnabled = false
 	_, err := env.refresh(t, 0)
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 }
 
-func TestRefreshFences_RejectsADrainTimeoutOutOfRange(t *testing.T) {
+func TestRefreshCatalog_RejectsADrainTimeoutOutOfRange(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	for _, d := range []time.Duration{-time.Second, poolerserver.MaxFenceDrainTimeout + time.Second} {
-		_, err := env.pm.RefreshFences(t.Context(), &multipoolermanagerdatapb.RefreshFencesRequest{DrainTimeout: durationpb.New(d)})
+		_, err := env.pm.RefreshCatalog(t.Context(), &multipoolermanagerdatapb.RefreshCatalogRequest{DrainTimeout: durationpb.New(d)})
 		assert.Equal(t, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.Code(err), "drain_timeout %v", d)
 	}
 }
@@ -337,7 +338,7 @@ func (c catalogGateController) InternalQueryService() executor.InternalQueryServ
 
 // The catalog primary reads its own catalog in process. A catalog primary
 // on which the catalog was never created has no fences.
-func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
+func TestRefreshCatalog_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 	newCatalogFenceEnv := func(t *testing.T) (*tableGroupTestEnv, *poolerserver.QueryPoolerServer) {
 		env := newCatalogTestEnv(t)
 		qsc := poolerserver.NewQueryPoolerServer(slog.New(slog.DiscardHandler), nil, testPoolerID, constants.DefaultTableGroup, constants.DefaultShard, nil, time.Second, false, true)
@@ -353,6 +354,10 @@ func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 	t.Run("fenced", func(t *testing.T) {
 		env, qsc := newCatalogFenceEnv(t)
 		env.expectPrimary()
+		// Before it reads, it registers as its shard's primary in its own
+		// catalog, in a catalog write.
+		env.expect("FROM multigres.catalog_state FOR UPDATE", []string{"routing_version", "plan_epoch"}, [][]any{{int64(9), int64(2)}})
+		env.expect("^"+regexp.QuoteMeta(registerShardPrimarySQL)+"$", []string{"shard_id"}, [][]any{{int64(1)}})
 		env.expectSnapshotRead(9, 2)
 		env.expectCatalogRows() // fences the whole default tablegroup: fence 50
 		// Drained, it acknowledges the fence for its shard (0-inf, id 1) in
@@ -360,22 +365,27 @@ func TestRefreshFences_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 		env.expect(lockAckedFencePattern, []string{"in_scope"}, [][]any{{true}})
 		env.expect(upsertFenceAckPattern, nil, nil)
 		env.expectCommit()
-		resp, err := env.pm.RefreshFences(t.Context(), &multipoolermanagerdatapb.RefreshFencesRequest{MinRoutingVersion: 9})
+		resp, err := env.pm.RefreshCatalog(t.Context(), &multipoolermanagerdatapb.RefreshCatalogRequest{MinRoutingVersion: 9})
 		require.NoError(t, err)
 		assert.True(t, resp.GetFenced())
 		assert.Equal(t, int64(9), resp.GetRoutingVersion())
 		err = admit(qsc.StartRequest(nil, poolerserver.RequestSingleQuery))
 		assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
 		assert.Len(t, env.queriesMatching("INSERT INTO multigres.admission_fence_ack"), 1)
-		assert.Len(t, env.queriesMatching("COMMIT"), 1)
+		assert.Len(t, env.queriesMatching("INSERT INTO multigres.shard_primary "), 1, "registered before the read")
+		assert.Len(t, env.queriesMatching("COMMIT"), 2, "the registration and the ack")
 	})
 	t.Run("no catalog on this primary", func(t *testing.T) {
 		env, qsc := newCatalogFenceEnv(t)
 		env.expectPrimary()
+		// Neither the registration nor the read finds a catalog: both answer
+		// NOT_FOUND, which reads as no fences.
+		env.qs.AddQueryPatternWithError("FROM multigres.catalog_state FOR UPDATE",
+			mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.catalog_state" does not exist`, ""))
 		env.expect("^SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY$", nil, nil)
 		env.qs.AddQueryPatternWithError("^SELECT routing_version, plan_epoch FROM multigres.catalog_state$",
 			mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.catalog_state" does not exist`, ""))
-		resp, err := env.pm.RefreshFences(t.Context(), &multipoolermanagerdatapb.RefreshFencesRequest{})
+		resp, err := env.pm.RefreshCatalog(t.Context(), &multipoolermanagerdatapb.RefreshCatalogRequest{})
 		require.NoError(t, err)
 		assert.False(t, resp.GetFenced())
 		require.NoError(t, admit(qsc.StartRequest(nil, poolerserver.RequestNewReservation)))
@@ -401,22 +411,24 @@ func (env *fenceTestEnv) waitAdmits(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the gate never opened")
 }
 
-// startReads runs the background fence reader, as registration does.
+// startReads runs the background catalog reader, as registration does.
 func (env *fenceTestEnv) startReads(t *testing.T) {
 	t.Helper()
-	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
-	go env.pm.runFenceReads(t.Context())
+	go env.pm.runCatalogReads(t.Context())
 }
 
 // A primary rejects work until its fences are read; the reader keeps
 // retrying an unreachable catalog primary and opens the gate once it reads.
-func TestFenceReads_FailClosedOnStart(t *testing.T) {
+func TestCatalogReads_FailClosedOnStart(t *testing.T) {
 	savedThreshold := fenceUnreadErrorAfter
 	fenceUnreadErrorAfter = 100 * time.Millisecond
 	t.Cleanup(func() { fenceUnreadErrorAfter = savedThreshold })
-	saved := fenceReadRetryMax
-	fenceReadRetryMax = 20 * time.Millisecond
-	t.Cleanup(func() { fenceReadRetryMax = saved })
+	saved := catalogReadRetryMax
+	catalogReadRetryMax = 20 * time.Millisecond
+	t.Cleanup(func() { catalogReadRetryMax = saved })
+	savedWait := shardPrimaryWaitTimeout
+	shardPrimaryWaitTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { shardPrimaryWaitTimeout = savedWait })
 
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	var logs syncBuffer
@@ -424,13 +436,12 @@ func TestFenceReads_FailClosedOnStart(t *testing.T) {
 	env.client.SetError(env.catalog, errors.New("connection refused"))
 	env.serve(fenceTestSnapshot(3))
 
-	// Nothing is read before the pooler is registered.
-	go env.pm.runFenceReads(t.Context())
-	time.Sleep(50 * time.Millisecond)
-	assert.Zero(t, env.snapshotReads(), "no read before registration")
-
-	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
-	require.Eventually(t, func() bool { return env.snapshotReads() >= 2 }, 5*time.Second, 10*time.Millisecond, "the reader retries")
+	// The catalog primary is unreachable, so the pooler cannot register as
+	// its shard's primary, and the reader does not read: it retries. It does
+	// not wait for the pooler's topology record, which never lands here.
+	go env.pm.runCatalogReads(t.Context())
+	require.Eventually(t, func() bool { return len(env.client.GetRegisterShardPrimaryRequests()) >= 2 }, 5*time.Second, 10*time.Millisecond, "the registration retries")
+	assert.Zero(t, env.snapshotReads(), "no read before the shard primary registration")
 	env.requireFenced(t)
 	require.Eventually(t, func() bool {
 		return strings.Contains(logs.String(), `level=ERROR msg="primary cannot admit traffic: admission fences remain unread" error=`)
@@ -445,7 +456,7 @@ func TestFenceReads_FailClosedOnStart(t *testing.T) {
 
 // Becoming primary closes the gate until the fences are read again, and a
 // fenced primary re-reads them, so a missed unfence is lifted.
-func TestFenceReads_PromotionAndMissedUnfence(t *testing.T) {
+func TestCatalogReads_PromotionAndMissedUnfence(t *testing.T) {
 	saved := fenceRecheckInterval
 	fenceRecheckInterval = 50 * time.Millisecond
 	t.Cleanup(func() { fenceRecheckInterval = saved })
@@ -513,7 +524,7 @@ func requireAcks(t *testing.T, want, got [][]*multipoolermanagerdatapb.FenceAck)
 // A drained primary acknowledges every fence covering its shard, the whole
 // tablegroup's and its shard's, once per fence in a gate epoch, and again
 // after a promotion.
-func TestRefreshFences_AcksEveryCoveringFence(t *testing.T) {
+func TestRefreshCatalog_AcksEveryCoveringFence(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	whole := fencedBy(9, fenceTestCommerceID, nil)
 	own := fencedBy(10, fenceTestCommerceID, new(fenceTestShard0080))
@@ -554,7 +565,7 @@ func TestRefreshFences_AcksEveryCoveringFence(t *testing.T) {
 
 // Only a drained primary acknowledges: not an unfenced pooler, not a replica,
 // and not a pooler whose shard the snapshot does not hold.
-func TestRefreshFences_AcksOnlyWhenDrainedAsPrimary(t *testing.T) {
+func TestRefreshCatalog_AcksOnlyWhenDrainedAsPrimary(t *testing.T) {
 	fenced := fenceTestSnapshot(4, fencedBy(9, fenceTestCommerceID, nil))
 
 	t.Run("unfenced", func(t *testing.T) {
@@ -599,22 +610,22 @@ func TestRefreshFences_AcksOnlyWhenDrainedAsPrimary(t *testing.T) {
 	})
 }
 
-// hookedGate is the fence-test query server with ApplyFence wrapped.
+// hookedGate is the fence-test query server with ApplyCatalogRead wrapped.
 type hookedGate struct {
 	*poolerserver.QueryPoolerServer
-	apply func(ctx context.Context, read poolerserver.FenceRead, drainTimeout time.Duration) error
+	apply func(ctx context.Context, read poolerserver.CatalogRead, drainTimeout time.Duration) error
 }
 
-func (g hookedGate) ApplyFence(ctx context.Context, read poolerserver.FenceRead, drainTimeout time.Duration) error {
+func (g hookedGate) ApplyCatalogRead(ctx context.Context, read poolerserver.CatalogRead, drainTimeout time.Duration) error {
 	return g.apply(ctx, read, drainTimeout)
 }
 
 // A drain that fails, and a read whose epoch ended under it, acknowledge
 // nothing.
-func TestRefreshFences_NoAckUnlessClosedInTheReadsEpoch(t *testing.T) {
+func TestRefreshCatalog_NoAckUnlessClosedInTheReadsEpoch(t *testing.T) {
 	t.Run("a failed drain", func(t *testing.T) {
 		env := newFenceTestEnv(t, fenceTestCommerceID)
-		env.pm.qsc = hookedGate{env.qsc, func(context.Context, poolerserver.FenceRead, time.Duration) error {
+		env.pm.qsc = hookedGate{env.qsc, func(context.Context, poolerserver.CatalogRead, time.Duration) error {
 			return mterrors.WithCode(poolerserver.ErrDrainIncomplete, mtrpcpb.Code_UNAVAILABLE)
 		}}
 		env.serve(fenceTestSnapshot(4, fencedBy(9, fenceTestCommerceID, nil)))
@@ -624,8 +635,8 @@ func TestRefreshFences_NoAckUnlessClosedInTheReadsEpoch(t *testing.T) {
 	})
 	t.Run("a promotion after the drain", func(t *testing.T) {
 		env := newFenceTestEnv(t, fenceTestCommerceID)
-		env.pm.qsc = hookedGate{env.qsc, func(ctx context.Context, read poolerserver.FenceRead, d time.Duration) error {
-			if err := env.qsc.ApplyFence(ctx, read, d); err != nil {
+		env.pm.qsc = hookedGate{env.qsc, func(ctx context.Context, read poolerserver.CatalogRead, d time.Duration) error {
+			if err := env.qsc.ApplyCatalogRead(ctx, read, d); err != nil {
 				return err
 			}
 			// The pooler loses and regains the primary role before the
@@ -642,9 +653,9 @@ func TestRefreshFences_NoAckUnlessClosedInTheReadsEpoch(t *testing.T) {
 	})
 }
 
-// RefreshFences succeeds only once its acks are recorded: a failed ack fails
+// RefreshCatalog succeeds only once its acks are recorded: a failed ack fails
 // it, with the gate left closed.
-func TestRefreshFences_AFailedAckFailsTheRefresh(t *testing.T) {
+func TestRefreshCatalog_AFailedAckFailsTheRefresh(t *testing.T) {
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	env.serve(fenceTestSnapshot(4, fencedBy(9, fenceTestCommerceID, nil)))
 	env.client.SetAckFencesError(status.Error(codes.Unavailable, "connection refused"))
@@ -670,10 +681,10 @@ func TestRefreshFences_AFailedAckFailsTheRefresh(t *testing.T) {
 
 // The background reader retries a failed ack, and once it is recorded does
 // not send it again on every recheck.
-func TestFenceReads_RetryAFailedAck(t *testing.T) {
-	savedRecheck, savedRetry := fenceRecheckInterval, fenceReadRetryMax
-	fenceRecheckInterval, fenceReadRetryMax = 20*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() { fenceRecheckInterval, fenceReadRetryMax = savedRecheck, savedRetry })
+func TestCatalogReads_RetryAFailedAck(t *testing.T) {
+	savedRecheck, savedRetry := fenceRecheckInterval, catalogReadRetryMax
+	fenceRecheckInterval, catalogReadRetryMax = 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { fenceRecheckInterval, catalogReadRetryMax = savedRecheck, savedRetry })
 
 	env := newFenceTestEnv(t, fenceTestCommerceID)
 	env.serve(fenceTestSnapshot(4, fencedBy(9, fenceTestCommerceID, nil)))
@@ -682,8 +693,7 @@ func TestFenceReads_RetryAFailedAck(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan struct{})
 	t.Cleanup(func() { cancel(); <-stopped })
-	env.pm.record.registeredOnce.Do(func() { close(env.pm.record.registered) })
-	go func() { defer close(stopped); env.pm.runFenceReads(ctx) }()
+	go func() { defer close(stopped); env.pm.runCatalogReads(ctx) }()
 	require.Eventually(t, func() bool { return len(env.acks()) >= 2 }, 5*time.Second, 10*time.Millisecond, "the reader retries the ack")
 	env.requireFenced(t)
 
@@ -722,7 +732,7 @@ func (c *delayedFenceClient) GetRoutingSnapshot(ctx context.Context, p *clusterm
 	return c.FakeClient.GetRoutingSnapshot(ctx, p, r)
 }
 
-func TestFenceReads_ReportOnlyCurrentUnreadEpoch(t *testing.T) {
+func TestCatalogReads_ReportOnlyCurrentUnreadEpoch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := newFenceTestEnv(t, fenceTestCommerceID)
 		t.Cleanup(func() { require.NoError(t, env.pm.topoClient.Close()) })
