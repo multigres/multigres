@@ -460,6 +460,8 @@ func CloneNode(in Node) Node {
 		return CloneRefOfPartitionSpec(in)
 	case *PrepareStmt:
 		return CloneRefOfPrepareStmt(in)
+	case *PrimaryShardKey:
+		return CloneRefOfPrimaryShardKey(in)
 	case *PublicationObjSpec:
 		return CloneRefOfPublicationObjSpec(in)
 	case *PublicationTable:
@@ -3574,6 +3576,17 @@ func CloneRefOfPrepareStmt(n *PrepareStmt) *PrepareStmt {
 	out.BaseNode = CloneBaseNode(n.BaseNode)
 	out.Argtypes = CloneRefOfNodeList(n.Argtypes)
 	out.Query = CloneNode(n.Query)
+	return &out
+}
+
+// CloneRefOfPrimaryShardKey creates a deep clone of the input.
+func CloneRefOfPrimaryShardKey(n *PrimaryShardKey) *PrimaryShardKey {
+	if n == nil {
+		return nil
+	}
+	out := *n
+	out.BaseNode = CloneBaseNode(n.BaseNode)
+	out.Columns = CloneRefOfNodeList(n.Columns)
 	return &out
 }
 
