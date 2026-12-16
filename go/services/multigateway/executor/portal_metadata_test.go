@@ -43,7 +43,7 @@ func TestPortalMetadataPreservesDatabaseAndEpoch(t *testing.T) {
 	require.Equal(t, originalAST, sql)
 	require.Equal(t, ast.FingerprintSQL(sql), fp)
 	require.Eventually(t, func() bool {
-		_, ok := exec.planCache.Get(ctx, buildCacheKey("first", sql))
+		_, ok := exec.planCache.Get(ctx, buildCacheKey("first", 0, sql))
 		return ok
 	}, time.Second, time.Millisecond)
 	cached, hit, sql2, fp2, err := exec.resolvePortalPlan(ctx, portal, firstDB, nil)
@@ -61,7 +61,7 @@ func TestPortalMetadataPreservesDatabaseAndEpoch(t *testing.T) {
 	require.Equal(t, sql, sql2)
 	require.Equal(t, fp, fp2)
 	require.Eventually(t, func() bool {
-		_, ok := exec.planCache.Get(ctx, buildCacheKey("second", sql))
+		_, ok := exec.planCache.Get(ctx, buildCacheKey("second", 0, sql))
 		return ok
 	}, time.Second, time.Millisecond)
 

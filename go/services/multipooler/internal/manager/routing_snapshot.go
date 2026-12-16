@@ -411,6 +411,9 @@ const (
 	snapshotShardIndicesQuery    = "SELECT shard_index_id, name, type, params::text, state FROM multigres.shard_index ORDER BY shard_index_id"
 	snapshotShardKeysQuery       = "SELECT shard_key_id, table_id, shard_index_id, name, role, state FROM multigres.shard_key ORDER BY shard_key_id"
 	snapshotShardKeyColumnsQuery = "SELECT shard_key_id, column_name FROM multigres.shard_key_column ORDER BY shard_key_id, position"
+	// snapshotHomeQuery reads the database's home, 0 for the default
+	// tablegroup.
+	snapshotHomeQuery = "SELECT coalesce(home_tablegroup_id, 0) FROM multigres.catalog_state"
 )
 
 // loadRoutingSnapshot reads every catalog entity, routing rules and admission
@@ -545,6 +548,14 @@ func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*sharding
 			State:        snapshotFenceStates[f.state],
 			Version:      f.version,
 		})
+	}
+
+	res, err = tx.Query(ctx, snapshotHomeQuery)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
+	}
+	if err := executor.ScanSingleRow(res, &s.HomeTablegroupId); err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
 	}
 	return s, nil
 }

@@ -48,6 +48,8 @@ type Snapshot struct {
 	// fences is every admission fence, ordered by id.
 	fences     []*Fence
 	fencesByID map[int64]*Fence
+	// home is the tablegroup that serves the statements no table places.
+	home *TableGroup
 }
 
 // tableName keys Snapshot.tables. It is unexported on purpose: callers look a
@@ -169,7 +171,9 @@ type Fence struct {
 //     has more than one table rule;
 //   - a fence's id is repeated, a reference does not resolve, its shard is not
 //     in its tablegroup, its state is unknown, or two fences have the same
-//     scope (the same tablegroup, and the same shard or both none).
+//     scope (the same tablegroup, and the same shard or both none);
+//   - the home tablegroup does not exist, is not active, or has any active
+//     shard other than the single shard 0-inf.
 //
 // pb is not retained, except for the key ranges of its shards, which must not
 // be modified afterward.
@@ -283,7 +287,32 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 	if err := s.addFences(pb.GetFences()); err != nil {
 		return nil, err
 	}
+	if err := s.setHome(pb.GetHomeTablegroupId()); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+// setHome resolves the home tablegroup, 0 meaning the default tablegroup, and
+// checks that it can serve every statement no table places: it is active and
+// unsharded, with the single active shard 0-inf.
+func (s *Snapshot) setHome(id int64) error {
+	if id == 0 {
+		s.home = s.tableGroupsByName[constants.DefaultTableGroup]
+		return nil
+	}
+	g, ok := s.tableGroupsByID[id]
+	if !ok {
+		return mterrors.NewInvalidShardingCatalogSnapshot("the home tablegroup %d does not exist", id)
+	}
+	if g.state != shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE {
+		return mterrors.NewInvalidShardingCatalogSnapshot("the home tablegroup %q is %s, not active", g.name, g.state)
+	}
+	if len(g.activeShards) != 1 || g.activeShards[0].name != constants.DefaultShard {
+		return mterrors.NewInvalidShardingCatalogSnapshot("the home tablegroup %q must have the single active shard %s", g.name, constants.DefaultShard)
+	}
+	s.home = g
+	return nil
 }
 
 // addFences attaches every fence to its scope, checking ids, references,
@@ -520,6 +549,11 @@ func (s *Snapshot) RoutingRules() []*RoutingRule { return s.routingRules }
 // Fences returns every admission fence, in any state and of any scope,
 // ordered by id.
 func (s *Snapshot) Fences() []*Fence { return s.fences }
+
+// Home returns the database's home: the tablegroup that serves the statements
+// no table places. It is the default tablegroup unless an import moved it.
+// The catalog stays on the default tablegroup whatever the home is.
+func (s *Snapshot) Home() *TableGroup { return s.home }
 
 // FenceByID returns the fence with catalog id id.
 func (s *Snapshot) FenceByID(id int64) (*Fence, bool) {

@@ -536,12 +536,15 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	if notifMetricsErr != nil {
 		logger.WarnContext(ctx, "failed to initialise some notification metrics", "error", notifMetricsErr)
 	}
+	// A session's notification stream follows the database's home, like
+	// NOTIFY: it opens on the home's leader, and stays there until it
+	// reconnects.
 	notifMgr := poolergateway.NewNotificationManager(
 		func() queryservice.Pooler {
 			conn, err := mg.poolerGateway.GetConnection(&querypb.Target{
 				ShardRef: &clustermetadatapb.ShardRef{
 					Database:   constants.DefaultPostgresDatabase,
-					TableGroup: constants.DefaultTableGroup,
+					TableGroup: mg.executor.HomeTableGroup(constants.DefaultPostgresDatabase),
 					Shard:      constants.DefaultShard,
 				},
 				Mode: querypb.Mode_MODE_WRITABLE,
@@ -628,6 +631,7 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	// nothing to fence, and no retry.
 	if mg.shardingCatalog != nil {
 		mg.executor.SetFenceRetry(mg.shardingCatalog, mg.bufferConfig.Window.Get())
+		mg.executor.SetShardingCatalog(mg.shardingCatalog)
 	}
 	mg.executor.SetSlotBasedReplicationEnabled(mg.slotBasedReplicationEnabled.Get)
 	if mg.clusterViewsEnabled.Get() {

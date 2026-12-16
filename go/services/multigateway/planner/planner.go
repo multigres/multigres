@@ -30,8 +30,10 @@ import (
 
 // Planner is responsible for creating query execution plans.
 type Planner struct {
-	// defaultTableGroup is the tablegroup to use when routing queries.
-	// For Phase 1, all queries are routed to this tablegroup.
+	// defaultTableGroup is the tablegroup routes go to. Plan plans each
+	// statement on a copy of the planner whose defaultTableGroup is the
+	// database's home (see home.go); the planner itself keeps the default
+	// tablegroup.
 	defaultTableGroup string
 
 	logger *slog.Logger
@@ -39,6 +41,11 @@ type Planner struct {
 	// txnMetrics is injected into TransactionPrimitive at creation time
 	// for recording transaction duration and count.
 	txnMetrics *engine.TransactionMetrics
+
+	// catalog gives the sharding catalog snapshots that name each database's
+	// home tablegroup (see home.go). Set via SetShardingCatalog; nil (the
+	// default, and a single pooler's) plans everything on defaultTableGroup.
+	catalog CatalogSource
 
 	// slotBasedReplicationEnabled reports, read live, whether the
 	// slot-based-replication feature is on. When true, a non-temporary
@@ -231,6 +238,12 @@ func (p *Planner) Plan(
 	analysis, err := analyzeStatement(stmt, unsafeConnection, p.admitsFailoverSlots())
 	if err != nil {
 		return nil, err
+	}
+
+	// Every route below goes to the database's home, or to the default
+	// tablegroup for a read of the catalog (see home.go).
+	if conn != nil {
+		p = p.onTableGroup(p.planningTableGroup(stmt, conn.Database()))
 	}
 
 	// Handle wrapped EXECUTE forms (EXPLAIN EXECUTE / CREATE TABLE AS EXECUTE)

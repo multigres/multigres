@@ -36,6 +36,9 @@ type shardingCatalogDatabase struct {
 	Installed      bool  `json:"installed"`
 	RoutingVersion int64 `json:"routing_version"`
 	PlanEpoch      int64 `json:"plan_epoch"`
+	// HomeTableGroup names the tablegroup that serves the statements no
+	// table places.
+	HomeTableGroup string `json:"home_tablegroup,omitempty"`
 	// ConsensusRule is the rule the serving primary held, "term.subterm".
 	ConsensusRule string                      `json:"consensus_rule"`
 	TableGroups   []shardingCatalogTableGroup `json:"tablegroups"`
@@ -68,6 +71,7 @@ func shardingCatalogStatusOf(c *shardingcatalogcache.Cache) shardingCatalogStatu
 			db.ConsensusRule = commonconsensus.FormatRuleNumber(pos.Rule)
 			db.RoutingVersion = snap.RoutingVersion()
 			db.PlanEpoch = snap.PlanEpoch()
+			db.HomeTableGroup = snap.Home().Name()
 			for _, g := range snap.TableGroups() {
 				tg := shardingCatalogTableGroup{
 					ID: g.ID(), Name: g.Name(), State: g.State().String(), Shards: []shardingCatalogShard{}, ShardRules: len(g.ShardRules()),
