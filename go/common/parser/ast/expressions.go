@@ -1166,7 +1166,7 @@ func (s *SubLink) SqlString() string {
 	case ALL_SUBLINK:
 		// expr op ALL(subquery)
 		if s.Testexpr != nil && s.OperName != nil && len(s.OperName.Items) > 0 {
-			op := extractOperatorFromNodeList(s.OperName)
+			op := opNameOrOperatorSyntax(s.OperName)
 			return fmt.Sprintf("%s %s ALL (%s)", s.Testexpr.SqlString(), op, s.Subselect.SqlString())
 		}
 		return fmt.Sprintf("ALL (%s)", s.Subselect.SqlString())
@@ -1180,7 +1180,7 @@ func (s *SubLink) SqlString() string {
 			}
 			// Regular ANY with operator
 			if len(s.OperName.Items) > 0 {
-				op := extractOperatorFromNodeList(s.OperName)
+				op := opNameOrOperatorSyntax(s.OperName)
 				return fmt.Sprintf("%s %s ANY (%s)", s.Testexpr.SqlString(), op, s.Subselect.SqlString())
 			}
 		}
@@ -1189,7 +1189,7 @@ func (s *SubLink) SqlString() string {
 	case ROWCOMPARE_SUBLINK:
 		// (expr list) op (subquery)
 		if s.Testexpr != nil && s.OperName != nil && len(s.OperName.Items) > 0 {
-			op := extractOperatorFromNodeList(s.OperName)
+			op := opNameOrOperatorSyntax(s.OperName)
 			return fmt.Sprintf("%s %s (%s)", s.Testexpr.SqlString(), op, s.Subselect.SqlString())
 		}
 		return fmt.Sprintf("(%s)", s.Subselect.SqlString())
@@ -1214,27 +1214,6 @@ func (s *SubLink) SqlString() string {
 		// Fallback to simple subquery
 		return fmt.Sprintf("(%s)", s.Subselect.SqlString())
 	}
-}
-
-// extractOperatorFromNodeList extracts the operator string from a NodeList
-func extractOperatorFromNodeList(list *NodeList) string {
-	if list == nil || len(list.Items) == 0 {
-		return ""
-	}
-
-	// The operator is typically stored as a String node in the list
-	for _, item := range list.Items {
-		if str, ok := item.(*String); ok && str != nil {
-			return str.SVal
-		}
-	}
-
-	// Fallback: try to get SqlString of first item
-	if list.Items[0] != nil {
-		return list.Items[0].SqlString()
-	}
-
-	return ""
 }
 
 func (s *SubLink) String() string {
