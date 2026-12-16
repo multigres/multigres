@@ -1806,8 +1806,10 @@ func (c *CreateStmt) SqlString() string {
 		parts = append(parts, "TABLESPACE", QuoteIdentifier(c.TableSpaceName))
 	}
 
-	// Multigres: the tablegroup the table is created in
-	if c.TableGroup != "" {
+	// Multigres: the tablegroup the table is created in. The grammar takes
+	// the clause only on the form with a column list, so it is not printed
+	// for a partition or a typed table, where it would not parse.
+	if c.TableGroup != "" && !isPartitionTable && !isTypedTable {
 		parts = append(parts, "TABLEGROUP", QuoteIdentifier(c.TableGroup))
 	}
 

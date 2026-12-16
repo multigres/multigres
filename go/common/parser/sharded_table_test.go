@@ -68,6 +68,31 @@ func TestCreateTableShardingClauses(t *testing.T) {
 	})
 }
 
+// The grammar takes TABLEGROUP only on the form with a column list. A
+// statement of another form prints without it even when the field is set, so
+// what is printed always parses.
+func TestCreateTableGroupIsPrintedOnlyWhereItParses(t *testing.T) {
+	for _, sql := range []string{
+		`CREATE TABLE orders_1 PARTITION OF orders FOR VALUES IN (1)`,
+		`CREATE TABLE orders_d PARTITION OF orders DEFAULT`,
+		`CREATE TABLE orders OF order_type`,
+		`CREATE TABLE orders OF order_type (PRIMARY KEY (id))`,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			create := parseCreateTable(t, sql)
+			create.TableGroup = "commerce"
+			printed := create.SqlString()
+			assert.NotContains(t, printed, "TABLEGROUP")
+			_, err := ParseSQL(printed)
+			assert.NoError(t, err, printed)
+		})
+	}
+
+	create := parseCreateTable(t, `CREATE TABLE orders (id bigint)`)
+	create.TableGroup = "commerce"
+	assert.Equal(t, `CREATE TABLE orders (id BIGINT) TABLEGROUP commerce`, create.SqlString())
+}
+
 func TestCreateTableWithoutSharding(t *testing.T) {
 	cases := []struct {
 		name, sql, want string
