@@ -2978,6 +2978,10 @@
     "query": "CREATE TABLE t (during tsrange, CONSTRAINT \"no overlap\" EXCLUDE USING gist (during WITH &&))"
   },
   {
+    "comment": "EXCLUDE with a schema-qualified operator keeps its schema",
+    "query": "CREATE TABLE t (during tsrange, EXCLUDE USING gist (during WITH OPERATOR(pg_catalog.&&)))"
+  },
+  {
     "comment": "ALTER TABLE RENAME CONSTRAINT quotes both old and new names",
     "query": "ALTER TABLE t RENAME CONSTRAINT \"old name\" TO \"new name\""
   },
