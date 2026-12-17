@@ -86,7 +86,7 @@ func shardingCatalogStatusOf(c *shardingcatalogcache.Cache) shardingCatalogStatu
 // handleShardingCatalog serves /debug/sharding-catalog as JSON.
 func (mg *Multigateway) handleShardingCatalog(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(shardingCatalogStatusOf(mg.shardingCatalog)); err != nil {
+	if err := json.NewEncoder(w).Encode(shardingCatalogStatusOf(mg.schemaCatalog.Sharding())); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
