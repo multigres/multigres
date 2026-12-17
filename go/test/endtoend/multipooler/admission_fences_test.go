@@ -15,6 +15,7 @@
 package multipooler
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -90,23 +91,26 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 	_, err = db.ExecContext(ctx, `INSERT INTO multigres.operation (operation_id, kind, state) VALUES ($1::uuid, 'reshard', 'preparing')`, routingFenceOtherOp)
 	require.NoError(t, err)
 
-	version, fences := pc.fences(t)
-	require.Zero(t, version)
+	// base is the routing version the catalog starts at: 0 on a fresh
+	// catalog, and higher on one that an upgrade's catalog migration
+	// advanced. The versions below are counted from it.
+	base, fences := pc.fences(t)
 	require.Empty(t, fences)
+	version := base
 	importRule := []*mdpb.ShardRoutingRuleSpec{shardSpec("default", "srctg", "0-inf")}
 
 	t.Run("fence the source", func(t *testing.T) {
-		// FENCING at version 1, then FENCED at 2 once default's primary
+		// FENCING at base+1, then FENCED at base+2 once default's primary
 		// acknowledged.
 		version = pc.fence(t, routingImportOp, version, fenceSpec("default", ""))
-		assert.Equal(t, int64(2), version)
+		assert.Equal(t, base+2, version)
 		// A retry with the now stale version is a no-op.
 		assert.Equal(t, version, pc.fence(t, routingImportOp, 0, fenceSpec("default", "")))
 
 		v, fences := pc.fences(t)
 		assert.Equal(t, version, v)
 		assert.Equal(t, []fenceState{
-			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 2},
+			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 2},
 		}, fences)
 
 		// The target is not fenced yet.
@@ -136,7 +140,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Contains(t, err.Error(), "routing version is 2, expected 1")
+		assert.Contains(t, err.Error(), fmt.Sprintf("routing version is %d, expected %d", base+2, base+1))
 
 		// Two scopes of one list that overlap each other are malformed.
 		_, err = pc.manager.FenceScopes(ctx, &mdpb.FenceScopesRequest{
@@ -157,14 +161,14 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		})
 		require.NoError(t, err)
 		version = resp.GetRoutingVersion()
-		assert.Equal(t, int64(5), version)
+		assert.Equal(t, base+5, version)
 
 		snap := pc.snapshot(t)
 		require.Len(t, snap.GetRules(), 1)
 		_, fences := pc.fences(t)
 		assert.Equal(t, []fenceState{
-			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 2},
-			{tablegroup: "srctg", shard: "0-inf", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: 4},
+			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 2},
+			{tablegroup: "srctg", shard: "0-inf", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 4},
 		}, fences)
 	})
 
@@ -183,7 +187,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 
 		// A retry of the rule change that committed still succeeds.
 		resp, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: 2,
+			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: base + 2,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, version, resp.GetRoutingVersion(), "a no-op needs no fences")

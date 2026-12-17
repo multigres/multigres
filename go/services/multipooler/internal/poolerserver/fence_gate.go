@@ -263,6 +263,23 @@ func (s *QueryPoolerServer) checkFenceLocked(kind RequestKind) error {
 	return mterrors.MTF02.New()
 }
 
+// checkRaisedFenceLocked refuses with MTF02 a new request that a draining or
+// closed fence gate refuses on a primary, before the not-serving drain is
+// consulted (see StartRequest). An unread gate is left to checkFenceLocked.
+// Caller must hold s.mu.
+func (s *QueryPoolerServer) checkRaisedFenceLocked(kind RequestKind) error {
+	if s.routingRole != servingstate.RoutingRolePrimary {
+		return nil
+	}
+	if s.fence.state != fenceGateDraining && s.fence.state != fenceGateClosed {
+		return nil
+	}
+	if s.fence.admits(kind) {
+		return nil
+	}
+	return mterrors.MTF02.New()
+}
+
 // startUnfencedRequest admits a request as StartRequest does, except that the
 // fence gate does not apply: for requests that run no application work. A
 // fence closes its scope to work that reads or writes the data being moved;
@@ -388,6 +405,10 @@ type CatalogRead struct {
 	Position shardingcatalog.Position
 	// Fenced reports whether the snapshot fences the pooler's scope.
 	Fenced bool
+	// PlanEpoch is the snapshot's plan_epoch: 0 when the catalog primary has
+	// no catalog. ApplyCatalogRead records it as the pooler's known plan_epoch,
+	// which StartRequest checks requests against (checkPlanEpochLocked).
+	PlanEpoch int64
 }
 
 // ApplyCatalogRead applies a catalog read (see the transitions at the top of this
@@ -395,7 +416,17 @@ type CatalogRead struct {
 // nothing, with ABORTED when the read was taken before the gate was last
 // reset, and with UNAVAILABLE when the snapshot read is older than the floor;
 // either way the caller reads again. Applying a fence to a closed gate, or no
-// fence to an open one, changes nothing.
+// fence to an open one, changes nothing to the gate.
+//
+// A read that passes both checks also sets the pooler's known plan_epoch to
+// the snapshot's, on a primary and a replica alike; a read refused by either
+// check leaves it as it was (see checkPlanEpochLocked). So the known
+// plan_epoch follows the floor's order, the order gateways install snapshots
+// in: within one consensus rule it never goes backwards, since plan_epoch
+// only advances with routing_version. A successor catalog primary that lost
+// the last plan_epoch bump in a failover serves a lower one under a higher
+// rule, and the pooler takes it, as gateways do; keeping the lost one would
+// refuse every gateway until a later bump passed it.
 //
 // Closing the gate of a primary runs the fence drain before returning, bounded
 // by drainTimeout (see the bounds above), the way every drain runs (drain.go).
@@ -426,6 +457,7 @@ func (s *QueryPoolerServer) ApplyCatalogRead(ctx context.Context, read CatalogRe
 			read.Position.RoutingVersion, floor.RoutingVersion)
 	}
 	g.floor = read.Position
+	s.planEpoch = read.PlanEpoch
 	from := g.state
 	if !read.Fenced {
 		s.endFenceDrainLocked()

@@ -170,6 +170,11 @@ func (sc *ScatterConn) applyReservedState(
 // lost, and the FATAL that ends the session is returned instead of err (see
 // lostSessionState). A reservation released without an error was released on
 // purpose (COMMIT, an advisory unlock, a closed cursor) and loses nothing.
+//
+// A request the pooler refused at admission (refusedAtAdmission) ran nothing
+// on any backend, so the session's state is left as it was: in particular an
+// open transaction whose first request it was is not marked failed, and the
+// request's retry, or the client's next statement, continues it.
 func (sc *ScatterConn) applyReservedStateOnError(
 	ctx context.Context,
 	conn *server.Conn,
@@ -178,6 +183,9 @@ func (sc *ScatterConn) applyReservedStateOnError(
 	rs *querypb.ReservedState,
 	err error,
 ) error {
+	if refusedAtAdmission(err) {
+		return err
+	}
 	var lost uint32
 	if err != nil {
 		lost = droppedSessionState(state, target, rs)
@@ -187,6 +195,39 @@ func (sc *ScatterConn) applyReservedStateOnError(
 		return sc.sessionStateLostError(ctx, conn, lost, err)
 	}
 	return err
+}
+
+// takeDeferredBegin moves the session's deferred BEGIN (PendingBeginQuery), if
+// any, into opts, for a request that creates the reservation the session's
+// transaction starts on. It returns the BEGIN, for giveBackDeferredBegin.
+func takeDeferredBegin(state *handler.MultigatewayConnectionState, opts *querypb.ReservationOptions) string {
+	begin := state.PendingBeginQuery
+	if begin != "" {
+		opts.BeginQuery = begin
+		state.PendingBeginQuery = ""
+	}
+	return begin
+}
+
+// giveBackDeferredBegin returns begin, which takeDeferredBegin took for a
+// request that failed, to the session when the request left no reservation:
+// no backend holds the transaction, so the session's next request must start
+// it with the same BEGIN, and not a plain one. A request the pooler refused
+// before running any of it (MTF02, MTF03) is retried this way with its
+// isolation level and access mode.
+func giveBackDeferredBegin(state *handler.MultigatewayConnectionState, begin string, rs *querypb.ReservedState) {
+	if begin != "" && rs.GetReservedConnectionId() == 0 {
+		state.PendingBeginQuery = begin
+	}
+}
+
+// refusedAtAdmission reports whether err is a pooler's refusal of a request at
+// admission, before it ran any of it: MTF01 (the pooler is not serving), MTF02
+// (the target is fenced) or MTF03 (the request was planned under an older
+// plan_epoch). Only a request that opens a reservation can be refused: one on
+// an existing reservation is always admitted.
+func refusedAtAdmission(err error) bool {
+	return mterrors.IsErrorCode(err, mterrors.MTF01.ID, mterrors.MTF02.ID, mterrors.MTF03.ID)
 }
 
 // droppedSessionState returns the session state the gateway tracks on target's
@@ -276,6 +317,7 @@ func (sc *ScatterConn) StreamExecute(
 		"in_transaction", conn.IsInTransaction())
 
 	target := sc.buildTarget(conn.Database(), tableGroup, shard, state)
+	target.PlanEpoch = info.PlanEpoch
 
 	eo := &querypb.ExecuteOptions{
 		UserAuth:                    userAuthFrom(conn),
@@ -446,15 +488,13 @@ func (sc *ScatterConn) StreamExecute(
 		}
 		// Pass the original BEGIN query (e.g., "BEGIN ISOLATION LEVEL SERIALIZABLE")
 		// so the multipooler preserves transaction options instead of using plain "BEGIN".
-		if state.PendingBeginQuery != "" {
-			reservationOpts.BeginQuery = state.PendingBeginQuery
-			state.PendingBeginQuery = ""
-		}
+		begin := takeDeferredBegin(state, reservationOpts)
 		// A new reservation created by an advisory acquire also wants a recheck
 		// (so a failed pg_try_advisory_lock unpins immediately).
 		reservationOpts.RecheckAdvisoryLocks = recheckAdvisory
 		reservedState, err := sc.gateway.StreamExecute(ctx, target, sql, eo, reservationOpts, callback)
 		if err != nil {
+			giveBackDeferredBegin(state, begin, reservedState)
 			// The multipooler can return a surviving ReservedState when the first
 			// statement in an explicit transaction fails with a PostgreSQL error. Keep
 			// tracking it so ROLLBACK is routed to the backend that is now in failed
@@ -531,6 +571,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 
 	// Create target for routing
 	target := sc.buildTarget(conn.Database(), tableGroup, shard, state)
+	target.PlanEpoch = info.PlanEpoch
 
 	eo := &querypb.ExecuteOptions{
 		UserAuth:           userAuthFrom(conn),
@@ -559,6 +600,8 @@ func (sc *ScatterConn) PortalStreamExecute(
 	// backend with these reasons and runs the portal on it atomically — no
 	// separate no-op "SELECT 1" reserve round trip.
 	var reservationOpts *querypb.ReservationOptions
+	// begin is the deferred BEGIN a new reservation takes (takeDeferredBegin).
+	var begin string
 
 	// Advisory recheck signal — attached to reservationOpts after the
 	// reservation path below is chosen (see the end of the if/else).
@@ -573,27 +616,39 @@ func (sc *ScatterConn) PortalStreamExecute(
 		eo.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
 		qs, err = sc.gateway.QueryServiceByID(ctx, ss.ReservedState.GetPoolerId(), target)
 
-		// A portal reaching an already-reserved connection is never a fresh
-		// deferred-BEGIN promotion (unlike StreamExecute's Case 1, this portal
-		// path does not promote a non-transactional reservation, see the
-		// comment below), so any PendingBeginQuery surviving to here is only
-		// ever the COMMIT/ROLLBACK AND CHAIN signal that the new transaction
-		// has not run a statement yet; there is nothing to send, just clear it.
-		state.PendingBeginQuery = ""
+		// A deferred BEGIN (user or synthetic) reaching an already-reserved
+		// backend — pinned by a temp table, advisory lock, or holdable portal —
+		// must start the transaction on that same backend, exactly as
+		// StreamExecute's Case 1 does: promote the reservation to a transaction
+		// and carry the BEGIN text on this portal RPC. The multipooler applies
+		// it atomically before running the portal (portalExecuteWithReserved).
+		//
+		// A non-empty PendingBeginQuery with HasTransactionReason already set is
+		// only the COMMIT/ROLLBACK AND CHAIN signal that the chained transaction
+		// has not run a statement yet — PostgreSQL started it as part of the
+		// CHAIN itself, so there is nothing to send; only clear it.
+		var reasons uint32
+		var beginQuery string
+		if state.PendingBeginQuery != "" {
+			if !protoutil.HasTransactionReason(ss.ReservedState.GetReservationReasons()) {
+				sc.logger.DebugContext(ctx, "adding deferred BEGIN via portal reservation options",
+					"pending_begin", state.PendingBeginQuery,
+					"existing_reasons", protoutil.ReasonsString(ss.ReservedState.GetReservationReasons()))
+				reasons |= protoutil.ReasonTransaction
+				beginQuery = state.PendingBeginQuery
+			}
+			state.PendingBeginQuery = ""
+		}
 
 		// If this portal touches a session-level advisory lock or a logical
 		// replication slot, OR the reason(s) onto the existing reservation so
 		// the backend stays pinned and survives another reason ending (e.g. a
-		// COMMIT). The multipooler applies the reason atomically, before
-		// running the portal, so unlike a separate promotion step there's no
-		// window for the unpin probe to see no lock and tear the reservation
-		// down — see portalExecuteWithReserved.
+		// COMMIT).
 		//
 		// Deliberately narrower than reservationReasonsForExecInfo: unlike
 		// StreamExecute's Case 1, a temp table on an already-reserved portal
-		// connection does not promote the reservation here (pre-existing
-		// behavior, unrelated to this helper's introduction).
-		var reasons uint32
+		// connection does not re-add its reason here (pre-existing behavior,
+		// unrelated to this helper's introduction).
 		if info.AdvisoryLock {
 			reasons |= protoutil.ReasonSessionAdvisoryLock
 		}
@@ -609,7 +664,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 			reasons |= protoutil.ReasonUnsafeConnection
 		}
 		if reasons != 0 {
-			reservationOpts = &querypb.ReservationOptions{Reasons: reasons}
+			reservationOpts = &querypb.ReservationOptions{Reasons: reasons, BeginQuery: beginQuery}
 		}
 	} else if conn.IsInTransaction() || conn.UnsafeConnection() || info.TempTable || info.AdvisoryLock || info.LogicalReplicationSlot || info.SetSeed {
 		// Case 2: Need a new reserved connection — for transaction, temp table,
@@ -635,10 +690,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 		reservationOpts = &querypb.ReservationOptions{Reasons: reasons}
 		// Pass the original BEGIN query (e.g., "BEGIN ISOLATION LEVEL SERIALIZABLE")
 		// so the multipooler preserves transaction options instead of plain "BEGIN".
-		if state.PendingBeginQuery != "" {
-			reservationOpts.BeginQuery = state.PendingBeginQuery
-			state.PendingBeginQuery = ""
-		}
+		begin = takeDeferredBegin(state, reservationOpts)
 	}
 
 	// If this portal touched an advisory lock, ask for a post-statement
@@ -665,6 +717,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 
 	reservedState, err := qs.PortalStreamExecute(ctx, target, portalInfo.PreparedStatementInfo.PreparedStatement, portalInfo.Portal, eo, portalOpts, reservationOpts, callback)
 	if err != nil {
+		giveBackDeferredBegin(state, begin, reservedState)
 		// PostgreSQL-level portal errors can leave an existing reserved backend
 		// alive (for example an explicit transaction that is now aborted). Apply any
 		// state the multipooler managed to send before the gRPC error so gateway
@@ -1085,6 +1138,7 @@ func (sc *ScatterConn) CopyOutInitiate(
 	tableGroup string,
 	shard string,
 	queryStr string,
+	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 ) (int16, []int16, []*mterrors.PgDiagnostic, error) {
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.copy_out_initiate",
@@ -1097,8 +1151,9 @@ func (sc *ScatterConn) CopyOutInitiate(
 	defer span.End()
 
 	target := &querypb.Target{
-		ShardRef: &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
-		Mode:     querypb.Mode_MODE_WRITABLE,
+		ShardRef:  &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
+		Mode:      querypb.Mode_MODE_WRITABLE,
+		PlanEpoch: planEpoch,
 	}
 
 	execOptions := &querypb.ExecuteOptions{
@@ -1114,6 +1169,8 @@ func (sc *ScatterConn) CopyOutInitiate(
 	// BEGIN options so the new connection enters the transaction before
 	// starting COPY. Mirrors CopyInitiate (FROM STDIN).
 	var reservationOpts *querypb.ReservationOptions
+	// begin is the deferred BEGIN a new reservation takes (takeDeferredBegin).
+	var begin string
 	ss := state.GetMatchingShardState(target)
 	if ss != nil && ss.ReservedState.GetReservedConnectionId() != 0 {
 		execOptions.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
@@ -1138,14 +1195,12 @@ func (sc *ScatterConn) CopyOutInitiate(
 		if state.HasTempTableReservation() {
 			reservationOpts.Reasons |= protoutil.ReasonTempTable
 		}
-		if state.PendingBeginQuery != "" {
-			reservationOpts.BeginQuery = state.PendingBeginQuery
-			state.PendingBeginQuery = ""
-		}
+		begin = takeDeferredBegin(state, reservationOpts)
 	}
 
 	format, columnFormats, notices, reservedState, err := sc.gateway.CopyOutReady(ctx, target, queryStr, execOptions, reservationOpts)
 	if err != nil {
+		giveBackDeferredBegin(state, begin, reservedState)
 		// Surface the PG error un-wrapped — see the comment on CopyInitiate
 		// below for the rationale.
 		return 0, nil, notices, sc.applyReservedStateOnError(ctx, conn, state, target, reservedState, err)
@@ -1241,6 +1296,7 @@ func (sc *ScatterConn) CopyInitiate(
 	tableGroup string,
 	shard string,
 	queryStr string,
+	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 	callback func(ctx context.Context, result *sqltypes.Result) error,
 ) (int16, []int16, error) {
@@ -1262,8 +1318,9 @@ func (sc *ScatterConn) CopyInitiate(
 
 	// Create target for routing - COPY always goes to PRIMARY
 	target := &querypb.Target{
-		ShardRef: &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
-		Mode:     querypb.Mode_MODE_WRITABLE,
+		ShardRef:  &clustermetadatapb.ShardRef{Database: conn.Database(), TableGroup: tableGroup, Shard: shard},
+		Mode:      querypb.Mode_MODE_WRITABLE,
+		PlanEpoch: planEpoch,
 	}
 
 	// Create execute options
@@ -1279,6 +1336,8 @@ func (sc *ScatterConn) CopyInitiate(
 	// If we're in a transaction but no reserved connection exists yet (deferred BEGIN),
 	// pass ReservationOptions so CopyReady creates a connection with the pending BEGIN.
 	var reservationOpts *querypb.ReservationOptions
+	// begin is the deferred BEGIN a new reservation takes (takeDeferredBegin).
+	var begin string
 	ss := state.GetMatchingShardState(target)
 	if ss != nil && ss.ReservedState.GetReservedConnectionId() != 0 {
 		execOptions.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
@@ -1304,15 +1363,13 @@ func (sc *ScatterConn) CopyInitiate(
 		if state.HasTempTableReservation() {
 			reservationOpts.Reasons |= protoutil.ReasonTempTable
 		}
-		if state.PendingBeginQuery != "" {
-			reservationOpts.BeginQuery = state.PendingBeginQuery
-			state.PendingBeginQuery = ""
-		}
+		begin = takeDeferredBegin(state, reservationOpts)
 	}
 
 	// Call CopyReady on gateway to initiate the COPY and get format info
 	format, columnFormats, reservedState, err := sc.gateway.CopyReady(ctx, target, queryStr, execOptions, reservationOpts)
 	if err != nil {
+		giveBackDeferredBegin(state, begin, reservedState)
 		// When init fails, the multipooler may still have a live reserved
 		// connection (e.g., it was already held for a transaction or temp
 		// tables and only the COPY query itself was rejected). Apply whatever

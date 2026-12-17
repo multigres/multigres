@@ -190,7 +190,7 @@ func (s *ResolveTrackSetConfig) execute(
 	if err != nil {
 		return err
 	}
-	if err := exec.StreamExecute(ctx, conn, s.TableGroup, s.Shard, applySQL, nil, state, PlanExecInfo{}, false, callback); err != nil {
+	if err := exec.StreamExecute(ctx, conn, s.TableGroup, s.Shard, applySQL, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback); err != nil {
 		return err
 	}
 

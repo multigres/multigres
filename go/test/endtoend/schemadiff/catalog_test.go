@@ -39,7 +39,7 @@ import (
 //
 // legacy is the pre-versioning catalog that format 1 drops; the prNNNN files
 // are the catalog as the pull request that changed it left it, in the order
-// they merged, up to pr1777, the last shape catalogTables created; and
+// they merged, up to pr1807, the last shape catalogTables created; and
 // current is the declaration itself, with today's catalogSeed, so a catalog
 // change is diffed against every earlier shape the moment it is made. Only
 // the frozen snapshots have their diffs pinned (EachReleaseDiff), so a
@@ -61,6 +61,7 @@ var catalogSnapshots = []struct {
 	{"pr1739", "testdata/catalog/pr1739.golden"},
 	{"pr1690", "testdata/catalog/pr1690.golden"},
 	{"pr1777", "testdata/catalog/pr1777.golden"},
+	{"pr1807", "testdata/catalog/pr1807.golden"},
 	{"current", catalogDeclaredPath},
 }
 
@@ -86,6 +87,12 @@ const migrationSchemaPath = "../../../services/multipooler/internal/migration/te
 // (catalogMigrations), which a full ensure runs on the legacy catalog before
 // the convergence.
 const catalogFormat1SQL = "DROP TABLE IF EXISTS multigres.shard, multigres.tablegroup_table, multigres.tablegroup"
+
+// catalogFormat3SQL is the statement of catalog format 3, which a full ensure
+// runs before the convergence on every catalog older than format 3, giving it
+// plan_epoch's default of 1. It changes nothing on a catalog that already has
+// it, or has no catalog_state (legacy).
+const catalogFormat3SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1"
 
 // catalogSnapshot is one parsed snapshot.
 type catalogSnapshot struct {
@@ -305,7 +312,7 @@ func TestCatalogHistory_SnapshotIsItsOwnFixpoint(t *testing.T) {
 }
 
 // TestCatalogHistory_UpgradesAreAdditive upgrades a seeded catalog of every
-// frozen, versioned snapshot to every later one. Up to pr1777 the catalog
+// frozen, versioned snapshot to every later one. Up to pr1807 the catalog
 // only ever appended tables and nullable or defaulted columns, so every
 // upgrade must apply over the seed rows, keep them, and contain no breaking
 // change. An upgrade may be empty: a release can change only what the model
@@ -402,6 +409,9 @@ func TestCatalogHistory_EachReleaseDiff(t *testing.T) {
 			"ALTER TABLE shard_primary ADD CONSTRAINT shard_primary_pkey PRIMARY KEY (shard_id)",
 			"ALTER TABLE shard_primary ADD CONSTRAINT shard_primary_shard_id_fkey FOREIGN KEY (shard_id) REFERENCES shard(shard_id) ON DELETE CASCADE",
 		},
+		"pr1777_to_pr1807": {
+			"ALTER TABLE catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1",
+		},
 	}
 	ctx := t.Context()
 	all := readCatalogSnapshots(t)
@@ -486,9 +496,11 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 // nothing against the declaration, so that a second convergence has nothing
 // to do. Legacy first runs format 1, which a diff cannot do for it
 // (TestCatalogHistory_LegacyNeedsAMigration), and loses its seed rows with
-// the tables format 1 drops. pr1777, the last shape catalogTables created,
-// and current already have everything, so switching the ensure from
-// catalogTables to the convergence changes nothing on an up-to-date catalog.
+// the tables format 1 drops; every snapshot runs format 3, as the ensure does
+// before the convergence. pr1777 then, and pr1807, the last shape
+// catalogTables created, and current already have everything, so switching
+// the ensure from catalogTables to the convergence changes nothing on an
+// up-to-date catalog.
 func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)
@@ -501,9 +513,10 @@ func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 			if snap.name == "legacy" {
 				stmts = append(stmts, catalogFormat1SQL)
 			}
+			stmts = append(stmts, catalogFormat3SQL)
 			c := s.createDB(t, ctx, "have", stmts...)
 			applied := convergeCatalog(t, ctx, c)
-			if snap.name == "pr1777" || snap.name == "current" {
+			if snap.name == "pr1777" || snap.name == "pr1807" || snap.name == "current" {
 				assert.Empty(t, changeSQL(applied))
 			}
 			if snap.name != "legacy" {

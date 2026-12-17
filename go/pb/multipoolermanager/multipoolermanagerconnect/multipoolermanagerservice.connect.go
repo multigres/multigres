@@ -276,7 +276,8 @@ type MultipoolerManagerClient interface {
 	// RefreshCatalog makes this pooler read its database's catalog snapshot
 	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
 	// its own catalog) and apply what it holds for the pooler: the admission
-	// fences on its scope (its whole tablegroup, or its shard). A catalog
+	// fences on its scope (its whole tablegroup, or its shard), and the
+	// plan_epoch, below which it refuses new requests with MTF03. A catalog
 	// writer calls it on the poolers that must see its change before it relies
 	// on it. Served by every pooler, managed or unmanaged.
 	//
@@ -930,7 +931,8 @@ type MultipoolerManagerHandler interface {
 	// RefreshCatalog makes this pooler read its database's catalog snapshot
 	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
 	// its own catalog) and apply what it holds for the pooler: the admission
-	// fences on its scope (its whole tablegroup, or its shard). A catalog
+	// fences on its scope (its whole tablegroup, or its shard), and the
+	// plan_epoch, below which it refuses new requests with MTF03. A catalog
 	// writer calls it on the poolers that must see its change before it relies
 	// on it. Served by every pooler, managed or unmanaged.
 	//

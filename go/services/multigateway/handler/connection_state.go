@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/multigres/multigres/go/common/pgsettings"
 	"github.com/multigres/multigres/go/common/preparedstatement"
 	"github.com/multigres/multigres/go/common/protoutil"
@@ -191,6 +193,16 @@ type MultigatewayConnectionState struct {
 	// transaction, so a statement that cannot run in a transaction block is
 	// refused there.
 	pipelining bool
+
+	// implicitPipelineTxn is set while the gateway holds open the implicit
+	// transaction that groups extended-protocol statements between two Syncs
+	// (PostgreSQL's TBLOCK_IMPLICIT_INPROGRESS): a synthetic BEGIN was issued
+	// for a pipelined Execute, and HandleSync owes a COMMIT (or, after an
+	// error, a ROLLBACK). Cleared when the transaction concludes — at Sync, on
+	// error, or when a user transaction statement adopts or ends it. Distinct
+	// from pipelining, which is also set for the last statement before a Sync
+	// (which runs autocommit and never opens this transaction).
+	implicitPipelineTxn bool
 }
 
 // savepointFrame snapshots the SessionSettings map at the moment a savepoint
@@ -389,8 +401,15 @@ func (m *MultigatewayConnectionState) DeletePortalInfo(portalName string) {
 	delete(m.Portals, portalName)
 }
 
-// NewShardState creates a new shard state.
+// NewShardState creates a new shard state. Its target names the shard only:
+// the plan_epoch of the request that reserved the connection is dropped, so
+// the calls later made on the reservation from the stored target (concluding
+// the transaction, discarding temp tables, releasing it) claim no plan.
 func NewShardState(target *query.Target) *ShardState {
+	if target.GetPlanEpoch() != 0 {
+		target = proto.CloneOf(target)
+		target.PlanEpoch = 0
+	}
 	return &ShardState{
 		Target: target,
 	}
@@ -983,6 +1002,21 @@ func (m *MultigatewayConnectionState) SetPipelining(pipelining bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pipelining = pipelining
+}
+
+// InImplicitPipelineTxn reports whether the gateway currently holds open the
+// implicit transaction for an extended-protocol pipeline (see the field doc).
+func (m *MultigatewayConnectionState) InImplicitPipelineTxn() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.implicitPipelineTxn
+}
+
+// SetImplicitPipelineTxn sets or clears InImplicitPipelineTxn.
+func (m *MultigatewayConnectionState) SetImplicitPipelineTxn(open bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.implicitPipelineTxn = open
 }
 
 // TargetReplica returns true if this connection targets a replica.

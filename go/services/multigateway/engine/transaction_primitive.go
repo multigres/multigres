@@ -100,19 +100,19 @@ func (t *TransactionPrimitive) StreamExecute(
 		return t.executeRollback(ctx, exec, conn, state, callback)
 
 	case ast.TRANS_STMT_SAVEPOINT:
-		return t.executeSavepoint(ctx, exec, conn, state, callback)
+		return t.executeSavepoint(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_RELEASE:
-		return t.executeReleaseSavepoint(ctx, exec, conn, state, callback)
+		return t.executeReleaseSavepoint(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_ROLLBACK_TO:
-		return t.executeRollbackToSavepoint(ctx, exec, conn, state, callback)
+		return t.executeRollbackToSavepoint(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_PREPARE:
 		return t.executePrepareTransaction(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_COMMIT_PREPARED, ast.TRANS_STMT_ROLLBACK_PREPARED:
-		return t.executePreparedTransactionConclusion(ctx, exec, conn, state, callback)
+		return t.executePreparedTransactionConclusion(ctx, exec, conn, state, info, callback)
 
 	default:
 		// Fail closed for future parser enum values or planner mismatches. Passing
@@ -602,6 +602,7 @@ func (t *TransactionPrimitive) executePreparedTransactionConclusion(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
 	// COMMIT/ROLLBACK PREPARED operate on a previously prepared global
@@ -610,7 +611,7 @@ func (t *TransactionPrimitive) executePreparedTransactionConclusion(
 	// a transaction block", missing GIDs, and ownership/permission errors. Keep
 	// the default case fail-closed for any future transaction-control enum that
 	// might require gateway state bookkeeping.
-	return exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback)
+	return exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback)
 }
 
 // executeSavepoint handles SAVEPOINT by passing through to the backend, then
@@ -622,9 +623,10 @@ func (t *TransactionPrimitive) executeSavepoint(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback); err != nil {
+	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback); err != nil {
 		return err
 	}
 	state.PushSavepoint(t.SavepointName)
@@ -640,9 +642,10 @@ func (t *TransactionPrimitive) executeReleaseSavepoint(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback); err != nil {
+	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback); err != nil {
 		return err
 	}
 	state.ReleaseSavepoint(t.SavepointName)
@@ -661,6 +664,7 @@ func (t *TransactionPrimitive) executeRollbackToSavepoint(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
 	wasFailed := conn.TxnStatus() == protocol.TxnStatusFailed
@@ -680,7 +684,7 @@ func (t *TransactionPrimitive) executeRollbackToSavepoint(
 	lostHoldCursors := state.HoldCursorsDeclaredAfterSavepoint(t.SavepointName)
 
 	err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state,
-		PlanExecInfo{ReleasePortals: lostHoldCursors}, false, callback)
+		PlanExecInfo{PlanEpoch: info.PlanEpoch, ReleasePortals: lostHoldCursors}, false, callback)
 	if err != nil {
 		return err
 	}

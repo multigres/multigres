@@ -35,8 +35,9 @@ import (
 //
 // A pooler reads its database's catalog snapshot from the catalog primary,
 // the way gateways read it, and applies what it holds for the pooler to its
-// query server (poolerserver ApplyCatalogRead): today, whether its scope is
-// fenced, which the fence gate (poolerserver fence_gate.go) acts on. Any
+// query server (poolerserver ApplyCatalogRead): whether its scope is fenced,
+// which the fence gate (poolerserver fence_gate.go) acts on, and the
+// snapshot's plan_epoch, which new requests are checked against. Any
 // catalog change a pooler must see before its writer relies on it is applied
 // through this one read, which orders all of them. It reads:
 //
@@ -69,6 +70,12 @@ import (
 // fence_gate.go). A catalog primary that a failover deposed may still be found
 // in the topology and still answer, with an older snapshot; that answer is
 // refused, applying nothing, and read again.
+//
+// Each read the gate applies also gives the pooler the snapshot's plan_epoch,
+// in the floor's order: the pooler refuses, with MTF03, new requests planned under
+// a lower one (poolerserver checkPlanEpochLocked). It learns a new plan_epoch
+// only from the reads above, so a pooler that is neither fenced nor refreshed
+// keeps the one it last read.
 //
 // A read that fails applies nothing: an unread gate stays closed and the
 // reader retries with backoff. A catalog primary on which the catalog was
@@ -160,7 +167,7 @@ func (pm *MultipoolerManager) refreshCatalog(ctx context.Context, minRoutingVers
 			return 0, false, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 				"the catalog primary's routing version is %d, below the requested %d", read.pos.RoutingVersion, minRoutingVersion)
 		}
-		err = pm.qsc.ApplyCatalogRead(ctx, poolerserver.CatalogRead{Epoch: epoch, Position: read.pos, Fenced: read.fenced}, drainTimeout)
+		err = pm.qsc.ApplyCatalogRead(ctx, poolerserver.CatalogRead{Epoch: epoch, Position: read.pos, Fenced: read.fenced, PlanEpoch: read.planEpoch}, drainTimeout)
 		if mterrors.Code(err) == mtrpcpb.Code_ABORTED && ctx.Err() == nil {
 			continue
 		}
@@ -181,6 +188,9 @@ type catalogRead struct {
 	// pos is the snapshot's position: the zero Position when the database has
 	// no catalog yet.
 	pos shardingcatalog.Position
+	// planEpoch is the snapshot's plan_epoch: 0 when the database has no
+	// catalog yet. The gate records it as the pooler's known plan_epoch.
+	planEpoch int64
 	// fenced reports whether a fence applies to the pooler's scope (see
 	// scopeFences).
 	fenced bool
@@ -211,6 +221,7 @@ func (pm *MultipoolerManager) readCatalog(ctx context.Context) (catalogRead, err
 	}
 	read := pm.scopeFences(snap)
 	read.pos = shardingcatalog.Position{Rule: resp.GetConsensusRule(), RoutingVersion: snap.RoutingVersion()}
+	read.planEpoch = snap.PlanEpoch()
 	return read, nil
 }
 

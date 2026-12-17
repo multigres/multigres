@@ -48,7 +48,7 @@ CREATE TABLE multigres.catalog_state (
 	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
 	format_version  integer NOT NULL,
 	routing_version bigint  NOT NULL DEFAULT 0,
-	plan_epoch      bigint  NOT NULL DEFAULT 0,
+	plan_epoch      bigint  NOT NULL DEFAULT 1,
 	definition_hash text
 );
 

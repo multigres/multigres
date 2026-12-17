@@ -79,6 +79,12 @@ type QueryPoolerServer struct {
 	// Guarded by mu.
 	fence fenceGate
 
+	// planEpoch is the plan_epoch of the newest catalog snapshot the fence
+	// gate applied (ApplyCatalogRead), by the gate's floor order; 0 until one is.
+	// StartRequest refuses a new request planned under a lower one
+	// (checkPlanEpochLocked). Guarded by mu.
+	planEpoch int64
+
 	// sealMu guards sealHolds and each drain's seal-hold bool (see
 	// holdSeal in drain.go). Never held while taking mu.
 	sealMu sync.Mutex
@@ -321,11 +327,13 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 }
 
 // StartRequest checks whether a request should be admitted, based on its
-// RequestKind, the current drain phase and, on a primary, the fence gate.
-// Returns nil if allowed, MTF01 (which the gateway buffers + retries on the
-// new primary) if the not-serving drain rejects it, or MTF02 (which the
-// gateway retries once its catalog snapshot lifts the fence) if the fence gate
-// does.
+// RequestKind, the current drain phase, on a primary the fence gate, and the
+// plan_epoch its target carries. Returns nil if allowed, MTF01 (which the
+// gateway buffers + retries on the new primary) if the not-serving drain
+// rejects it, MTF02 (which the gateway retries once its catalog snapshot lifts
+// the fence) if the fence gate does, or MTF03 (which the gateway retries once
+// its catalog snapshot is past the plan_epoch the request claimed) if the request was
+// planned under an older catalog than the pooler knows.
 //
 // Admission matrix:
 //
@@ -345,6 +353,14 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 // transactions finish (drainReserved), then stops them too so the cutover
 // happens with zero in-flight work (drainRegular).
 //
+// On a primary, a fence that is draining or closed refuses before this
+// matrix: what the gate refuses is MTF02 whatever the serving status, so the
+// gateway waits for the fence to lift and plans again, which may route the
+// request elsewhere, rather than buffer for a new primary of a shard that no
+// failover will serve sooner. That matters for an unmanaged pooler whose
+// external database is down: it stays the routing primary but does not serve.
+// An unread gate claims no fence, so the matrix decides first.
+//
 // A request the matrix admits is then checked against the fence gate
 // (checkFenceLocked), which applies only while the routing role is PRIMARY:
 //
@@ -353,6 +369,23 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 //	ExistingReserved  | allow | allow  | allow                  | allow        | allow
 //	SingleQuery       | allow | MTF02  | allow                  | MTF02        | MTF02
 //	NewReservation    | allow | MTF02  | MTF02                  | MTF02        | MTF02
+//
+// A request the fence gate admits is then checked against the pooler's known
+// plan_epoch (checkPlanEpochLocked), whatever the routing role, since a
+// replica serves plans as stale as a primary does:
+//
+//	kind \ target plan_epoch | 0     | >= known | < known
+//	-------------------------+-------+----------+--------
+//	ExistingReserved         | allow | allow    | allow
+//	SingleQuery              | allow | allow    | MTF03
+//	NewReservation           | allow | allow    | MTF03
+//
+// An existing reserved connection is exempt, as from the fence gate: the
+// statements of its transaction were admitted when it was reserved. A change
+// that moves where rows are written also fences the old location, whose drain
+// ends every reservation there before the cutover (see checkPlanEpochLocked).
+// A pooler that has learned no plan_epoch yet knows 0, and so refuses nothing;
+// one that is behind the gateway never refuses it.
 //
 // A drain waits for the work it refuses to have left the pooler, but the pool
 // counts only the connections it has lent, and an admitted request may still
@@ -366,13 +399,22 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 func (s *QueryPoolerServer) StartRequest(target *query.Target, kind RequestKind) (Admission, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkDrainLocked(target, kind); err != nil {
+	if err := s.checkTargetLocked(target, kind == RequestExistingReserved); err != nil {
 		return Admission{}, err
 	}
 	if kind == RequestExistingReserved {
 		return Admission{}, nil
 	}
+	if err := s.checkRaisedFenceLocked(kind); err != nil {
+		return Admission{}, err
+	}
+	if err := s.checkDrainPhaseLocked(kind); err != nil {
+		return Admission{}, err
+	}
 	if err := s.checkFenceLocked(kind); err != nil {
+		return Admission{}, err
+	}
+	if err := s.checkPlanEpochLocked(target); err != nil {
 		return Admission{}, err
 	}
 	if s.poolManager == nil {
@@ -417,7 +459,12 @@ func (s *QueryPoolerServer) checkDrainLocked(target *query.Target, kind RequestK
 	if existingReserved {
 		return nil
 	}
+	return s.checkDrainPhaseLocked(kind)
+}
 
+// checkDrainPhaseLocked is the not-serving drain matrix of StartRequest for a
+// new request. Caller must hold s.mu.
+func (s *QueryPoolerServer) checkDrainPhaseLocked(kind RequestKind) error {
 	switch s.drainPhase {
 	case drainNone:
 		// Not draining: admit while serving, reject once not-serving.

@@ -137,6 +137,20 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogRoutingChange,
 	},
+	{
+		// Format 3 starts plan_epoch at 1, so that no catalog has plan_epoch
+		// 0 and a request's plan_epoch of 0 means it claims none (see
+		// query.Target.plan_epoch): a gateway that planned before the first
+		// bump would otherwise send 0 and be admitted after it. An existing
+		// catalog advances its plan_epoch once, which takes it from 0 to 1
+		// (catalogInvalidatesPlans), and gets the new default; a fresh one
+		// starts at 1 from the convergence.
+		version: 3,
+		statements: []string{
+			`ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1`,
+		},
+		change: catalogInvalidatesPlans,
+	},
 }
 
 // catalogScratchSchema is the schema the convergence runs catalogDeclaration

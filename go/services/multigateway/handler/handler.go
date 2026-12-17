@@ -399,6 +399,25 @@ func (h *MultigatewayHandler) HandleQuery(ctx context.Context, conn *server.Conn
 		return callback(ctx, result)
 	}
 
+	// A transaction statement arriving as a simple query inside an open
+	// implicit pipeline transaction follows the same PostgreSQL semantics as
+	// its extended-protocol counterpart (BEGIN adopts the transaction,
+	// COMMIT/ROLLBACK warn, savepoints are refused); see pipeline_txn.go.
+	// Without this, the BEGIN primitive would re-begin over the open
+	// transaction and the conclusion block below would commit the explicit
+	// block the client just opened. Multi-statement batches run through the
+	// batch state machine instead; the conclusion block keeps their adopted
+	// block open.
+	if len(asts) == 1 && st.InImplicitPipelineTxn() {
+		if handled, err := h.handleImplicitPipelineTxnStmt(ctx, conn, st, asts[0], countingCallback); handled {
+			h.recordQueryCompletion(ctx, conn, operationName, "simple", parseDuration, 0, time.Since(queryStart), 0, nil, err)
+			if err != nil {
+				recordSpanError(span, err, mterrors.ExtractSQLSTATE(err))
+			}
+			return err
+		}
+	}
+
 	execStart := time.Now()
 
 	// Every multi-statement query uses the same per-statement transaction state
@@ -426,6 +445,35 @@ func (h *MultigatewayHandler) HandleQuery(ctx context.Context, conn *server.Conn
 			if conn.TxnStatus() == protocol.TxnStatusInBlock && h.abortsTransactionOnError(err) {
 				conn.SetTxnStatus(protocol.TxnStatusFailed)
 			}
+		}
+	}
+
+	// A simple query ends any extended-protocol pipeline it ran inside:
+	// PostgreSQL commits the implicit transaction at the end of
+	// exec_simple_query, as Sync would.
+	if st.InImplicitPipelineTxn() {
+		switch {
+		case !conn.IsInTransaction():
+			// The query itself concluded the transaction — a multi-statement
+			// batch commits it at its own end (executeWithImplicitTransaction
+			// adopts it via isImplicitTx), or a user COMMIT/ROLLBACK ended it;
+			// only the flag is cleared. A BEGIN that adopted the block into an
+			// explicit one already cleared the flag at execution time, so it
+			// never reaches this switch.
+			st.SetImplicitPipelineTxn(false)
+		case err == nil:
+			err = h.commitImplicitPipelineTxn(ctx, conn, st)
+		default:
+			// A failed simple query rolls the implicit transaction back right
+			// away: PostgreSQL's AbortCurrentTransaction treats an implicit
+			// block like a single statement — abort, cleanup, back to
+			// TBLOCK_DEFAULT — so the client gets ReadyForQuery 'I', never a
+			// session stuck in 25P02 waiting for a ROLLBACK it has no reason
+			// to send (a simple query is its own cycle; no Sync need ever
+			// follow). This holds even for a gateway rejection that would
+			// keep an explicit transaction alive: the client never opened
+			// this transaction, so there is nothing to preserve.
+			h.rollbackImplicitPipelineTxn(ctx, conn, st)
 		}
 	}
 
@@ -654,6 +702,33 @@ func (h *MultigatewayHandler) HandleExecute(ctx context.Context, conn *server.Co
 		}
 	}
 
+	astStmt := portalInfo.PreparedStatementInfo.AstStmt()
+
+	// Transaction statements have PostgreSQL-defined special semantics inside
+	// an open implicit pipeline transaction (BEGIN adopts it, COMMIT/ROLLBACK
+	// warn, savepoints are refused); see pipeline_txn.go.
+	if handled, err := h.handleImplicitPipelineTxnStmt(ctx, conn, state, astStmt, callback); handled {
+		h.recordQueryCompletion(ctx, conn, operationName, "extended", 0, 0, time.Since(queryStart), 0, nil, err)
+		if err != nil {
+			recordSpanError(span, err, mterrors.ExtractSQLSTATE(err))
+		}
+		return err
+	}
+
+	// When the pipeline continues past this Execute — or the protocol server's
+	// peek could not see the next message and committing at Sync is the safe
+	// default — the statement and everything after it until Sync run in one
+	// implicit transaction, as PostgreSQL does. Statements PostgreSQL commits
+	// at Execute never open it. Unknown and empty portals returned above, so
+	// they never reach this gate.
+	if !conn.IsInTransaction() && conn.PipelineContinues() && !commitsAtExecute(astStmt) {
+		if err := h.beginImplicitPipelineTxn(ctx, conn, state); err != nil {
+			h.recordQueryCompletion(ctx, conn, operationName, "extended", 0, 0, time.Since(queryStart), 0, nil, err)
+			recordSpanError(span, err, mterrors.ExtractSQLSTATE(err))
+			return err
+		}
+	}
+
 	// Row-counting callback.
 	var rowCount int64
 	countingCallback := func(ctx context.Context, result *sqltypes.Result) error {
@@ -663,8 +738,11 @@ func (h *MultigatewayHandler) HandleExecute(ctx context.Context, conn *server.Co
 		return callback(ctx, result)
 	}
 
+	// Keep the pre-timeout context for the rollback below: after a statement
+	// timeout, ctx is already expired and could not carry the ROLLBACK.
+	rollbackCtx := ctx
+
 	// Use the original query string for directive parsing (extended protocol preserves comments).
-	astStmt := portalInfo.PreparedStatementInfo.AstStmt()
 	ctx, cancel := h.statementTimeoutCtx(ctx, state, astStmt)
 	defer cancel()
 
@@ -675,6 +753,18 @@ func (h *MultigatewayHandler) HandleExecute(ctx context.Context, conn *server.Co
 	// in-block instead of aborting.
 	if err == nil {
 		notePipelinedExecute(state, astStmt)
+		if state.InImplicitPipelineTxn() && !conn.IsInTransaction() {
+			// A user COMMIT/ROLLBACK (warned above) ended the implicit
+			// transaction; the next pipelined statement starts clean.
+			state.SetImplicitPipelineTxn(false)
+		}
+	} else if state.InImplicitPipelineTxn() {
+		// Any failure aborts the whole implicit transaction — every statement
+		// since the last Sync is discarded, matching PostgreSQL. This applies
+		// even to gateway policy rejections the backend never saw: the later
+		// statements are skipped until Sync, so committing the earlier ones
+		// would be a partial commit.
+		h.rollbackImplicitPipelineTxn(rollbackCtx, conn, state)
 	} else if conn.TxnStatus() == protocol.TxnStatusInBlock && h.abortsTransactionOnError(err) {
 		conn.SetTxnStatus(protocol.TxnStatusFailed)
 	}
@@ -805,11 +895,31 @@ func (h *MultigatewayHandler) HandleClose(ctx context.Context, conn *server.Conn
 	}
 }
 
-// HandleSync processes a Sync message ('S').
+// HandleSync processes a Sync message ('S'). Sync is the implicit-transaction
+// boundary of the extended protocol: if a pipelined batch opened one
+// (beginImplicitPipelineTxn), it concludes here — COMMIT when every statement
+// succeeded, ROLLBACK when anything in the batch errored (including Parse and
+// Bind failures, which never reach HandleExecute; BatchErrored covers those).
+// A commit failure is returned so the server writes ErrorResponse before
+// ReadyForQuery, matching PostgreSQL.
 func (h *MultigatewayHandler) HandleSync(ctx context.Context, conn *server.Conn) error {
 	h.logger.DebugContext(ctx, "sync")
-	h.getConnectionState(conn).SetPipelining(false)
-	return nil
+	state := h.getConnectionState(conn)
+	defer state.SetPipelining(false)
+	if !state.InImplicitPipelineTxn() {
+		return nil
+	}
+	ctx = h.callerContext(ctx, conn, state)
+	// Notifications queued while the implicit transaction was open (listeners
+	// hold them until commit/rollback, as PostgreSQL does) become deliverable
+	// the moment it concludes — flush them now, or an idle client would not
+	// hear a NOTIFY until its next query.
+	defer h.flushNotifications(conn, state)
+	if conn.TxnStatus() == protocol.TxnStatusFailed || conn.BatchErrored() {
+		h.rollbackImplicitPipelineTxn(ctx, conn, state)
+		return nil
+	}
+	return h.commitImplicitPipelineTxn(ctx, conn, state)
 }
 
 // notePipelinedExecute records a completed Execute in the connection's

@@ -56,7 +56,7 @@ func (c *CopyStatement) StreamExecute(
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
 	_ []*ast.A_Const,
-	_ PlanExecInfo,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
 	// For now, use DefaultShard (unsharded). When sharding is supported,
@@ -64,7 +64,7 @@ func (c *CopyStatement) StreamExecute(
 	shard := constants.DefaultShard
 
 	if !c.CopyStmt.IsFrom {
-		return c.streamCopyOut(ctx, exec, conn, shard, state, callback)
+		return c.streamCopyOut(ctx, exec, conn, shard, info.PlanEpoch, state, callback)
 	}
 
 	// Phase 1: INITIATE - Send COPY command to pooler
@@ -73,7 +73,7 @@ func (c *CopyStatement) StreamExecute(
 	// gateway re-emits a verbatim ErrorResponse to the client — wrapping with
 	// "failed to initiate COPY:" here would corrupt regression-test fixtures
 	// that match against bare upstream PG ERROR text.
-	format, columnFormats, err := exec.CopyInitiate(ctx, conn, c.TableGroup, shard, c.Query, state, func(ctx context.Context, result *sqltypes.Result) error {
+	format, columnFormats, err := exec.CopyInitiate(ctx, conn, c.TableGroup, shard, c.Query, info.PlanEpoch, state, func(ctx context.Context, result *sqltypes.Result) error {
 		return nil
 	})
 	if err != nil {
@@ -172,10 +172,10 @@ func (c *CopyStatement) PortalStreamExecute(
 	_ *preparedstatement.PortalInfo,
 	_ int32,
 	_ bool,
-	_ PlanExecInfo,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return c.StreamExecute(ctx, exec, conn, state, nil, PlanExecInfo{}, callback)
+	return c.StreamExecute(ctx, exec, conn, state, nil, PlanExecInfo{PlanEpoch: info.PlanEpoch}, callback)
 }
 
 // GetTableGroup implements the Primitive interface.
@@ -223,10 +223,11 @@ func (c *CopyStatement) streamCopyOut(
 	exec IExecute,
 	conn *server.Conn,
 	shard string,
+	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
-	format, columnFormats, initNotices, err := exec.CopyOutInitiate(ctx, conn, c.TableGroup, shard, c.Query, state)
+	format, columnFormats, initNotices, err := exec.CopyOutInitiate(ctx, conn, c.TableGroup, shard, c.Query, planEpoch, state)
 	if err != nil {
 		// Surface PG errors un-wrapped so the gateway re-emits a verbatim
 		// ErrorResponse — see StreamExecute's FROM-STDIN path comment.
