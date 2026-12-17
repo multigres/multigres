@@ -33,13 +33,25 @@ import (
 // on PATH.
 var pgBinDirs = []string{"/opt/homebrew/opt/postgresql@18/bin", "/usr/lib/postgresql/18/bin", "/usr/lib/postgresql/17/bin"}
 
+// testPostgresImageEnv names a Docker image, such as postgres:15, that
+// startTestPostgres runs in place of the local install. It lets the
+// real-PostgreSQL tests cover a version that is not installed, such as 15,
+// which fail-back treats differently:
+//
+//	MULTIGRES_TEST_POSTGRES_IMAGE=postgres:15 go test -run 'Failback|Demoted' ./go/services/multipooler/internal/migration
+const testPostgresImageEnv = "MULTIGRES_TEST_POSTGRES_IMAGE"
+
 // startTestPostgres initializes and starts a throwaway PostgreSQL listening on a
 // free TCP port, returning the port. extraConf lines are appended to postgresql.conf. The test is skipped under -short or when no
-// PostgreSQL binaries are installed.
+// PostgreSQL binaries are installed. With testPostgresImageEnv set, it runs
+// that Docker image instead.
 func startTestPostgres(t *testing.T, extraConf ...string) int {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("needs a real PostgreSQL; skipped under -short")
+	}
+	if image := os.Getenv(testPostgresImageEnv); image != "" {
+		return startDockerPostgres(t, image, extraConf)
 	}
 	bin := ""
 	if p, err := exec.LookPath("initdb"); err == nil {
@@ -87,6 +99,56 @@ func startTestPostgres(t *testing.T, extraConf ...string) int {
 	t.Cleanup(func() {
 		_ = exec.Command(filepath.Join(bin, "pg_ctl"), "-D", data, "-m", "immediate", "stop").Run()
 	})
+	return port
+}
+
+// startDockerPostgres runs image with trust authentication and returns its
+// port. The server listens on the same port number inside the container as on
+// the host, so a subscription the server makes to 127.0.0.1 at that port
+// reaches the server itself, as it does with a local install.
+func startDockerPostgres(t *testing.T, image string, extraConf []string) int {
+	t.Helper()
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Fatalf("%s is set but docker is not on PATH", testPostgresImageEnv)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+
+	args := []string{
+		"run", "-d", "--rm", "-p", fmt.Sprintf("127.0.0.1:%d:%d", port, port),
+		"-e", "POSTGRES_HOST_AUTH_METHOD=trust", image,
+		"-c", fmt.Sprintf("port=%d", port), "-c", "fsync=off",
+	}
+	for _, line := range extraConf {
+		name, value, ok := strings.Cut(line, "=")
+		require.True(t, ok, "extraConf line %q is not name = value", line)
+		args = append(args, "-c", strings.TrimSpace(name)+"="+strings.TrimSpace(value))
+	}
+	out, err := exec.Command("docker", args...).CombinedOutput()
+	require.NoError(t, err, string(out))
+	id := strings.TrimSpace(string(out))
+	t.Cleanup(func() {
+		if t.Failed() {
+			logs, _ := exec.Command("docker", "logs", "--tail", "50", id).CombinedOutput()
+			t.Logf("%s logs:\n%s", image, logs)
+		}
+		_ = exec.Command("docker", "rm", "-f", id).Run()
+	})
+
+	// The image's entrypoint initializes the cluster on a server that takes no
+	// TCP connections, so the first query that succeeds reaches the real one.
+	ctx := context.Background()
+	require.Eventually(t, func() bool {
+		c, err := pgx.Connect(ctx, pgDSN(port, "postgres", "postgres"))
+		if err != nil {
+			return false
+		}
+		defer func() { _ = c.Close(ctx) }()
+		_, err = c.Exec(ctx, "SELECT 1")
+		return err == nil
+	}, 2*time.Minute, 200*time.Millisecond, "%s did not accept connections", image)
 	return port
 }
 

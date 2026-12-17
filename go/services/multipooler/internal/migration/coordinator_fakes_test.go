@@ -479,11 +479,28 @@ type fakeSource struct {
 	// CreateSubscription call, so tests can assert the coordinator chose the
 	// correct full-copy-vs-resume behavior.
 	createSubCopyData bool
-	dropSubErr        error
-	setROErr          error
-	setSessionROErr   error
-	currentLSNErr     error
-	currentLSN        string
+	// createSubApplyRole captures the applyRole argument of the last
+	// CreateSubscription call.
+	createSubApplyRole string
+	dropSubErr         error
+	setROErr           error
+	setSessionROErr    error
+	currentLSNErr      error
+	currentLSN         string
+
+	// failbackOwnerErr, ensureRoleErr and dropRoleErr are what the fail-back
+	// apply role methods return.
+	failbackOwnerErr error
+	ensureRoleErr    error
+	dropRoleErr      error
+	// failbackOwnerSuper makes FailbackTableOwner report tables that
+	// superusers own.
+	failbackOwnerSuper bool
+	// subOwner, subOwnerSuper and subOwnerErr are what SubscriptionOwner
+	// returns.
+	subOwner      string
+	subOwnerSuper bool
+	subOwnerErr   error
 
 	walPositions    *WALPositions
 	walPositionsErr error
@@ -591,15 +608,39 @@ func (s *fakeSource) DropPublication(string) error {
 	return s.dropPubErr
 }
 
-func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _ string) error {
+func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _, applyRole string) error {
 	s.record("CreateSubscription")
 	s.createSubCopyData = copyData
+	s.createSubApplyRole = applyRole
 	return s.createSubErr
 }
 
 func (s *fakeSource) DropSubscription(string) error {
 	s.record("DropSubscription")
 	return s.dropSubErr
+}
+
+func (s *fakeSource) FailbackTableOwner([]string) (string, bool, error) {
+	s.record("FailbackTableOwner")
+	if s.failbackOwnerSuper {
+		return "", true, s.failbackOwnerErr
+	}
+	return "owner", false, s.failbackOwnerErr
+}
+
+func (s *fakeSource) EnsureFailbackApplyRole(string, []string) error {
+	s.record("EnsureFailbackApplyRole")
+	return s.ensureRoleErr
+}
+
+func (s *fakeSource) DropFailbackApplyRole(string) error {
+	s.record("DropFailbackApplyRole")
+	return s.dropRoleErr
+}
+
+func (s *fakeSource) SubscriptionOwner(string) (string, bool, error) {
+	s.record("SubscriptionOwner")
+	return s.subOwner, s.subOwnerSuper, s.subOwnerErr
 }
 
 func (s *fakeSource) SetReadOnly(ro bool) error {

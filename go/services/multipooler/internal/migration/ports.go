@@ -85,8 +85,12 @@ type migrationSource interface {
 	DumpSchema(tables []string) (string, error)
 	CreatePublication(name string, tables []string) error
 	DropPublication(name string) error
-	CreateSubscription(name, conninfo, publication string, copyData bool, slotName string) error
+	CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error
 	DropSubscription(name string) error
+	FailbackTableOwner(tables []string) (owner string, superuser bool, err error)
+	EnsureFailbackApplyRole(role string, tables []string) error
+	DropFailbackApplyRole(role string) error
+	SubscriptionOwner(name string) (owner string, canActAsSuperuser bool, err error)
 	SetReadOnly(ro bool) error
 	setSessionReadOnly(ro bool) error
 	TerminateClientBackends() error

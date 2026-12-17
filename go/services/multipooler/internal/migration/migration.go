@@ -273,6 +273,12 @@ func (m *Migration) PublicationName() string { return "mt_pub_" + strconv.Format
 // SubscriptionName is the subscription object name for a migration.
 func (m *Migration) SubscriptionName() string { return "mt_sub_" + strconv.FormatInt(m.ID, 10) }
 
+// FailbackApplyRoleName is the role that owns the EXPORT reverse subscription
+// on a source older than PostgreSQL 16 (see EnsureFailbackApplyRole).
+func (m *Migration) FailbackApplyRoleName() string {
+	return "mt_failback_" + strconv.FormatInt(m.ID, 10)
+}
+
 // quiesceRolesToRestoreConnect narrows QuiesceRoles down to the roles
 // GrantConnect should actually re-grant: those QuiesceRolesHadConnect
 // marks as having held a direct CONNECT grant before the hard quiesce
