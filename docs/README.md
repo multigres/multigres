@@ -41,6 +41,9 @@ Browse the design and reference docs by area:
   plus the HA decision log.
 - **[Sharding](./sharding/)** — the sharding design, tablegroup operations
   and DDL, routing rules, and [shard indexes](./sharding/shard-indexes.md).
+  [The catalog schema](./sharding/catalog-schema.md) covers how the sharding
+  catalog is kept current, how to change it, and what is upgrade and
+  downgrade safe.
 - **[Migration](./migration/)** — the migrator's
   [SQL interface](./migration/migrator_sql_interface.md).
 - **[General](./general/)** — cross-cutting topics (e.g. serving state
