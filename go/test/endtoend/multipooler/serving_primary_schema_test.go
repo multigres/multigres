@@ -42,9 +42,9 @@ import (
 // column, which an older binary did not have either.
 
 // olderCatalogSQL turns the current catalog into one an older binary would
-// have left: no routing_rule, admission_fence or admission_fence_ack table
-// (nothing else references them), and no definition_hash.
-const olderCatalogSQL = `DROP TABLE multigres.admission_fence_ack, multigres.admission_fence, multigres.routing_rule;
+// have left: no admission_fence or admission_fence_ack table (nothing else
+// references them), and no definition_hash.
+const olderCatalogSQL = `DROP TABLE multigres.admission_fence_ack, multigres.admission_fence;
 ALTER TABLE multigres.catalog_state DROP COLUMN IF EXISTS definition_hash`
 
 // newServingPrimarySetup starts a catalog shard with a gateway, multiorch and
@@ -97,8 +97,7 @@ func requestSwitchPrimary(ctx context.Context, t *testing.T, setup *shardsetup.S
 // olderCatalogSQL drops.
 func catalogTablesExist(db *sql.DB) bool {
 	var exist bool
-	err := db.QueryRow(`SELECT to_regclass('multigres.routing_rule') IS NOT NULL
-		AND to_regclass('multigres.admission_fence') IS NOT NULL
+	err := db.QueryRow(`SELECT to_regclass('multigres.admission_fence') IS NOT NULL
 		AND to_regclass('multigres.admission_fence_ack') IS NOT NULL`).Scan(&exist)
 	return err == nil && exist
 }
