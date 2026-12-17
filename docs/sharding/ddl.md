@@ -7,13 +7,11 @@ Table placement and shard keys will be added when their syntax lands.
 
 **Status:** the syntax below is parsed and deparsed by `go/common/parser`
 (grammar in `postgres.y`, nodes in `ast/sharding.go`). `CREATE [FOREIGN]
-TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` execute in the gateway when it runs with
+TABLEGROUP`, `DROP [FOREIGN] TABLEGROUP` and `ALTER FOREIGN TABLEGROUP ...
+ADD TABLES IN SCHEMA` and `... DROP ALL TABLES` execute in the gateway when it
+runs with
 `--enable-tablegroup-ddl`; how they record intent, provision and complete is
-in [tablegroup-operations.md](tablegroup-operations.md). Only `CREATE
-TABLEGROUP` works end to end today: the catalog primary does not implement the
-`DropTableGroup` RPC yet, so `DROP TABLEGROUP` passes the gateway's checks and
-then fails with `feature_not_supported`. What this document says about
-dropping is the intended behavior. Without the flag,
+in [tablegroup-operations.md](tablegroup-operations.md). Without the flag,
 and for `ALTER TABLEGROUP`, the gateway rejects the statement with
 `feature_not_supported` rather than forwarding it to postgres, where it would
 fail with a syntax error. The rules below that go beyond syntax (coverage,
@@ -38,6 +36,10 @@ CREATE TABLEGROUP [IF NOT EXISTS] group_name
 
 CREATE FOREIGN TABLEGROUP [IF NOT EXISTS] group_name
     CONNECTION connection_name;
+
+ALTER FOREIGN TABLEGROUP group_name ADD TABLES IN SCHEMA schema_name [, ...];
+
+ALTER FOREIGN TABLEGROUP group_name DROP ALL TABLES;
 
 ALTER TABLEGROUP group_name RENAME TO new_name;
 
@@ -65,23 +67,27 @@ managed tablegroup of the name, or a foreign one on another connection, an
 error, not a skipped statement. `DROP TABLEGROUP` refuses a foreign
 tablegroup and `DROP FOREIGN TABLEGROUP` a managed one (`wrong_object_type`),
 as `DROP TABLE` and `DROP FOREIGN TABLE` do. `ALTER TABLEGROUP` has no foreign
-form. See [tablegroup-operations.md](tablegroup-operations.md).
+form; `ALTER FOREIGN TABLEGROUP` only changes which of the external database's
+tables belong to the tablegroup (see
+[Foreign tablegroup tables](#foreign-tablegroup-tables)). See
+[tablegroup-operations.md](tablegroup-operations.md).
 
 A tablegroup name is a lowercase DNS label: letters, digits and hyphens,
 starting and ending with a letter or digit, at most 25 characters. The name is
 reused as a Kubernetes resource name, a pooler flag and a backup path, so it is
 held to the strictest of their rules.
 
-`CREATE [FOREIGN] TABLEGROUP` and `DROP [FOREIGN] TABLEGROUP` require a superuser. Like
+`CREATE [FOREIGN] TABLEGROUP`, `DROP [FOREIGN] TABLEGROUP` and
+`ALTER FOREIGN TABLEGROUP` require a superuser. Like
 `CREATE DATABASE`, they cannot run inside a transaction block, a pipeline or a
 function body, nor in a read-only session, which includes every session on the
 gateway's replica-reads port. They return once the change is complete: for
 `CREATE`, every shard has a serving primary; for `DROP`, every shard has been
 torn down. Cancelling the statement only stops the wait; the change continues
-as a row of `multigres.operation` on the catalog shard (the statement's
-notices call it `multigres.operations`, which does not exist yet). The table
-has no `PUBLIC` grant; the operation is read with the catalog primary's
-`GetOperation` RPC. If the statement fails before it
+as a row of `multigres.operation` on the catalog shard. A superuser follows it
+with the `multigres.operations` view (see
+[Following operations from SQL](tablegroup-operations.md#following-operations-from-sql)).
+If the statement fails before it
 names its operation, for instance because the catalog primary is failing over,
 the change may still have been recorded: running it again with `IF NOT EXISTS`
 or `IF EXISTS` waits for it.
@@ -108,11 +114,68 @@ no-op with a notice instead of an error.
 `DROP TABLEGROUP` defaults to `RESTRICT`, requiring the tablegroup to be
 empty and named by no routing rule. `CASCADE` drops its contained objects and recursively follows their
 dependencies, using PostgreSQL dependency semantics; the gateway rejects it
-with `feature_not_supported`. All applicable privilege and protected-object
+with `feature_not_supported`. A foreign tablegroup with tables is not empty:
+`DROP FOREIGN TABLEGROUP` refuses it with `object_not_in_prerequisite_state`
+and a hint to run `ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES` first, which
+leaves the external database's tables where they are. All applicable privilege and protected-object
 checks must pass before execution. Dropping a tablegroup that is still being
 created cancels the creation and, like any drop, returns once the name is
 free again.
 
 The default tablegroup is protected: it cannot be renamed, resharded, or
-dropped. It houses the metadata tables and the database catalog (MUL-1783),
+dropped. It houses the metadata tables and the database catalog,
 which the implementation locates by name and expects on a single shard.
+
+### Foreign tablegroup tables
+
+A foreign tablegroup's tables are the external database's tables that route to
+it. They are recorded in the catalog as the tablegroup's members, by schema
+and table name, and are read from the external database, never created there.
+
+`ALTER FOREIGN TABLEGROUP group_name ADD TABLES IN SCHEMA schema_name [, ...]`
+connects to the external database as the connection's role and registers
+every table that role owns (directly or through a role it is a member of) in
+the named schemas. A schema named twice counts once. A partition is not a
+table of its own here: its rows belong to its parent, so the resolution leaves
+partitions out. The resolution is live: the set follows the role, so a change
+to the connection's user or to who owns a table changes what the next `ADD`
+finds. Tables in those schemas that the role does not own are left out, and a
+notice names them. Tables that belong to an extension are the extension's,
+not the application's: they are left out too, and a notice names them. The
+catalog also records the named schemas, so the set can be resolved again later
+from what was asked for.
+
+`ADD` adds schemas, and each schema is all or nothing:
+
+- A named schema the tablegroup already has is skipped, and a notice names it.
+  An `ADD` that names only such schemas changes nothing. Tables created in a
+  schema since its `ADD` are not picked up: to pick them up, run
+  `DROP ALL TABLES` and then `ADD TABLES IN SCHEMA` again.
+- It refuses the whole set, registering nothing, when a named schema does not
+  exist on the external database (`invalid_schema_name`), when it finds a
+  partitioned table, or a partition whose parent it does not find, which it
+  names (`feature_not_supported`; partitioned tables are not supported yet),
+  when it finds an unlogged table, which logical replication cannot carry
+  (`feature_not_supported`), when a named schema has no table the role owns
+  (`object_not_in_prerequisite_state`), when the tablegroup would have more
+  than 10,000 tables (`program_limit_exceeded`), or when it finds a table
+  another tablegroup already has (`duplicate_object`).
+- `DROP ALL TABLES` removes every member, and the recorded schemas, and leaves
+  the external tables untouched.
+
+Neither form runs while the tablegroup is in use: while a routing rule names it
+or an operation that has not finished, such as a migration, refers to it
+(`object_in_use`). This holds even for an `ADD` that would change nothing. Both run only on an active foreign tablegroup and refuse a
+managed one (`wrong_object_type`). Like `CREATE FOREIGN TABLEGROUP`, both also
+require the caller's role to be one that may use the tablegroup's connection
+(`insufficient_privilege`); a superuser always may. The other forms parse, as
+in `ALTER PUBLICATION`, but are refused with `feature_not_supported`: `ADD ALL
+TABLES`, `ADD TABLE name [, ...]`, `ADD TABLES IN SCHEMA CURRENT_SCHEMA`
+(the gateway session's schema says nothing about the external database), and
+`DROP` with a list of tables or schemas. The statement returns once the catalog
+records the change; there is no operation to wait for.
+
+Registering a table does not by itself make multigres see every write to it.
+In this version every writer of a foreign tablegroup's tables, DDL included,
+must go through the gateways; a client that writes to the external database
+directly is not supported.

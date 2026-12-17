@@ -15,6 +15,8 @@
 package planner
 
 import (
+	"fmt"
+
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
@@ -57,10 +59,15 @@ func (p *Planner) planDropTableGroup(sql string, stmt *ast.DropStmt) (*engine.Pl
 	}
 	foreign := stmt.RemoveType == ast.OBJECT_FOREIGN_TABLEGROUP
 	statement := "DROP " + stmt.RemoveType.String()
-	if stmt.Behavior == ast.DropCascade {
-		return nil, mterrors.NewFeatureNotSupported(statement + " ... CASCADE is not supported; drop or move the tablegroup's tables first")
-	}
 	name, ok := dropTableGroupName(stmt)
+	if stmt.Behavior == ast.DropCascade {
+		rejection := mterrors.NewFeatureNotSupported(statement + " ... CASCADE is not supported; drop or move the tablegroup's tables first")
+		if foreign && ok {
+			rejection.Hint = "Run ALTER FOREIGN TABLEGROUP " + ast.QuoteIdentifier(name) +
+				" DROP ALL TABLES first; the external database's tables are not touched."
+		}
+		return nil, rejection
+	}
 	if !ok {
 		return nil, mterrors.NewFeatureNotSupported(statement + " takes exactly one tablegroup name")
 	}
@@ -85,7 +92,56 @@ func dropTableGroupName(stmt *ast.DropStmt) (string, bool) {
 	return s.SVal, true
 }
 
-func (p *Planner) tableGroupPlan(sql string, prim *engine.TableGroupDDL) *engine.Plan {
+// planAlterForeignTableGroup plans ALTER FOREIGN TABLEGROUP. Only ADD TABLES
+// IN SCHEMA and DROP ALL TABLES are supported for now.
+func (p *Planner) planAlterForeignTableGroup(sql string, stmt *ast.AlterForeignTableGroupStmt) (*engine.Plan, error) {
+	if p.tableGroups == nil {
+		return nil, errTableGroupDDLDisabled()
+	}
+	if stmt.Action == ast.AlterForeignTableGroupDropTables {
+		if !stmt.AllTables {
+			return nil, mterrors.NewFeatureNotSupported(
+				"ALTER FOREIGN TABLEGROUP ... DROP TABLE and DROP TABLES IN SCHEMA are not supported; use DROP ALL TABLES")
+		}
+		return p.tableGroupPlan(sql, engine.NewForeignTableGroupTables(p.tableGroups, sql, stmt.Name, nil)), nil
+	}
+	schemas, err := addTablesInSchemas(stmt)
+	if err != nil {
+		return nil, err
+	}
+	return p.tableGroupPlan(sql, engine.NewForeignTableGroupTables(p.tableGroups, sql, stmt.Name, schemas)), nil
+}
+
+// addTablesInSchemas returns the schemas of ALTER FOREIGN TABLEGROUP ... ADD
+// TABLES IN SCHEMA, the only ADD form supported. A schema named twice is
+// passed on twice; the catalog primary selects it once.
+func addTablesInSchemas(stmt *ast.AlterForeignTableGroupStmt) ([]string, error) {
+	const useSchemas = "; use ADD TABLES IN SCHEMA"
+	if stmt.AllTables || stmt.Objects == nil {
+		return nil, mterrors.NewFeatureNotSupported("ALTER FOREIGN TABLEGROUP ... ADD ALL TABLES is not supported" + useSchemas)
+	}
+	schemas := make([]string, 0, len(stmt.Objects.Items))
+	for _, item := range stmt.Objects.Items {
+		obj, ok := item.(*ast.PublicationObjSpec)
+		if !ok {
+			return nil, fmt.Errorf("unexpected ALTER FOREIGN TABLEGROUP object %T", item)
+		}
+		switch obj.PubObjType {
+		case ast.PUBLICATIONOBJ_TABLES_IN_SCHEMA:
+			schemas = append(schemas, obj.Name)
+		case ast.PUBLICATIONOBJ_TABLES_IN_CUR_SCHEMA:
+			// The gateway session's current schema says nothing about the
+			// external database.
+			return nil, mterrors.NewFeatureNotSupported(
+				"ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA CURRENT_SCHEMA is not supported; name the schema")
+		default:
+			return nil, mterrors.NewFeatureNotSupported("ALTER FOREIGN TABLEGROUP ... ADD TABLE is not supported" + useSchemas)
+		}
+	}
+	return schemas, nil
+}
+
+func (p *Planner) tableGroupPlan(sql string, prim engine.Primitive) *engine.Plan {
 	plan := engine.NewPlan(sql, prim)
 	plan.Type = planType(plan.Primitive, plan.ExecInfo)
 	return plan

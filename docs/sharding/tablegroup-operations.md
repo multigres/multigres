@@ -61,7 +61,7 @@ session that wants the statement to wait out provisioning sets
 
 **Catalog primary pooler.** The multipooler that is primary for the catalog
 shard is the only writer of the catalog tables, through its admin connection.
-It serves six RPCs on the pooler manager service:
+It serves seven RPCs on the pooler manager service:
 
 - `CreateTableGroup(name, shards, if_not_exists)` records the intent in one
   transaction: a `multigres.tablegroup` row in state `creating`, one
@@ -80,6 +80,10 @@ It serves six RPCs on the pooler manager service:
   the tablegroup has none, which is the case after a failed creation.
 - `DropForeignTableGroup(name, if_exists)` does the same for a foreign
   tablegroup.
+- `AlterForeignTableGroupTables(name, action, all_tables, caller_role)`
+  registers or removes an active foreign tablegroup's
+  [tables](#foreign-tablegroup-tables). It records no operation: the change
+  is complete when the RPC returns.
 - `GetOperation(id)` returns the operation's state. Progress is read from
   topology at call time: `shards_serving` for a creation,
   `poolers_registered` for a drop.
@@ -88,7 +92,7 @@ It serves six RPCs on the pooler manager service:
   `connection`: `creating` and `active`
   ones for the provisioner to provision, `dropping` ones for it to remove.
 
-All six need the elected primary of the catalog shard: postgres out of
+All seven need the elected primary of the catalog shard: postgres out of
 recovery and the pooler the active consensus leader, which is its routing
 role `PRIMARY`. Out of recovery is not enough on its own: a standby promoted
 before its rule is committed and a former primary not yet demoted are both out
@@ -306,6 +310,84 @@ it is known to be unmanaged, the flags of a pgctld-managed postgres
 (`--pg-port`, `--pooler-dir`, `--socket-file`, `--pgctld-addr`, the pgBackRest
 flags) are refused: at once if its topology record already says unmanaged,
 otherwise when the catalog has said so.
+
+### Foreign tablegroup tables
+
+A foreign tablegroup's tables are rows of `multigres.tablegroup_table`, as any
+tablegroup's are. `AlterForeignTableGroupTables` with `ADD` and `schemata`
+writes them; with `DROP` and `all_tables` it deletes them. Any other request
+(`ADD` with `all_tables` or `tables`, `DROP` with `schemata` or `tables`) is
+`UNIMPLEMENTED`.
+
+`ADD` also records what it was asked for in
+`multigres.foreign_tablegroup_selector`: one row per selector, with a `kind`
+and the names it carries. The members are the resolution; the selectors are
+the intent, which a later check re-resolves (`migration.DiffSourceTables`) and
+a future refresh will. A member does not point at the selector that produced
+it. `kind` is validated in Go (`migration.TableSelector`), not in SQL, so a new
+form needs no catalog format change: `all_tables` names no schema or table,
+`schema` a schema, and `table` a schema and a table. Only `schema` is written
+today, once per distinct schema. The selectors are deleted with the members by
+`DROP`, and with the `multigres.foreign_tablegroup` row (`ON DELETE CASCADE`)
+when the tablegroup's drop completes. They are not routing state: no snapshot
+carries them, and writing them alone advances no version.
+
+`ADD` first reads the tablegroup, its connection and the schemas its
+selectors name without locks, and checks that the tablegroup is foreign and
+active, and that `caller_role` may use the connection (with
+`migration.ConnectionUseDeniedSQL`, as `CreateForeignTableGroup` does). It
+leaves out the named schemas the tablegroup already selects. When none is
+left, it only locks the tablegroup and checks that nothing uses it, then
+returns the member count with a notice. Otherwise it dials the external
+database with the connection, as the connection's role, and resolves the
+tables that role owns in the new schemas, without partitions and extension
+members, which it reports separately, and the named schemas the database lacks
+(`migration.ResolveSourceTables`), with a 60-second limit. This resolution has a query of its own: the
+migrator's resolution of `*` keeps partitions. Holding no catalog
+lock while it talks to another server is the point of resolving first. Then,
+in one catalog transaction under the catalog_state lock, it locks the
+tablegroup row `FOR UPDATE`, checks that it is the same tablegroup (a drop and
+re-create in between is `ABORTED`) and still active, and that no routing rule
+names it and no unfinished operation refers to it. It then checks that it
+selects none of the new schemas yet (one added in between is `ABORTED`), that
+the members and the new tables together are at most 10,000, and that no
+tablegroup has any of the new tables. Last, it inserts the new selectors and
+tables, and invalidates cached plans. `DROP` takes the same lock, checks under it that
+`caller_role` may use the connection and that nothing uses the tablegroup,
+then deletes the selectors and the tables; deleting no table changes no
+snapshot, not even the routing version. Neither reads the
+connection `FOR KEY SHARE` as `CreateForeignTableGroup` does: there the lock
+keeps a concurrent `DropConnection` from deleting the row before the insert
+that references it, and here the tablegroup already references it, so
+`DropConnection` refuses it. Unlike `CreateForeignTableGroup`, which reports a
+connection the caller may not use as not existing, these name the tablegroup
+and refuse with `PERMISSION_DENIED`, without naming the connection.
+
+Refusals, by status and SQLSTATE:
+
+| Case                                                  | gRPC status           | SQLSTATE at the gateway            |
+| ----------------------------------------------------- | --------------------- | ---------------------------------- |
+| No tablegroup of the name                             | `NOT_FOUND`           | `undefined_object`                 |
+| A managed tablegroup                                  | `INVALID_ARGUMENT`    | `wrong_object_type`                |
+| Not active                                            | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| The caller may not use the connection                 | `PERMISSION_DENIED`   | `insufficient_privilege`           |
+| The external database cannot be reached or read       | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| A named schema the external database does not have    | `FAILED_PRECONDITION` | `invalid_schema_name`              |
+| A named schema with no table the role owns            | `FAILED_PRECONDITION` | `object_not_in_prerequisite_state` |
+| A partitioned table                                   | `UNIMPLEMENTED`       | `feature_not_supported`            |
+| A partition whose parent the resolution does not find | `UNIMPLEMENTED`       | `feature_not_supported`            |
+| An unlogged table                                     | `UNIMPLEMENTED`       | `feature_not_supported`            |
+| More than 10,000 tables, with the members             | `RESOURCE_EXHAUSTED`  | `program_limit_exceeded`           |
+| A table another tablegroup has                        | `ALREADY_EXISTS`      | `duplicate_object`                 |
+| A routing rule or an unfinished operation uses it     | `FAILED_PRECONDITION` | `object_in_use`                    |
+
+`DropForeignTableGroup` refuses a foreign tablegroup that has tables, with a
+hint to remove them with `ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES`.
+
+`migration.DiffSourceTables` compares the members with a fresh resolution of
+the stored selectors: the tables the external database has that are not
+members, and the members it no longer has. Nothing calls it yet; it is for
+checks that the members still cover the external database.
 
 ## Completion
 

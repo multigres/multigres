@@ -93,12 +93,12 @@ func TestCatalogSchema_CompletesWithoutAMigrationTable(t *testing.T) {
 	requireCurrentCatalog(t, primaryDB)
 
 	// No migrator tables, and no connections table either: the ensure creates the latter again.
-	// multigres.foreign_tablegroup references connections, so it goes first; the ensure creates
-	// it again after the connections table.
+	// multigres.foreign_tablegroup references connections, and its selectors reference it, so
+	// they go first; the ensure creates them again after the connections table.
 	_, err := primaryDB.Exec(`
 DROP VIEW IF EXISTS multigres.stat_migration;
 DROP TABLE IF EXISTS multigres.migration_journal, multigres.migration_tables, multigres.migration;
-DROP TABLE multigres.foreign_tablegroup;
+DROP TABLE multigres.foreign_tablegroup_selector, multigres.foreign_tablegroup;
 DROP TABLE multigres.connections;`)
 	require.NoError(t, err)
 	forgetCatalogDefinition(t, primaryDB)

@@ -156,6 +156,16 @@ CREATE TABLE multigres.shard_primary (
 	registered_at    timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE multigres.foreign_tablegroup_selector (
+	selector_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	tablegroup_id bigint NOT NULL REFERENCES multigres.foreign_tablegroup (tablegroup_id) ON DELETE CASCADE,
+	kind          text   NOT NULL,
+	schema_name   text,
+	table_name    text,
+	CHECK (table_name IS NULL OR schema_name IS NOT NULL),
+	UNIQUE NULLS NOT DISTINCT (tablegroup_id, kind, schema_name, table_name)
+);
+
 CREATE VIEW multigres.operations AS
 SELECT operation_id, kind, state,
        (request->>'tablegroup_id')::bigint AS tablegroup_id,

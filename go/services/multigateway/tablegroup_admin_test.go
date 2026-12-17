@@ -67,6 +67,14 @@ func (f *fakeManagerClient) GetOperation(ctx context.Context, req *multipoolerma
 	return &multipoolermanagerdatapb.GetOperationResponse{Operation: &multipoolermanagerdatapb.Operation{OperationId: req.OperationId}}, nil
 }
 
+func (f *fakeManagerClient) AlterForeignTableGroupTables(ctx context.Context, req *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest, _ ...grpc.CallOption) (*multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse, error) {
+	f.record(ctx, req)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse{Added: 2}, nil
+}
+
 func TestTableGroupAdmin_ForwardsToTheCatalogPooler(t *testing.T) {
 	fake := &fakeManagerClient{}
 	var databases []string
@@ -90,11 +98,17 @@ func TestTableGroupAdmin_ForwardsToTheCatalogPooler(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "op-1", op.GetOperationId())
 
-	assert.Equal(t, []string{"db", "db", "db"}, databases)
-	require.Len(t, fake.got, 3)
+	alterReq := &multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest{Name: "v2", Schemata: []string{"app"}}
+	altered, err := a.AlterForeignTableGroupTables(ctx, "db", alterReq)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), altered.GetAdded())
+
+	assert.Equal(t, []string{"db", "db", "db", "db"}, databases)
+	require.Len(t, fake.got, 4)
 	assert.Same(t, createReq, fake.got[0])
 	assert.Same(t, dropReq, fake.got[1])
 	assert.Equal(t, "op-1", fake.got[2].(*multipoolermanagerdatapb.GetOperationRequest).GetOperationId())
+	assert.Same(t, alterReq, fake.got[3])
 	assert.True(t, fake.deadline, "every call is bounded by tableGroupAdminCallTimeout")
 }
 
@@ -112,6 +126,8 @@ func TestTableGroupAdmin_PassesErrorsThrough(t *testing.T) {
 		assert.Equal(t, rpcErr, err)
 		_, err = a.GetOperation(ctx, "db", "op-1")
 		assert.Equal(t, rpcErr, err)
+		_, err = a.AlterForeignTableGroupTables(ctx, "db", &multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest{})
+		assert.Equal(t, rpcErr, err)
 	})
 
 	t.Run("no client", func(t *testing.T) {
@@ -124,6 +140,8 @@ func TestTableGroupAdmin_PassesErrorsThrough(t *testing.T) {
 		_, err = a.DropTableGroup(ctx, "db", &multipoolermanagerdatapb.DropTableGroupRequest{})
 		assert.Equal(t, connErr, err)
 		_, err = a.GetOperation(ctx, "db", "op-1")
+		assert.Equal(t, connErr, err)
+		_, err = a.AlterForeignTableGroupTables(ctx, "db", &multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest{})
 		assert.Equal(t, connErr, err)
 	})
 }

@@ -436,6 +436,24 @@ var catalogTables = []string{
 	pooler_id        text   NOT NULL,
 	registered_at    timestamptz NOT NULL DEFAULT now()
 )`,
+	// A foreign tablegroup selector is how ALTER FOREIGN TABLEGROUP ... ADD
+	// named the tablegroup's tables: the intent, which multigres.tablegroup_table
+	// holds the resolution of. A member does not point back at the selector
+	// that produced it. ADD writes the selectors with the members, DROP ALL
+	// TABLES deletes both, and dropping the tablegroup deletes them with its
+	// foreign_tablegroup row. kind is not constrained here but validated in Go
+	// (migration.TableSelector), so a new form needs no format bump:
+	// 'all_tables' names neither column, 'schema' a schema, 'table' both. The
+	// selectors are not routing state.
+	`CREATE TABLE IF NOT EXISTS multigres.foreign_tablegroup_selector (
+	selector_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	tablegroup_id bigint NOT NULL REFERENCES multigres.foreign_tablegroup (tablegroup_id) ON DELETE CASCADE,
+	kind          text   NOT NULL,
+	schema_name   text,
+	table_name    text,
+	CHECK (table_name IS NULL OR schema_name IS NOT NULL),
+	UNIQUE NULLS NOT DISTINCT (tablegroup_id, kind, schema_name, table_name)
+)`,
 }
 
 // catalogSeed inserts the catalog's initial rows. Every insert is idempotent
