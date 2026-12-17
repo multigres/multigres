@@ -559,7 +559,7 @@ window); then the gateway proxies to the target primary walsender and the revers
 The cutover has a brief window — quiesce the source, drain the residual lag to zero under the read-only barrier, flip
 the direction, turn serving on — during which the target pooler is not yet serving. Rather than refuse client queries
 with `57P03` in that window, the gateway **buffers** them (its planned-failover buffer, `buffer-enabled`,
-`buffer-window` ~10s, `buffer-max-failover-duration` ~20s) and replays them once the target serves, so an application
+`buffer-window` ~30s, `buffer-max-failover-duration` ~40s) and replays them once the target serves, so an application
 already pointed at the gateway sees no error and loses no write. Two mechanisms make that safe:
 
 1. **Readiness gate before the barrier.** `SetMigrationDirection(EXPORT)` takes `max_lag_bytes` and

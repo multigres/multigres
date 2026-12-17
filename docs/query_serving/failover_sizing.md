@@ -201,6 +201,15 @@ Picks:
 - `--buffer-min-time-between-failovers` = **1m** (default; prevents
   rapid re-entry under flapping)
 
+Those picks come from *planned* failovers, which complete in seconds. An
+unplanned primary loss is usually detected by the stale-quorum backstop
+rather than by a failing health check, so it takes
+`consensus.DefaultQuorumCommitStaleAfter` (20s) before multiorch even
+starts replacing the leader. A window sized from the planned-failover
+p99 alone therefore expires before the replacement has been elected —
+see the pitfall above. Floor both values above the backstop even when
+your measured failover duration is smaller than it.
+
 Memory budget at peak: `2000 × ~8 KiB ≈ 16 MiB` per gateway instance.
 
 ## Continuous Validation
@@ -226,9 +235,19 @@ so you can spot trends before they become alerts.
 ## Common Pitfalls
 
 - **Sizing from defaults without measurement.** The defaults assume a
-  failover under 10 s; if your consensus layer is slower or your
+  failover under 30 s; if your consensus layer is slower or your
   pooler holds long transactions, the defaults will silently produce
   evictions. Always measure first.
+- **Sizing the buffer below the primary-loss detection backstop.** The
+  defaults are sized to outlive `consensus.DefaultQuorumCommitStaleAfter`
+  (20 s, in `go/common/consensus`), the threshold after which multiorch
+  concludes that quorum commits have stalled and replaces the leader. An
+  unplanned primary loss is usually detected by that backstop rather than
+  by the fast `LeaderUnhealthy` path, so a buffer that expires earlier
+  gives up exactly when the failover is about to complete. Every held
+  query is then evicted with `MTB02` and the clients reconnect at once
+  against a shard that still has no primary. Keep `--buffer-window` and
+  `--buffer-max-failover-duration` above the backstop.
 - **Setting `--buffer-window` smaller than `--connpool-drain-grace-period`.**
   The gateway buffer must outlast the pooler drain, otherwise queries
   expire before the new primary is even ready to accept them.
