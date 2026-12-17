@@ -15,10 +15,16 @@
 package multipooler
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"io"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -188,5 +194,105 @@ func TestPlanEpoch(t *testing.T) {
 			t.Logf("attempt %d: the statement was not refused; again", attempt)
 		}
 		t.Fatal("no attempt saw the gateway refused with MTF03 and retried")
+	})
+
+	// The first statement of a transaction carries its deferred BEGIN and
+	// opens the transaction's reservation. Refused with MTF03, it ran nothing,
+	// so its retry must start the transaction with the same BEGIN, and leave
+	// it open: not aborted (25P02), and committed by COMMIT. Each kind of
+	// first request that opens a reservation is driven through a refusal: a
+	// simple query, a portal, COPY FROM and COPY TO.
+	t.Run("a transaction's refused first statement keeps its BEGIN and leaves the transaction open", func(t *testing.T) {
+		const insertSQL = `INSERT INTO plan_epoch_t (v) VALUES ($1)`
+		kinds := []struct {
+			name string
+			// prepare runs before the transaction. A Parse inside a
+			// transaction reaches a pooler on its own, claiming no plan, and
+			// opens the reservation itself; so the portal's statement is
+			// parsed, and cached by pgx, before the transaction, and the
+			// transaction sends only its Bind and Execute.
+			prepare func(t *testing.T, c *pgx.Conn)
+			first   func(c *pgx.Conn) error
+		}{{
+			name: "simple query",
+			first: func(c *pgx.Conn) error {
+				_, err := c.PgConn().Exec(ctx, `INSERT INTO plan_epoch_t (v) VALUES ('first')`).ReadAll()
+				return err
+			},
+		}, {
+			name: "portal",
+			prepare: func(t *testing.T, c *pgx.Conn) {
+				_, err := c.Exec(ctx, insertSQL, "prepared")
+				require.NoError(t, err)
+			},
+			first: func(c *pgx.Conn) error {
+				_, err := c.Exec(ctx, insertSQL, "first")
+				return err
+			},
+		}, {
+			name: "COPY FROM",
+			first: func(c *pgx.Conn) error {
+				_, err := c.PgConn().CopyFrom(ctx, strings.NewReader("first\n"), `COPY plan_epoch_t (v) FROM STDIN`)
+				return err
+			},
+		}, {
+			name: "COPY TO",
+			first: func(c *pgx.Conn) error {
+				_, err := c.PgConn().CopyTo(ctx, io.Discard, `COPY plan_epoch_t TO STDOUT`)
+				return err
+			},
+		}}
+		for _, k := range kinds {
+			t.Run(k.name, func(t *testing.T) {
+				c, err := pgx.Connect(ctx, shardsetup.GetTestUserDSN("localhost", setup.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5"))
+				require.NoError(t, err)
+				defer c.Close(context.Background())
+				if k.prepare != nil {
+					k.prepare(t, c)
+				}
+				simple := func(sql string) ([]*pgconn.Result, error) {
+					return c.PgConn().Exec(ctx, sql).ReadAll()
+				}
+
+				// The catalog primary's periodic catalog_state reread can
+				// publish the bump to the gateway before the first statement
+				// runs; then nothing is refused, and the attempt is made again.
+				for attempt := 1; attempt <= 5; attempt++ {
+					_, err := simple("BEGIN ISOLATION LEVEL SERIALIZABLE")
+					require.NoError(t, err)
+					old := gatewayPlanEpoch()
+					bump(t)
+					if gatewayPlanEpoch() != old {
+						_, err := simple("ROLLBACK")
+						require.NoError(t, err)
+						t.Logf("attempt %d: the gateway learned the bump before the statement ran; again", attempt)
+						continue
+					}
+					served := fenceRetriesServed(t, gwMetrics)
+					require.NoError(t, k.first(c), "the refused first statement runs once the gateway catches up")
+					refused := fenceRetriesServed(t, gwMetrics) > served
+
+					res, err := simple("SHOW transaction_isolation")
+					require.NoError(t, err, "the transaction must not be aborted")
+					assert.Equal(t, "serializable", string(res[0].Rows[0][0]), "the transaction was started by its own BEGIN")
+					marker := fmt.Sprintf("%s %d", k.name, attempt)
+					_, err = simple(fmt.Sprintf(`INSERT INTO plan_epoch_t (v) VALUES ('%s')`, marker))
+					require.NoError(t, err)
+					res, err = simple("COMMIT")
+					require.NoError(t, err)
+					assert.Equal(t, "COMMIT", res[0].CommandTag.String(), "COMMIT must not turn into ROLLBACK")
+					var n int
+					require.NoError(t, direct.QueryRowContext(ctx, `SELECT count(*) FROM plan_epoch_t WHERE v = $1`, marker).Scan(&n))
+					assert.Equal(t, 1, n, "the transaction committed")
+
+					if refused {
+						t.Logf("attempt %d: the first statement was refused with MTF03 and run again", attempt)
+						return
+					}
+					t.Logf("attempt %d: the first statement was not refused; again", attempt)
+				}
+				t.Fatal("no attempt saw the first statement refused with MTF03 and retried")
+			})
+		}
 	})
 }
