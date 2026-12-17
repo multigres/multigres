@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+# Copyright 2026 Supabase, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the mirror-image-to-ecr workflow.
+
+The tests run the shell blocks of the workflow file with stand-ins for crane
+and aws, so no registry or AWS account is used. They also check the trust
+boundary of the jobs that call the workflow.
+"""
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import ClassVar
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+MIRROR = (WORKFLOWS / "mirror-image-to-ecr.yml").read_text()
+
+DIGEST = "sha256:" + "a" * 64
+OTHER_DIGEST = "sha256:" + "b" * 64
+SHA = "1" * 40
+IMAGE = "111111111111.dkr.ecr.us-east-1.amazonaws.com/multigres"
+ROLE = "arn:aws:iam::111111111111:role/push-role"
+
+CRANE_STUB = """#!/usr/bin/env bash
+echo "crane $*" >> "$STUB_DIR/calls"
+key() { echo "$1" | tr '/:@' '___'; }
+case "$1" in
+  auth) cat > "$STUB_DIR/login-stdin" ;;
+  digest)
+    f="$STUB_DIR/registry/$(key "$2")"
+    if [ -f "$f" ]; then cat "$f"; else echo "MANIFEST_UNKNOWN: $2" >&2; exit 1; fi ;;
+  copy)
+    digest="${2##*@}"
+    if [ -n "${STUB_COPY_DIGEST:-}" ]; then digest="$STUB_COPY_DIGEST"; fi
+    echo "$digest" > "$STUB_DIR/registry/$(key "$3")" ;;
+esac
+"""
+
+AWS_STUB = """#!/usr/bin/env bash
+echo "aws $*" >> "$STUB_DIR/calls"
+tag=""
+for a in "$@"; do
+  case "$a" in imageTag=*) tag="${a#imageTag=}" ;; esac
+done
+if [ -n "${STUB_ECR_ERROR:-}" ]; then echo "$STUB_ECR_ERROR" >&2; exit 254; fi
+if [ -f "$STUB_DIR/ecr/$tag" ]; then cat "$STUB_DIR/ecr/$tag"; exit 0; fi
+echo "An error occurred (ImageNotFoundException) when calling DescribeImages" >&2
+exit 254
+"""
+
+
+@dataclass
+class Outcome:
+    """The result of a script, with the files that it wrote."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    summary: str = ""
+    outputs: dict = field(default_factory=dict)
+
+
+def run_block(text: str, job: str, step: str) -> str:
+    """Return the run script of a step, without the YAML indentation."""
+    body = text.split(f"\n  {job}:\n", 1)[1]
+    body = re.split(r"\n  [a-z][a-z0-9-]*:\n", body, maxsplit=1)[0]
+    step_text = body.split(f"      - name: {step}\n", 1)[1]
+    step_text = step_text.split("\n      - ", 1)[0]
+    script = step_text.split("        run: |\n", 1)[1]
+    return "\n".join(line[10:] for line in script.split("\n"))
+
+
+def job_text(text: str, job: str) -> str:
+    body = text.split(f"\n  {job}:\n", 1)[1]
+    return re.split(r"\n  [a-z][a-z0-9-]*:\n", body, maxsplit=1)[0]
+
+
+def bash(script: str, env: dict) -> Outcome:
+    # The shell can reorder PATH at start-up, so the script puts the stubs first.
+    prelude = 'export PATH="$STUB_BIN:$PATH"\n'
+    done = subprocess.run(
+        ["bash", "-c", prelude + script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return Outcome(done.returncode, done.stdout, done.stderr)
+
+
+class Fixture:
+    """Stand-ins for crane and aws, with the state of two registries in files."""
+
+    def __init__(self, testcase: unittest.TestCase):
+        self.tmp = tempfile.TemporaryDirectory()
+        testcase.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "bin").mkdir()
+        (self.dir / "registry").mkdir()
+        (self.dir / "ecr").mkdir()
+        for name, body in (("crane", CRANE_STUB), ("aws", AWS_STUB)):
+            path = self.dir / "bin" / name
+            path.write_text(body)
+            path.chmod(0o755)
+
+    @staticmethod
+    def _key(ref: str) -> str:
+        return re.sub(r"[/:@]", "_", ref)
+
+    def set_registry(self, ref: str, digest: str) -> None:
+        (self.dir / "registry" / self._key(ref)).write_text(digest)
+
+    def registry(self, ref: str):
+        path = self.dir / "registry" / self._key(ref)
+        return path.read_text().strip() if path.exists() else None
+
+    def set_ecr(self, tag: str, digest: str) -> None:
+        (self.dir / "ecr" / tag).write_text(digest)
+
+    def calls(self) -> str:
+        path = self.dir / "calls"
+        return path.read_text() if path.exists() else ""
+
+    def mirror(self, **extra) -> Outcome:
+        summary = self.dir / "summary"
+        env = {
+            "PATH": os.environ["PATH"],
+            "STUB_BIN": str(self.dir / "bin"),
+            "STUB_DIR": str(self.dir),
+            "RUNNER_TEMP": str(self.dir),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "OWNER": "Example-Org",
+            "NAME": "multigres",
+            "SRC_DIGEST": DIGEST,
+            "SHA": SHA,
+            "IMAGE": IMAGE,
+            "GH_ACTOR": "actor",
+            "GH_TOKEN": "token-value",
+        }
+        env.update(extra)
+        result = bash(run_block(MIRROR, "mirror", "Mirror the image"), env)
+        result.summary = summary.read_text() if summary.exists() else ""
+        return result
+
+
+class MirrorStepTest(unittest.TestCase):
+    source = f"ghcr.io/example-org/multigres@{DIGEST}"
+
+    def test_new_image_is_copied_by_digest_and_verified(self):
+        f = Fixture(self)
+        f.set_registry(self.source, DIGEST)
+        result = f.mirror()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"crane copy {self.source} {IMAGE}:{SHA}", f.calls())
+        self.assertEqual(f.registry(f"{IMAGE}:{SHA}"), DIGEST)
+        self.assertIn(f"{IMAGE}:{SHA}@{DIGEST}", result.summary)
+        # The token goes to crane on stdin and never in an argument.
+        self.assertEqual((f.dir / "login-stdin").read_text(), "token-value")
+        self.assertNotIn("token-value", f.calls())
+
+    def test_ecr_repository_name_has_no_registry_host(self):
+        f = Fixture(self)
+        f.set_registry(self.source, DIGEST)
+        self.assertEqual(f.mirror().returncode, 0)
+        self.assertRegex(
+            f.calls(),
+            r"aws ecr describe-images --repository-name multigres "
+            r"--image-ids imageTag=1{40}",
+        )
+
+    def test_same_digest_is_skipped_without_a_copy(self):
+        f = Fixture(self)
+        f.set_registry(self.source, DIGEST)
+        f.set_ecr(SHA, DIGEST)
+        result = f.mirror()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipping the copy", result.stdout)
+        self.assertNotIn("crane copy", f.calls())
+
+    def test_other_digest_fails_without_overwriting(self):
+        f = Fixture(self)
+        f.set_registry(self.source, DIGEST)
+        f.set_ecr(SHA, OTHER_DIGEST)
+        result = f.mirror()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"exists with digest {OTHER_DIGEST}", result.stdout)
+        self.assertNotIn("crane copy", f.calls())
+
+    def test_other_ecr_errors_fail_without_a_copy(self):
+        for error in (
+            "An error occurred (AccessDeniedException)",
+            "connection refused",
+            "Unable to locate credentials",
+        ):
+            with self.subTest(error=error):
+                f = Fixture(self)
+                f.set_registry(self.source, DIGEST)
+                result = f.mirror(STUB_ECR_ERROR=error)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertNotIn("crane copy", f.calls())
+
+    def test_missing_source_fails_before_any_ecr_call(self):
+        f = Fixture(self)
+        result = f.mirror()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("was not found", result.stdout)
+        self.assertNotIn("aws ", f.calls())
+
+    def test_source_that_answers_with_another_digest_fails(self):
+        f = Fixture(self)
+        f.set_registry(self.source, OTHER_DIGEST)
+        result = f.mirror()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("aws ", f.calls())
+
+    def test_copy_that_ends_with_another_digest_fails(self):
+        f = Fixture(self)
+        f.set_registry(self.source, DIGEST)
+        result = f.mirror(STUB_COPY_DIGEST="sha256:" + "c" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Digest mismatch", result.stdout)
+        self.assertEqual(result.summary, "")
+
+
+class PlanStepTest(unittest.TestCase):
+    def plan(self, targets: str, image: str = "multigres", digest: str = DIGEST):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.write_text("")
+            result = bash(
+                run_block(MIRROR, "plan", "Validate the targets"),
+                {
+                    "PATH": os.environ["PATH"],
+                    "STUB_BIN": tmp,
+                    "TARGETS": targets,
+                    "IMAGE": image,
+                    "DIGEST": digest,
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            outputs = dict(
+                line.split("=", 1) for line in output.read_text().splitlines() if line
+            )
+        result.outputs = outputs
+        return result
+
+    @staticmethod
+    def target(source="multigres", account="111111111111", **extra):
+        item = {
+            "source": source,
+            "image": f"{account}.dkr.ecr.us-east-1.amazonaws.com/{source}",
+            "role": f"arn:aws:iam::{account}:role/push-role",
+        }
+        item.update(extra)
+        return item
+
+    def test_only_targets_of_the_image_are_selected(self):
+        targets = [
+            self.target("multigres"),
+            self.target("pgctld"),
+            self.target("multigres", "222222222222", environment="release"),
+        ]
+        result = self.plan(json.dumps(targets))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.outputs["has-targets"], "true")
+        selected = json.loads(result.outputs["targets"])
+        self.assertEqual([t["source"] for t in selected], ["multigres", "multigres"])
+        self.assertEqual(
+            selected[0],
+            {
+                "source": "multigres",
+                "name": "multigres in 111111111111",
+                "image": IMAGE,
+                "role": ROLE,
+                "region": "us-east-1",
+                "environment": "",
+            },
+        )
+        self.assertEqual(selected[1]["environment"], "release")
+
+    def test_region_comes_from_the_image_host(self):
+        item = self.target()
+        item["image"] = "111111111111.dkr.ecr.ap-southeast-2.amazonaws.com/multigres"
+        result = self.plan(json.dumps([item]))
+        selected = json.loads(result.outputs["targets"])
+        self.assertEqual(selected[0]["region"], "ap-southeast-2")
+
+    def test_no_target_for_the_image_is_not_an_error(self):
+        result = self.plan(json.dumps([self.target("pgctld")]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.outputs["has-targets"], "false")
+        self.assertEqual(result.outputs["targets"], "[]")
+
+    def test_invalid_lists_are_rejected(self):
+        good = self.target()
+        for bad in (
+            "",
+            "not json",
+            "{}",
+            "[]",
+            "[1]",
+            "[{}]",
+            json.dumps([{**good, "source": 1}]),
+            json.dumps([{**good, "source": "Bad Name"}]),
+            json.dumps([{**good, "image": "ghcr.io/example/multigres"}]),
+            json.dumps([{**good, "image": IMAGE + ":tag"}]),
+            json.dumps([{**good, "image": IMAGE + ";id"}]),
+            json.dumps([{**good, "role": "arn:aws:iam::111111111111:user/x"}]),
+            json.dumps([{**good, "role": "role"}]),
+            json.dumps([{**good, "name": "a\nb"}]),
+            json.dumps([{**good, "name": "$(id)"}]),
+            json.dumps([{**good, "environment": "a b"}]),
+            json.dumps([{**good, "environment": 1}]),
+            json.dumps([good, good]),
+        ):
+            with self.subTest(bad=bad):
+                result = self.plan(bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("targets", result.outputs)
+
+    def test_invalid_image_names_and_digests_are_rejected(self):
+        targets = json.dumps([self.target()])
+        for image in ("", "Multigres", "a b", "a;b", "$(id)"):
+            with self.subTest(image=image):
+                self.assertNotEqual(self.plan(targets, image=image).returncode, 0)
+        for digest in ("", "latest", "sha256:abc", DIGEST + "0", "sha1:" + "a" * 40):
+            with self.subTest(digest=digest):
+                self.assertNotEqual(self.plan(targets, digest=digest).returncode, 0)
+
+
+class TrustBoundaryTest(unittest.TestCase):
+    callers: ClassVar[dict[str, tuple[str, str]]] = {
+        "docker-build.yml": ("docker", "multigres"),
+        "docker-build-pgctld.yml": ("docker-pgctld", "pgctld"),
+        "docker-build-multiadmin-web.yml": ("docker-multiadmin-web", "multiadmin-web"),
+    }
+
+    def test_mirror_jobs_stay_off_by_default_and_have_narrow_permissions(self):
+        plan = job_text(MIRROR, "plan")
+        mirror = job_text(MIRROR, "mirror")
+        self.assertIn("if: vars.IMAGE_MIRROR_TARGETS != ''", plan)
+        self.assertIn("permissions: {}", plan)
+        self.assertIn("if: needs.plan.outputs.has-targets == 'true'", mirror)
+        # Only the job that holds the AWS role can request an OIDC token.
+        self.assertIn(
+            "    permissions:\n      packages: read\n      id-token: write\n",
+            mirror,
+        )
+        self.assertEqual(MIRROR.count("id-token: write"), 1)
+        self.assertNotIn("actions/checkout", MIRROR)
+        self.assertNotIn("secrets.", MIRROR)
+        self.assertIn("permissions: {}\n\njobs:", MIRROR)
+
+    def test_values_reach_scripts_only_through_env(self):
+        for job, step in (
+            ("plan", "Validate the targets"),
+            ("mirror", "Install crane"),
+            ("mirror", "Mirror the image"),
+        ):
+            with self.subTest(step=step):
+                self.assertNotIn("${{", run_block(MIRROR, job, step))
+
+    def test_build_workflows_mirror_only_main_and_only_when_asked(self):
+        for name, (job, image) in self.callers.items():
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text()
+                self.assertIn(
+                    "outputs:\n      digest: ${{ steps.build.outputs.digest }}",
+                    job_text(text, job),
+                )
+                caller = job_text(text, "mirror")
+                self.assertIn(f"needs: {job}", caller)
+                self.assertIn(
+                    "if: vars.IMAGE_MIRROR_TARGETS != '' && "
+                    "github.ref == 'refs/heads/main'",
+                    caller,
+                )
+                self.assertIn(
+                    "permissions:\n      packages: read\n      id-token: write\n",
+                    caller,
+                )
+                self.assertIn(
+                    "uses: ./.github/workflows/mirror-image-to-ecr.yml", caller
+                )
+                self.assertIn(f"image: {image}", caller)
+                self.assertIn(f"digest: ${{{{ needs.{job}.outputs.digest }}}}", caller)
+                # Only the mirror job can request an OIDC token in these workflows.
+                self.assertEqual(text.count("id-token: write"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
