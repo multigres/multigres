@@ -626,3 +626,62 @@ func TestCatalogDeclaration_KeepsTheMigratorSchema(t *testing.T) {
 		"DROP TABLE migration_tables",
 	}, changeSQL(changes))
 }
+
+// scratchDependsOnLiveSQL lists every dependency PostgreSQL records from an
+// object of schema $1 on an object of schema $2: each object's identity, as
+// pg_identify_object gives it. An object of a schema either has it as its
+// schema or, for one that belongs to a table instead (a rule, a default),
+// names it in its identity.
+const scratchDependsOnLiveSQL = `SELECT DISTINCT o.identity, r.identity
+FROM pg_catalog.pg_depend d,
+	LATERAL pg_catalog.pg_identify_object(d.classid, d.objid, d.objsubid) o,
+	LATERAL pg_catalog.pg_identify_object(d.refclassid, d.refobjid, d.refobjsubid) r
+WHERE (o.schema = $1 OR o.identity LIKE '% ' || $1 || '.%' OR o.identity LIKE $1 || '.%')
+	AND (r.schema = $2 OR r.identity LIKE '% ' || $2 || '.%' OR r.identity LIKE $2 || '.%')
+ORDER BY 1, 2`
+
+// TestCatalogDeclaration_ScratchDependsOnNothingLive runs the declaration,
+// requalified, into the scratch schema of a catalog shard whose multigres
+// schema holds the whole catalog and the migrator's schema, as the ensure
+// does, and requires nothing in the scratch schema to depend on anything in
+// multigres. A name Requalify missed would leave a scratch object bound to
+// the live one it names, which the scratch schema would then read from or
+// reference, and which no diff would show. The check itself is shown to find
+// such a dependency.
+//
+// It sees only the dependencies PostgreSQL records: those of tables,
+// constraints, defaults, indexes, views and SQL-standard function bodies. A
+// PL/pgSQL body is stored as text and resolved when it runs, so a name
+// Requalify missed in one, as in cancel_operation, records none; TestRequalify
+// covers those rewrites instead.
+func TestCatalogDeclaration_ScratchDependsOnNothingLive(t *testing.T) {
+	ctx := t.Context()
+	snaps := readCatalogSnapshots(t)
+	current := snaps[len(snaps)-1]
+	require.Equal(t, "current", current.name)
+	s := startCatalogServer(t, ctx, nil)
+	c := s.createDB(t, ctx, "have", slices.Concat(current.tables, current.seed, readMigrationSchema(t))...)
+
+	stmts, err := schemadiff.Requalify(readCatalogDeclaration(t), "multigres", catalogScratch)
+	require.NoError(t, err)
+	run(t, ctx, c, "BEGIN")
+	defer run(t, ctx, c, "ROLLBACK")
+	run(t, ctx, c, "CREATE SCHEMA "+catalogScratch)
+	for _, stmt := range stmts {
+		run(t, ctx, c, stmt)
+	}
+	dependencies := func() []string {
+		t.Helper()
+		res, err := c.QueryArgs(ctx, scratchDependsOnLiveSQL, catalogScratch, "multigres")
+		require.NoError(t, err)
+		var deps []string
+		for _, row := range res.Rows {
+			deps = append(deps, string(row.Values[0])+" -> "+string(row.Values[1]))
+		}
+		return deps
+	}
+	assert.Empty(t, dependencies(), "the scratch schema must not depend on the live catalog")
+
+	run(t, ctx, c, "CREATE VIEW "+catalogScratch+".leak AS SELECT name FROM multigres.tablegroup")
+	assert.Contains(t, dependencies(), `"_RETURN" on `+catalogScratch+`.leak -> multigres.tablegroup.name`)
+}
