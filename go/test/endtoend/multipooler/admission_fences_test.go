@@ -63,8 +63,8 @@ func (c routingClients) fences(t *testing.T) (int64, []fenceState) {
 }
 
 // TestAdmissionFences_RPCs drives FenceScopes and UnfenceScopes against a
-// real catalog: an import fences both sides, sets its rule, deletes it and
-// unfences, with the snapshot showing the fences at each step; retries,
+// real catalog: an import fences both sides and unfences them, with the
+// snapshot showing the fences at each step; retries,
 // malformed lists, all-or-nothing refusals and overlapping fences of another
 // operation are checked on the way.
 //
@@ -97,7 +97,6 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 	base, fences := pc.fences(t)
 	require.Empty(t, fences)
 	version := base
-	importRule := []*mdpb.ShardRoutingRuleSpec{shardSpec("default", "srctg", "0-inf")}
 
 	t.Run("fence the source", func(t *testing.T) {
 		// FENCING at base+1, then FENCED at base+2 once default's primary
@@ -112,14 +111,6 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		assert.Equal(t, []fenceState{
 			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 2},
 		}, fences)
-
-		// The target is not fenced yet.
-		_, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: version,
-		})
-		require.Error(t, err)
-		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Contains(t, err.Error(), `shard "0-inf" of tablegroup "srctg" is not fenced by operation `+routingImportOp)
 	})
 
 	t.Run("refused fences", func(t *testing.T) {
@@ -154,17 +145,10 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		assert.Len(t, fences, 1)
 	})
 
-	t.Run("fence the target and set the rule", func(t *testing.T) {
+	t.Run("fence the target", func(t *testing.T) {
 		version = pc.fence(t, routingImportOp, version, fenceSpec("srctg", "0-inf"))
-		resp, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: version,
-		})
-		require.NoError(t, err)
-		version = resp.GetRoutingVersion()
-		assert.Equal(t, base+5, version)
+		assert.Equal(t, base+4, version)
 
-		snap := pc.snapshot(t)
-		require.Len(t, snap.GetRules(), 1)
 		_, fences := pc.fences(t)
 		assert.Equal(t, []fenceState{
 			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 2},
@@ -172,25 +156,11 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		}, fences)
 	})
 
-	t.Run("unfencing a side refuses deleting the rule until it is fenced again", func(t *testing.T) {
+	t.Run("unfence a side and fence it again", func(t *testing.T) {
 		version = pc.unfence(t, routingImportOp, version, fenceSpec("srctg", "0-inf"))
 		_, fences := pc.fences(t)
 		require.Len(t, fences, 1, "lifting a fence deletes its row")
 		assert.Equal(t, "default", fences[0].tablegroup)
-
-		_, err := pc.manager.DeleteRoutingRules(ctx, &mdpb.DeleteRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, ExpectedRoutingVersion: version,
-		})
-		require.Error(t, err)
-		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Contains(t, err.Error(), `shard "0-inf" of tablegroup "srctg" is not fenced`)
-
-		// A retry of the rule change that committed still succeeds.
-		resp, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: base + 2,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, version, resp.GetRoutingVersion(), "a no-op needs no fences")
 
 		// Fencing again writes a new row at a new version.
 		version = pc.fence(t, routingImportOp, version, fenceSpec("srctg", "0-inf"))
@@ -202,7 +172,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 
 		// A delayed unfence, based on a version from before the fence was
 		// raised again, does not lift it.
-		_, err = pc.manager.UnfenceScopes(ctx, &mdpb.UnfenceScopesRequest{
+		_, err := pc.manager.UnfenceScopes(ctx, &mdpb.UnfenceScopesRequest{
 			Database: routingE2EDatabase, OperationId: routingImportOp, ExpectedRoutingVersion: version - 1,
 			Scopes: []*mdpb.FenceScopeSpec{fenceSpec("srctg", "0-inf")},
 		})
@@ -211,22 +181,12 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		assert.Contains(t, err.Error(), `the fence on shard "0-inf" of tablegroup "srctg" was set at routing version`)
 	})
 
-	t.Run("delete the rule and unfence", func(t *testing.T) {
+	t.Run("unfence both sides", func(t *testing.T) {
+		// Both sides are lifted in one call, at one version.
 		fenced := version
-		resp, err := pc.manager.DeleteRoutingRules(ctx, &mdpb.DeleteRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, ExpectedRoutingVersion: version,
-		})
-		require.NoError(t, err)
-		version = resp.GetRoutingVersion()
-		assert.Empty(t, pc.snapshot(t).GetRules())
-
-		// Both sides are lifted in one call, at one version. The lift is
-		// based on the version the fences were read at: the rule delete
-		// since does not force a retry.
-		deleted := version
 		both := []*mdpb.FenceScopeSpec{fenceSpec("default", ""), fenceSpec("srctg", "0-inf")}
 		version = pc.unfence(t, routingImportOp, fenced, both...)
-		assert.Equal(t, deleted+1, version)
+		assert.Equal(t, fenced+1, version)
 		// Unfencing again, or a scope never fenced, is a no-op.
 		assert.Equal(t, version, pc.unfence(t, routingImportOp, 0, both...))
 		assert.Equal(t, version, pc.unfence(t, routingImportOp, 0, fenceSpec("srctg", "")))
@@ -248,7 +208,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		// srctg has no poolers and no provisioner claim, so once it is
 		// dropping the tablegroup loop deletes it, unless a fence still
 		// holds it.
-		fencedAt := pc.fence(t, routingFenceOtherOp, pc.snapshot(t).GetRoutingVersion(), fenceSpec("srctg", "0-inf"))
+		fencedAt := pc.fence(t, routingFenceOtherOp, pc.routingVersion(t), fenceSpec("srctg", "0-inf"))
 		_, err := db.ExecContext(ctx, `UPDATE multigres.tablegroup SET state = 'dropping' WHERE name = 'srctg'`)
 		require.NoError(t, err)
 		tablegroupGone := func() bool {

@@ -104,8 +104,7 @@
 // is in (the default tablegroup, for a table it does not register), and the
 // DatabaseSchema has that tablegroup's catalog. The Relation that comes back
 // carries both halves: the columns, indexes and constraints loaded from the
-// shard, and the sharding catalog's tablegroup, shards, shard keys and
-// routing rule.
+// shard, and the sharding catalog's tablegroup, shards and shard keys.
 //
 // What a reader derived from a DatabaseSchema is current for as long as the
 // database's current DatabaseSchema has the same Version. A Version pairs the

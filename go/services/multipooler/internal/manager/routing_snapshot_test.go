@@ -47,9 +47,9 @@ func (env *tableGroupTestEnv) expectSnapshotRead(routingVersion, planEpoch int64
 
 // expectCatalogRows registers every entity read with a catalog holding the
 // default tablegroup, a sharded commerce tablegroup, a table with a primary
-// shard key, rows in states the snapshot does not know, an import's
-// routing rules (a shard rule from default and a table rule), and its fences:
-// one on the whole default tablegroup and one being raised on commerce's 0-80.
+// shard key, rows in states the snapshot does not know, and an import's
+// fences: one on the whole default tablegroup and one being raised on
+// commerce's 0-80.
 func (env *tableGroupTestEnv) expectCatalogRows() {
 	env.expect("FROM multigres.tablegroup ORDER BY", []string{"tablegroup_id", "name", "state"}, [][]any{
 		{int64(1), "default", "active"},
@@ -76,13 +76,6 @@ func (env *tableGroupTestEnv) expectCatalogRows() {
 		{int64(30), "customer_id"},
 		{int64(30), "region"},
 		{int64(31), "id"},
-	})
-	env.expect("FROM multigres.routing_rule ORDER BY", []string{
-		"rule_id", "operation_id", "scope", "from_tablegroup_id", "from_table_id",
-		"to_tablegroup_id", "to_shard_id", "to_shard_key_id", "created_version",
-	}, [][]any{
-		{int64(40), importOp, "tablegroup", int64(1), nil, int64(7), int64(2), nil, int64(8)},
-		{int64(41), importOp, "table", int64(7), int64(10), int64(1), nil, int64(30), int64(9)},
 	})
 	env.expect("^"+regexp.QuoteMeta(selectFencesSQL)+"$", []string{
 		"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version",
@@ -149,16 +142,6 @@ func TestGetRoutingSnapshot_Full(t *testing.T) {
 			{ShardKeyId: 30, TableId: 10, ShardIndexId: 20, Name: "by_customer", Role: shardingcatalogpb.ShardKeyRole_SHARD_KEY_ROLE_PRIMARY, State: shardingcatalogpb.ShardKeyState_SHARD_KEY_STATE_ACTIVE, Columns: []string{"customer_id", "region"}},
 			{ShardKeyId: 31, TableId: 10, ShardIndexId: 20, Name: "by_id", Role: shardingcatalogpb.ShardKeyRole_SHARD_KEY_ROLE_SECONDARY, State: shardingcatalogpb.ShardKeyState_SHARD_KEY_STATE_PREPARING, Columns: []string{"id"}},
 		},
-		RoutingRules: []*shardingcatalogpb.RoutingRule{
-			{
-				RuleId: 40, OperationId: importOp, Scope: shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLEGROUP,
-				FromTablegroupId: 1, ToTablegroupId: 7, ToShardId: proto.Int64(2), CreatedVersion: 8,
-			},
-			{
-				RuleId: 41, OperationId: importOp, Scope: shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLE,
-				FromTablegroupId: 7, FromTableId: proto.Int64(10), ToTablegroupId: 1, ToShardKeyId: proto.Int64(30), CreatedVersion: 9,
-			},
-		},
 		Fences: []*shardingcatalogpb.Fence{
 			{FenceId: 50, OperationId: importOp, TablegroupId: 1, State: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, Version: 7},
 			{FenceId: 51, OperationId: importOp, TablegroupId: 7, ShardId: proto.Int64(2), State: shardingcatalogpb.FenceState_FENCE_STATE_FENCING, Version: 9},
@@ -174,12 +157,8 @@ func TestGetRoutingSnapshot_Full(t *testing.T) {
 	assert.True(t, commerce.IsSharded())
 	def, ok := s.TableGroupByName("default")
 	require.True(t, ok)
-	require.Len(t, def.ShardRules(), 1)
-	assert.Same(t, commerce, def.ShardRules()[0].ToTableGroup())
-	orders, ok := s.Table("public", "orders")
+	_, ok = s.Table("public", "orders")
 	require.True(t, ok)
-	require.NotNil(t, orders.RoutingRule())
-	assert.Equal(t, int64(41), orders.RoutingRule().ID())
 	require.Len(t, def.FencesFor(nil), 1)
 	assert.Equal(t, int64(50), def.FencesFor(nil)[0].ID())
 
@@ -333,7 +312,7 @@ func TestGetRoutingSnapshot_MissingTableIsUnavailable(t *testing.T) {
 	env.expectPrimary()
 	env.expectSnapshotRead(9, 2)
 	env.qs.AddQueryPatternWithError("FROM multigres.tablegroup ORDER BY",
-		mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.routing_rule" does not exist`, ""))
+		mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.admission_fence" does not exist`, ""))
 	// The recorded definition hash is forgotten, so the next serving
 	// transition runs the full ensure and recreates the table.
 	env.qs.AddQueryPatternOnce("^"+regexp.QuoteMeta(forgetCatalogDefinitionSQL)+"$", nil)
@@ -561,7 +540,7 @@ func TestWriteCatalog(t *testing.T) {
 			"SELECT routing_version, plan_epoch FROM multigres.catalog_state FOR UPDATE",
 			"INSERT INTO multigres.tablegroup_table VALUES (1)",
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery,
-			snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectRoutingRulesSQL, selectFencesSQL,
+			snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL,
 			"UPDATE multigres.catalog_state SET routing_version = routing_version + 1 RETURNING routing_version, plan_epoch",
 			"COMMIT",
 		}, env.queries)
@@ -637,7 +616,7 @@ func TestWriteCatalog(t *testing.T) {
 			{int64(1), int64(1), "0-inf", "", "", "active"},
 			{int64(2), int64(7), "0-80", "", "80", "active"},
 		})
-		for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "routing_rule"} {
+		for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column"} {
 			env.expect("FROM multigres."+table+" ORDER BY", nil, nil)
 		}
 		env.expect("^"+regexp.QuoteMeta(selectFencesSQL)+"$", nil, nil)

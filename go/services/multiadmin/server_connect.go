@@ -340,33 +340,6 @@ func (a *connectAdapter) DropConnection(ctx context.Context, req *connect.Reques
 	return connect.NewResponse(resp), nil
 }
 
-// GetRoutingRules reads the routing rules from the database's catalog primary.
-func (a *connectAdapter) GetRoutingRules(ctx context.Context, req *connect.Request[multiadminpb.GetRoutingRulesRequest]) (*connect.Response[multiadminpb.GetRoutingRulesResponse], error) {
-	resp, err := a.MultiadminServer.GetRoutingRules(ctx, req.Msg)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(resp), nil
-}
-
-// SetRoutingRules forwards to the database's catalog primary.
-func (a *connectAdapter) SetRoutingRules(ctx context.Context, req *connect.Request[multipoolermanagerdatapb.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdatapb.SetRoutingRulesResponse], error) {
-	resp, err := a.MultiadminServer.SetRoutingRules(ctx, req.Msg)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(resp), nil
-}
-
-// DeleteRoutingRules forwards to the database's catalog primary.
-func (a *connectAdapter) DeleteRoutingRules(ctx context.Context, req *connect.Request[multipoolermanagerdatapb.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdatapb.DeleteRoutingRulesResponse], error) {
-	resp, err := a.MultiadminServer.DeleteRoutingRules(ctx, req.Msg)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(resp), nil
-}
-
 // FenceScopes forwards to the database's catalog primary.
 func (a *connectAdapter) FenceScopes(ctx context.Context, req *connect.Request[multipoolermanagerdatapb.FenceScopesRequest]) (*connect.Response[multipoolermanagerdatapb.FenceScopesResponse], error) {
 	resp, err := a.MultiadminServer.FenceScopes(ctx, req.Msg)

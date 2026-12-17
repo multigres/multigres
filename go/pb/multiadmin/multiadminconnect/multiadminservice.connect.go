@@ -139,15 +139,6 @@ const (
 	// MultiadminServiceDropConnectionProcedure is the fully-qualified name of the MultiadminService's
 	// DropConnection RPC.
 	MultiadminServiceDropConnectionProcedure = "/multiadmin.MultiadminService/DropConnection"
-	// MultiadminServiceGetRoutingRulesProcedure is the fully-qualified name of the MultiadminService's
-	// GetRoutingRules RPC.
-	MultiadminServiceGetRoutingRulesProcedure = "/multiadmin.MultiadminService/GetRoutingRules"
-	// MultiadminServiceSetRoutingRulesProcedure is the fully-qualified name of the MultiadminService's
-	// SetRoutingRules RPC.
-	MultiadminServiceSetRoutingRulesProcedure = "/multiadmin.MultiadminService/SetRoutingRules"
-	// MultiadminServiceDeleteRoutingRulesProcedure is the fully-qualified name of the
-	// MultiadminService's DeleteRoutingRules RPC.
-	MultiadminServiceDeleteRoutingRulesProcedure = "/multiadmin.MultiadminService/DeleteRoutingRules"
 	// MultiadminServiceFenceScopesProcedure is the fully-qualified name of the MultiadminService's
 	// FenceScopes RPC.
 	MultiadminServiceFenceScopesProcedure = "/multiadmin.MultiadminService/FenceScopes"
@@ -363,15 +354,6 @@ type MultiadminServiceClient interface {
 	ListConnections(context.Context, *connect.Request[migrator.ListConnectionsRequest]) (*connect.Response[migrator.ListConnectionsResponse], error)
 	// DropConnection removes a connection.
 	DropConnection(context.Context, *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error)
-	// GetRoutingRules returns a database's routing rules by name, with the
-	// routing version a rule change is based on. It reads the catalog
-	// primary's sharding catalog snapshot.
-	GetRoutingRules(context.Context, *connect.Request[multiadmin.GetRoutingRulesRequest]) (*connect.Response[multiadmin.GetRoutingRulesResponse], error)
-	// SetRoutingRules replaces every routing rule of an operation. A change
-	// already in effect succeeds without changing the routing version.
-	SetRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.SetRoutingRulesResponse], error)
-	// DeleteRoutingRules deletes every routing rule of an operation.
-	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
@@ -579,24 +561,6 @@ func NewMultiadminServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			connect.WithSchema(multiadminServiceMethods.ByName("DropConnection")),
 			connect.WithClientOptions(opts...),
 		),
-		getRoutingRules: connect.NewClient[multiadmin.GetRoutingRulesRequest, multiadmin.GetRoutingRulesResponse](
-			httpClient,
-			baseURL+MultiadminServiceGetRoutingRulesProcedure,
-			connect.WithSchema(multiadminServiceMethods.ByName("GetRoutingRules")),
-			connect.WithClientOptions(opts...),
-		),
-		setRoutingRules: connect.NewClient[multipoolermanagerdata.SetRoutingRulesRequest, multipoolermanagerdata.SetRoutingRulesResponse](
-			httpClient,
-			baseURL+MultiadminServiceSetRoutingRulesProcedure,
-			connect.WithSchema(multiadminServiceMethods.ByName("SetRoutingRules")),
-			connect.WithClientOptions(opts...),
-		),
-		deleteRoutingRules: connect.NewClient[multipoolermanagerdata.DeleteRoutingRulesRequest, multipoolermanagerdata.DeleteRoutingRulesResponse](
-			httpClient,
-			baseURL+MultiadminServiceDeleteRoutingRulesProcedure,
-			connect.WithSchema(multiadminServiceMethods.ByName("DeleteRoutingRules")),
-			connect.WithClientOptions(opts...),
-		),
 		fenceScopes: connect.NewClient[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse](
 			httpClient,
 			baseURL+MultiadminServiceFenceScopesProcedure,
@@ -644,9 +608,6 @@ type multiadminServiceClient struct {
 	getConnection              *connect.Client[migrator.GetConnectionRequest, migrator.GetConnectionResponse]
 	listConnections            *connect.Client[migrator.ListConnectionsRequest, migrator.ListConnectionsResponse]
 	dropConnection             *connect.Client[migrator.DropConnectionRequest, migrator.DropConnectionResponse]
-	getRoutingRules            *connect.Client[multiadmin.GetRoutingRulesRequest, multiadmin.GetRoutingRulesResponse]
-	setRoutingRules            *connect.Client[multipoolermanagerdata.SetRoutingRulesRequest, multipoolermanagerdata.SetRoutingRulesResponse]
-	deleteRoutingRules         *connect.Client[multipoolermanagerdata.DeleteRoutingRulesRequest, multipoolermanagerdata.DeleteRoutingRulesResponse]
 	fenceScopes                *connect.Client[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse]
 	unfenceScopes              *connect.Client[multipoolermanagerdata.UnfenceScopesRequest, multipoolermanagerdata.UnfenceScopesResponse]
 }
@@ -799,21 +760,6 @@ func (c *multiadminServiceClient) ListConnections(ctx context.Context, req *conn
 // DropConnection calls multiadmin.MultiadminService.DropConnection.
 func (c *multiadminServiceClient) DropConnection(ctx context.Context, req *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error) {
 	return c.dropConnection.CallUnary(ctx, req)
-}
-
-// GetRoutingRules calls multiadmin.MultiadminService.GetRoutingRules.
-func (c *multiadminServiceClient) GetRoutingRules(ctx context.Context, req *connect.Request[multiadmin.GetRoutingRulesRequest]) (*connect.Response[multiadmin.GetRoutingRulesResponse], error) {
-	return c.getRoutingRules.CallUnary(ctx, req)
-}
-
-// SetRoutingRules calls multiadmin.MultiadminService.SetRoutingRules.
-func (c *multiadminServiceClient) SetRoutingRules(ctx context.Context, req *connect.Request[multipoolermanagerdata.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.SetRoutingRulesResponse], error) {
-	return c.setRoutingRules.CallUnary(ctx, req)
-}
-
-// DeleteRoutingRules calls multiadmin.MultiadminService.DeleteRoutingRules.
-func (c *multiadminServiceClient) DeleteRoutingRules(ctx context.Context, req *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error) {
-	return c.deleteRoutingRules.CallUnary(ctx, req)
 }
 
 // FenceScopes calls multiadmin.MultiadminService.FenceScopes.
@@ -1033,15 +979,6 @@ type MultiadminServiceHandler interface {
 	ListConnections(context.Context, *connect.Request[migrator.ListConnectionsRequest]) (*connect.Response[migrator.ListConnectionsResponse], error)
 	// DropConnection removes a connection.
 	DropConnection(context.Context, *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error)
-	// GetRoutingRules returns a database's routing rules by name, with the
-	// routing version a rule change is based on. It reads the catalog
-	// primary's sharding catalog snapshot.
-	GetRoutingRules(context.Context, *connect.Request[multiadmin.GetRoutingRulesRequest]) (*connect.Response[multiadmin.GetRoutingRulesResponse], error)
-	// SetRoutingRules replaces every routing rule of an operation. A change
-	// already in effect succeeds without changing the routing version.
-	SetRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.SetRoutingRulesResponse], error)
-	// DeleteRoutingRules deletes every routing rule of an operation.
-	DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
@@ -1245,24 +1182,6 @@ func NewMultiadminServiceHandler(svc MultiadminServiceHandler, opts ...connect.H
 		connect.WithSchema(multiadminServiceMethods.ByName("DropConnection")),
 		connect.WithHandlerOptions(opts...),
 	)
-	multiadminServiceGetRoutingRulesHandler := connect.NewUnaryHandler(
-		MultiadminServiceGetRoutingRulesProcedure,
-		svc.GetRoutingRules,
-		connect.WithSchema(multiadminServiceMethods.ByName("GetRoutingRules")),
-		connect.WithHandlerOptions(opts...),
-	)
-	multiadminServiceSetRoutingRulesHandler := connect.NewUnaryHandler(
-		MultiadminServiceSetRoutingRulesProcedure,
-		svc.SetRoutingRules,
-		connect.WithSchema(multiadminServiceMethods.ByName("SetRoutingRules")),
-		connect.WithHandlerOptions(opts...),
-	)
-	multiadminServiceDeleteRoutingRulesHandler := connect.NewUnaryHandler(
-		MultiadminServiceDeleteRoutingRulesProcedure,
-		svc.DeleteRoutingRules,
-		connect.WithSchema(multiadminServiceMethods.ByName("DeleteRoutingRules")),
-		connect.WithHandlerOptions(opts...),
-	)
 	multiadminServiceFenceScopesHandler := connect.NewUnaryHandler(
 		MultiadminServiceFenceScopesProcedure,
 		svc.FenceScopes,
@@ -1337,12 +1256,6 @@ func NewMultiadminServiceHandler(svc MultiadminServiceHandler, opts ...connect.H
 			multiadminServiceListConnectionsHandler.ServeHTTP(w, r)
 		case MultiadminServiceDropConnectionProcedure:
 			multiadminServiceDropConnectionHandler.ServeHTTP(w, r)
-		case MultiadminServiceGetRoutingRulesProcedure:
-			multiadminServiceGetRoutingRulesHandler.ServeHTTP(w, r)
-		case MultiadminServiceSetRoutingRulesProcedure:
-			multiadminServiceSetRoutingRulesHandler.ServeHTTP(w, r)
-		case MultiadminServiceDeleteRoutingRulesProcedure:
-			multiadminServiceDeleteRoutingRulesHandler.ServeHTTP(w, r)
 		case MultiadminServiceFenceScopesProcedure:
 			multiadminServiceFenceScopesHandler.ServeHTTP(w, r)
 		case MultiadminServiceUnfenceScopesProcedure:
@@ -1474,18 +1387,6 @@ func (UnimplementedMultiadminServiceHandler) ListConnections(context.Context, *c
 
 func (UnimplementedMultiadminServiceHandler) DropConnection(context.Context, *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multiadmin.MultiadminService.DropConnection is not implemented"))
-}
-
-func (UnimplementedMultiadminServiceHandler) GetRoutingRules(context.Context, *connect.Request[multiadmin.GetRoutingRulesRequest]) (*connect.Response[multiadmin.GetRoutingRulesResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multiadmin.MultiadminService.GetRoutingRules is not implemented"))
-}
-
-func (UnimplementedMultiadminServiceHandler) SetRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.SetRoutingRulesResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multiadmin.MultiadminService.SetRoutingRules is not implemented"))
-}
-
-func (UnimplementedMultiadminServiceHandler) DeleteRoutingRules(context.Context, *connect.Request[multipoolermanagerdata.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdata.DeleteRoutingRulesResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multiadmin.MultiadminService.DeleteRoutingRules is not implemented"))
 }
 
 func (UnimplementedMultiadminServiceHandler) FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error) {

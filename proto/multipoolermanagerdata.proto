@@ -1065,64 +1065,11 @@ message GetSchemaCatalogResponse {
 }
 
 // =============================================================================
-// Routing rules
-// =============================================================================
-
-// ShardRoutingRuleSpec requests a shard rule by name: the routing identifiers
-// of from_tablegroup in to_shard's range are served by to_shard of
-// to_tablegroup.
-message ShardRoutingRuleSpec {
-  string from_tablegroup = 1;
-  string to_tablegroup = 2;
-  string to_shard = 3;
-}
-
-// SetRoutingRulesRequest replaces every routing rule of an operation.
-message SetRoutingRulesRequest {
-  // database must be the database the pooler serves.
-  string database = 1;
-  // operation_id is the operation that owns the rules (a UUID). It must exist
-  // and not have finished: its state is neither done nor failed (see
-  // OperationState).
-  string operation_id = 2;
-  // rules are the operation's new rules. Shard rules only for now. No other
-  // unfinished operation may act on a tablegroup they route from or to.
-  repeated ShardRoutingRuleSpec rules = 3;
-  // expected_routing_version is the routing version the change is based on,
-  // as GetRoutingSnapshot returned it. Every catalog write advances the
-  // version, so a change fails if anything changed since it was read. A
-  // change already in effect succeeds whatever its value.
-  int64 expected_routing_version = 4;
-}
-
-// SetRoutingRulesResponse returns the routing version after the change.
-message SetRoutingRulesResponse {
-  int64 routing_version = 1;
-}
-
-// DeleteRoutingRulesRequest deletes every routing rule of an operation.
-message DeleteRoutingRulesRequest {
-  // database must be the database the pooler serves.
-  string database = 1;
-  // operation_id is the operation that owns the rules (a UUID).
-  string operation_id = 2;
-  // expected_routing_version is the routing version the change is based on.
-  // Deleting the rules of an operation that has none succeeds whatever its
-  // value.
-  int64 expected_routing_version = 3;
-}
-
-// DeleteRoutingRulesResponse returns the routing version after the change.
-message DeleteRoutingRulesResponse {
-  int64 routing_version = 1;
-}
-
-// =============================================================================
 // Admission fences
 // =============================================================================
 
-// FenceScopeSpec names the scope of an admission fence by name, as
-// ShardRoutingRuleSpec names a rule: a whole tablegroup, or one shard of it.
+// FenceScopeSpec names the scope of an admission fence by name: a whole
+// tablegroup, or one shard of it.
 message FenceScopeSpec {
   string tablegroup = 1;
   // shard is the name of a shard of tablegroup, e.g. "0-80". Empty fences the
@@ -1217,7 +1164,7 @@ message FenceAck {
   int64 shard_id = 2;
   // pooler_id is the sender's component id, for observability only.
   string pooler_id = 3;
-  // consensus_rule is the routing rule the sender was primary under; unset
+  // consensus_rule is the consensus rule the sender was primary under; unset
   // for an unmanaged pooler, which has none. An ack never replaces one
   // recorded under a newer rule.
   clustermetadata.RuleNumber consensus_rule = 4;
@@ -1247,7 +1194,7 @@ message RegisterShardPrimaryRequest {
   string tablegroup = 2;
   // shard is the name of the pooler's shard, e.g. "0-80".
   string shard = 3;
-  // consensus_rule is the routing rule the pooler is primary under.
+  // consensus_rule is the consensus rule the pooler is primary under.
   clustermetadata.RuleNumber consensus_rule = 4;
   // pooler_id is the pooler's component id.
   string pooler_id = 5;
