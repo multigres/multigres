@@ -47,9 +47,17 @@ import (
 const olderCatalogSQL = `DROP TABLE multigres.admission_fence_ack, multigres.admission_fence, multigres.routing_rule;
 ALTER TABLE multigres.catalog_state DROP COLUMN IF EXISTS definition_hash`
 
-// newServingPrimarySetup starts a catalog shard with a gateway, multiorch and
-// multiadmin, so a test can switch its primary and send application traffic.
+// newServingPrimarySetup starts a catalog shard of two poolers with a gateway,
+// multiorch and multiadmin, so a test can switch its primary and send
+// application traffic.
 func newServingPrimarySetup(t *testing.T) *shardsetup.ShardSetup {
+	t.Helper()
+	return newCatalogShardSetup(t, 2)
+}
+
+// newCatalogShardSetup is newServingPrimarySetup with the given number of
+// poolers.
+func newCatalogShardSetup(t *testing.T, poolers int) *shardsetup.ShardSetup {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("Skipping end-to-end tests in short mode")
@@ -58,7 +66,7 @@ func newServingPrimarySetup(t *testing.T) *shardsetup.ShardSetup {
 		t.Skip("skipping: PostgreSQL binaries not found")
 	}
 	setup, cleanup := shardsetup.NewIsolated(t,
-		shardsetup.WithMultipoolerCount(2),
+		shardsetup.WithMultipoolerCount(poolers),
 		shardsetup.WithMultiorchCount(1),
 		shardsetup.WithMultigateway(),
 		shardsetup.WithMultiadmin(),
