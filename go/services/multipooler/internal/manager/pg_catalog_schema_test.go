@@ -553,6 +553,9 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "a data migration fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, 1)
+				for _, m3 := range catalogMigrations[2].statements {
+					m.AddQueryPatternOnce(exactPattern(m3), mock.MakeQueryResult(nil, nil))
+				}
 				for _, stmt := range slices.Concat(catalogTables, catalogSeed) {
 					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
 				}

@@ -60,7 +60,8 @@ type Position = shardingcatalog.Position
 const fetchTimeout = 30 * time.Second
 
 // InstallFunc is given each snapshot the cache installs, after Installed
-// returns it. It is called on the database's fetch loop, so the snapshots of
+// returns it and before the database's waiters wake (WaitForUnfenced,
+// WaitForPlanEpoch). It is called on the database's fetch loop, so the snapshots of
 // a database arrive in install order, and the loop fetches nothing more until
 // it returns.
 type InstallFunc func(database string, snapshot *shardingcatalog.Snapshot)
@@ -95,9 +96,18 @@ type database struct {
 	wake chan struct{}
 
 	// installsMu guards installs, which is closed and replaced on every
-	// install to wake WaitForUnfenced's waiters.
+	// install to wake the waiters of WaitForUnfenced and WaitForPlanEpoch.
 	installsMu sync.Mutex
 	installs   chan struct{}
+	// notifiedPlanEpoch is the plan_epoch of the newest installed snapshot
+	// whose InstallFunc has returned (notifyInstalled), 0 before the first.
+	// It trails current by the InstallFunc's run, in which the executor
+	// invalidates its plan cache for a new plan_epoch, and it is what
+	// WaitForPlanEpoch checks: a statement that waits for a newer plan_epoch
+	// then plans again against an invalidated plan cache, and never reuses a
+	// plan of the older one. WaitForUnfenced needs no such wait and reads
+	// current.
+	notifiedPlanEpoch atomic.Int64
 }
 
 // New returns a cache that fetches with fetch and polls every pollInterval
@@ -127,6 +137,16 @@ func (c *Cache) Installed(name string) (*shardingcatalog.Snapshot, Position) {
 		return cur.snapshot, cur.position
 	}
 	return nil, Position{}
+}
+
+// PlanEpoch returns the plan_epoch of the database's installed snapshot, and
+// false when none is installed. It fetches nothing, and does not start a
+// fetch loop for a database the cache has not seen.
+func (c *Cache) PlanEpoch(name string) (int64, bool) {
+	if cur := c.current(name); cur != nil {
+		return cur.snapshot.PlanEpoch(), true
+	}
+	return 0, false
 }
 
 func (c *Cache) current(name string) *installed {
@@ -201,13 +221,43 @@ func (c *Cache) database(name string) *database {
 // wait lasts until its first snapshot that does not fence the target is
 // installed. Any number of callers may wait on one database.
 func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard string) error {
+	return c.waitFor(ctx, name, func(db *database) bool {
+		cur := db.current.Load()
+		return cur != nil && !fenced(cur.snapshot, tableGroup, shard)
+	})
+}
+
+// WaitForPlanEpoch returns once the database's installed snapshot has a
+// plan_epoch of planEpoch or higher and the InstallFunc has returned for it
+// (database.notifiedPlanEpoch), or with ctx's error when ctx ends first.
+//
+// The caller was just refused by a pooler that has read a snapshot with a
+// plan_epoch of planEpoch or higher (MTF03), so, as WaitForUnfenced does, it
+// triggers a fetch at once rather than wait for the next health update or
+// poll, and returns at once if the installed snapshot is already there: the
+// pooler's catalog primary has the newer snapshot, and the fetch installs it. A database the cache has
+// not seen starts its fetch loop, and the wait lasts until a snapshot at
+// planEpoch or later is installed. Any number of callers may wait on one
+// database.
+func (c *Cache) WaitForPlanEpoch(ctx context.Context, name string, planEpoch int64) error {
+	return c.waitFor(ctx, name, func(db *database) bool {
+		return db.notifiedPlanEpoch.Load() >= planEpoch
+	})
+}
+
+// waitFor triggers a fetch of the database's snapshot and returns once ready
+// reports the database's installs have gone far enough, or with ctx's error
+// when ctx ends first. It does not wait for the fetch when they already have.
+// ready reads what its wait needs: the installed snapshot, or the plan_epoch
+// of the newest one notified (database.notifiedPlanEpoch).
+func (c *Cache) waitFor(ctx context.Context, name string, ready func(*database) bool) error {
 	db := c.database(name)
 	db.trigger()
 	for {
-		// Take the channel before reading the snapshot: an install between
+		// Take the channel before reading the database: an install between
 		// the two closes the channel, so it is never missed.
 		installs := db.installsChannel()
-		if cur := db.current.Load(); cur != nil && !fenced(cur.snapshot, tableGroup, shard) {
+		if ready(db) {
 			return nil
 		}
 		select {
@@ -233,16 +283,20 @@ func (db *database) installsChannel() chan struct{} {
 }
 
 // notifyInstalled tells everyone who follows the database's snapshots that
-// snap was installed: it wakes every WaitForUnfenced waiter, and gives snap to
-// the cache's InstallFunc.
+// snap was installed: it gives snap to the cache's InstallFunc, then records
+// snap's plan_epoch as notified and wakes every waiter (waitFor). In that
+// order, so a statement waiting for a newer plan_epoch, whether woken or
+// arriving after the install, sees a plan cache the InstallFunc has already
+// invalidated.
 func (c *Cache) notifyInstalled(db *database, snap *shardingcatalog.Snapshot) {
+	if c.onInstall != nil {
+		c.onInstall(db.name, snap)
+	}
+	db.notifiedPlanEpoch.Store(snap.PlanEpoch())
 	db.installsMu.Lock()
 	close(db.installs)
 	db.installs = make(chan struct{})
 	db.installsMu.Unlock()
-	if c.onInstall != nil {
-		c.onInstall(db.name, snap)
-	}
 }
 
 func (db *database) trigger() {

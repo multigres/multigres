@@ -2,13 +2,13 @@
 # checked by TestCatalogSchema_Golden. Appending entries is fine; editing or
 # removing one needs a new numbered migration in catalogMigrations. Rewrite with
 # CATALOG_SCHEMA_REWRITE=1.
-format 2
+format 3
 == table
 CREATE TABLE IF NOT EXISTS multigres.catalog_state (
 	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
 	format_version  integer NOT NULL,
 	routing_version bigint  NOT NULL DEFAULT 0,
-	plan_epoch      bigint  NOT NULL DEFAULT 0
+	plan_epoch      bigint  NOT NULL DEFAULT 1
 )
 == table
 CREATE TABLE IF NOT EXISTS multigres.tablegroup (

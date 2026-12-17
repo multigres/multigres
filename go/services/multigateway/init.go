@@ -38,6 +38,7 @@ import (
 	"github.com/multigres/multigres/go/common/rpcclient"
 	"github.com/multigres/multigres/go/common/servenv"
 	"github.com/multigres/multigres/go/common/servenv/toporeg"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
@@ -578,6 +579,23 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 		logger.InfoContext(ctx, "schema catalog cache enabled")
 	}
 
+	// The sharding catalog cache also gives the executor the plan_epoch of
+	// each snapshot it installs, which invalidates the plan cache when it
+	// changes (Executor.ObservePlanEpoch). The cache can install snapshots
+	// before the executor exists, so the executor is published here once it
+	// does; installs before then are skipped, since its plan cache starts
+	// empty.
+	var planEpochObserver atomic.Pointer[executor.Executor]
+	onSchemaSnapshot := onShardingSnapshot
+	onShardingSnapshot = func(database string, snapshot *shardingcatalog.Snapshot) {
+		if onSchemaSnapshot != nil {
+			onSchemaSnapshot(database, snapshot)
+		}
+		if e := planEpochObserver.Load(); e != nil {
+			e.ObservePlanEpoch(database, snapshot.PlanEpoch())
+		}
+	}
+
 	// The sharding catalog cache follows the catalog primary's health stream
 	// and fetches through the pooler gateway, which exists by the time the
 	// first health update arrives.
@@ -628,6 +646,7 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	// nothing to fence, and no retry.
 	if mg.shardingCatalog != nil {
 		mg.executor.SetFenceRetry(mg.shardingCatalog, mg.bufferConfig.Window.Get())
+		planEpochObserver.Store(mg.executor)
 	}
 	mg.executor.SetSlotBasedReplicationEnabled(mg.slotBasedReplicationEnabled.Get)
 	if mg.clusterViewsEnabled.Get() {

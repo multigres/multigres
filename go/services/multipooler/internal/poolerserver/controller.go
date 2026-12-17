@@ -55,9 +55,11 @@ type PoolerController interface {
 	OnStateChange(ctx context.Context, state servingstate.State) error
 
 	// StartRequest checks whether a request should be admitted, based on its
-	// RequestKind, the pooler's drain phase and, on a primary, the fence gate.
-	// It returns MTF01 (which the gateway buffers and retries on the new
-	// primary) when the drain rejects it, and MTF02 when the fence gate does. Existing
+	// RequestKind, the pooler's drain phase, on a primary the fence gate, and
+	// the plan_epoch its target carries. It returns MTF01 (which the gateway
+	// buffers and retries on the new primary) when the drain rejects it, MTF02
+	// when the fence gate does, and MTF03 when the target's plan_epoch is
+	// older than the pooler's (see checkPlanEpochLocked). Existing
 	// reserved-connection ops are always admitted (the connection's existence is
 	// the real gate); during a graceful drain, single queries are served until
 	// the reserved pool has drained, while new reservations are rejected
@@ -83,7 +85,9 @@ type PoolerController interface {
 	// primary bounded by drainTimeout, and otherwise it opens. A read taken
 	// before the gate was last reset, or whose drain was cancelled, fails with
 	// ABORTED; a read of a snapshot older than one already applied fails with
-	// UNAVAILABLE. Calls may run concurrently. See fence_gate.go.
+	// UNAVAILABLE. A read that passes both checks sets the pooler's known
+	// plan_epoch to the read's, on any routing role. Calls may run
+	// concurrently. See fence_gate.go.
 	ApplyCatalogRead(ctx context.Context, read CatalogRead, drainTimeout time.Duration) error
 
 	// FenceDrainTimeout returns the bound ApplyCatalogRead drains with for a

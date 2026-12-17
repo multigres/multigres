@@ -82,7 +82,7 @@ func (m *mockIExecute) ReleaseAllReservedConnections(context.Context, *server.Co
 	return nil
 }
 
-func (m *mockIExecute) CopyInitiate(context.Context, *server.Conn, string, string, string, *handler.MultigatewayConnectionState, func(context.Context, *sqltypes.Result) error) (int16, []int16, error) {
+func (m *mockIExecute) CopyInitiate(context.Context, *server.Conn, string, string, string, int64, *handler.MultigatewayConnectionState, func(context.Context, *sqltypes.Result) error) (int16, []int16, error) {
 	return 0, nil, nil
 }
 
@@ -98,7 +98,7 @@ func (m *mockIExecute) CopyAbort(context.Context, *server.Conn, string, string, 
 	return nil
 }
 
-func (m *mockIExecute) CopyOutInitiate(context.Context, *server.Conn, string, string, string, *handler.MultigatewayConnectionState) (int16, []int16, []*mterrors.PgDiagnostic, error) {
+func (m *mockIExecute) CopyOutInitiate(context.Context, *server.Conn, string, string, string, int64, *handler.MultigatewayConnectionState) (int16, []int16, []*mterrors.PgDiagnostic, error) {
 	return 0, nil, nil, nil
 }
 

@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/multigres/multigres/go/common/pgsettings"
 	"github.com/multigres/multigres/go/common/preparedstatement"
 	"github.com/multigres/multigres/go/common/protoutil"
@@ -399,8 +401,15 @@ func (m *MultigatewayConnectionState) DeletePortalInfo(portalName string) {
 	delete(m.Portals, portalName)
 }
 
-// NewShardState creates a new shard state.
+// NewShardState creates a new shard state. Its target names the shard only:
+// the plan_epoch of the request that reserved the connection is dropped, so
+// the calls later made on the reservation from the stored target (concluding
+// the transaction, discarding temp tables, releasing it) claim no plan.
 func NewShardState(target *query.Target) *ShardState {
+	if target.GetPlanEpoch() != 0 {
+		target = proto.CloneOf(target)
+		target.PlanEpoch = 0
+	}
 	return &ShardState{
 		Target: target,
 	}

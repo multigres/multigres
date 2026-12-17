@@ -105,8 +105,8 @@ trigger buffering. Only leader-routed queries are buffered:
 | `25006`                            | PostgreSQL                         | Replay-safe request hit a primary that has already been demoted                |
 | exact recovery `0A000`             | PostgreSQL                         | A deferred `BEGIN READ WRITE` reached a standby before its first statement     |
 
-`MTF02` (a fenced target, below) is deliberately absent: it is never
-buffered.
+`MTF02` (a fenced target) and `MTF03` (a stale plan), below, are
+deliberately absent: they are never buffered.
 
 `25006` and recovery `0A000` are replay-safe only for a single autocommit
 query or for the first statement of a deferred explicit transaction that was
@@ -250,16 +250,72 @@ it.
 `mg.executor.fence.wait.duration` records each fenced statement's wait and its
 outcome.
 
+### Stale Plans (`MTF03`)
+
+A change to a plan-time input in the sharding catalog invalidates plans: a
+shard key changing in place, a table moving between tablegroups, or reads
+switching to another location. Every such change advances the catalog's
+`plan_epoch`. A
+plan records the `plan_epoch` of the database's catalog snapshot installed when
+planning began, and every pooler call it makes carries it in
+`Target.plan_epoch`. A pooler learns the `plan_epoch` from the snapshots its
+catalog reads apply, and refuses a new request whose `plan_epoch` is lower with
+`MTF03`, before running any of it, on a primary and a replica alike. The
+error's message names the pooler's `plan_epoch` for operators; the gateway
+reads only its code. A catalog's `plan_epoch` starts at 1, so a request whose
+`plan_epoch` is 0 claims none and is never refused: nothing was planned, the
+gateway has no snapshot for the database, or the gateway predates the field.
+Nor is work on an existing reserved connection.
+
+The `plan_epoch` check keeps stale plans out; it does not stop writes. Poolers
+learn a new `plan_epoch` at different moments, so while they catch up, a
+gateway with the old `plan_epoch` can still write to the old location and one
+with the new `plan_epoch` to the new. A change that moves where rows are
+written, such as MoveTables between serving tablegroups, also fences the old
+location: the fence stops its writes at a known position, so the new location
+catches up before it takes writes, and its drain ends every reserved connection
+there. So no reserved connection spans such a change, which is why the check
+can exempt them. A change that moves no writes needs only the `plan_epoch`:
+an old plan for it is wrong, but writes nothing to the wrong place.
+
+| Change                                                     | Fence | `plan_epoch`                    |
+| ---------------------------------------------------------- | ----- | ------------------------------- |
+| Split, merge, whole-tablegroup move, revert                | Yes   | No                              |
+| MoveTables between serving tablegroups                     | Yes   | Yes                             |
+| Shard key changing in place, with no data movement         | No    | Yes                             |
+| Reads switching to another location                        | No    | Yes                             |
+| Catalog-only change (create or drop a table, a tablegroup) | No    | If it changes a plan-time input |
+
+A split, merge or whole-tablegroup move needs no `plan_epoch`, since plans name
+tablegroups and shards are resolved when the plan runs, and the source stays
+fenced until cleanup.
+
+The executor retries `MTF03` exactly as it retries `MTF02`, under the same
+rules and sharing the same window and backoff, except for what it waits on:
+until the cache has installed a snapshot whose `plan_epoch` is past the one
+the refused request claimed (`shardingcatalogcache.Cache.WaitForPlanEpoch`,
+which triggers a fetch at once, and returns at once when the installed
+snapshot is already past it). A pooler refuses only a claim lower than its own
+`plan_epoch`, so that is enough: a snapshot that catches up only part of the
+way is refused again, and the next wait is for one past it. The statement is then planned again, under the new
+`plan_epoch`. When the cache installs a snapshot whose `plan_epoch` is not
+the database's last one, it invalidates the whole plan cache before it wakes
+the waiting statements (`Executor.ObservePlanEpoch`), so the retry finds no
+plan of the older `plan_epoch`. A plan built while the snapshot was installed
+never enters the cache after the invalidation: the executor reads the plan
+cache's epoch and then the `plan_epoch` before planning, and the cache drops a
+plan read under an older cache epoch.
+
 ## Configuration
 
-| Flag                                  | Default | Description                                                                                                         |
-| ------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
-| `--buffer-enabled`                    | `false` | Enable failover buffering                                                                                           |
-| `--buffer-window`                     | `10s`   | Max time a single request stays buffered, or waits for routing past a fence (`MTF02`, even with buffering disabled) |
-| `--buffer-size`                       | `1000`  | Max total buffered requests (global across all shards)                                                              |
-| `--buffer-max-failover-duration`      | `20s`   | Force-stop buffering if failover exceeds this                                                                       |
-| `--buffer-min-time-between-failovers` | `1m`    | Min gap between failovers per shard                                                                                 |
-| `--buffer-drain-concurrency`          | `1`     | Parallel retries during drain phase                                                                                 |
+| Flag                                  | Default | Description                                                                                                                                           |
+| ------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--buffer-enabled`                    | `false` | Enable failover buffering                                                                                                                             |
+| `--buffer-window`                     | `10s`   | Max time a single request stays buffered, or waits for routing past a fence (`MTF02`) or a newer `plan_epoch` (`MTF03`), even with buffering disabled |
+| `--buffer-size`                       | `1000`  | Max total buffered requests (global across all shards)                                                                                                |
+| `--buffer-max-failover-duration`      | `20s`   | Force-stop buffering if failover exceeds this                                                                                                         |
+| `--buffer-min-time-between-failovers` | `1m`    | Min gap between failovers per shard                                                                                                                   |
+| `--buffer-drain-concurrency`          | `1`     | Parallel retries during drain phase                                                                                                                   |
 
 ## Testing
 

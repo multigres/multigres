@@ -18,6 +18,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -59,6 +60,11 @@ type Executor struct {
 	routingSnapshots RoutingSnapshots
 	fenceWaitWindow  time.Duration
 
+	// planEpochs is, for each database, the plan_epoch ObservePlanEpoch was
+	// last given. Guarded by planEpochsMu.
+	planEpochsMu sync.Mutex
+	planEpochs   map[string]int64
+
 	metrics *executorMetrics
 }
 
@@ -98,6 +104,35 @@ func (e *Executor) SetTableGroupAdmin(admin engine.TableGroupAdmin) {
 // changes value — see SetSlotBasedReplicationEnabled.
 func (e *Executor) InvalidatePlanCache() {
 	e.planCache.Invalidate()
+}
+
+// ObservePlanEpoch is given the plan_epoch of each sharding catalog snapshot
+// installed for database, after it is installed. When it is not the one last
+// given for database, it invalidates the whole plan cache: every cached plan
+// of database was built under another plan_epoch, and a bump is rare enough
+// that the other databases' plans can go too. Plans built before a database's
+// first snapshot record 0, which no catalog has, so that snapshot invalidates
+// them too.
+//
+// A plan built before the invalidation never enters the cache after it: the
+// planner reads the cache's epoch, then the plan_epoch, and Put drops a plan
+// read under an older cache epoch. If the planner read the invalidated epoch,
+// the snapshot it was invalidated for was already installed, so it read that
+// snapshot's plan_epoch too. Between the install and the invalidation, a cached
+// plan of the older plan_epoch can still be served; its pooler calls carry that
+// plan_epoch, so a pooler that has learned the new one refuses them with MTF03,
+// and the retry finds the cache invalidated.
+func (e *Executor) ObservePlanEpoch(database string, planEpoch int64) {
+	e.planEpochsMu.Lock()
+	prev := e.planEpochs[database]
+	if e.planEpochs == nil {
+		e.planEpochs = map[string]int64{}
+	}
+	e.planEpochs[database] = planEpoch
+	e.planEpochsMu.Unlock()
+	if prev != planEpoch {
+		e.planCache.Invalidate()
+	}
 }
 
 // NewExecutor creates a new executor instance.
@@ -207,11 +242,17 @@ func (e *Executor) resolvePlan(
 	// the ReasonUnsafeConnection pin), so a plan built for it must never be served to
 	// another connection. Route it through the non-cacheable path with State, like
 	// any other statement whose plan depends on live connection state.
+	//
+	// Both epochs are read before planning, the cache's first (see
+	// ObservePlanEpoch for why that order).
+	epochAtPlan := e.planCache.Epoch()
+	planEpoch := e.currentPlanEpoch(conn.Database())
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
 		plan, err := e.planner.Plan(queryStr, astStmt, conn, planner.PlanOptions{State: state})
 		if err != nil {
 			return nil, nil, false, "", "", err
 		}
+		plan.ExecInfo.PlanEpoch = planEpoch
 		e.logger.DebugContext(ctx, "query plan created (non-cacheable)",
 			"plan", plan.String(),
 			"tablegroup", plan.GetTableGroup())
@@ -246,12 +287,15 @@ func (e *Executor) resolvePlan(
 	// (built under the pre-reload state) is still in flight, stamping with
 	// the captured epoch — now behind the current one — means the entry is
 	// immediately stale on the next Get, instead of Put silently caching a
-	// decision made under a policy that no longer holds.
-	epochAtPlan := e.planCache.Epoch()
+	// decision made under a policy that no longer holds. A plan_epoch change
+	// invalidates the cache the same way (ObservePlanEpoch), and the plan
+	// carries the plan_epoch read before planning, so its pooler calls are
+	// refused with MTF03 if one changed while it was built.
 	plan, err := e.planner.Plan(normalizedSQL, normResult.NormalizedAST, conn, planner.PlanOptions{})
 	if err != nil {
 		return nil, nil, false, normalizedSQL, fingerprint, err
 	}
+	plan.ExecInfo.PlanEpoch = planEpoch
 
 	e.planCache.Put(cacheKey, plan, epochAtPlan)
 	e.logger.DebugContext(ctx, "plan cache miss, planned and cached",
@@ -395,11 +439,17 @@ func (e *Executor) resolvePortalPlan(
 	// must never enter the shared cache where a normal connection could receive it
 	// as a database-wide hit — that would bypass analyzeStatement's function
 	// blocklist (e.g. a cached SELECT dblink(...) served to another client).
+	//
+	// Both epochs are read before planning, the cache's first — see the
+	// matching comment in resolvePlan.
+	epochAtPlan := e.planCache.Epoch()
+	planEpoch := e.currentPlanEpoch(conn.Database())
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
 		plan, err := e.planner.Plan(portalInfo.PreparedStatementInfo.Query, astStmt, conn, planner.PlanOptions{State: state})
 		if err != nil {
 			return nil, false, "", "", err
 		}
+		plan.ExecInfo.PlanEpoch = planEpoch
 		e.logger.DebugContext(ctx, "portal plan created (non-cacheable)",
 			"plan", plan.String())
 		return plan, false, "", "", nil
@@ -415,12 +465,11 @@ func (e *Executor) resolvePortalPlan(
 
 	// Cacheable DML is planned with zero-value PlanOptions, same as the simple
 	// path, so the cached entry is shared safely across protocols.
-	// Epoch captured before planning — see the matching comment in resolvePlan.
-	epochAtPlan := e.planCache.Epoch()
 	plan, err := e.planner.Plan(normalizedSQL, astStmt, conn, planner.PlanOptions{})
 	if err != nil {
 		return nil, false, normalizedSQL, fingerprint, err
 	}
+	plan.ExecInfo.PlanEpoch = planEpoch
 
 	e.planCache.Put(cacheKey, plan, epochAtPlan)
 	e.logger.DebugContext(ctx, "portal plan cache miss, planned and cached",

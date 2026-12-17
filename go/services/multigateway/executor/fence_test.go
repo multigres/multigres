@@ -48,16 +48,20 @@ type fencedExec struct {
 	streamFirst bool
 	// onCall, when set, runs at the start of the i-th execution.
 	onCall func(i int)
+	// planEpochs records, per execution, the plan_epoch its PlanExecInfo
+	// carried for the pooler's target (0 for none).
+	planEpochs []int64
 }
 
 func newFencedExec(errs ...error) *fencedExec {
 	return &fencedExec{mockExec: &mockExec{}, errs: errs}
 }
 
-func (f *fencedExec) run(ctx context.Context, callback func(context.Context, *sqltypes.Result) error) error {
+func (f *fencedExec) run(ctx context.Context, planEpoch int64, callback func(context.Context, *sqltypes.Result) error) error {
 	f.mu.Lock()
 	i := f.executions
 	f.executions++
+	f.planEpochs = append(f.planEpochs, planEpoch)
 	var err error
 	if i < len(f.errs) {
 		err = f.errs[i]
@@ -78,6 +82,13 @@ func (f *fencedExec) run(ctx context.Context, callback func(context.Context, *sq
 	return callback(ctx, &sqltypes.Result{})
 }
 
+// sentPlanEpochs returns the plan_epoch each execution carried, 0 for none.
+func (f *fencedExec) sentPlanEpochs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.planEpochs...)
+}
+
 func (f *fencedExec) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -88,35 +99,110 @@ func (f *fencedExec) StreamExecute(
 	ctx context.Context, _ *server.Conn, _, _ string, _ string,
 	_ *querypb.PreparedStatement,
 	_ *handler.MultigatewayConnectionState,
-	_ engine.PlanExecInfo,
+	info engine.PlanExecInfo,
 	_ bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return f.run(ctx, callback)
+	return f.run(ctx, info.PlanEpoch, callback)
 }
 
 func (f *fencedExec) PortalStreamExecute(
 	ctx context.Context, _, _ string, _ *server.Conn,
 	_ *handler.MultigatewayConnectionState,
 	_ *preparedstatement.PortalInfo, _ int32, _ bool,
-	_ engine.PlanExecInfo,
+	info engine.PlanExecInfo,
 	_ bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return f.run(ctx, callback)
+	return f.run(ctx, info.PlanEpoch, callback)
 }
 
 // fakeSnapshots is RoutingSnapshots over whether the installed snapshot
-// fences the target.
+// fences the target, and over each database's installed plan_epoch.
 type fakeSnapshots struct {
 	mu      sync.Mutex
 	fenced  bool
 	changed chan struct{}
 	targets []string
+
+	// planEpochs is each database's installed plan_epoch; a database
+	// missing from it has no snapshot.
+	planEpochs map[string]int64
+	// epochWaits records the plan_epoch of each WaitForPlanEpoch call.
+	epochWaits []int64
+	// deadlines records the deadline of every wait's context.
+	deadlines []time.Time
+	// afterPlanEpoch, when set, runs after each PlanEpoch read.
+	afterPlanEpoch func()
+	// onInstall, when set, is given each plan_epoch setPlanEpoch installs,
+	// after it is installed and before waiters wake, as the sharding catalog
+	// cache gives its InstallFunc each snapshot (newFenceTestExecutor sets it
+	// to the executor's ObservePlanEpoch).
+	onInstall func(database string, planEpoch int64)
 }
 
 func newFakeSnapshots(fenced bool) *fakeSnapshots {
-	return &fakeSnapshots{fenced: fenced, changed: make(chan struct{})}
+	return &fakeSnapshots{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{}}
+}
+
+// setPlanEpoch installs a snapshot of database with plan_epoch epoch.
+func (r *fakeSnapshots) setPlanEpoch(database string, epoch int64) {
+	r.mu.Lock()
+	r.planEpochs[database] = epoch
+	onInstall := r.onInstall
+	r.mu.Unlock()
+	if onInstall != nil {
+		onInstall(database, epoch)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+func (r *fakeSnapshots) PlanEpoch(database string) (int64, bool) {
+	r.mu.Lock()
+	epoch, ok := r.planEpochs[database]
+	after := r.afterPlanEpoch
+	r.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return epoch, ok
+}
+
+func (r *fakeSnapshots) WaitForPlanEpoch(ctx context.Context, database string, planEpoch int64) error {
+	r.mu.Lock()
+	r.epochWaits = append(r.epochWaits, planEpoch)
+	deadline, _ := ctx.Deadline()
+	r.deadlines = append(r.deadlines, deadline)
+	r.mu.Unlock()
+	for {
+		r.mu.Lock()
+		epoch, ok := r.planEpochs[database]
+		changed := r.changed
+		r.mu.Unlock()
+		if ok && epoch >= planEpoch {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (r *fakeSnapshots) planEpochWaits() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int64(nil), r.epochWaits...)
+}
+
+func (r *fakeSnapshots) waitDeadlines() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]time.Time(nil), r.deadlines...)
 }
 
 // lift installs a snapshot that no longer fences the target.
@@ -136,6 +222,8 @@ func (r *fakeSnapshots) set(fenced bool) {
 func (r *fakeSnapshots) WaitForUnfenced(ctx context.Context, _, tableGroup, shard string) error {
 	r.mu.Lock()
 	r.targets = append(r.targets, tableGroup+"/"+shard)
+	deadline, _ := ctx.Deadline()
+	r.deadlines = append(r.deadlines, deadline)
 	r.mu.Unlock()
 	for {
 		r.mu.Lock()
@@ -172,6 +260,11 @@ func newFenceTestExecutor(t *testing.T, exec *fencedExec, snapshots RoutingSnaps
 	t.Cleanup(e.planCache.Close)
 	if snapshots != nil {
 		e.SetFenceRetry(snapshots, window)
+		if fake, ok := snapshots.(*fakeSnapshots); ok {
+			fake.mu.Lock()
+			fake.onInstall = e.ObservePlanEpoch
+			fake.mu.Unlock()
+		}
 	}
 	return e
 }
