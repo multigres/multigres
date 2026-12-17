@@ -276,6 +276,8 @@ func (a *LeaderNeedsReplacementAnalyzer) Analyze(sa *snapshot.Shard) ([]types.Pr
 
 	// Suppress failover briefly while the leader is mid-promotion (see
 	// inPromotionGrace), reporting the write outage as an alert-only problem.
+	// TODO: known bug (leader_decisions.golden): should replace a leader that
+	// steps down mid-promotion immediately, not after the hold.
 	if inPromotionGrace(sa) {
 		return a.promotionInProgressProblem(sa, intendedLeaderID, intendedRule.GetCreationTime().AsTime()), nil
 	}
@@ -341,6 +343,10 @@ func recruitmentFeasible(policy commonconsensus.DurabilityPolicy, cohort, reacha
 // Both are alert-only. Otherwise the cause is actionable via AppointLeader. The old
 // leader is not excluded from the reachable set — even an unhealthy-but-reachable
 // leader can still participate in the recruit that establishes the new term.
+//
+// TODO: known bug (leader_decisions.golden): should alert ShardStuck, not fail
+// over, when any replacement still needs a member that's gone, as under
+// all-must-confirm or two-cell policies.
 func (a *LeaderNeedsReplacementAnalyzer) emitFailover(sa *snapshot.Shard, leaderID *clustermetadatapb.ID, policy commonconsensus.DurabilityPolicy, cohort []*clustermetadatapb.ID, cause types.ProblemCode, description string) []types.Problem {
 	if !recruitmentFeasible(policy, cohort, recruitableCohort(sa, cohort, nil)) {
 		return a.blindOrStuck(sa, leaderID, cohort,
@@ -485,6 +491,11 @@ func (a *LeaderNeedsReplacementAnalyzer) leaderReplacementCause(
 		// responded within the response window; once it lapses, a wedged postgres
 		// must not block failover forever. (Interim guard, replaced by the LSN
 		// progress signal when LeaderQuorumWritesStalled lands.)
+		// TODO: known bug (leader_decisions.golden): should keep holding with an
+		// alert while the promotion runs, then replace the leader once it has run
+		// too long; today the alert stops after the hold, and a promoting postgres
+		// keeps answering within the response window, so a hung Promote is waited
+		// on with no limit.
 		if intendedLeaderPostgresRunning(sa) {
 			threshold := sa.AvailabilityPolicy.LeaderPostgresResponseThreshold
 			lastReady := intendedLeaderLastPostgresReadyTime(sa)
@@ -519,6 +530,12 @@ func (a *LeaderNeedsReplacementAnalyzer) leaderReplacementCause(
 
 	// NEITHER — inconclusive, NOT healthy: we may simply not have looked long enough
 	// (a freshly (re)started orch, or followers mid-reconnect).
+	// TODO: known bugs (leader_decisions.golden): should replace the leader
+	// when no quorum of its followers can confirm its writes (for example one
+	// cut off, one streaming from another primary), or when a revocation set
+	// of followers has revoked its term; should alert LeaderHealthUnknown, not
+	// ShardStuck, when too few followers report a problem to prove the shard
+	// is stuck.
 	return "", "", true
 }
 
@@ -657,6 +674,11 @@ func (a *LeaderNeedsReplacementAnalyzer) receiveLsnStillAdvancing(sa *snapshot.S
 // show raw LSN progress (they replay WAL ahead of the primary's own
 // synchronous-quorum ack). Absence of evidence must not convict, so this is
 // healthy (cause=="") when no pooler has reported a quorum_commit_ts yet.
+//
+// TODO: known bug (leader_decisions.golden): should alert LeaderHealthUnknown,
+// not ShardStuck, when too few followers report a problem to prove the shard
+// is stuck. Treat a stall as proven only when a freshly seen revocation set
+// reports it.
 func (a *LeaderNeedsReplacementAnalyzer) quorumCommitStuckCause(sa *snapshot.Shard, cohort []*clustermetadatapb.ID, leaderID *clustermetadatapb.ID, policy commonconsensus.DurabilityPolicy) (types.ProblemCode, string, bool) {
 	freshest := freshestQuorumCommitTs(sa)
 	if !consensus.QuorumCommitStale(freshest, sa.Now, sa.AvailabilityPolicy.QuorumCommitStaleAfter) {
@@ -665,6 +687,9 @@ func (a *LeaderNeedsReplacementAnalyzer) quorumCommitStuckCause(sa *snapshot.Sha
 	// A DECIDED rule already proves a quorum-acked commit succeeded under this
 	// leadership (the finalize commit is itself quorum-gated), so the
 	// backlog-draining excuse only applies while still undecided.
+	// TODO: known bug (leader_decisions.golden): should replace the leader once
+	// its own rule change has stayed undecided too long; today that excuses
+	// stalled writes forever.
 	if !sa.HighestIntendedRule().IsDecided() && a.receiveLsnStillAdvancing(sa, cohort, leaderID, policy) {
 		return "", "", false
 	}
