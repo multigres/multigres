@@ -162,6 +162,14 @@ func (pm *MultipoolerManager) ResignLeadership(ctx context.Context, req *multipo
 		pm.logger.WarnContext(ctx, "resign_leadership: failed to terminate write connections (non-fatal)", "error", err)
 	}
 
+	// TODO: verify the shard is writable (a recent quorum-acked write) before
+	// resigning, and refuse (FailedPrecondition) if not. Then the shutdown
+	// checkpoint below is likely to replicate; if it reaches no one, the next
+	// leader diverges from this node, which needs an expensive pg_rewind to
+	// rejoin. If postgres is already in recovery there is no write to test;
+	// check pg_stat_replication for a cohort standby streaming from it instead.
+	// Consensus still protects the data; this only avoids the rewind.
+
 	// Step 4: restart PostgreSQL as standby. This triggers a fast shutdown, which
 	// writes a shutdown checkpoint and sends it to the connected standbys before
 	// postgres exits.

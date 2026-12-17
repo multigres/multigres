@@ -2757,7 +2757,12 @@ type SwitchPrimaryRequest struct {
 	// Shard to perform the switchover on (required).
 	ShardRef *clustermetadata.ShardRef `protobuf:"bytes,1,opt,name=shard_ref,json=shardRef,proto3" json:"shard_ref,omitempty"`
 	// Free-text reason recorded in rule_history for audit.
-	Reason        string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Reason string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// The leader to move off of, like Vitess's avoid_primary. If another pooler
+	// already leads, the switchover has happened (for example, on a retry) and
+	// SwitchPrimary returns it without resigning anyone. Unset resigns whichever
+	// pooler leads now, so a retry after a timeout would move leadership again.
+	AvoidLeaderId *clustermetadata.ID `protobuf:"bytes,3,opt,name=avoid_leader_id,json=avoidLeaderId,proto3" json:"avoid_leader_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2806,11 +2811,20 @@ func (x *SwitchPrimaryRequest) GetReason() string {
 	return ""
 }
 
-// SwitchPrimaryResponse identifies the demoted pooler; election of its replacement is asynchronous.
+func (x *SwitchPrimaryRequest) GetAvoidLeaderId() *clustermetadata.ID {
+	if x != nil {
+		return x.AvoidLeaderId
+	}
+	return nil
+}
+
+// SwitchPrimaryResponse identifies the demoted pooler and its replacement.
 type SwitchPrimaryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The pooler that was demoted.
-	OldLeaderId   *clustermetadata.ID `protobuf:"bytes,1,opt,name=old_leader_id,json=oldLeaderId,proto3" json:"old_leader_id,omitempty"`
+	OldLeaderId *clustermetadata.ID `protobuf:"bytes,1,opt,name=old_leader_id,json=oldLeaderId,proto3" json:"old_leader_id,omitempty"`
+	// The pooler named leader by the first decided rule after the switchover.
+	NewLeaderId   *clustermetadata.ID `protobuf:"bytes,2,opt,name=new_leader_id,json=newLeaderId,proto3" json:"new_leader_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2848,6 +2862,13 @@ func (*SwitchPrimaryResponse) Descriptor() ([]byte, []int) {
 func (x *SwitchPrimaryResponse) GetOldLeaderId() *clustermetadata.ID {
 	if x != nil {
 		return x.OldLeaderId
+	}
+	return nil
+}
+
+func (x *SwitchPrimaryResponse) GetNewLeaderId() *clustermetadata.ID {
+	if x != nil {
+		return x.NewLeaderId
 	}
 	return nil
 }
@@ -3035,12 +3056,14 @@ const file_multiadminservice_proto_rawDesc = "" +
 	"\x17UnsafeDeriveCertOptions\"\xb2\x01\n" +
 	" ApplyCertifiedRuleChangeResponse\x12A\n" +
 	"\x0einstalled_rule\x18\x01 \x01(\v2\x1a.clustermetadata.ShardRuleR\rinstalledRule\x12K\n" +
-	"\tcert_used\x18\x02 \x01(\v2..clustermetadata.ExternallyCertifiedRevocationR\bcertUsed\"f\n" +
+	"\tcert_used\x18\x02 \x01(\v2..clustermetadata.ExternallyCertifiedRevocationR\bcertUsed\"\xa3\x01\n" +
 	"\x14SwitchPrimaryRequest\x126\n" +
 	"\tshard_ref\x18\x01 \x01(\v2\x19.clustermetadata.ShardRefR\bshardRef\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"P\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12;\n" +
+	"\x0favoid_leader_id\x18\x03 \x01(\v2\x13.clustermetadata.IDR\ravoidLeaderId\"\x89\x01\n" +
 	"\x15SwitchPrimaryResponse\x127\n" +
-	"\rold_leader_id\x18\x01 \x01(\v2\x13.clustermetadata.IDR\voldLeaderId*J\n" +
+	"\rold_leader_id\x18\x01 \x01(\v2\x13.clustermetadata.IDR\voldLeaderId\x127\n" +
+	"\rnew_leader_id\x18\x02 \x01(\v2\x13.clustermetadata.IDR\vnewLeaderId*J\n" +
 	"\aJobType\x12\x14\n" +
 	"\x10JOB_TYPE_UNKNOWN\x10\x00\x12\x13\n" +
 	"\x0fJOB_TYPE_BACKUP\x10\x01\x12\x14\n" +
@@ -3652,82 +3675,84 @@ var file_multiadminservice_proto_depIdxs = []int32{
 	67, // 31: multiadmin.ApplyCertifiedRuleChangeResponse.installed_rule:type_name -> clustermetadata.ShardRule
 	66, // 32: multiadmin.ApplyCertifiedRuleChangeResponse.cert_used:type_name -> clustermetadata.ExternallyCertifiedRevocation
 	64, // 33: multiadmin.SwitchPrimaryRequest.shard_ref:type_name -> clustermetadata.ShardRef
-	59, // 34: multiadmin.SwitchPrimaryResponse.old_leader_id:type_name -> clustermetadata.ID
-	7,  // 35: multiadmin.MultiadminService.GetCell:input_type -> multiadmin.GetCellRequest
-	9,  // 36: multiadmin.MultiadminService.GetDatabase:input_type -> multiadmin.GetDatabaseRequest
-	11, // 37: multiadmin.MultiadminService.ListDesiredTableGroups:input_type -> multiadmin.ListDesiredTableGroupsRequest
-	13, // 38: multiadmin.MultiadminService.GetCellNames:input_type -> multiadmin.GetCellNamesRequest
-	15, // 39: multiadmin.MultiadminService.GetDatabaseNames:input_type -> multiadmin.GetDatabaseNamesRequest
-	17, // 40: multiadmin.MultiadminService.GetGateways:input_type -> multiadmin.GetGatewaysRequest
-	19, // 41: multiadmin.MultiadminService.GetPoolers:input_type -> multiadmin.GetPoolersRequest
-	21, // 42: multiadmin.MultiadminService.GetOrchs:input_type -> multiadmin.GetOrchsRequest
-	23, // 43: multiadmin.MultiadminService.Backup:input_type -> multiadmin.BackupRequest
-	25, // 44: multiadmin.MultiadminService.GetBackupJobStatus:input_type -> multiadmin.GetBackupJobStatusRequest
-	27, // 45: multiadmin.MultiadminService.GetBackups:input_type -> multiadmin.GetBackupsRequest
-	29, // 46: multiadmin.MultiadminService.ExpireBackups:input_type -> multiadmin.ExpireBackupsRequest
-	31, // 47: multiadmin.MultiadminService.VerifyBackups:input_type -> multiadmin.VerifyBackupsRequest
-	34, // 48: multiadmin.MultiadminService.GetPoolerStatus:input_type -> multiadmin.GetPoolerStatusRequest
-	36, // 49: multiadmin.MultiadminService.SetPostgresRestartsEnabled:input_type -> multiadmin.SetPostgresRestartsEnabledRequest
-	38, // 50: multiadmin.MultiadminService.GetGatewayQueries:input_type -> multiadmin.GetGatewayQueriesRequest
-	40, // 51: multiadmin.MultiadminService.GetGatewayConsolidator:input_type -> multiadmin.GetGatewayConsolidatorRequest
-	42, // 52: multiadmin.MultiadminService.ApplyCertifiedRuleChange:input_type -> multiadmin.ApplyCertifiedRuleChangeRequest
-	45, // 53: multiadmin.MultiadminService.SwitchPrimary:input_type -> multiadmin.SwitchPrimaryRequest
-	68, // 54: multiadmin.MultiadminService.CreateMigration:input_type -> migrator.CreateMigrationRequest
-	69, // 55: multiadmin.MultiadminService.GetMigration:input_type -> migrator.GetMigrationRequest
-	70, // 56: multiadmin.MultiadminService.ListMigrations:input_type -> migrator.ListMigrationsRequest
-	71, // 57: multiadmin.MultiadminService.GetMigrationJournal:input_type -> migrator.GetMigrationJournalRequest
-	72, // 58: multiadmin.MultiadminService.SetMigrationDirection:input_type -> migrator.SetMigrationDirectionRequest
-	73, // 59: multiadmin.MultiadminService.DropMigration:input_type -> migrator.DropMigrationRequest
-	74, // 60: multiadmin.MultiadminService.ReseedReverseLink:input_type -> migrator.ReseedReverseLinkRequest
-	75, // 61: multiadmin.MultiadminService.CreateConnection:input_type -> migrator.CreateConnectionRequest
-	76, // 62: multiadmin.MultiadminService.GetConnection:input_type -> migrator.GetConnectionRequest
-	77, // 63: multiadmin.MultiadminService.ListConnections:input_type -> migrator.ListConnectionsRequest
-	78, // 64: multiadmin.MultiadminService.DropConnection:input_type -> migrator.DropConnectionRequest
-	3,  // 65: multiadmin.MultiadminService.GetRoutingRules:input_type -> multiadmin.GetRoutingRulesRequest
-	79, // 66: multiadmin.MultiadminService.SetRoutingRules:input_type -> multipoolermanagerdata.SetRoutingRulesRequest
-	80, // 67: multiadmin.MultiadminService.DeleteRoutingRules:input_type -> multipoolermanagerdata.DeleteRoutingRulesRequest
-	81, // 68: multiadmin.MultiadminService.FenceScopes:input_type -> multipoolermanagerdata.FenceScopesRequest
-	82, // 69: multiadmin.MultiadminService.UnfenceScopes:input_type -> multipoolermanagerdata.UnfenceScopesRequest
-	8,  // 70: multiadmin.MultiadminService.GetCell:output_type -> multiadmin.GetCellResponse
-	10, // 71: multiadmin.MultiadminService.GetDatabase:output_type -> multiadmin.GetDatabaseResponse
-	12, // 72: multiadmin.MultiadminService.ListDesiredTableGroups:output_type -> multiadmin.ListDesiredTableGroupsResponse
-	14, // 73: multiadmin.MultiadminService.GetCellNames:output_type -> multiadmin.GetCellNamesResponse
-	16, // 74: multiadmin.MultiadminService.GetDatabaseNames:output_type -> multiadmin.GetDatabaseNamesResponse
-	18, // 75: multiadmin.MultiadminService.GetGateways:output_type -> multiadmin.GetGatewaysResponse
-	20, // 76: multiadmin.MultiadminService.GetPoolers:output_type -> multiadmin.GetPoolersResponse
-	22, // 77: multiadmin.MultiadminService.GetOrchs:output_type -> multiadmin.GetOrchsResponse
-	24, // 78: multiadmin.MultiadminService.Backup:output_type -> multiadmin.BackupResponse
-	26, // 79: multiadmin.MultiadminService.GetBackupJobStatus:output_type -> multiadmin.GetBackupJobStatusResponse
-	28, // 80: multiadmin.MultiadminService.GetBackups:output_type -> multiadmin.GetBackupsResponse
-	30, // 81: multiadmin.MultiadminService.ExpireBackups:output_type -> multiadmin.ExpireBackupsResponse
-	32, // 82: multiadmin.MultiadminService.VerifyBackups:output_type -> multiadmin.VerifyBackupsResponse
-	35, // 83: multiadmin.MultiadminService.GetPoolerStatus:output_type -> multiadmin.GetPoolerStatusResponse
-	37, // 84: multiadmin.MultiadminService.SetPostgresRestartsEnabled:output_type -> multiadmin.SetPostgresRestartsEnabledResponse
-	39, // 85: multiadmin.MultiadminService.GetGatewayQueries:output_type -> multiadmin.GetGatewayQueriesResponse
-	41, // 86: multiadmin.MultiadminService.GetGatewayConsolidator:output_type -> multiadmin.GetGatewayConsolidatorResponse
-	44, // 87: multiadmin.MultiadminService.ApplyCertifiedRuleChange:output_type -> multiadmin.ApplyCertifiedRuleChangeResponse
-	46, // 88: multiadmin.MultiadminService.SwitchPrimary:output_type -> multiadmin.SwitchPrimaryResponse
-	83, // 89: multiadmin.MultiadminService.CreateMigration:output_type -> migrator.CreateMigrationResponse
-	84, // 90: multiadmin.MultiadminService.GetMigration:output_type -> migrator.GetMigrationResponse
-	85, // 91: multiadmin.MultiadminService.ListMigrations:output_type -> migrator.ListMigrationsResponse
-	86, // 92: multiadmin.MultiadminService.GetMigrationJournal:output_type -> migrator.GetMigrationJournalResponse
-	87, // 93: multiadmin.MultiadminService.SetMigrationDirection:output_type -> migrator.SetMigrationDirectionResponse
-	88, // 94: multiadmin.MultiadminService.DropMigration:output_type -> migrator.DropMigrationResponse
-	89, // 95: multiadmin.MultiadminService.ReseedReverseLink:output_type -> migrator.ReseedReverseLinkResponse
-	90, // 96: multiadmin.MultiadminService.CreateConnection:output_type -> migrator.CreateConnectionResponse
-	91, // 97: multiadmin.MultiadminService.GetConnection:output_type -> migrator.GetConnectionResponse
-	92, // 98: multiadmin.MultiadminService.ListConnections:output_type -> migrator.ListConnectionsResponse
-	93, // 99: multiadmin.MultiadminService.DropConnection:output_type -> migrator.DropConnectionResponse
-	4,  // 100: multiadmin.MultiadminService.GetRoutingRules:output_type -> multiadmin.GetRoutingRulesResponse
-	94, // 101: multiadmin.MultiadminService.SetRoutingRules:output_type -> multipoolermanagerdata.SetRoutingRulesResponse
-	95, // 102: multiadmin.MultiadminService.DeleteRoutingRules:output_type -> multipoolermanagerdata.DeleteRoutingRulesResponse
-	96, // 103: multiadmin.MultiadminService.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
-	97, // 104: multiadmin.MultiadminService.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
-	70, // [70:105] is the sub-list for method output_type
-	35, // [35:70] is the sub-list for method input_type
-	35, // [35:35] is the sub-list for extension type_name
-	35, // [35:35] is the sub-list for extension extendee
-	0,  // [0:35] is the sub-list for field type_name
+	59, // 34: multiadmin.SwitchPrimaryRequest.avoid_leader_id:type_name -> clustermetadata.ID
+	59, // 35: multiadmin.SwitchPrimaryResponse.old_leader_id:type_name -> clustermetadata.ID
+	59, // 36: multiadmin.SwitchPrimaryResponse.new_leader_id:type_name -> clustermetadata.ID
+	7,  // 37: multiadmin.MultiadminService.GetCell:input_type -> multiadmin.GetCellRequest
+	9,  // 38: multiadmin.MultiadminService.GetDatabase:input_type -> multiadmin.GetDatabaseRequest
+	11, // 39: multiadmin.MultiadminService.ListDesiredTableGroups:input_type -> multiadmin.ListDesiredTableGroupsRequest
+	13, // 40: multiadmin.MultiadminService.GetCellNames:input_type -> multiadmin.GetCellNamesRequest
+	15, // 41: multiadmin.MultiadminService.GetDatabaseNames:input_type -> multiadmin.GetDatabaseNamesRequest
+	17, // 42: multiadmin.MultiadminService.GetGateways:input_type -> multiadmin.GetGatewaysRequest
+	19, // 43: multiadmin.MultiadminService.GetPoolers:input_type -> multiadmin.GetPoolersRequest
+	21, // 44: multiadmin.MultiadminService.GetOrchs:input_type -> multiadmin.GetOrchsRequest
+	23, // 45: multiadmin.MultiadminService.Backup:input_type -> multiadmin.BackupRequest
+	25, // 46: multiadmin.MultiadminService.GetBackupJobStatus:input_type -> multiadmin.GetBackupJobStatusRequest
+	27, // 47: multiadmin.MultiadminService.GetBackups:input_type -> multiadmin.GetBackupsRequest
+	29, // 48: multiadmin.MultiadminService.ExpireBackups:input_type -> multiadmin.ExpireBackupsRequest
+	31, // 49: multiadmin.MultiadminService.VerifyBackups:input_type -> multiadmin.VerifyBackupsRequest
+	34, // 50: multiadmin.MultiadminService.GetPoolerStatus:input_type -> multiadmin.GetPoolerStatusRequest
+	36, // 51: multiadmin.MultiadminService.SetPostgresRestartsEnabled:input_type -> multiadmin.SetPostgresRestartsEnabledRequest
+	38, // 52: multiadmin.MultiadminService.GetGatewayQueries:input_type -> multiadmin.GetGatewayQueriesRequest
+	40, // 53: multiadmin.MultiadminService.GetGatewayConsolidator:input_type -> multiadmin.GetGatewayConsolidatorRequest
+	42, // 54: multiadmin.MultiadminService.ApplyCertifiedRuleChange:input_type -> multiadmin.ApplyCertifiedRuleChangeRequest
+	45, // 55: multiadmin.MultiadminService.SwitchPrimary:input_type -> multiadmin.SwitchPrimaryRequest
+	68, // 56: multiadmin.MultiadminService.CreateMigration:input_type -> migrator.CreateMigrationRequest
+	69, // 57: multiadmin.MultiadminService.GetMigration:input_type -> migrator.GetMigrationRequest
+	70, // 58: multiadmin.MultiadminService.ListMigrations:input_type -> migrator.ListMigrationsRequest
+	71, // 59: multiadmin.MultiadminService.GetMigrationJournal:input_type -> migrator.GetMigrationJournalRequest
+	72, // 60: multiadmin.MultiadminService.SetMigrationDirection:input_type -> migrator.SetMigrationDirectionRequest
+	73, // 61: multiadmin.MultiadminService.DropMigration:input_type -> migrator.DropMigrationRequest
+	74, // 62: multiadmin.MultiadminService.ReseedReverseLink:input_type -> migrator.ReseedReverseLinkRequest
+	75, // 63: multiadmin.MultiadminService.CreateConnection:input_type -> migrator.CreateConnectionRequest
+	76, // 64: multiadmin.MultiadminService.GetConnection:input_type -> migrator.GetConnectionRequest
+	77, // 65: multiadmin.MultiadminService.ListConnections:input_type -> migrator.ListConnectionsRequest
+	78, // 66: multiadmin.MultiadminService.DropConnection:input_type -> migrator.DropConnectionRequest
+	3,  // 67: multiadmin.MultiadminService.GetRoutingRules:input_type -> multiadmin.GetRoutingRulesRequest
+	79, // 68: multiadmin.MultiadminService.SetRoutingRules:input_type -> multipoolermanagerdata.SetRoutingRulesRequest
+	80, // 69: multiadmin.MultiadminService.DeleteRoutingRules:input_type -> multipoolermanagerdata.DeleteRoutingRulesRequest
+	81, // 70: multiadmin.MultiadminService.FenceScopes:input_type -> multipoolermanagerdata.FenceScopesRequest
+	82, // 71: multiadmin.MultiadminService.UnfenceScopes:input_type -> multipoolermanagerdata.UnfenceScopesRequest
+	8,  // 72: multiadmin.MultiadminService.GetCell:output_type -> multiadmin.GetCellResponse
+	10, // 73: multiadmin.MultiadminService.GetDatabase:output_type -> multiadmin.GetDatabaseResponse
+	12, // 74: multiadmin.MultiadminService.ListDesiredTableGroups:output_type -> multiadmin.ListDesiredTableGroupsResponse
+	14, // 75: multiadmin.MultiadminService.GetCellNames:output_type -> multiadmin.GetCellNamesResponse
+	16, // 76: multiadmin.MultiadminService.GetDatabaseNames:output_type -> multiadmin.GetDatabaseNamesResponse
+	18, // 77: multiadmin.MultiadminService.GetGateways:output_type -> multiadmin.GetGatewaysResponse
+	20, // 78: multiadmin.MultiadminService.GetPoolers:output_type -> multiadmin.GetPoolersResponse
+	22, // 79: multiadmin.MultiadminService.GetOrchs:output_type -> multiadmin.GetOrchsResponse
+	24, // 80: multiadmin.MultiadminService.Backup:output_type -> multiadmin.BackupResponse
+	26, // 81: multiadmin.MultiadminService.GetBackupJobStatus:output_type -> multiadmin.GetBackupJobStatusResponse
+	28, // 82: multiadmin.MultiadminService.GetBackups:output_type -> multiadmin.GetBackupsResponse
+	30, // 83: multiadmin.MultiadminService.ExpireBackups:output_type -> multiadmin.ExpireBackupsResponse
+	32, // 84: multiadmin.MultiadminService.VerifyBackups:output_type -> multiadmin.VerifyBackupsResponse
+	35, // 85: multiadmin.MultiadminService.GetPoolerStatus:output_type -> multiadmin.GetPoolerStatusResponse
+	37, // 86: multiadmin.MultiadminService.SetPostgresRestartsEnabled:output_type -> multiadmin.SetPostgresRestartsEnabledResponse
+	39, // 87: multiadmin.MultiadminService.GetGatewayQueries:output_type -> multiadmin.GetGatewayQueriesResponse
+	41, // 88: multiadmin.MultiadminService.GetGatewayConsolidator:output_type -> multiadmin.GetGatewayConsolidatorResponse
+	44, // 89: multiadmin.MultiadminService.ApplyCertifiedRuleChange:output_type -> multiadmin.ApplyCertifiedRuleChangeResponse
+	46, // 90: multiadmin.MultiadminService.SwitchPrimary:output_type -> multiadmin.SwitchPrimaryResponse
+	83, // 91: multiadmin.MultiadminService.CreateMigration:output_type -> migrator.CreateMigrationResponse
+	84, // 92: multiadmin.MultiadminService.GetMigration:output_type -> migrator.GetMigrationResponse
+	85, // 93: multiadmin.MultiadminService.ListMigrations:output_type -> migrator.ListMigrationsResponse
+	86, // 94: multiadmin.MultiadminService.GetMigrationJournal:output_type -> migrator.GetMigrationJournalResponse
+	87, // 95: multiadmin.MultiadminService.SetMigrationDirection:output_type -> migrator.SetMigrationDirectionResponse
+	88, // 96: multiadmin.MultiadminService.DropMigration:output_type -> migrator.DropMigrationResponse
+	89, // 97: multiadmin.MultiadminService.ReseedReverseLink:output_type -> migrator.ReseedReverseLinkResponse
+	90, // 98: multiadmin.MultiadminService.CreateConnection:output_type -> migrator.CreateConnectionResponse
+	91, // 99: multiadmin.MultiadminService.GetConnection:output_type -> migrator.GetConnectionResponse
+	92, // 100: multiadmin.MultiadminService.ListConnections:output_type -> migrator.ListConnectionsResponse
+	93, // 101: multiadmin.MultiadminService.DropConnection:output_type -> migrator.DropConnectionResponse
+	4,  // 102: multiadmin.MultiadminService.GetRoutingRules:output_type -> multiadmin.GetRoutingRulesResponse
+	94, // 103: multiadmin.MultiadminService.SetRoutingRules:output_type -> multipoolermanagerdata.SetRoutingRulesResponse
+	95, // 104: multiadmin.MultiadminService.DeleteRoutingRules:output_type -> multipoolermanagerdata.DeleteRoutingRulesResponse
+	96, // 105: multiadmin.MultiadminService.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
+	97, // 106: multiadmin.MultiadminService.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
+	72, // [72:107] is the sub-list for method output_type
+	37, // [37:72] is the sub-list for method input_type
+	37, // [37:37] is the sub-list for extension type_name
+	37, // [37:37] is the sub-list for extension extendee
+	0,  // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_multiadminservice_proto_init() }
