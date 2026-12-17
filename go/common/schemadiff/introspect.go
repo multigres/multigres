@@ -237,39 +237,15 @@ var usePrefixes = map[string]UseKind{"t:": UseTable, "v:": UseView, "f:": UseFun
 // hold for its next query, as when q runs each query in a transaction of its
 // own.
 func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err error) {
-	res, err := q.QueryArgs(ctx, "SELECT pg_catalog.current_setting('search_path')")
+	restore, err := setSearchPath(ctx, q, schema)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read search_path")
-	}
-	prev, err := singleString(res)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read search_path")
-	}
-	res, err = q.QueryArgs(ctx, "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)", schema)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to set search_path")
-	}
-	set, err := singleString(res)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to set search_path")
+		return nil, err
 	}
 	defer func() {
-		if _, restoreErr := q.QueryArgs(ctx, "SELECT pg_catalog.set_config('search_path', $1, true)", prev); restoreErr != nil && err == nil {
-			err = mterrors.Wrap(restoreErr, "failed to restore search_path")
+		if restoreErr := restore(); restoreErr != nil && err == nil {
+			err = restoreErr
 		}
 	}()
-
-	res, err = q.QueryArgs(ctx, "SELECT pg_catalog.current_setting('search_path')")
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read search_path")
-	}
-	got, err := singleString(res)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read search_path")
-	}
-	if got != set {
-		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "introspection must run inside a transaction: the search_path it set did not hold for its next query")
-	}
 
 	rows, err := queryRows(ctx, q, selectSchemaSQL, schema, 10)
 	if err != nil {
@@ -454,4 +430,47 @@ func singleString(res *sqltypes.Result) (string, error) {
 		return "", mterrors.New(mtrpcpb.Code_INTERNAL, "want one row of one column")
 	}
 	return string(res.Rows[0].Values[0]), nil
+}
+
+// setSearchPath sets the search_path to schema alone for q's transaction,
+// and returns the function that sets it back to what it was. It fails when
+// the search_path it set does not hold for q's next query, as when q runs each
+// query in a transaction of its own.
+func setSearchPath(ctx context.Context, q Querier, schema string) (restore func() error, err error) {
+	res, err := q.QueryArgs(ctx, "SELECT pg_catalog.current_setting('search_path')")
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read search_path")
+	}
+	prev, err := singleString(res)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read search_path")
+	}
+	res, err = q.QueryArgs(ctx, "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)", schema)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to set search_path")
+	}
+	set, err := singleString(res)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to set search_path")
+	}
+	restore = func() error {
+		if _, err := q.QueryArgs(ctx, "SELECT pg_catalog.set_config('search_path', $1, true)", prev); err != nil {
+			return mterrors.Wrap(err, "failed to restore search_path")
+		}
+		return nil
+	}
+
+	// Past the set, a failure sets the search_path back before it returns.
+	res, err = q.QueryArgs(ctx, "SELECT pg_catalog.current_setting('search_path')")
+	if err == nil {
+		var got string
+		if got, err = singleString(res); err == nil && got != set {
+			err = mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "schemadiff must run inside a transaction: the search_path it set did not hold for its next query")
+		}
+	}
+	if err != nil {
+		_ = restore()
+		return nil, mterrors.Wrap(err, "failed to check search_path")
+	}
+	return restore, nil
 }

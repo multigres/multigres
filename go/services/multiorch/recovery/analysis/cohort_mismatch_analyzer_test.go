@@ -27,11 +27,12 @@ import (
 	multiorchdatapb "github.com/multigres/multigres/go/pb/multiorchdata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multiorch/internal/snapshot"
+	"github.com/multigres/multigres/go/services/multiorch/recovery/analysis/internal/analysistest"
 	"github.com/multigres/multigres/go/services/multiorch/recovery/types"
 )
 
 func TestCohortMismatchAnalyzer_Analyze(t *testing.T) {
-	factory := newTestActionFactory()
+	factory := analysistest.ActionFactory{}
 	analyzer := &CohortMismatchAnalyzer{factory: factory}
 
 	primaryID := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "primary1"}

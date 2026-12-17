@@ -157,7 +157,7 @@ func (v *ValidateSetting) run(
 	// keepStructured is always true here: the query is a single-row, single-
 	// column set_config() result (negligible size either way), and the
 	// confirmed value must always be parsed now, not just for reportable GUCs.
-	if err := exec.StreamExecute(ctx, conn, v.TableGroup, v.Shard, v.validateSQL(), nil, state, PlanExecInfo{}, true, capture); err != nil {
+	if err := exec.StreamExecute(ctx, conn, v.TableGroup, v.Shard, v.validateSQL(), nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, true, capture); err != nil {
 		return err
 	}
 

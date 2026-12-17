@@ -28,11 +28,12 @@ import (
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multiorch/internal/snapshot"
 	"github.com/multigres/multigres/go/services/multiorch/recovery/actions"
+	"github.com/multigres/multigres/go/services/multiorch/recovery/analysis/internal/analysistest"
 	"github.com/multigres/multigres/go/services/multiorch/recovery/types"
 )
 
 func TestLeaderNeedsReplacementAnalyzer_Analyze(t *testing.T) {
-	factory := newTestActionFactory()
+	factory := analysistest.ActionFactory{}
 
 	analyzer := &LeaderNeedsReplacementAnalyzer{factory: factory}
 

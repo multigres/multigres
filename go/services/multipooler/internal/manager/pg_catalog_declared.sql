@@ -1,27 +1,59 @@
--- The sharding catalog as plain DDL: the shape catalogTables
--- (pg_catalog_schema.go) gives it. Each table is created whole, with the
--- columns catalogTables adds after creating it, and each view and function
--- without the DO block that creates it only when it is missing.
+-- The sharding catalog (tablegroups, shards, tables, shard indexes and keys,
+-- operations, named connections, routing rules, admission fences and their
+-- acks), declared as plain DDL. It lives in the multigres schema on the
+-- catalog shard only. Every full ensure (ensureCatalogSchema in
+-- pg_catalog_schema.go) converges that schema to this script with
+-- schemadiff.Converge: it runs the script, requalified, into a scratch schema,
+-- diffs the live catalog against what it declares there, and applies the
+-- diff. The diff keeps what the schema has beyond the catalog, such as the
+-- migrator's tables.
 --
--- It is the desired side of a diff of the catalog: run into a scratch schema
--- with schemadiff.Requalify and introspected there, it diffs to nothing
--- against a catalog catalogTables has ensured (see the catalog tests in
--- go/test/endtoend/schemadiff). Nothing applies it yet; catalogTables still
--- creates the catalog. A table is documented where catalogTables creates it.
+-- How to change the catalog:
+--
+--   1. A change of shape (add, drop or change a table, column, constraint,
+--      index, view or function) is an edit of this file, and nothing else.
+--      A new column on a table that can hold rows must be nullable or have a
+--      default, and a new key must be an identity column, never serial,
+--      whose sequence schemadiff does not create.
+--   2. A row every catalog starts with is an insert appended to catalogSeed
+--      (pg_catalog_schema.go). Never edit an existing one: deployed catalogs
+--      have already run it.
+--   3. A change the diff would make by losing data also needs a migration,
+--      appended to catalogMigrations (pg_catalog_schema.go), in the same
+--      change as the edit of this file. Appending it bumps the catalog's
+--      format, which also makes older binaries leave the catalog alone.
+--        - A rename, which the diff would make as a drop and an add: the
+--          ALTER ... RENAME goes in its statements, which run before the
+--          convergence, so the diff then finds the new name in place. On a
+--          fresh shard they run before any table exists, so they must be
+--          no-ops there (IF EXISTS).
+--        - Rows to backfill, convert or delete: the SQL goes in its
+--          postStatements, which run after the convergence and catalogSeed,
+--          against the current tables. On a fresh shard they must find
+--          nothing to do.
+--        - A migration that rewrites the rows a routing snapshot holds also
+--          sets change, so gateways refetch their snapshot.
 --
 -- Statements come in dependency order, so they run, in order, into an empty
 -- schema. The order also fixes the names PostgreSQL gives unnamed
--- constraints, such as routing_rule_check and routing_rule_check1, so it
--- follows catalogTables.
+-- constraints, such as routing_rule_check and routing_rule_check1, which
+-- deployed catalogs already have: keep the existing order, and name the
+-- constraints of new tables.
 
+-- The catalog's format (catalogMigrations), the versions of the routing
+-- snapshot (routing_snapshot.go), and definition_hash: the
+-- catalogDefinitionHash of the binary that last completed a full ensure,
+-- NULL until one has.
 CREATE TABLE multigres.catalog_state (
 	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
 	format_version  integer NOT NULL,
 	routing_version bigint  NOT NULL DEFAULT 0,
-	plan_epoch      bigint  NOT NULL DEFAULT 0,
+	plan_epoch      bigint  NOT NULL DEFAULT 1,
 	definition_hash text
 );
 
+-- A tablegroup is sharded exactly when it has more than one shard; that is
+-- derived from shard rows, never stored.
 CREATE TABLE multigres.tablegroup (
 	tablegroup_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	name          text NOT NULL UNIQUE,
@@ -29,6 +61,9 @@ CREATE TABLE multigres.tablegroup (
 	created_at    timestamptz NOT NULL DEFAULT now()
 );
 
+-- range_start NULL = start of keyspace; range_end NULL = end (exclusive).
+-- shard_name must equal keyrange.ShardName of the range, which is enforced in
+-- Go rather than SQL.
 CREATE TABLE multigres.shard (
 	shard_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
@@ -39,6 +74,8 @@ CREATE TABLE multigres.shard (
 	UNIQUE (tablegroup_id, shard_name)
 );
 
+-- Table names are unique within their schema regardless of tablegroup.
+-- Whether a table is sharded comes from its tablegroup.
 CREATE TABLE multigres.tablegroup_table (
 	table_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	schema_name   text   NOT NULL,
@@ -47,6 +84,11 @@ CREATE TABLE multigres.tablegroup_table (
 	UNIQUE (schema_name, table_name)
 );
 
+-- A shard index is a database-wide, named way to compute a routing
+-- identifier. type is unconstrained in SQL: besides the built-in types (hash,
+-- range, lookup, multicol), users can define their own shard index types.
+-- params holds the per-type settings, e.g. multicol components or the lookup
+-- backing table/tablegroup/owner/uniqueness.
 CREATE TABLE multigres.shard_index (
 	shard_index_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	name           text  NOT NULL UNIQUE,
@@ -55,6 +97,7 @@ CREATE TABLE multigres.shard_index (
 	state          text  NOT NULL CHECK (state IN ('preparing', 'active', 'retired'))
 );
 
+-- A shard key binds a table's columns to a shard index.
 CREATE TABLE multigres.shard_key (
 	shard_key_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	table_id       bigint NOT NULL REFERENCES multigres.tablegroup_table (table_id),
@@ -65,6 +108,7 @@ CREATE TABLE multigres.shard_key (
 	UNIQUE (table_id, name)
 );
 
+-- At most one active primary shard key per table.
 CREATE UNIQUE INDEX shard_key_one_active_primary
 	ON multigres.shard_key (table_id) WHERE role = 'primary' AND state = 'active';
 
@@ -87,6 +131,33 @@ CREATE TABLE multigres.operation (
 	updated_at       timestamptz NOT NULL DEFAULT now()
 );
 
+-- Named connections to a postgres, shared by every feature that stores one
+-- (the migrator's sources, unmanaged poolers). dsn is a libpq connection
+-- string, in either form: a postgres:// URI or space-separated keyword=value
+-- pairs. It includes the password, so the table gets no PUBLIC grant and is
+-- readable only through the admin pool, like every other catalog table.
+--
+-- connection_id is GENERATED BY DEFAULT, not ALWAYS: the migrator assigns its
+-- own ids (the creation time in nanoseconds), which are far above any value
+-- the sequence reaches. Rows created without an id take the sequence.
+--
+-- conninfo is the connection as JSON (backingconn.Conn), the source of truth
+-- that every consumer reads; dsn is its canonical rendering. It holds the
+-- password, like dsn, and is protected the same way. It is nullable, since it
+-- was added to a table that had rows: a row created before the column existed
+-- has no conninfo until fillConnInfo gives it one, and one that cannot be
+-- given one keeps none; every reader treats a NULL as a connection it cannot
+-- read. CreateConnection always writes it.
+--
+-- The CHECK constraint keeps what is structurally wrong out of the column,
+-- whoever writes it: an object whose host and port are arrays of at least one
+-- entry, every host a non-empty string, every port a whole number from 1 to
+-- 65535, and one port or one for each host. libpq's other rules are checked in
+-- Go (backingconn.Conn.Validate). The CASE evaluates the paths only for a
+-- value of the shape they expect, which a plain AND does not: strict jsonpath
+-- fails a missing key with an error and not with a false, and a NULL where a
+-- CHECK needs a false would let the row in. A NULL conninfo is allowed by the
+-- first branch, explicitly.
 CREATE TABLE multigres.connections (
 	connection_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
 	name          text NOT NULL UNIQUE,
@@ -109,6 +180,11 @@ CREATE TABLE multigres.connections (
 	)
 );
 
+-- A routing rule says that traffic the catalog would send to a tablegroup
+-- (scope 'tablegroup': the target shard's range of it) or to a table (scope
+-- 'table') is served elsewhere while its operation runs. The rules are
+-- validated in Go (routing_rules.go) under the catalog_state row lock rather
+-- than by constraints here.
 CREATE TABLE multigres.routing_rule (
 	rule_id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	operation_id       uuid   NOT NULL REFERENCES multigres.operation (operation_id),
@@ -124,6 +200,12 @@ CREATE TABLE multigres.routing_rule (
 	CHECK ((scope = 'tablegroup') = (to_shard_id IS NOT NULL))
 );
 
+-- An admission fence closes a scope to application work while its operation
+-- changes routing: a whole tablegroup (shard_id NULL) or one shard of it. A
+-- scope has at most one row, enforced in Go (admission_fences.go) under the
+-- catalog_state row lock, and a row exists only while its scope is fenced:
+-- lifting a fence deletes it. version is the routing_version the fence was set
+-- at.
 CREATE TABLE multigres.admission_fence (
 	fence_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	operation_id  uuid   NOT NULL REFERENCES multigres.operation (operation_id),
@@ -133,6 +215,11 @@ CREATE TABLE multigres.admission_fence (
 	version       bigint NOT NULL
 );
 
+-- An admission fence ack records that a shard's primary was drained for a
+-- fence: one row per fence and shard, so a tablegroup fence gets one per shard
+-- (fence_acks.go). Deleting a fence deletes its acks. coordinator_term and
+-- leader_subterm are the consensus rule the sender was primary under, NULL for
+-- an unmanaged pooler.
 CREATE TABLE multigres.admission_fence_ack (
 	fence_id         bigint NOT NULL REFERENCES multigres.admission_fence (fence_id) ON DELETE CASCADE,
 	shard_id         bigint NOT NULL REFERENCES multigres.shard (shard_id),
@@ -143,11 +230,24 @@ CREATE TABLE multigres.admission_fence_ack (
 	PRIMARY KEY (fence_id, shard_id)
 );
 
+-- A foreign tablegroup is served by the external PostgreSQL its connection
+-- names rather than by postgres instances of its own. Its row in
+-- multigres.tablegroup is like any other; this row holds what only a foreign
+-- tablegroup has, as pg_foreign_table does for a foreign table's pg_class row.
+-- A tablegroup without one is managed. Written by the creation, never updated,
+-- and deleted with the tablegroup. A connection serves at most one foreign
+-- tablegroup, so one database has one pooler in front of it.
 CREATE TABLE multigres.foreign_tablegroup (
 	tablegroup_id bigint PRIMARY KEY REFERENCES multigres.tablegroup (tablegroup_id),
 	connection_id bigint NOT NULL UNIQUE REFERENCES multigres.connections (connection_id)
 );
 
+-- Each shard's newest registered primary: one row per shard, the registration
+-- under the newest consensus rule (shard_primary.go). A registration under an
+-- older rule changes nothing, so after a failover the row names the old
+-- primary until the new one registers. FenceScopes counts an ack from the
+-- shard only if it was sent under this rule or a newer one. Not in the routing
+-- snapshot. Deleted with its shard.
 CREATE TABLE multigres.shard_primary (
 	shard_id         bigint PRIMARY KEY REFERENCES multigres.shard (shard_id) ON DELETE CASCADE,
 	coordinator_term bigint NOT NULL,
@@ -156,6 +256,10 @@ CREATE TABLE multigres.shard_primary (
 	registered_at    timestamptz NOT NULL DEFAULT now()
 );
 
+-- How a user follows a catalog operation from SQL; the gateway's CREATE and
+-- DROP TABLEGROUP notices point at it. The request JSON is unpacked so the
+-- tablegroup an operation is about is readable after its rows are gone. No
+-- grant: like the tablegroup statements, only a superuser may read it.
 CREATE VIEW multigres.operations AS
 SELECT operation_id, kind, state,
        (request->>'tablegroup_id')::bigint AS tablegroup_id,
@@ -164,9 +268,17 @@ SELECT operation_id, kind, state,
        cancel_requested, last_error, created_at, updated_at
 FROM multigres.operation;
 
--- The body is the text, indentation included, of the DO block in
--- catalogTables: the catalog stores a body as written, so a difference, even
--- of whitespace, would make the diff rebuild the function.
+-- Asks the catalog primary's completion loop to fail a tablegroup creation
+-- still in flight, which then tears down what was provisioned, like DROP
+-- TABLEGROUP on a creating tablegroup. It returns whether this call set the
+-- flag: false for an operation that is not a pending creation or was already
+-- cancelled. Functions are executable by PUBLIC by default, so that is
+-- revoked: superusers only, like the view.
+--
+-- The body, indentation included, is the text deployed catalogs hold, which
+-- the DO block that used to create the function gave it. The catalog stores a
+-- body as written, so a change to it, even of whitespace, is a change to the
+-- function.
 CREATE FUNCTION multigres.cancel_operation(uuid) RETURNS boolean
 LANGUAGE plpgsql AS $fn$
 		BEGIN

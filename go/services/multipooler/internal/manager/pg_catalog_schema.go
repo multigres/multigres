@@ -21,10 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/schemadiff"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -34,24 +37,21 @@ import (
 // ============================================================================
 // Sharding Catalog Schema (catalog shard only)
 //
-// The sharding catalog (tablegroups, shards, tables, shard indexes and keys,
-// operations, named connections, routing rules, admission fences and their
-// acks) lives in the multigres schema on the catalog shard (see
+// The sharding catalog lives in the multigres schema on the catalog shard (see
 // constants.IsCatalogShard). ensureCatalogShard keeps it current each time a
-// pooler becomes the serving primary (see ensureSidecarSchemas), from three
-// lists:
+// pooler becomes the serving primary (see ensureSidecarSchemas), from:
 //
-//   - catalogMigrations: breaking changes (drop or rename a table or column,
-//     change a type or constraint, backfill or delete data), numbered and
-//     applied once, in order. A migration's schema changes run before
-//     catalogTables and its data changes after it (see catalogMigration).
+//   - catalogDeclaration (pg_catalog_declared.sql): every catalog table, view
+//     and function, as plain DDL. Every full ensure converges the schema to
+//     it (schemadiff.Converge).
+//   - catalogMigrations: renames and row changes, which the convergence
+//     cannot make without losing data, numbered and applied once, in order.
 //     multigres.catalog_state.format_version counts how many have been
 //     applied.
-//   - catalogTables: every catalog table, declared idempotently and re-run by
-//     every full ensure. Additive changes (a new table, a new nullable or
-//     defaulted column) are appended here and need no format bump.
 //   - catalogSeed: the initial rows, inserted idempotently by every full
 //     ensure.
+//
+// How to change the catalog is at the top of pg_catalog_declared.sql.
 //
 // After them, fillConnInfo gives a connection stored before multigres.connections had a conninfo
 // column its conninfo, converted from its dsn.
@@ -70,27 +70,19 @@ const catalogSchemaLockKey int64 = 0x6d756c7469677273
 const catalogSchemaTimeout = 10 * time.Second
 
 // catalogSchemaLockTimeout bounds each table lock ensureCatalogSchema waits
-// for once it holds the advisory lock. Its DDL takes table locks (CREATE INDEX
-// IF NOT EXISTS a ShareLock, ALTER TABLE ... ADD COLUMN IF NOT EXISTS an
-// AccessExclusiveLock) even when it changes nothing, and a lock request
-// waiting behind a long-running reader of the table also queues every new
-// reader behind it. A timeout fails the ensure, and the monitor retries it.
+// for once it holds the advisory lock. The DDL a migration or the convergence
+// runs takes table locks (ALTER TABLE an AccessExclusiveLock, CREATE INDEX a
+// ShareLock), and a lock request waiting behind a long-running reader of the
+// table also queues every new reader behind it. A timeout fails the ensure,
+// and the monitor retries it. A catalog that already has what the declaration
+// declares gets no DDL, so the convergence takes no lock on its tables.
 const catalogSchemaLockTimeout = "1s"
 
 // catalogMigration upgrades the catalog from format version-1 to version, in
-// two phases inside ensureCatalogSchema's transaction:
-//
-//   - statements run before catalogTables, against the catalog as the previous
-//     format left it: a schema change (drop, rename, retype) that catalogTables
-//     must not see the old shape of. On a fresh shard the tables do not exist
-//     yet, so these must be no-ops there (IF EXISTS).
-//   - postStatements run after catalogTables and catalogSeed, so every current
-//     table and the initial rows exist: a data migration (a backfill, or
-//     deleting rows an older binary left) that is plain SQL against the
-//     current tables. On a fresh shard the tables are new, so these must find
-//     nothing to do there.
-//
-// Each phase runs the missing formats in order.
+// two phases inside ensureCatalogSchema's transaction: statements run before
+// the convergence to catalogDeclaration, and postStatements after it and
+// catalogSeed. Each phase runs the missing formats in order. What goes in
+// which is at the top of pg_catalog_declared.sql.
 //
 // change declares what the migration does to the rows a routing snapshot
 // contains, as a writeCatalog writer does: a migration that rewrites or
@@ -104,74 +96,6 @@ type catalogMigration struct {
 	change         catalogChange
 }
 
-// connectionsTableSQL declares multigres.connections: named connections to a
-// postgres, shared by every feature that stores one (the migrator's sources,
-// unmanaged poolers). dsn is a libpq connection string, in either form: a
-// postgres:// URI or space-separated keyword=value pairs. It includes the
-// password, so the table gets no PUBLIC grant and is readable only through the
-// admin pool, like every other catalog table.
-//
-// connection_id is GENERATED BY DEFAULT, not ALWAYS: the migrator assigns its
-// own ids (the creation time in nanoseconds), which are far above any value the
-// sequence reaches. Rows created without an id take the sequence.
-const connectionsTableSQL = `CREATE TABLE IF NOT EXISTS multigres.connections (
-	connection_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-	name          text NOT NULL UNIQUE,
-	dsn           text NOT NULL,
-	owner_role    text NOT NULL DEFAULT '',
-	created_at    timestamptz NOT NULL DEFAULT now()
-)`
-
-// connectionsConnInfoColumnSQL adds multigres.connections.conninfo: the connection as JSON
-// (backingconn.Conn), the source of truth that every consumer reads; dsn is its canonical
-// rendering. It holds the password, like dsn, and is protected the same way. It is an ALTER, not
-// part of the CREATE TABLE, so that it also reaches a catalog that has created the table.
-//
-// The column is nullable, so it can be added to a table that has rows. A row created before the
-// column existed has no conninfo until fillConnInfo gives it one, and one that cannot be given one
-// keeps none; every reader treats a NULL as a connection it cannot read. CreateConnection always
-// writes it.
-//
-// The CHECK constraint keeps what is structurally wrong out of the column, whoever writes it: an
-// object whose host and port are arrays of at least one entry, every host a non-empty string,
-// every port a whole number from 1 to 65535, and one port or one for each host. libpq's other
-// rules are checked in Go (backingconn.Conn.Validate). The CASE evaluates the paths only for a
-// value of the shape they expect, which a plain AND does not: strict jsonpath fails a missing key
-// with an error and not with a false, and a NULL where a CHECK needs a false would let the row in.
-// A NULL conninfo is allowed by the first branch, explicitly.
-//
-// ADD COLUMN IF NOT EXISTS skips the whole clause, constraint included, where the column exists.
-const connectionsConnInfoColumnSQL = `ALTER TABLE multigres.connections ADD COLUMN IF NOT EXISTS conninfo jsonb
-	CONSTRAINT connections_conninfo_servers CHECK (
-		conninfo IS NULL OR CASE
-			WHEN coalesce(jsonb_typeof(conninfo) = 'object', false)
-			 AND coalesce(jsonb_typeof(conninfo->'host') = 'array', false)
-			 AND coalesce(jsonb_typeof(conninfo->'port') = 'array', false)
-			THEN jsonb_array_length(conninfo->'host') >= 1
-			 AND jsonb_array_length(conninfo->'port') >= 1
-			 AND NOT jsonb_path_exists(conninfo, 'strict $.host[*] ? (@.type() != "string" || @ == "")')
-			 AND NOT jsonb_path_exists(conninfo, 'strict $.port[*] ? (@.type() != "number" || @ < 1 || @ > 65535 || @ != @.floor())')
-			 AND (jsonb_array_length(conninfo->'port') = 1
-			      OR jsonb_array_length(conninfo->'port') = jsonb_array_length(conninfo->'host'))
-			ELSE false
-		END
-	)`
-
-// catalogTableEnsureSQL keeps the historical DDL intact but avoids taking an
-// AccessExclusiveLock for an already-present conninfo column. A reader of
-// stat_migration also holds AccessShareLock on connections.
-func catalogTableEnsureSQL(stmt string) string {
-	if stmt != connectionsConnInfoColumnSQL {
-		return stmt
-	}
-	return `DO $conninfo$ BEGIN
-  IF NOT EXISTS (SELECT FROM pg_attribute
-    WHERE attrelid = to_regclass('multigres.connections') AND attname = 'conninfo' AND NOT attisdropped) THEN
-    ` + stmt + `;
-  END IF;
-END $conninfo$`
-}
-
 // selectUnfilledConnectionsSQL lists the connections that have a dsn and no conninfo, and
 // fillConnInfoSQL gives one its conninfo and the canonical rendering of it as its dsn. The write
 // names the row and requires the column to be empty, so it changes nothing that a concurrent setup
@@ -181,26 +105,16 @@ const (
 	fillConnInfoSQL              = `UPDATE multigres.connections SET conninfo = $1::jsonb, dsn = $2 WHERE connection_id = $3 AND conninfo IS NULL`
 )
 
-// catalogMigrations lists the breaking catalog changes, in order. Entry i
+// catalogMigrations lists the catalog's migrations, in order. Entry i
 // upgrades format i to format i+1. Append new formats; never edit or reorder
 // an existing entry, since deployed catalogs have already applied it.
-//
-// A migration's statements run before catalogTables, so on a fresh shard they
-// run against tables that do not exist yet and must be no-ops there (IF
-// EXISTS); a fresh shard gets the current shape from catalogTables directly.
-// Its postStatements run after catalogTables, as plain SQL against the
-// current tables, and must find nothing to do on a fresh shard. A migration that
-// changes the shape of something catalogTables declares must also edit or
-// remove that catalogTables statement in the same change, or the next full ensure
-// recreates the old shape; the golden test in pg_catalog_schema_test.go allows
-// such an edit only together with a new migration.
 var catalogMigrations = []catalogMigration{
 	{
 		// Format 1 drops the legacy catalog tables (tablegroup,
 		// tablegroup_table, shard), which only ever held the default/0-inf
 		// rows and were never read, so dropping them loses nothing. On a fresh
-		// shard it is a no-op. catalogTables then creates the current tables
-		// under the same names.
+		// shard it is a no-op. The convergence then creates the current
+		// tables under the same names.
 		version: 1,
 		statements: []string{
 			`DROP TABLE IF EXISTS multigres.shard, multigres.tablegroup_table, multigres.tablegroup`,
@@ -213,8 +127,8 @@ var catalogMigrations = []catalogMigration{
 		// fence a finished operation never lifted, left by an older pooler,
 		// would otherwise close its scope for good. The fences are in the
 		// snapshot. It needs admission_fence, which a catalog from before
-		// fences lacks until catalogTables creates it, so it runs after the
-		// tables; on a fresh shard, or one whose catalog predates fences, the
+		// fences lacks until the convergence creates it, so it runs after
+		// it; on a fresh shard, or one whose catalog predates fences, the
 		// table is new and empty.
 		version: 2,
 		postStatements: []string{
@@ -223,224 +137,40 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogRoutingChange,
 	},
+	{
+		// Format 3 starts plan_epoch at 1, so that no catalog has plan_epoch
+		// 0 and a request's plan_epoch of 0 means it claims none (see
+		// query.Target.plan_epoch): a gateway that planned before the first
+		// bump would otherwise send 0 and be admitted after it. An existing
+		// catalog advances its plan_epoch once, which takes it from 0 to 1
+		// (catalogInvalidatesPlans), and gets the new default; a fresh one
+		// starts at 1 from the convergence.
+		version: 3,
+		statements: []string{
+			`ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1`,
+		},
+		change: catalogInvalidatesPlans,
+	},
 }
 
-// catalogTables declares every catalog table, in foreign-key dependency
-// order. Every statement is idempotent and runs on every full ensure, which is
-// how an existing catalog picks up tables added by a later release.
-//
-// Additive changes are appended: a new table as CREATE TABLE IF NOT EXISTS, a
-// new nullable or defaulted column as ALTER TABLE ... ADD COLUMN IF NOT EXISTS
-// after its table's CREATE, a view or function inside a DO block that creates
-// it only when to_regclass or to_regprocedure finds nothing, since CREATE OR
-// REPLACE is not a no-op on an existing object: it takes an AccessExclusiveLock
-// on a view, which a reader idle in a transaction would block the open on, and
-// rewrites the catalog row either way. Never edit a statement on its own:
-// existing catalogs already have the object, so the guard skips it and they
-// would never see the edit. A changed shape needs a numbered migration in
-// catalogMigrations (see its comment).
-//
-// CREATE INDEX IF NOT EXISTS takes a ShareLock on its table before finding
-// the index already exists, so every full ensure briefly blocks writes to
-// shard_key until ensureCatalogSchema commits.
-var catalogTables = []string{
-	`CREATE TABLE IF NOT EXISTS multigres.catalog_state (
-	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-	format_version  integer NOT NULL,
-	routing_version bigint  NOT NULL DEFAULT 0,
-	plan_epoch      bigint  NOT NULL DEFAULT 0
-)`,
-	// A tablegroup is sharded exactly when it has more than one shard;
-	// that is derived from shard rows, never stored.
-	`CREATE TABLE IF NOT EXISTS multigres.tablegroup (
-	tablegroup_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	name          text NOT NULL UNIQUE,
-	state         text NOT NULL CHECK (state IN ('creating', 'active', 'dropping')),
-	created_at    timestamptz NOT NULL DEFAULT now()
-)`,
-	// range_start NULL = start of keyspace; range_end NULL = end
-	// (exclusive). shard_name must equal keyrange.ShardName of the
-	// range, which is enforced in Go rather than SQL.
-	`CREATE TABLE IF NOT EXISTS multigres.shard (
-	shard_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	shard_name    text   NOT NULL,
-	range_start   bytea,
-	range_end     bytea,
-	state         text   NOT NULL CHECK (state IN ('preparing', 'active', 'retired')),
-	UNIQUE (tablegroup_id, shard_name)
-)`,
-	// Table names are unique within their schema regardless of
-	// tablegroup. Whether a table is sharded comes from its tablegroup.
-	`CREATE TABLE IF NOT EXISTS multigres.tablegroup_table (
-	table_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	schema_name   text   NOT NULL,
-	table_name    text   NOT NULL,
-	tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	UNIQUE (schema_name, table_name)
-)`,
-	// A shard index is a database-wide, named way to compute a routing
-	// identifier. type is unconstrained in SQL: besides the built-in types
-	// (hash, range, lookup, multicol), users can define their own shard
-	// index types. params holds the per-type settings, e.g. multicol
-	// components or the lookup backing table/tablegroup/owner/uniqueness.
-	`CREATE TABLE IF NOT EXISTS multigres.shard_index (
-	shard_index_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	name           text  NOT NULL UNIQUE,
-	type           text  NOT NULL,
-	params         jsonb NOT NULL DEFAULT '{}',
-	state          text  NOT NULL CHECK (state IN ('preparing', 'active', 'retired'))
-)`,
-	// A shard key binds a table's columns to a shard index.
-	`CREATE TABLE IF NOT EXISTS multigres.shard_key (
-	shard_key_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	table_id       bigint NOT NULL REFERENCES multigres.tablegroup_table (table_id),
-	shard_index_id bigint NOT NULL REFERENCES multigres.shard_index (shard_index_id),
-	name           text   NOT NULL,
-	role           text   NOT NULL CHECK (role IN ('primary', 'secondary')),
-	state          text   NOT NULL CHECK (state IN ('preparing', 'active', 'retired')),
-	UNIQUE (table_id, name)
-)`,
-	// At most one active primary shard key per table.
-	`CREATE UNIQUE INDEX IF NOT EXISTS shard_key_one_active_primary
-	ON multigres.shard_key (table_id) WHERE role = 'primary' AND state = 'active'`,
-	`CREATE TABLE IF NOT EXISTS multigres.shard_key_column (
-	shard_key_id bigint  NOT NULL REFERENCES multigres.shard_key (shard_key_id),
-	position     integer NOT NULL,
-	column_name  text    NOT NULL,
-	PRIMARY KEY (shard_key_id, position)
-)`,
-	`CREATE TABLE IF NOT EXISTS multigres.operation (
-	operation_id     uuid PRIMARY KEY,
-	kind             text NOT NULL,
-	state            text NOT NULL,
-	request          jsonb NOT NULL DEFAULT '{}',
-	initiating_role  text,
-	cancel_requested boolean NOT NULL DEFAULT false,
-	last_error       text,
-	created_at       timestamptz NOT NULL DEFAULT now(),
-	updated_at       timestamptz NOT NULL DEFAULT now()
-)`,
-	connectionsTableSQL,
-	// A routing rule says that traffic the catalog would send to a
-	// tablegroup (scope 'tablegroup': the target shard's range of it) or
-	// to a table (scope 'table') is served elsewhere while its operation
-	// runs. The rules are validated in Go (routing_rules.go) under the
-	// catalog_state row lock rather than by constraints here.
-	`CREATE TABLE IF NOT EXISTS multigres.routing_rule (
-	rule_id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	operation_id       uuid   NOT NULL REFERENCES multigres.operation (operation_id),
-	scope              text   NOT NULL CHECK (scope IN ('tablegroup', 'table')),
-	from_tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	from_table_id      bigint REFERENCES multigres.tablegroup_table (table_id),
-	to_tablegroup_id   bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	to_shard_id        bigint REFERENCES multigres.shard (shard_id),
-	to_shard_key_id    bigint REFERENCES multigres.shard_key (shard_key_id),
-	created_at         timestamptz NOT NULL DEFAULT now(),
-	created_version    bigint NOT NULL,
-	CHECK ((scope = 'table') = (from_table_id IS NOT NULL)),
-	CHECK ((scope = 'tablegroup') = (to_shard_id IS NOT NULL))
-)`,
-	connectionsConnInfoColumnSQL,
-	// An admission fence closes a scope to application work while its
-	// operation changes routing: a whole tablegroup (shard_id NULL) or one
-	// shard of it. A scope has at most one row, enforced in Go
-	// (admission_fences.go) under the catalog_state row lock, and a row exists
-	// only while its scope is fenced: lifting a fence deletes it. version is
-	// the routing_version the fence was set at.
-	`CREATE TABLE IF NOT EXISTS multigres.admission_fence (
-	fence_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	operation_id  uuid   NOT NULL REFERENCES multigres.operation (operation_id),
-	tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	shard_id      bigint REFERENCES multigres.shard (shard_id),
-	state         text   NOT NULL CHECK (state IN ('FENCING', 'FENCED')),
-	version       bigint NOT NULL
-)`,
-	// definition_hash is the catalogDefinitionHash of the binary that last
-	// completed a full ensure of this catalog, NULL until one has.
-	`ALTER TABLE multigres.catalog_state ADD COLUMN IF NOT EXISTS definition_hash text`,
-	// multigres.operations is how a user follows a catalog operation from SQL;
-	// the gateway's CREATE and DROP TABLEGROUP notices point at it. The request
-	// JSON is unpacked so the tablegroup an operation is about is readable
-	// after its rows are gone. No grant: like the tablegroup statements, only a
-	// superuser may read it.
-	`DO $do$ BEGIN
-	IF to_regclass('multigres.operations') IS NULL THEN
-		CREATE VIEW multigres.operations AS
-		SELECT operation_id, kind, state,
-		       (request->>'tablegroup_id')::bigint AS tablegroup_id,
-		       request->>'name' AS tablegroup_name,
-		       request->'shards' AS shards,
-		       cancel_requested, last_error, created_at, updated_at
-		FROM multigres.operation;
-	END IF;
-	END $do$`,
-	// multigres.cancel_operation asks the catalog primary's completion loop to
-	// fail a tablegroup creation still in flight, which then tears down what
-	// was provisioned, like DROP TABLEGROUP on a creating tablegroup. It returns
-	// whether this call set the flag: false for an operation that is not a
-	// pending creation or was already cancelled. Functions are executable by
-	// PUBLIC by default, so that is revoked: superusers only, like the view.
-	`DO $do$ BEGIN
-	IF to_regprocedure('multigres.cancel_operation(uuid)') IS NULL THEN
-		CREATE FUNCTION multigres.cancel_operation(uuid) RETURNS boolean
-		LANGUAGE plpgsql AS $fn$
-		BEGIN
-			-- The catalog_state row lock every catalog writer takes first
-			-- (writeCatalog in routing_snapshot.go).
-			PERFORM 1 FROM multigres.catalog_state FOR UPDATE;
-			UPDATE multigres.operation SET cancel_requested = true, updated_at = now()
-			WHERE operation_id = $1 AND kind = 'create_tablegroup' AND state = 'creating' AND NOT cancel_requested;
-			RETURN FOUND;
-		END
-		$fn$;
-		REVOKE EXECUTE ON FUNCTION multigres.cancel_operation(uuid) FROM PUBLIC;
-	END IF;
-	END $do$`,
-	// An admission fence ack records that a shard's primary was drained for
-	// a fence: one row per fence and shard, so a tablegroup fence gets one
-	// per shard (fence_acks.go). Deleting a fence deletes its acks.
-	// coordinator_term and leader_subterm are the consensus rule the sender
-	// was primary under, NULL for an unmanaged pooler.
-	`CREATE TABLE IF NOT EXISTS multigres.admission_fence_ack (
-	fence_id         bigint NOT NULL REFERENCES multigres.admission_fence (fence_id) ON DELETE CASCADE,
-	shard_id         bigint NOT NULL REFERENCES multigres.shard (shard_id),
-	pooler_id        text   NOT NULL,
-	coordinator_term bigint,
-	leader_subterm   bigint,
-	acked_at         timestamptz NOT NULL DEFAULT now(),
-	PRIMARY KEY (fence_id, shard_id)
-)`,
-	// A foreign tablegroup is served by the external PostgreSQL its connection
-	// names rather than by postgres instances of its own. Its row in
-	// multigres.tablegroup is like any other; this row holds what only a
-	// foreign tablegroup has, as pg_foreign_table does for a foreign table's
-	// pg_class row. A tablegroup without one is managed. Written by the
-	// creation, never updated, and deleted with the tablegroup. A connection
-	// serves at most one foreign tablegroup, so one database has one pooler in
-	// front of it. Appended because it references connections.
-	`CREATE TABLE IF NOT EXISTS multigres.foreign_tablegroup (
-	tablegroup_id bigint PRIMARY KEY REFERENCES multigres.tablegroup (tablegroup_id),
-	connection_id bigint NOT NULL UNIQUE REFERENCES multigres.connections (connection_id)
-)`,
-	// Each shard's newest registered primary: one row per shard, the
-	// registration under the newest consensus rule (shard_primary.go). A
-	// registration under an older rule changes nothing, so after a failover
-	// the row names the old primary until the new one registers. FenceScopes
-	// counts an ack from the shard only if it was sent under this rule or a
-	// newer one. Not in the routing snapshot. Deleted with its shard.
-	`CREATE TABLE IF NOT EXISTS multigres.shard_primary (
-	shard_id         bigint PRIMARY KEY REFERENCES multigres.shard (shard_id) ON DELETE CASCADE,
-	coordinator_term bigint NOT NULL,
-	leader_subterm   bigint NOT NULL,
-	pooler_id        text   NOT NULL,
-	registered_at    timestamptz NOT NULL DEFAULT now()
-)`,
+// catalogScratchSchema is the schema the convergence runs catalogDeclaration
+// into, inside the ensure's transaction, to introspect what it declares. It is
+// rolled back before the convergence changes anything, so it never exists
+// outside that transaction.
+const catalogScratchSchema = "multigres_declared"
+
+// convergeCatalog converges the catalog to catalogDeclaration, in tx (see
+// schemadiff.Converge). It is a variable so that the unit tests, whose query
+// mocks cannot answer an introspection, can replace it; the tests against a
+// real postgres keep it.
+var convergeCatalog = func(ctx context.Context, tx executor.InternalTx) ([]schemadiff.Change, error) {
+	return schemadiff.Converge(ctx, tx, constants.MultigresSchema, catalogDeclaration, catalogScratchSchema)
 }
 
 // catalogSeed inserts the catalog's initial rows. Every insert is idempotent
-// and runs on every full ensure after catalogTables, so a row that already
-// exists is never changed. The same append-only rule as catalogTables applies.
+// and runs on every full ensure after the convergence, so a row that already
+// exists is never changed. Entries are only appended: deployed catalogs have
+// run every existing one, and never run an edit of it.
 //
 // Rows in a table with an identity key are guarded by WHERE NOT EXISTS, not
 // just ON CONFLICT DO NOTHING: INSERT evaluates the identity default before it
@@ -472,22 +202,23 @@ func latestCatalogFormat() int {
 }
 
 // catalogEnsureRevision versions what the full catalog ensure does beyond the
-// SQL lists catalogDefinitionHash covers: its Go steps, such as fillConnInfo
-// and legacyConnInfo, and their order. Bump it on any change to them, or
-// catalogs that recorded the previous hash never run the changed steps.
-const catalogEnsureRevision = 2
+// SQL catalogDefinitionHash covers: its Go steps, such as the convergence,
+// fillConnInfo and legacyConnInfo, and their order. Bump it on any change to
+// them, or catalogs that recorded the previous hash never run the changed
+// steps.
+const catalogEnsureRevision = 3
 
 // catalogDefinitionHash identifies everything a full ensure of the catalog
 // shard (ensureCatalogShard) applies: catalogEnsureRevision,
-// latestCatalogFormat, every migration's statements, catalogTables,
+// latestCatalogFormat, every migration's statements, catalogDeclaration,
 // catalogSeed and the migration store's schema. Two binaries with the same
 // hash apply the same catalog, so one whose hash catalog_state already records
 // has nothing to apply. A change to the full ensure must change this hash: SQL
 // through the lists, anything else through catalogEnsureRevision.
 var catalogDefinitionHash = computeCatalogDefinitionHash()
 
-// computeCatalogDefinitionHash computes catalogDefinitionHash from the lists
-// it covers.
+// computeCatalogDefinitionHash computes catalogDefinitionHash from what it
+// covers.
 func computeCatalogDefinitionHash() string {
 	h := sha256.New()
 	add := func(stmts ...string) {
@@ -503,8 +234,8 @@ func computeCatalogDefinitionHash() string {
 		add(m.statements...)
 		add(m.postStatements...)
 	}
-	add("tables")
-	add(catalogTables...)
+	add("declaration")
+	add(catalogDeclaration)
 	add("seed")
 	add(catalogSeed...)
 	add("migration schema")
@@ -536,16 +267,15 @@ WHERE format_version = $2 AND definition_hash IS DISTINCT FROM $1`
 // including the migrator's schema, as ensureCatalogSchema leaves it: a newer
 // binary already ensured both. An older binary can still serve on it.
 //
-// Mixed versions during a roll cannot downgrade the catalog. A newer format
-// is never touched (above). At the same format, a binary whose hash differs
-// runs the full ensure, which only re-runs its own catalogTables and
-// catalogSeed: they are append-only and idempotent, so on a catalog a newer
-// binary ensured they find everything already there and change nothing. It
-// then records its own hash, so the other binary runs its full ensure again
-// on its next serving transition, which is idempotent too. The exception is
-// the migrator's stat_migration view, which is replaced only if its definition
-// differs from the running binary's. A real replacement needs an exclusive
-// view lock; a stale catalog hash by itself does not.
+// Mixed versions during a roll: a newer format is never touched (above). At
+// the same format, a binary whose hash differs runs the full ensure, which
+// converges the catalog to its own declaration, dropping what a newer binary
+// added to it at that format, and runs its catalogSeed, which is append-only
+// and idempotent. It then records its own hash, so the other binary runs its
+// full ensure again on its next serving transition.
+// The exception is the migrator's stat_migration view, which is replaced only
+// if its definition differs from the running binary's. A real replacement
+// needs an exclusive view lock; a stale catalog hash by itself does not.
 func (pm *MultipoolerManager) ensureCatalogShard(ctx context.Context, rule *clustermetadatapb.RuleNumber) error {
 	current, err := pm.catalogDefinitionCurrent(ctx)
 	if err != nil {
@@ -599,23 +329,23 @@ func (pm *MultipoolerManager) catalogDefinitionCurrent(ctx context.Context) (boo
 
 // ensureCatalogSchema brings the catalog shard's catalog up to date in one
 // transaction: it applies the statements of the missing catalogMigrations in
-// order, then runs catalogTables and catalogSeed, then applies the missing
-// migrations' postStatements in order, then records latestCatalogFormat.
-// catalogTables and catalogSeed run on every call, including when the format
-// is already current; they are idempotent, and they are how an existing
-// catalog picks up tables added by a later release.
+// order, then converges the catalog to catalogDeclaration and runs
+// catalogSeed, then applies the missing migrations' postStatements in order,
+// then records latestCatalogFormat. The convergence and catalogSeed run on
+// every call, including when the format is already current: the convergence
+// is how an existing catalog picks up what a later release adds.
 //
 // A catalog at a format newer than this binary knows (written by a newer
-// pooler) is left untouched, including catalogTables and catalogSeed: a newer
-// format may have dropped or renamed something this binary would recreate.
-// The catalog is never downgraded.
+// pooler) is left untouched, including the convergence and catalogSeed: a
+// newer format may have dropped or renamed something this binary would
+// recreate.
 //
 // It runs under a transaction-scoped advisory lock, so concurrent callers
 // serialize and the loser sees the winner's format once it acquires the lock.
 // On an existing catalog it also locks the catalog_state row before anything
 // else, keeping writeCatalog's lock order (catalog_state, then the other
-// catalog tables; CREATE INDEX IF NOT EXISTS takes a ShareLock on shard_key),
-// and advances the versions as the applied migrations declare. A fresh or
+// catalog tables, which the DDL of a migration or the convergence locks), and
+// advances the versions as the applied migrations declare. A fresh or
 // legacy catalog has no snapshot to invalidate, so it advances nothing.
 //
 // rule is the consensus rule this pooler is the primary under, which labels
@@ -674,10 +404,17 @@ func (pm *MultipoolerManager) ensureCatalogSchema(ctx context.Context, rule *clu
 		}
 	}
 
-	for _, stmt := range catalogTables {
-		if _, err := tx.Query(execCtx, catalogTableEnsureSQL(stmt)); err != nil {
-			return mterrors.Wrap(err, "failed to ensure catalog tables")
+	changes, err := convergeCatalog(execCtx, tx)
+	if err != nil {
+		return mterrors.Wrap(err, "failed to converge the catalog to its declaration")
+	}
+	if len(changes) > 0 {
+		objects := make([]string, len(changes))
+		for i, c := range changes {
+			objects[i] = c.Object
 		}
+		pm.logger.InfoContext(ctx, "converged the catalog to its declaration",
+			"statements", len(changes), "objects", slices.Compact(objects))
 	}
 	for _, stmt := range catalogSeed {
 		if _, err := tx.Query(execCtx, stmt); err != nil {

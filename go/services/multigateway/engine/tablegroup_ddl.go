@@ -150,10 +150,10 @@ func (t *TableGroupDDL) StreamExecute(
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
 	_ []*ast.A_Const,
-	_ PlanExecInfo,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	if err := t.checkSession(ctx, exec, conn, state); err != nil {
+	if err := t.checkSession(ctx, exec, conn, state, info.PlanEpoch); err != nil {
 		return err
 	}
 	var database, user string
@@ -175,17 +175,17 @@ func (t *TableGroupDDL) PortalStreamExecute(
 	_ *preparedstatement.PortalInfo,
 	_ int32,
 	_ bool,
-	_ PlanExecInfo,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return t.StreamExecute(ctx, exec, conn, state, nil, PlanExecInfo{}, callback)
+	return t.StreamExecute(ctx, exec, conn, state, nil, PlanExecInfo{PlanEpoch: info.PlanEpoch}, callback)
 }
 
 // checkSession refuses the statement where PostgreSQL refuses CREATE
 // DATABASE, in PostgreSQL's order: a read-only session, then a transaction
 // block, then a pipeline, then a caller without the privilege. The read-only
 // and privilege answers come from tableGroupPrivilegeSQL on the catalog shard.
-func (t *TableGroupDDL) checkSession(ctx context.Context, exec IExecute, conn *server.Conn, state *handler.MultigatewayConnectionState) error {
+func (t *TableGroupDDL) checkSession(ctx context.Context, exec IExecute, conn *server.Conn, state *handler.MultigatewayConnectionState, planEpoch int64) error {
 	answered, readOnly, allowed := false, false, false
 	capture := func(_ context.Context, result *sqltypes.Result) error {
 		if len(result.Rows) > 0 && len(result.Rows[0].Values) > 1 {
@@ -196,7 +196,7 @@ func (t *TableGroupDDL) checkSession(ctx context.Context, exec IExecute, conn *s
 		}
 		return nil
 	}
-	if err := exec.StreamExecute(ctx, conn, constants.DefaultTableGroup, constants.DefaultShard, tableGroupPrivilegeSQL, nil, state, PlanExecInfo{}, true, capture); err != nil {
+	if err := exec.StreamExecute(ctx, conn, constants.DefaultTableGroup, constants.DefaultShard, tableGroupPrivilegeSQL, nil, state, PlanExecInfo{PlanEpoch: planEpoch}, true, capture); err != nil {
 		return err
 	}
 	if !answered {

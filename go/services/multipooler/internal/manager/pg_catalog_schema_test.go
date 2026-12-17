@@ -48,13 +48,16 @@ func exactPattern(stmt string) string {
 	return "^" + regexp.QuoteMeta(stmt) + "$"
 }
 
-// addCatalogEnsureTail registers catalogTables, catalogSeed, the read of the connections without a
-// conninfo and the format_version write, which ensureCatalogSchema runs on every call that is
+// addCatalogConverge registers the stub convergence (convergeCatalogStubSQL).
+func addCatalogConverge(m *mock.QueryService) {
+	m.AddQueryPatternOnce(exactPattern(convergeCatalogStubSQL), mock.MakeQueryResult(nil, nil))
+}
+
+// addCatalogEnsureTail registers the convergence, catalogSeed, the read of the connections without
+// a conninfo and the format_version write, which ensureCatalogSchema runs on every call that is
 // not at a newer format.
 func addCatalogEnsureTail(m *mock.QueryService) {
-	for _, stmt := range catalogTables {
-		m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
-	}
+	addCatalogConverge(m)
 	for _, stmt := range catalogSeed {
 		m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 	}
@@ -75,8 +78,8 @@ func addCatalogLock(m *mock.QueryService) {
 
 // addFreshCatalogEnsure registers the queries ensureCatalogSchema runs against
 // a catalog shard with no catalog_state (fresh or legacy): the lock, the
-// existence probe, every migration statement, catalogTables, catalogSeed and
-// the format_version write.
+// existence probe, every migration statement, the convergence, catalogSeed
+// and the format_version write.
 func addFreshCatalogEnsure(m *mock.QueryService) {
 	addCatalogLock(m)
 	m.AddQueryPatternOnce(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
@@ -119,14 +122,11 @@ func recordCatalogEnsure(t *testing.T, exists bool, format int) []string {
 }
 
 // catalogEnsureTail is the statement sequence ensureCatalogSchema ends with
-// whenever it is not at a newer format, from catalogTables on, for a catalog
-// upgraded from format from: the postStatements of the formats it applies
-// come after catalogTables and catalogSeed.
+// whenever it is not at a newer format, from the convergence on, for a
+// catalog upgraded from format from: the postStatements of the formats it
+// applies come after the convergence and catalogSeed.
 func catalogEnsureTail(from int) []string {
-	var tail []string
-	for _, stmt := range catalogTables {
-		tail = append(tail, catalogTableEnsureSQL(stmt))
-	}
+	tail := []string{convergeCatalogStubSQL}
 	tail = append(tail, catalogSeed...)
 	for _, mig := range catalogMigrations[from:] {
 		tail = append(tail, mig.postStatements...)
@@ -144,7 +144,7 @@ func TestCatalogMigrations_OrderedAndContiguous(t *testing.T) {
 	assert.Equal(t, len(catalogMigrations), latestCatalogFormat())
 }
 
-func TestEnsureCatalogSchema_FreshAppliesMigrationsThenTablesAndSeed(t *testing.T) {
+func TestEnsureCatalogSchema_FreshAppliesMigrationsThenConvergesAndSeeds(t *testing.T) {
 	queries := recordCatalogEnsure(t, false, 0)
 
 	want := []string{"BEGIN", "SELECT pg_advisory_xact_lock($1)", catalogLockTimeoutSQL, "SELECT to_regclass('multigres.catalog_state') IS NOT NULL"}
@@ -155,9 +155,10 @@ func TestEnsureCatalogSchema_FreshAppliesMigrationsThenTablesAndSeed(t *testing.
 	assert.Equal(t, want, queries)
 }
 
-// A migration's postStatements run after catalogTables and catalogSeed, in
-// format order, and only for the formats the catalog is missing.
-func TestEnsureCatalogSchema_PostStatementsRunAfterTablesAndSeed(t *testing.T) {
+// A migration's statements run before the convergence, and its
+// postStatements after the convergence and catalogSeed, in format order, and
+// only for the formats the catalog is missing.
+func TestEnsureCatalogSchema_PostStatementsRunAfterConvergenceAndSeed(t *testing.T) {
 	saved := catalogMigrations
 	catalogMigrations = append(slices.Clone(saved),
 		catalogMigration{version: len(saved) + 1, statements: []string{"SELECT 'pre a'"}, postStatements: []string{"SELECT 'post a'"}},
@@ -167,11 +168,11 @@ func TestEnsureCatalogSchema_PostStatementsRunAfterTablesAndSeed(t *testing.T) {
 
 	queries := recordCatalogEnsure(t, true, len(saved))
 	pre, postA, postB := slices.Index(queries, "SELECT 'pre a'"), slices.Index(queries, "SELECT 'post a'"), slices.Index(queries, "SELECT 'post b'")
-	lastTable := slices.Index(queries, catalogTables[len(catalogTables)-1])
+	converge := slices.Index(queries, convergeCatalogStubSQL)
 	lastSeed := slices.Index(queries, catalogSeed[len(catalogSeed)-1])
 	require.GreaterOrEqual(t, pre, 0)
-	assert.Less(t, pre, slices.Index(queries, catalogTables[0]), "statements run before catalogTables")
-	assert.Greater(t, postA, lastTable, "postStatements run after catalogTables")
+	assert.Less(t, pre, converge, "statements run before the convergence")
+	assert.Greater(t, postA, converge, "postStatements run after the convergence")
 	assert.Greater(t, postA, lastSeed, "and after catalogSeed")
 	assert.Greater(t, postB, postA, "in format order")
 	assert.Less(t, postB, slices.Index(queries, "COMMIT"), "in the same transaction")
@@ -188,7 +189,7 @@ func TestEnsureCatalogSchema_PostStatementsRunAfterTablesAndSeed(t *testing.T) {
 }
 
 // Format 2 deletes the fences finished operations left, as plain SQL after
-// catalogTables has created admission_fence.
+// the convergence has created admission_fence.
 func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 	m := catalogMigrations[1]
 	require.Equal(t, 2, m.version)
@@ -201,14 +202,14 @@ func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 	assert.Equal(t, catalogRoutingChange, m.change, "fences are in the snapshot")
 
 	queries := recordCatalogEnsure(t, true, 1)
-	assert.Greater(t, slices.Index(queries, stmt), slices.Index(queries, catalogTables[len(catalogTables)-1]))
+	assert.Greater(t, slices.Index(queries, stmt), slices.Index(queries, convergeCatalogStubSQL))
 }
 
-func TestEnsureCatalogSchema_AtLatestRunsTablesAndSeed(t *testing.T) {
+func TestEnsureCatalogSchema_AtLatestConvergesAndSeeds(t *testing.T) {
 	queries := recordCatalogEnsure(t, true, latestCatalogFormat())
 
-	// No migration runs, but catalogTables and catalogSeed do, so an existing
-	// catalog picks up tables added since it was created.
+	// No migration runs, but the convergence and catalogSeed do, so an
+	// existing catalog picks up what was added since it was created.
 	want := []string{
 		"BEGIN", "SELECT pg_advisory_xact_lock($1)", catalogLockTimeoutSQL,
 		"SELECT to_regclass('multigres.catalog_state') IS NOT NULL",
@@ -245,17 +246,15 @@ func withRewritingMigration(t *testing.T, change catalogChange) {
 
 // TestEnsureCatalogSchema_LocksCatalogStateFirst pins the lock order shared
 // with writeCatalog: the catalog_state row is locked before any statement
-// that locks another catalog table, such as CREATE INDEX IF NOT EXISTS on
-// shard_key.
+// that locks another catalog table, such as the DDL of a migration or the
+// convergence.
 func TestEnsureCatalogSchema_LocksCatalogStateFirst(t *testing.T) {
-	queries := recordCatalogEnsure(t, true, latestCatalogFormat())
+	withRewritingMigration(t, catalogNoSnapshotChange)
+	queries := recordCatalogEnsure(t, true, latestCatalogFormat()-1)
 	lock := slices.Index(queries, "SELECT format_version FROM multigres.catalog_state FOR UPDATE")
 	require.GreaterOrEqual(t, lock, 0, "the format read locks catalog_state")
-	for i, q := range queries {
-		if strings.Contains(q, "CREATE") {
-			assert.Less(t, lock, i, "catalog_state is locked before %q", q)
-		}
-	}
+	assert.Less(t, lock, slices.Index(queries, "UPDATE multigres.shard SET state = state"), "before a migration")
+	assert.Less(t, lock, slices.Index(queries, convergeCatalogStubSQL), "before the convergence")
 }
 
 func TestEnsureCatalogSchema_MigrationAdvancesWhatItDeclares(t *testing.T) {
@@ -296,14 +295,15 @@ func TestEnsureCatalogSchema_NewerFormatLeftAlone(t *testing.T) {
 	pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
 	addExistingCatalogState(m, latestCatalogFormat()+1)
 
-	// Any query beyond the lock and the format read (migrations, catalogTables,
-	// catalogSeed, the format write) has no pattern and would fail.
+	// Any query beyond the lock and the format read (migrations, the
+	// convergence, catalogSeed, the format write) has no pattern and would
+	// fail.
 	require.NoError(t, pm.ensureCatalogSchema(context.Background(), nil))
 	assert.NoError(t, m.ExpectationsWereMet())
 }
 
 func TestCatalogFormat1_DropsLegacyTablesOnly(t *testing.T) {
-	// Format 1 only drops the legacy tables; catalogTables recreates the
+	// Format 1 only drops the legacy tables; the convergence creates the
 	// current ones under the same names after it runs.
 	require.Len(t, catalogMigrations[0].statements, 1)
 	stmt := catalogMigrations[0].statements[0]
@@ -313,84 +313,38 @@ func TestCatalogFormat1_DropsLegacyTablesOnly(t *testing.T) {
 	}
 }
 
-func TestConnectionsTable_Shape(t *testing.T) {
-	assert.Contains(t, catalogTables, connectionsTableSQL)
-	for _, want := range []string{
-		"connection_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
-		"name          text NOT NULL UNIQUE",
-		"dsn           text NOT NULL",
-		"owner_role    text NOT NULL DEFAULT ''",
-	} {
-		assert.Contains(t, connectionsTableSQL, want)
-	}
-	assert.NotContains(t, connectionsTableSQL, "GRANT", "the table has no PUBLIC grant")
-}
-
-// The conninfo column is added after its table, nullable so that it can be added to a table that has
-// rows, and the statement that creates the table is not edited. The constraint allows a NULL
-// explicitly.
-func TestConnectionsConnInfoColumn(t *testing.T) {
-	tableAt, columnAt := slices.Index(catalogTables, connectionsTableSQL), slices.Index(catalogTables, connectionsConnInfoColumnSQL)
-	require.GreaterOrEqual(t, tableAt, 0)
-	assert.Greater(t, columnAt, tableAt, "the column is added after its table")
-	assert.Regexp(t, `^ALTER TABLE multigres\.connections ADD COLUMN IF NOT EXISTS conninfo jsonb\s+CONSTRAINT connections_conninfo_servers CHECK \(\s+conninfo IS NULL OR CASE\b`, connectionsConnInfoColumnSQL)
-	assert.NotContains(t, connectionsConnInfoColumnSQL, "NOT NULL")
-	assert.NotContains(t, connectionsConnInfoColumnSQL, "DEFAULT")
-	assert.NotContains(t, connectionsTableSQL, "conninfo", "the original statement is not edited")
-}
-
-func TestCatalogTables_IdempotentInDependencyOrder(t *testing.T) {
-	for _, stmt := range catalogTables {
-		assert.Regexp(t, `^(CREATE TABLE IF NOT EXISTS|CREATE UNIQUE INDEX IF NOT EXISTS|CREATE INDEX IF NOT EXISTS|ALTER TABLE \S+ ADD COLUMN IF NOT EXISTS|DO \$do\$ BEGIN\n\tIF to_reg(class|procedure)\('[^']+'\) IS NULL THEN)\s`,
-			stmt, "catalogTables statements must be idempotent")
-	}
+func TestCatalogSeed_Idempotent(t *testing.T) {
 	for _, stmt := range catalogSeed {
 		assert.Contains(t, stmt, "ON CONFLICT", "catalogSeed statements must be idempotent")
 	}
-
-	// Each statement comes after the creation of every table it references.
-	created := map[string]bool{}
-	createRE := regexp.MustCompile(`^CREATE TABLE IF NOT EXISTS (multigres\.\w+)`)
-	refRE := regexp.MustCompile(`REFERENCES (multigres\.\w+)`)
-	for _, stmt := range catalogTables {
-		for _, ref := range refRE.FindAllStringSubmatch(stmt, -1) {
-			assert.True(t, created[ref[1]], "a statement references %s before it is created:\n%s", ref[1], stmt)
-		}
-		if match := createRE.FindStringSubmatch(stmt); match != nil {
-			created[match[1]] = true
-		}
-	}
 }
 
-// catalogGoldenPath is the checked-in copy of catalogTables and catalogSeed
-// that TestCatalogSchema_Golden pins them to.
+// catalogGoldenPath is the checked-in copy of catalogSeed that
+// TestCatalogSchema_Golden pins it to. The catalog tests in
+// go/test/endtoend/schemadiff read it too, for the seed of the current
+// catalog.
 var catalogGoldenPath = filepath.Join("testdata", "catalog_schema.golden")
 
 // catalogGolden is the parsed golden file: the catalog format it was written
-// at, and the catalogTables and catalogSeed statements.
+// at, and the catalogSeed statements.
 type catalogGolden struct {
 	format int
-	tables []string
 	seed   []string
 }
 
 const (
 	goldenFormatPrefix = "format "
-	goldenTableMarker  = "== table"
 	goldenSeedMarker   = "== seed"
 )
 
 func (g catalogGolden) String() string {
 	var b strings.Builder
-	b.WriteString(`# Golden copy of catalogTables and catalogSeed (pg_catalog_schema.go),
-# checked by TestCatalogSchema_Golden. Appending entries is fine; editing or
-# removing one needs a new numbered migration in catalogMigrations. Rewrite with
+	b.WriteString(`# Golden copy of catalogSeed (pg_catalog_schema.go), checked by
+# TestCatalogSchema_Golden. Appending entries is fine; editing or removing one
+# needs a new numbered migration in catalogMigrations. Rewrite with
 # CATALOG_SCHEMA_REWRITE=1.
 `)
 	fmt.Fprintf(&b, "%s%d\n", goldenFormatPrefix, g.format)
-	for _, stmt := range g.tables {
-		fmt.Fprintf(&b, "%s\n%s\n", goldenTableMarker, stmt)
-	}
 	for _, stmt := range g.seed {
 		fmt.Fprintf(&b, "%s\n%s\n", goldenSeedMarker, stmt)
 	}
@@ -418,9 +372,6 @@ func parseCatalogGolden(t *testing.T, data string) catalogGolden {
 			format, err := strconv.Atoi(strings.TrimPrefix(line, goldenFormatPrefix))
 			require.NoError(t, err, "golden format line")
 			g.format = format
-		case line == goldenTableMarker:
-			flush()
-			cur = &g.tables
 		case line == goldenSeedMarker:
 			flush()
 			cur = &g.seed
@@ -445,15 +396,15 @@ func firstChangedEntry(golden, current []string) int {
 	return -1
 }
 
-// TestCatalogSchema_Golden pins catalogTables and catalogSeed to
-// testdata/catalog_schema.golden. Deployed catalogs never re-run a
-// catalogTables statement whose table already exists, so silently editing one
-// would leave them on the old shape: an edit or removal must come with a new
-// numbered migration (a format newer than the golden file's) that converts
-// existing catalogs. Appending is always fine. Either way, rewrite the golden
-// file with CATALOG_SCHEMA_REWRITE=1.
+// TestCatalogSchema_Golden pins catalogSeed to testdata/catalog_schema.golden.
+// Deployed catalogs have run every seed statement and never run an edit of
+// one, so an edit or removal must come with a new numbered migration (a
+// format newer than the golden file's) that converts existing catalogs.
+// Appending is always fine. Either way, rewrite the golden file with
+// CATALOG_SCHEMA_REWRITE=1. The shape of the catalog is checked by the
+// catalog tests in go/test/endtoend/schemadiff instead.
 func TestCatalogSchema_Golden(t *testing.T) {
-	current := catalogGolden{format: latestCatalogFormat(), tables: catalogTables, seed: catalogSeed}
+	current := catalogGolden{format: latestCatalogFormat(), seed: catalogSeed}
 
 	data, err := os.ReadFile(catalogGoldenPath)
 	if err != nil && !os.IsNotExist(err) {
@@ -462,20 +413,12 @@ func TestCatalogSchema_Golden(t *testing.T) {
 	golden := parseCatalogGolden(t, string(data))
 
 	if current.format == golden.format {
-		for _, list := range []struct {
-			name            string
-			golden, current []string
-		}{
-			{"catalogTables", golden.tables, current.tables},
-			{"catalogSeed", golden.seed, current.seed},
-		} {
-			if i := firstChangedEntry(list.golden, list.current); i >= 0 {
-				t.Fatalf("%s[%d] was edited or removed without a new catalog migration.\n"+
-					"Existing catalogs already ran it and will never re-run an edit, so they would keep the old shape.\n"+
-					"Leave the entry as it was and append the change instead, or add a numbered migration to\n"+
-					"catalogMigrations that converts existing catalogs, then rewrite %s with CATALOG_SCHEMA_REWRITE=1.\n"+
-					"golden entry:\n%s", list.name, i, catalogGoldenPath, list.golden[i])
-			}
+		if i := firstChangedEntry(golden.seed, current.seed); i >= 0 {
+			t.Fatalf("catalogSeed[%d] was edited or removed without a new catalog migration.\n"+
+				"Existing catalogs already ran it and will never re-run an edit, so they would keep the old rows.\n"+
+				"Leave the entry as it was and append the change instead, or add a numbered migration to\n"+
+				"catalogMigrations that converts existing catalogs, then rewrite %s with CATALOG_SCHEMA_REWRITE=1.\n"+
+				"golden entry:\n%s", i, catalogGoldenPath, golden.seed[i])
 		}
 	}
 
@@ -488,7 +431,7 @@ func TestCatalogSchema_Golden(t *testing.T) {
 		require.NoError(t, os.WriteFile(catalogGoldenPath, []byte(want), 0o644))
 		return
 	}
-	t.Fatalf("%s is out of date with catalogTables/catalogSeed; rewrite it with CATALOG_SCHEMA_REWRITE=1", catalogGoldenPath)
+	t.Fatalf("%s is out of date with catalogSeed; rewrite it with CATALOG_SCHEMA_REWRITE=1", catalogGoldenPath)
 }
 
 func TestEnsureCatalogSchema_Errors(t *testing.T) {
@@ -531,20 +474,18 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			errorContains: "failed to apply catalog format 1 migration",
 		},
 		{
-			name: "catalog table statement fails",
+			name: "the convergence fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, latestCatalogFormat())
-				m.AddQueryPatternOnceWithError(exactPattern(catalogTables[0]), errors.New("permission denied"))
+				m.AddQueryPatternOnceWithError(exactPattern(convergeCatalogStubSQL), errors.New("permission denied"))
 			},
-			errorContains: "failed to ensure catalog tables",
+			errorContains: "failed to converge the catalog to its declaration",
 		},
 		{
 			name: "seed statement fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, latestCatalogFormat())
-				for _, stmt := range catalogTables {
-					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
-				}
+				addCatalogConverge(m)
 				m.AddQueryPatternOnceWithError(exactPattern(catalogSeed[0]), errors.New("permission denied"))
 			},
 			errorContains: "failed to seed catalog",
@@ -553,8 +494,12 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "a data migration fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, 1)
-				for _, stmt := range slices.Concat(catalogTables, catalogSeed) {
-					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
+				for _, m3 := range catalogMigrations[2].statements {
+					m.AddQueryPatternOnce(exactPattern(m3), mock.MakeQueryResult(nil, nil))
+				}
+				addCatalogConverge(m)
+				for _, stmt := range catalogSeed {
+					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 				}
 				m.AddQueryPatternOnceWithError(exactPattern(catalogMigrations[1].postStatements[0]), errors.New("permission denied"))
 			},
@@ -564,8 +509,9 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "the connections without a conninfo cannot be listed",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, latestCatalogFormat())
-				for _, stmt := range slices.Concat(catalogTables, catalogSeed) {
-					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
+				addCatalogConverge(m)
+				for _, stmt := range catalogSeed {
+					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 				}
 				m.AddQueryPatternOnceWithError(exactPattern(selectUnfilledConnectionsSQL), errors.New("permission denied"))
 			},
@@ -575,8 +521,9 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "a conninfo cannot be stored",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, latestCatalogFormat())
-				for _, stmt := range slices.Concat(catalogTables, catalogSeed) {
-					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
+				addCatalogConverge(m)
+				for _, stmt := range catalogSeed {
+					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 				}
 				m.AddQueryPatternOnce(exactPattern(selectUnfilledConnectionsSQL), mock.MakeQueryResult(
 					[]string{"connection_id", "name", "dsn"}, [][]any{{int64(1), "legacy", legacyDSN}}))
@@ -588,9 +535,7 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "format write fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, latestCatalogFormat())
-				for _, stmt := range catalogTables {
-					m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
-				}
+				addCatalogConverge(m)
 				for _, stmt := range catalogSeed {
 					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 				}
@@ -628,8 +573,9 @@ func fillConnInfoRun(t *testing.T, rows [][]any) (log string, stored int) {
 	pm.logger = slog.New(slog.NewTextHandler(&buf, nil))
 
 	addExistingCatalogState(m, latestCatalogFormat())
-	for _, stmt := range slices.Concat(catalogTables, catalogSeed) {
-		m.AddQueryPatternOnce(exactPattern(catalogTableEnsureSQL(stmt)), mock.MakeQueryResult(nil, nil))
+	addCatalogConverge(m)
+	for _, stmt := range catalogSeed {
+		m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 	}
 	m.AddQueryPatternOnce(exactPattern(selectUnfilledConnectionsSQL),
 		mock.MakeQueryResult([]string{"connection_id", "name", "dsn"}, rows))

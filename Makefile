@@ -154,6 +154,11 @@ pgcatalog: ## Generate the builtin PostgreSQL catalog tables.
 
 ##@ Build
 
+# Regenerate golden files: tests using go/tools/testgolden rewrite them instead
+# of comparing. Review the diff before committing.
+update-golden: ## Regenerate golden test files (review the diff afterwards).
+	UPDATE_GOLDEN=1 go test -short $$(grep -rl --include='*_test.go' 'testgolden.Check' go | xargs -n1 dirname | sort -u | sed 's|^|./|')
+
 # Build Go binaries only (debug, with symbols)
 build: ## Build Go binaries (debug, with symbols).
 	mkdir -p $(BIN_DIR)

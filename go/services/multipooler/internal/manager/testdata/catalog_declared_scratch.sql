@@ -1,4 +1,4 @@
-CREATE TABLE scratch.catalog_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), format_version INT NOT NULL, routing_version BIGINT NOT NULL DEFAULT 0, plan_epoch BIGINT NOT NULL DEFAULT 0, definition_hash TEXT);
+CREATE TABLE scratch.catalog_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), format_version INT NOT NULL, routing_version BIGINT NOT NULL DEFAULT 0, plan_epoch BIGINT NOT NULL DEFAULT 1, definition_hash TEXT);
 
 CREATE TABLE scratch.tablegroup (tablegroup_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('creating', 'active', 'dropping')), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
 

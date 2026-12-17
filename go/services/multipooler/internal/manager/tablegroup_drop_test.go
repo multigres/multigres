@@ -277,24 +277,23 @@ func TestGetOperation_Drop(t *testing.T) {
 }
 
 func TestCatalogObjects_OperationsViewAndCancel(t *testing.T) {
-	var view, fn string
-	for _, s := range catalogTables {
-		switch {
-		case strings.Contains(s, "CREATE VIEW multigres.operations"):
-			view = s
-		case strings.Contains(s, "CREATE FUNCTION multigres.cancel_operation"):
-			fn = s
-		}
+	// declared returns the statement of catalogDeclaration that starts with
+	// prefix. Statements end with a semicolon and a blank line.
+	declared := func(prefix string) string {
+		t.Helper()
+		i := strings.Index(catalogDeclaration, prefix)
+		require.GreaterOrEqual(t, i, 0, "catalogDeclaration has no %q", prefix)
+		stmt, _, ok := strings.Cut(catalogDeclaration[i:], ";\n\n")
+		require.True(t, ok)
+		return stmt
 	}
-	require.NotEmpty(t, view)
-	require.NotEmpty(t, fn)
-	assert.Contains(t, view, "IF to_regclass('multigres.operations') IS NULL", "created once; CREATE OR REPLACE locks the view on every open")
-	assert.Contains(t, fn, "IF to_regprocedure('multigres.cancel_operation(uuid)') IS NULL")
-	assert.Contains(t, fn, "REVOKE EXECUTE ON FUNCTION multigres.cancel_operation(uuid) FROM PUBLIC", "functions are executable by PUBLIC by default")
+	view := declared("CREATE VIEW multigres.operations")
+	fn := declared("CREATE FUNCTION multigres.cancel_operation")
+	assert.Contains(t, catalogDeclaration, "\nREVOKE EXECUTE ON FUNCTION multigres.cancel_operation(uuid) FROM PUBLIC;\n", "functions are executable by PUBLIC by default")
 	for _, col := range []string{"tablegroup_id", "tablegroup_name", "shards", "cancel_requested", "last_error"} {
 		assert.Contains(t, view, col)
 	}
-	assert.NotContains(t, view, "GRANT", "superusers only, like the statements")
+	assert.NotContains(t, catalogDeclaration, "GRANT", "superusers only, like the statements")
 	assert.Contains(t, fn, "SET cancel_requested = true")
 	assert.Contains(t, fn, "kind = 'create_tablegroup' AND state = 'creating'", "only a pending creation can be cancelled")
 	assert.Contains(t, fn, "RETURNS boolean")

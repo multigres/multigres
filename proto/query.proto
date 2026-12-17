@@ -267,6 +267,17 @@ message Target {
   // mode expresses the caller's writability / consistency needs.
   // See Mode for the semantics of each value.
   Mode mode = 5;
+
+  // plan_epoch is the sharding catalog's plan_epoch that the gateway's plan
+  // for this request was built under: the plan_epoch of the database's
+  // catalog snapshot installed when planning began. A pooler that knows a
+  // higher plan_epoch refuses a new request with MTF03 before running any
+  // of it, and the gateway plans the statement again once its snapshot
+  // catches up. A catalog's plan_epoch starts at 1, so 0 makes no claim and
+  // is never refused: requests that plan nothing (credential lookups,
+  // LISTEN and notifications, control calls), a gateway with no snapshot
+  // for the database, and gateways that predate the field.
+  int64 plan_epoch = 6;
 }
 
 // PreparedStatement represents a prepared statement in the extended query protocol.

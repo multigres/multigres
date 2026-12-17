@@ -357,6 +357,13 @@ before its Sync, when an earlier step of its plan already ran on a pooler, or
 when output has already reached the client. Minigres has no catalog cache and
 runs every statement once.
 
+A change to a plan-time input advances `plan_epoch`, and is enforced the
+same way: every pooler request carries the `plan_epoch` its plan was built
+under, a pooler that has read a newer one refuses it with `MTF03`, and the
+gateway retries it under the same rules once its snapshot is past the
+`plan_epoch` the request claimed (see
+[stale plans](../query_serving/failover_buffering.md#stale-plans-mtf03)).
+
 ### Fence acks
 
 An **ack** is a row of `multigres.admission_fence_ack` saying that a shard's

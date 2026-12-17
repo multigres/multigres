@@ -29,11 +29,15 @@ import (
 	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/preparedstatement"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	querypb "github.com/multigres/multigres/go/pb/query"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
+	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 )
 
 // fencedExec fails the i-th Route execution with errs[i] (nil or past the end
@@ -48,16 +52,20 @@ type fencedExec struct {
 	streamFirst bool
 	// onCall, when set, runs at the start of the i-th execution.
 	onCall func(i int)
+	// planEpochs records, per execution, the plan_epoch its PlanExecInfo
+	// carried for the pooler's target (0 for none).
+	planEpochs []int64
 }
 
 func newFencedExec(errs ...error) *fencedExec {
 	return &fencedExec{mockExec: &mockExec{}, errs: errs}
 }
 
-func (f *fencedExec) run(ctx context.Context, callback func(context.Context, *sqltypes.Result) error) error {
+func (f *fencedExec) run(ctx context.Context, planEpoch int64, callback func(context.Context, *sqltypes.Result) error) error {
 	f.mu.Lock()
 	i := f.executions
 	f.executions++
+	f.planEpochs = append(f.planEpochs, planEpoch)
 	var err error
 	if i < len(f.errs) {
 		err = f.errs[i]
@@ -78,6 +86,13 @@ func (f *fencedExec) run(ctx context.Context, callback func(context.Context, *sq
 	return callback(ctx, &sqltypes.Result{})
 }
 
+// sentPlanEpochs returns the plan_epoch each execution carried, 0 for none.
+func (f *fencedExec) sentPlanEpochs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.planEpochs...)
+}
+
 func (f *fencedExec) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -88,44 +103,139 @@ func (f *fencedExec) StreamExecute(
 	ctx context.Context, _ *server.Conn, _, _ string, _ string,
 	_ *querypb.PreparedStatement,
 	_ *handler.MultigatewayConnectionState,
-	_ engine.PlanExecInfo,
+	info engine.PlanExecInfo,
 	_ bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return f.run(ctx, callback)
+	return f.run(ctx, info.PlanEpoch, callback)
 }
 
 func (f *fencedExec) PortalStreamExecute(
 	ctx context.Context, _, _ string, _ *server.Conn,
 	_ *handler.MultigatewayConnectionState,
 	_ *preparedstatement.PortalInfo, _ int32, _ bool,
-	_ engine.PlanExecInfo,
+	info engine.PlanExecInfo,
 	_ bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return f.run(ctx, callback)
+	return f.run(ctx, info.PlanEpoch, callback)
 }
 
-// fakeSnapshots is RoutingSnapshots over whether the installed snapshot
-// fences the target.
-type fakeSnapshots struct {
+// fakeCatalog is a Catalog over whether the installed snapshot
+// fences the target, and over each database's installed plan_epoch.
+type fakeCatalog struct {
 	mu      sync.Mutex
 	fenced  bool
 	changed chan struct{}
 	targets []string
+
+	// planEpochs is each database's installed plan_epoch; a database
+	// missing from it has no snapshot.
+	planEpochs map[string]int64
+	// epochWaits records the plan_epoch of each WaitForPlanEpoch call.
+	epochWaits []int64
+	// deadlines records the deadline of every wait's context.
+	deadlines []time.Time
+	// afterDatabase, when set, runs after each Database read.
+	afterDatabase func()
+	// onPlanEpochChange is the hook OnPlanEpochChange registered, which
+	// setPlanEpoch calls when it changes a database's plan_epoch, or installs
+	// its first, after it is installed and before waiters wake, as the schema
+	// catalog cache calls it.
+	onPlanEpochChange func()
 }
 
-func newFakeSnapshots(fenced bool) *fakeSnapshots {
-	return &fakeSnapshots{fenced: fenced, changed: make(chan struct{})}
+func newFakeCatalog(fenced bool) *fakeCatalog {
+	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{}}
+}
+
+// setPlanEpoch installs a snapshot of database with plan_epoch epoch.
+func (r *fakeCatalog) setPlanEpoch(database string, epoch int64) {
+	r.mu.Lock()
+	prev, seen := r.planEpochs[database]
+	r.planEpochs[database] = epoch
+	onChange := r.onPlanEpochChange
+	r.mu.Unlock()
+	if onChange != nil && (!seen || prev != epoch) {
+		onChange()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+func (r *fakeCatalog) OnPlanEpochChange(f func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onPlanEpochChange = f
+}
+
+func (r *fakeCatalog) Database(name string) (*schemacache.DatabaseSchema, error) {
+	r.mu.Lock()
+	epoch, ok := r.planEpochs[name]
+	after := r.afterDatabase
+	r.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	if !ok {
+		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "the sharding catalog of database %q is not loaded yet", name)
+	}
+	snap, err := shardingcatalog.New(&shardingcatalogpb.Snapshot{
+		PlanEpoch:   epoch,
+		Tablegroups: []*shardingcatalogpb.TableGroup{{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE}},
+		Shards: []*shardingcatalogpb.Shard{{
+			ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return schemacache.NewDatabaseSchema(name, snap, 0)
+}
+
+func (r *fakeCatalog) WaitForPlanEpoch(ctx context.Context, database string, planEpoch int64) error {
+	r.mu.Lock()
+	r.epochWaits = append(r.epochWaits, planEpoch)
+	deadline, _ := ctx.Deadline()
+	r.deadlines = append(r.deadlines, deadline)
+	r.mu.Unlock()
+	for {
+		r.mu.Lock()
+		epoch, ok := r.planEpochs[database]
+		changed := r.changed
+		r.mu.Unlock()
+		if ok && epoch >= planEpoch {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (r *fakeCatalog) planEpochWaits() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int64(nil), r.epochWaits...)
+}
+
+func (r *fakeCatalog) waitDeadlines() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]time.Time(nil), r.deadlines...)
 }
 
 // lift installs a snapshot that no longer fences the target.
-func (r *fakeSnapshots) lift() { r.set(false) }
+func (r *fakeCatalog) lift() { r.set(false) }
 
 // fence installs a snapshot that fences the target.
-func (r *fakeSnapshots) fence() { r.set(true) }
+func (r *fakeCatalog) fence() { r.set(true) }
 
-func (r *fakeSnapshots) set(fenced bool) {
+func (r *fakeCatalog) set(fenced bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.fenced = fenced
@@ -133,9 +243,11 @@ func (r *fakeSnapshots) set(fenced bool) {
 	r.changed = make(chan struct{})
 }
 
-func (r *fakeSnapshots) WaitForUnfenced(ctx context.Context, _, tableGroup, shard string) error {
+func (r *fakeCatalog) WaitForUnfenced(ctx context.Context, _, tableGroup, shard string) error {
 	r.mu.Lock()
 	r.targets = append(r.targets, tableGroup+"/"+shard)
+	deadline, _ := ctx.Deadline()
+	r.deadlines = append(r.deadlines, deadline)
 	r.mu.Unlock()
 	for {
 		r.mu.Lock()
@@ -152,26 +264,26 @@ func (r *fakeSnapshots) WaitForUnfenced(ctx context.Context, _, tableGroup, shar
 	}
 }
 
-func (r *fakeSnapshots) waitTargets() []string {
+func (r *fakeCatalog) waitTargets() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.targets...)
 }
 
 // waits counts the waits the statement made.
-func (r *fakeSnapshots) waits() int {
+func (r *fakeCatalog) waits() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.targets)
 }
 
-func newFenceTestExecutor(t *testing.T, exec *fencedExec, snapshots RoutingSnapshots, window time.Duration) *Executor {
+func newFenceTestExecutor(t *testing.T, exec *fencedExec, catalog Catalog, window time.Duration) *Executor {
 	t.Helper()
 	e := newTestExecutor(exec.mockExec)
 	e.exec = exec
 	t.Cleanup(e.planCache.Close)
-	if snapshots != nil {
-		e.SetFenceRetry(snapshots, window)
+	if catalog != nil {
+		e.SetCatalog(catalog, window)
 	}
 	return e
 }
@@ -185,7 +297,7 @@ func runSelect(ctx context.Context, t *testing.T, e *Executor, conn *server.Conn
 // target, and at once then.
 func TestFence_RunsAgainOnceTheFenceLifts(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 
 	done := make(chan error, 1)
@@ -207,7 +319,7 @@ func TestFence_RunsAgainOnceTheFenceLifts(t *testing.T) {
 // routing version.
 func TestFence_RetriesAPoolerBehindTheSnapshotWithBackoff(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New(), mterrors.MTF02.New(), mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 
 	start := time.Now()
@@ -226,7 +338,7 @@ func TestFence_APoolerBehindTheSnapshotStopsAtTheWindow(t *testing.T) {
 		errs[i] = mterrors.MTF02.New()
 	}
 	exec := newFencedExec(errs...)
-	e := newFenceTestExecutor(t, exec, newFakeSnapshots(false), 300*time.Millisecond)
+	e := newFenceTestExecutor(t, exec, newFakeCatalog(false), 300*time.Millisecond)
 
 	err := runSelect(t.Context(), t, e, testConn(), noopCallback)
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
@@ -239,13 +351,13 @@ func TestFence_APoolerBehindTheSnapshotStopsAtTheWindow(t *testing.T) {
 // when the snapshot already shows its fence lifted.
 func TestFence_NoWindowRetriesOnceIfAlreadyLifted(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New(), mterrors.MTF02.New())
-	e := newFenceTestExecutor(t, exec, newFakeSnapshots(false), 0)
+	e := newFenceTestExecutor(t, exec, newFakeCatalog(false), 0)
 	err := runSelect(t.Context(), t, e, testConn(), noopCallback)
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
 	assert.Equal(t, 2, exec.calls())
 
 	exec = newFencedExec(mterrors.MTF02.New())
-	e = newFenceTestExecutor(t, exec, newFakeSnapshots(true), 0)
+	e = newFenceTestExecutor(t, exec, newFakeCatalog(true), 0)
 	err = runSelect(t.Context(), t, e, testConn(), noopCallback)
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
 	assert.Equal(t, 1, exec.calls(), "not retried while fenced")
@@ -254,7 +366,7 @@ func TestFence_NoWindowRetriesOnceIfAlreadyLifted(t *testing.T) {
 // The portal path retries the same way.
 func TestFence_PortalRunsAgain(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	exec.onCall = func(int) { snapshots.lift() }
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 
@@ -272,7 +384,7 @@ func TestFence_PortalRunsAgain(t *testing.T) {
 // one is not worth a retry.
 func TestFence_WaitsForTheRefusingTargetsFenceToLift(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	exec.onCall = func(i int) {
 		if i == 0 {
 			snapshots.fence() // the gateway learns of the fence from the refusal's fetch
@@ -298,7 +410,7 @@ func TestFence_WaitsForTheRefusingTargetsFenceToLift(t *testing.T) {
 // MTF02, which tells the client to retry.
 func TestFence_StopsAtTheWaitWindow(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	e := newFenceTestExecutor(t, exec, newFakeSnapshots(true), 50*time.Millisecond)
+	e := newFenceTestExecutor(t, exec, newFakeCatalog(true), 50*time.Millisecond)
 
 	start := time.Now()
 	err := runSelect(t.Context(), t, e, testConn(), noopCallback)
@@ -315,7 +427,7 @@ func TestFence_OnlyTheWindowBoundsRetries(t *testing.T) {
 		errs[i] = mterrors.MTF02.New()
 	}
 	exec := newFencedExec(errs...)
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	exec.onCall = func(int) { snapshots.lift() }
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 
@@ -324,7 +436,7 @@ func TestFence_OnlyTheWindowBoundsRetries(t *testing.T) {
 }
 
 // Without routing snapshots (minigres, which has nothing to fence, never calls
-// SetFenceRetry) a statement runs once, whatever it fails with.
+// SetCatalog) a statement runs once, whatever it fails with.
 func TestFence_NotRetriedWithoutSnapshots(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
 	e := newFenceTestExecutor(t, exec, nil, 0)
@@ -337,7 +449,7 @@ func TestFence_NotRetriedWithoutSnapshots(t *testing.T) {
 // expects for it.
 func TestFence_HonoursTheStatementContext(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -355,7 +467,7 @@ func TestFence_HonoursTheStatementContext(t *testing.T) {
 // replay. The client gets the MTF02.
 func TestFence_NotRetriedInATransactionThatReachedAPooler(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	exec.onCall = func(int) { snapshots.lift() }
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	conn := testConn()
@@ -377,7 +489,7 @@ func TestFence_NotRetriedInATransactionThatReachedAPooler(t *testing.T) {
 // failover buffer released to it.
 func TestFence_RetriedInATransactionThatReachedNoPooler(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	e := newFenceTestExecutor(t, exec, newFakeSnapshots(false), 10*time.Second)
+	e := newFenceTestExecutor(t, exec, newFakeCatalog(false), 10*time.Second)
 	conn := testConn()
 	conn.SetTxnStatus(protocol.TxnStatusInBlock)
 
@@ -392,7 +504,7 @@ func TestFence_RetriedInATransactionThatReachedNoPooler(t *testing.T) {
 func TestFence_NotRetriedAfterOutputReachedTheClient(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
 	exec.streamFirst = true
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	exec.onCall = func(int) { snapshots.lift() }
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 
@@ -417,7 +529,7 @@ func TestFence_OtherErrorsAreNotRetried(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			exec := newFencedExec(failure)
-			snapshots := newFakeSnapshots(true)
+			snapshots := newFakeCatalog(true)
 			e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 			err := runSelect(t.Context(), t, e, testConn(), noopCallback)
 			require.Error(t, err)
@@ -434,7 +546,7 @@ func TestFence_OtherErrorsAreNotRetried(t *testing.T) {
 // statement again would run that query twice.
 func TestFence_NotRetriedAfterAnEarlierStepRan(t *testing.T) {
 	exec := newFencedExec(nil, mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	exec.onCall = func(int) { snapshots.lift() }
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	conn := testConn()
@@ -460,7 +572,7 @@ func TestFence_NotRetriedAfterAnEarlierStepRan(t *testing.T) {
 // in the pipeline's implicit transaction, and is not run again.
 func TestFence_NotRetriedInAPipeline(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	exec.onCall = func(int) { snapshots.lift() }
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	state := handler.NewMultigatewayConnectionState()
@@ -477,7 +589,7 @@ func TestFence_NotRetriedInAPipeline(t *testing.T) {
 // pooler refuses it as fenced: nothing of the transaction has run yet.
 func TestFence_PrepareInTransactionRunsAgain(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
-	e := newFenceTestExecutor(t, exec, newFakeSnapshots(false), 10*time.Second)
+	e := newFenceTestExecutor(t, exec, newFakeCatalog(false), 10*time.Second)
 	conn := testConn()
 	conn.SetTxnStatus(protocol.TxnStatusInBlock)
 

@@ -103,7 +103,7 @@ MTB01 = &MTError{
 
 `MTB01.New(args...)` builds the `PgDiagnostic`; `NewWithDetail` replaces the
 description with a caller-supplied detail. The defined codes are in `code.go`:
-`MTD01`-`MTD08`, `MTE01`, `MTB01`-`MTB03`, `MTF01` and `MTF02`. Use an `MTError`
+`MTD01`-`MTD08`, `MTE01`, `MTB01`-`MTB03` and `MTF01`-`MTF03`. Use an `MTError`
 only when no PostgreSQL SQLSTATE fits; otherwise use `NewPgError`.
 
 ## How an error reaches the client

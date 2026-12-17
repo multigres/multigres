@@ -42,6 +42,16 @@ import (
 // shared across concurrent connections, so the intent must be a per-call value,
 // never a field on the primitive.
 type PlanExecInfo struct {
+	// PlanEpoch is the sharding catalog plan_epoch the plan was built under:
+	// that of the database's snapshot installed when planning began, 0 when
+	// there was none. Every pooler request the plan makes carries it in
+	// Target.plan_epoch, and a pooler that knows a newer one refuses the
+	// request with MTF03. A catalog's plan_epoch starts at 1, so 0 makes no
+	// claim: requests made outside a plan, which build their own
+	// PlanExecInfo, claim none. A primitive that makes pooler requests with a
+	// PlanExecInfo of its own passes this on.
+	PlanEpoch int64
+
 	// TempTable requests a reserved connection with ReasonTempTable. Set by
 	// TempTableRoute for CREATE TEMP / SELECT INTO TEMP.
 	TempTable bool
@@ -312,6 +322,8 @@ type IExecute interface {
 
 	// CopyInitiate initiates a COPY FROM STDIN operation using bidirectional streaming.
 	// Stores reserved connection info in state.ShardStates for the given tableGroup/shard.
+	// The request carries planEpoch (see PlanExecInfo.PlanEpoch); the rest of
+	// the COPY runs on the reserved connection it opens.
 	// Returns: format, columnFormats, error
 	CopyInitiate(
 		ctx context.Context,
@@ -319,6 +331,7 @@ type IExecute interface {
 		tableGroup string,
 		shard string,
 		queryStr string,
+		planEpoch int64,
 		state *handler.MultigatewayConnectionState,
 		callback func(ctx context.Context, result *sqltypes.Result) error,
 	) (format int16, columnFormats []int16, err error)
@@ -362,12 +375,14 @@ type IExecute interface {
 	// format and column formats from CopyOutResponse plus any NoticeResponse
 	// diagnostics received before CopyOutResponse. Stores the reserved
 	// connection state in state.ShardStates so CopyOutStream can find it.
+	// The request carries planEpoch, as CopyInitiate's does.
 	CopyOutInitiate(
 		ctx context.Context,
 		conn *server.Conn,
 		tableGroup string,
 		shard string,
 		queryStr string,
+		planEpoch int64,
 		state *handler.MultigatewayConnectionState,
 	) (format int16, columnFormats []int16, notices []*mterrors.PgDiagnostic, err error)
 

@@ -21,7 +21,8 @@
 // prints, an unnamed constraint carries the name PostgreSQL chose for it. Two
 // tables created from equivalent DDL therefore compare equal field by field.
 // To diff a live schema against declared DDL, run the DDL into a scratch
-// schema and introspect that.
+// schema and introspect that (IntrospectDeclared). Converge does that, diffs,
+// and applies the diff, keeping what only the live schema has.
 //
 // Every rendered expression, constraint and index leaves names unqualified
 // when the search_path makes them visible, and Introspect reads each schema
