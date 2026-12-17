@@ -98,12 +98,14 @@ def run_block(text: str, job: str, step: str) -> str:
 
 
 def job_text(text: str, job: str) -> str:
+    """Return the text of one job of a workflow file."""
     body = text.split(f"\n  {job}:\n", 1)[1]
     return re.split(r"\n  (?:[a-z][a-z0-9-]*:\n|#)", body, maxsplit=1)[0]
 
 
 def bash(script: str, env: dict) -> Outcome:
     # The shell can reorder PATH at start-up, so the script puts the stubs first.
+    """Run a script with bash and return its outcome."""
     prelude = 'export PATH="$STUB_BIN:$PATH"\n'
     done = subprocess.run(
         ["bash", "-c", prelude + script],
@@ -119,6 +121,7 @@ class Fixture:
     """Stand-ins for crane and aws, with the state of two registries in files."""
 
     def __init__(self, testcase: unittest.TestCase):
+        """Create the stand-ins in a temporary directory."""
         self.tmp = tempfile.TemporaryDirectory()
         testcase.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
@@ -132,23 +135,29 @@ class Fixture:
 
     @staticmethod
     def _key(ref: str) -> str:
+        """Turn a reference into the name of a state file."""
         return re.sub(r"[/:@]", "_", ref)
 
     def set_registry(self, ref: str, digest: str) -> None:
+        """Record the digest that a registry holds for a reference."""
         (self.dir / "registry" / self._key(ref)).write_text(digest)
 
     def registry(self, ref: str):
+        """Return the digest that a registry holds for a reference, if any."""
         path = self.dir / "registry" / self._key(ref)
         return path.read_text().strip() if path.exists() else None
 
     def set_ecr(self, tag: str, digest: str) -> None:
+        """Record the digest that ECR holds for a tag."""
         (self.dir / "ecr" / tag).write_text(digest)
 
     def calls(self) -> str:
+        """Return the commands that the stand-ins received."""
         path = self.dir / "calls"
         return path.read_text() if path.exists() else ""
 
     def mirror(self, **extra) -> Outcome:
+        """Run the step of the mirror workflow that copies the image."""
         summary = self.dir / "summary"
         env = {
             "PATH": os.environ["PATH"],
@@ -186,6 +195,7 @@ class Fixture:
         return path
 
     def push(self, archive: Path, **extra) -> Outcome:
+        """Run the step of the branch workflow that pushes the image."""
         summary = self.dir / "summary"
         env = {
             "PATH": os.environ["PATH"],
@@ -205,9 +215,12 @@ class Fixture:
 
 
 class MirrorStepTest(unittest.TestCase):
+    """Tests for the step of the mirror workflow that copies an image."""
+
     source = f"ghcr.io/example-org/multigres@{DIGEST}"
 
     def test_new_image_is_copied_by_digest_and_verified(self):
+        """New image is copied by digest and verified."""
         f = Fixture(self)
         f.set_registry(self.source, DIGEST)
         result = f.mirror()
@@ -220,6 +233,7 @@ class MirrorStepTest(unittest.TestCase):
         self.assertNotIn("token-value", f.calls())
 
     def test_ecr_repository_name_has_no_registry_host(self):
+        """Ecr repository name has no registry host."""
         f = Fixture(self)
         f.set_registry(self.source, DIGEST)
         self.assertEqual(f.mirror().returncode, 0)
@@ -230,6 +244,7 @@ class MirrorStepTest(unittest.TestCase):
         )
 
     def test_same_digest_is_skipped_without_a_copy(self):
+        """Same digest is skipped without a copy."""
         f = Fixture(self)
         f.set_registry(self.source, DIGEST)
         f.set_ecr(SHA, DIGEST)
@@ -239,6 +254,7 @@ class MirrorStepTest(unittest.TestCase):
         self.assertNotIn("crane copy", f.calls())
 
     def test_other_digest_fails_without_overwriting(self):
+        """Other digest fails without overwriting."""
         f = Fixture(self)
         f.set_registry(self.source, DIGEST)
         f.set_ecr(SHA, OTHER_DIGEST)
@@ -248,6 +264,7 @@ class MirrorStepTest(unittest.TestCase):
         self.assertNotIn("crane copy", f.calls())
 
     def test_other_ecr_errors_fail_without_a_copy(self):
+        """Other ecr errors fail without a copy."""
         for error in (
             "An error occurred (AccessDeniedException)",
             "connection refused",
@@ -262,6 +279,7 @@ class MirrorStepTest(unittest.TestCase):
                 self.assertNotIn("crane copy", f.calls())
 
     def test_missing_source_fails_before_any_ecr_call(self):
+        """Missing source fails before any ecr call."""
         f = Fixture(self)
         result = f.mirror()
         self.assertNotEqual(result.returncode, 0)
@@ -269,6 +287,7 @@ class MirrorStepTest(unittest.TestCase):
         self.assertNotIn("aws ", f.calls())
 
     def test_source_that_answers_with_another_digest_fails(self):
+        """Source that answers with another digest fails."""
         f = Fixture(self)
         f.set_registry(self.source, OTHER_DIGEST)
         result = f.mirror()
@@ -276,6 +295,7 @@ class MirrorStepTest(unittest.TestCase):
         self.assertNotIn("aws ", f.calls())
 
     def test_copy_that_ends_with_another_digest_fails(self):
+        """Copy that ends with another digest fails."""
         f = Fixture(self)
         f.set_registry(self.source, DIGEST)
         result = f.mirror(STUB_COPY_DIGEST="sha256:" + "c" * 64)
@@ -285,7 +305,10 @@ class MirrorStepTest(unittest.TestCase):
 
 
 class PlanStepTest(unittest.TestCase):
+    """Tests for the planning step of the mirror workflow."""
+
     def plan(self, targets: str, image: str = "multigres", digest: str = DIGEST):
+        """Run the planning step with a list of targets."""
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
             output.write_text("")
@@ -308,6 +331,7 @@ class PlanStepTest(unittest.TestCase):
 
     @staticmethod
     def target(source="multigres", account="111111111111", **extra):
+        """Return one valid target, with the given changes."""
         item = {
             "source": source,
             "image": f"{account}.dkr.ecr.us-east-1.amazonaws.com/{source}",
@@ -317,6 +341,7 @@ class PlanStepTest(unittest.TestCase):
         return item
 
     def test_only_targets_of_the_image_are_selected(self):
+        """Only targets of the image are selected."""
         targets = [
             self.target("multigres"),
             self.target("pgctld"),
@@ -341,6 +366,7 @@ class PlanStepTest(unittest.TestCase):
         self.assertEqual(selected[1]["environment"], "release")
 
     def test_region_comes_from_the_image_host(self):
+        """Region comes from the image host."""
         item = self.target()
         item["image"] = "111111111111.dkr.ecr.ap-southeast-2.amazonaws.com/multigres"
         result = self.plan(json.dumps([item]))
@@ -348,12 +374,14 @@ class PlanStepTest(unittest.TestCase):
         self.assertEqual(selected[0]["region"], "ap-southeast-2")
 
     def test_no_target_for_the_image_is_not_an_error(self):
+        """No target for the image is not an error."""
         result = self.plan(json.dumps([self.target("pgctld")]))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.outputs["has-targets"], "false")
         self.assertEqual(result.outputs["targets"], "[]")
 
     def test_invalid_lists_are_rejected(self):
+        """Invalid lists are rejected."""
         good = self.target()
         for bad in (
             "",
@@ -381,6 +409,7 @@ class PlanStepTest(unittest.TestCase):
                 self.assertNotIn("targets", result.outputs)
 
     def test_invalid_image_names_and_digests_are_rejected(self):
+        """Invalid image names and digests are rejected."""
         targets = json.dumps([self.target()])
         for image in ("", "Multigres", "a b", "a;b", "$(id)"):
             with self.subTest(image=image):
@@ -391,6 +420,8 @@ class PlanStepTest(unittest.TestCase):
 
 
 class TrustBoundaryTest(unittest.TestCase):
+    """Tests for the trust boundary of the mirror workflow and its callers."""
+
     callers: ClassVar[dict[str, tuple[str, str]]] = {
         "docker-build.yml": ("docker", "multigres"),
         "docker-build-pgctld.yml": ("docker-pgctld", "pgctld"),
@@ -398,6 +429,7 @@ class TrustBoundaryTest(unittest.TestCase):
     }
 
     def test_mirror_jobs_stay_off_by_default_and_have_narrow_permissions(self):
+        """Mirror jobs stay off by default and have narrow permissions."""
         plan = job_text(MIRROR, "plan")
         mirror = job_text(MIRROR, "mirror")
         self.assertIn("if: vars.IMAGE_MIRROR_TARGETS != ''", plan)
@@ -414,6 +446,7 @@ class TrustBoundaryTest(unittest.TestCase):
         self.assertIn("permissions: {}\n\njobs:", MIRROR)
 
     def test_values_reach_scripts_only_through_env(self):
+        """Values reach scripts only through env."""
         for job, step in (
             ("plan", "Validate the targets"),
             ("mirror", "Install crane"),
@@ -423,6 +456,7 @@ class TrustBoundaryTest(unittest.TestCase):
                 self.assertNotIn("${{", run_block(MIRROR, job, step))
 
     def test_build_workflows_mirror_only_main_and_only_when_asked(self):
+        """Build workflows mirror only main and only when asked."""
         for name, (job, image) in self.callers.items():
             with self.subTest(workflow=name):
                 text = (WORKFLOWS / name).read_text()
@@ -451,7 +485,10 @@ class TrustBoundaryTest(unittest.TestCase):
 
 
 class BranchPlanTest(unittest.TestCase):
+    """Tests for the planning step of the branch workflow."""
+
     def plan(self, targets: str) -> Outcome:
+        """Run the planning step with a list of targets."""
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
             output.write_text("")
@@ -471,6 +508,7 @@ class BranchPlanTest(unittest.TestCase):
 
     @staticmethod
     def target(source="multigres", account="111111111111", **extra):
+        """Return one valid target, with the given changes."""
         item = {
             "source": source,
             "image": f"{account}.dkr.ecr.us-east-1.amazonaws.com/{source}",
@@ -480,6 +518,7 @@ class BranchPlanTest(unittest.TestCase):
         return item
 
     def test_builds_and_pushes_are_planned_from_the_sources(self):
+        """Builds and pushes are planned from the sources."""
         targets = [
             self.target("multigres"),
             self.target("multigres", "222222222222", environment="dev"),
@@ -516,11 +555,13 @@ class BranchPlanTest(unittest.TestCase):
         self.assertEqual(pushes[1]["environment"], "dev")
 
     def test_pgctld_has_its_own_dockerfile(self):
+        """Pgctld has its own dockerfile."""
         result = self.plan(json.dumps([self.target("pgctld")]))
         builds = json.loads(result.outputs["builds"])
         self.assertEqual(builds[0]["file"], "./Dockerfile.pgctld")
 
     def test_invalid_lists_are_rejected(self):
+        """Invalid lists are rejected."""
         good = self.target()
         for bad in (
             "",
@@ -545,7 +586,10 @@ class BranchPlanTest(unittest.TestCase):
 
 
 class BranchPushTest(unittest.TestCase):
+    """Tests for the step of the branch workflow that pushes an image."""
+
     def test_new_image_is_pushed_from_the_layout_and_verified(self):
+        """New image is pushed from the layout and verified."""
         f = Fixture(self)
         result = f.push(f.archive())
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -555,6 +599,7 @@ class BranchPushTest(unittest.TestCase):
         self.assertIn("feature/x", result.summary)
 
     def test_same_digest_is_skipped_without_a_push(self):
+        """Same digest is skipped without a push."""
         f = Fixture(self)
         f.set_ecr(SHA, DIGEST)
         result = f.push(f.archive())
@@ -563,6 +608,7 @@ class BranchPushTest(unittest.TestCase):
         self.assertNotIn("crane push", f.calls())
 
     def test_other_digest_keeps_the_existing_image_with_a_warning(self):
+        """Other digest keeps the existing image with a warning."""
         f = Fixture(self)
         f.set_ecr(SHA, OTHER_DIGEST)
         result = f.push(f.archive())
@@ -571,6 +617,7 @@ class BranchPushTest(unittest.TestCase):
         self.assertNotIn("crane push", f.calls())
 
     def test_other_ecr_errors_fail_without_a_push(self):
+        """Other ecr errors fail without a push."""
         for error in ("An error occurred (AccessDeniedException)", "no credentials"):
             with self.subTest(error=error):
                 f = Fixture(self)
@@ -580,6 +627,7 @@ class BranchPushTest(unittest.TestCase):
                 self.assertNotIn("crane push", f.calls())
 
     def test_archive_without_exactly_one_index_fails(self):
+        """Archive without exactly one index fails."""
         f = Fixture(self)
         result = f.push(f.archive(manifests=2))
         self.assertNotEqual(result.returncode, 0)
@@ -587,6 +635,7 @@ class BranchPushTest(unittest.TestCase):
         self.assertNotIn("aws ", f.calls())
 
     def test_push_that_ends_with_another_digest_fails(self):
+        """Push that ends with another digest fails."""
         f = Fixture(self)
         result = f.push(f.archive(), STUB_PUSH_DIGEST="sha256:" + "c" * 64)
         self.assertNotEqual(result.returncode, 0)
@@ -595,7 +644,10 @@ class BranchPushTest(unittest.TestCase):
 
 
 class BranchTrustBoundaryTest(unittest.TestCase):
+    """Tests for the trust boundary of the branch workflow."""
+
     def test_workflow_runs_for_branches_and_is_off_by_default(self):
+        """Workflow runs for branches and is off by default."""
         trigger = BRANCH.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertIn("branches-ignore:\n      - main", trigger)
         self.assertNotIn("pull_request", trigger)
@@ -605,6 +657,7 @@ class BranchTrustBoundaryTest(unittest.TestCase):
         self.assertIn("permissions: {}", plan)
 
     def test_build_job_has_no_credentials(self):
+        """Build job has no credentials."""
         build = job_text(BRANCH, "branch-build")
         self.assertIn("    permissions:\n      contents: read\n    strategy:", build)
         self.assertNotIn("id-token", build)
@@ -614,6 +667,7 @@ class BranchTrustBoundaryTest(unittest.TestCase):
         self.assertIn("outputs: type=oci,dest=image.tar", build)
 
     def test_push_job_holds_the_role_and_nothing_else(self):
+        """Push job holds the role and nothing else."""
         push = job_text(BRANCH, "branch-push")
         self.assertIn("    permissions:\n      id-token: write\n    strategy:", push)
         self.assertNotIn("actions/checkout", push)
@@ -621,6 +675,7 @@ class BranchTrustBoundaryTest(unittest.TestCase):
         self.assertEqual(BRANCH.count("id-token: write"), 1)
 
     def test_values_reach_scripts_only_through_env(self):
+        """Values reach scripts only through env."""
         for job, step in (
             ("branch-plan", "Validate the targets"),
             ("branch-push", "Install crane"),
