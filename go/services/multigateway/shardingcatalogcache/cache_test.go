@@ -615,6 +615,33 @@ func TestWaitForPlanEpoch_WaitsForTheSnapshotToCatchUp(t *testing.T) {
 	require.NoError(t, requireReturned(t, done))
 }
 
+// A snapshot counts for the wait only once its install function has
+// returned: the executor's invalidates the plan cache there, and a statement
+// that returned on the stored snapshot alone could plan again from a cached
+// plan of the older plan_epoch.
+func TestWaitForPlanEpoch_WaitsForTheInstallFunction(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(3, 1)}
+	release := make(chan struct{})
+	c := New(t.Context(), slog.New(slog.DiscardHandler), f.fetch, noPoll, func(_ string, snapshot *shardingcatalog.Snapshot) {
+		if snapshot.PlanEpoch() == 2 {
+			<-release
+		}
+	})
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	f.set(epochAt(4, 2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4) // stored; its install function is blocked
+
+	done := make(chan error, 1)
+	go func() { done <- c.WaitForPlanEpoch(t.Context(), testDB, 2) }()
+	requireBlocked(t, done)
+
+	close(release)
+	require.NoError(t, requireReturned(t, done))
+}
+
 // A snapshot already at or past the plan_epoch returns at once, and still
 // fetches; an unseen database starts its loop and returns with its first
 // install that reaches the plan_epoch; the wait honours its context.
