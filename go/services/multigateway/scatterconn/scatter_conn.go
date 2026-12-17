@@ -170,6 +170,11 @@ func (sc *ScatterConn) applyReservedState(
 // lost, and the FATAL that ends the session is returned instead of err (see
 // lostSessionState). A reservation released without an error was released on
 // purpose (COMMIT, an advisory unlock, a closed cursor) and loses nothing.
+//
+// A request the pooler refused at admission (refusedAtAdmission) ran nothing
+// on any backend, so the session's state is left as it was: in particular an
+// open transaction whose first request it was is not marked failed, and the
+// request's retry, or the client's next statement, continues it.
 func (sc *ScatterConn) applyReservedStateOnError(
 	ctx context.Context,
 	conn *server.Conn,
@@ -178,6 +183,9 @@ func (sc *ScatterConn) applyReservedStateOnError(
 	rs *querypb.ReservedState,
 	err error,
 ) error {
+	if refusedAtAdmission(err) {
+		return err
+	}
 	var lost uint32
 	if err != nil {
 		lost = droppedSessionState(state, target, rs)
@@ -211,6 +219,15 @@ func giveBackDeferredBegin(state *handler.MultigatewayConnectionState, begin str
 	if begin != "" && rs.GetReservedConnectionId() == 0 {
 		state.PendingBeginQuery = begin
 	}
+}
+
+// refusedAtAdmission reports whether err is a pooler's refusal of a request at
+// admission, before it ran any of it: MTF01 (the pooler is not serving), MTF02
+// (the target is fenced) or MTF03 (the request was planned under an older
+// plan_epoch). Only a request that opens a reservation can be refused: one on
+// an existing reservation is always admitted.
+func refusedAtAdmission(err error) bool {
+	return mterrors.IsErrorCode(err, mterrors.MTF01.ID, mterrors.MTF02.ID, mterrors.MTF03.ID)
 }
 
 // droppedSessionState returns the session state the gateway tracks on target's

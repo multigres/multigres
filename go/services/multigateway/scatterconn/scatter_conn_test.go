@@ -1906,7 +1906,9 @@ func TestReleaseAll_MidTransactionStampsPreBeginMap(t *testing.T) {
 // MTF03), no backend holds the transaction, and the BEGIN is the session's
 // again: its retry, or the client's next statement, starts the transaction
 // with the same isolation level and access mode, not a plain BEGIN. A
-// failure that leaves a reservation, and a success, consume it.
+// failure that leaves a reservation, and a success, consume it. A refusal
+// also leaves the transaction open, not failed, on every path: it ran
+// nothing.
 func TestScatterConn_DeferredBeginSurvivesARequestThatReservesNothing(t *testing.T) {
 	const begin = "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
 	reserved := &querypb.ReservedState{ReservedConnectionId: 42, PoolerId: &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}}
@@ -1983,6 +1985,7 @@ func TestScatterConn_DeferredBeginSurvivesARequestThatReservesNothing(t *testing
 					require.NoError(t, err)
 				}
 				assert.Equal(t, begin, p.sent(gw), "the request carries the BEGIN")
+				assert.Equal(t, protocol.TxnStatusInBlock, conn.TxnStatus(), "the transaction is still open")
 				if tc.wantKept {
 					assert.Equal(t, begin, state.PendingBeginQuery, "no backend holds the transaction")
 				} else {
