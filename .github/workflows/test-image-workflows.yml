@@ -12,34 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Test image mirroring
+name: Test image workflows
 
 on:
   pull_request:
     paths:
       - ".github/workflows/mirror-image-to-ecr.yml"
+      - ".github/workflows/branch-images.yml"
       - ".github/workflows/docker-build.yml"
       - ".github/workflows/docker-build-pgctld.yml"
       - ".github/workflows/docker-build-multiadmin-web.yml"
-      - ".github/workflows/test-mirror-image.yml"
-      - ".github/scripts/test_mirror_image.py"
+      - ".github/workflows/test-image-workflows.yml"
+      - ".github/scripts/test_image_workflows.py"
   push:
     branches:
       - main
     paths:
       - ".github/workflows/mirror-image-to-ecr.yml"
+      - ".github/workflows/branch-images.yml"
       - ".github/workflows/docker-build.yml"
       - ".github/workflows/docker-build-pgctld.yml"
       - ".github/workflows/docker-build-multiadmin-web.yml"
-      - ".github/workflows/test-mirror-image.yml"
-      - ".github/scripts/test_mirror_image.py"
+      - ".github/workflows/test-image-workflows.yml"
+      - ".github/scripts/test_image_workflows.py"
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
   test:
-    name: Test the image mirroring workflow
+    name: Test the image workflows
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -50,5 +52,5 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test the image mirroring workflow
-        run: python3 .github/scripts/test_mirror_image.py
+      - name: Test the image workflows
+        run: python3 .github/scripts/test_image_workflows.py

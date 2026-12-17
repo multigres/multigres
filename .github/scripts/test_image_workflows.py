@@ -13,17 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the mirror-image-to-ecr workflow.
+"""Tests for the workflows that put images into Amazon ECR.
 
-The tests run the shell blocks of the workflow file with stand-ins for crane
-and aws, so no registry or AWS account is used. They also check the trust
-boundary of the jobs that call the workflow.
+These are mirror-image-to-ecr.yml, which copies the image of a main build, and
+branch-images.yml, which builds and pushes the images of a branch. The tests
+run the shell blocks of the workflow files with stand-ins for crane and aws, so
+no registry or AWS account is used. They also check the trust boundary of the
+jobs.
 """
 
 import json
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from dataclasses import dataclass, field
@@ -33,6 +36,7 @@ from typing import ClassVar
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 MIRROR = (WORKFLOWS / "mirror-image-to-ecr.yml").read_text()
+BRANCH = (WORKFLOWS / "branch-images.yml").read_text()
 
 DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
@@ -51,6 +55,10 @@ case "$1" in
   copy)
     digest="${2##*@}"
     if [ -n "${STUB_COPY_DIGEST:-}" ]; then digest="$STUB_COPY_DIGEST"; fi
+    echo "$digest" > "$STUB_DIR/registry/$(key "$3")" ;;
+  push)
+    digest=$(jq -er '.manifests[0].digest' "$2/index.json")
+    if [ -n "${STUB_PUSH_DIGEST:-}" ]; then digest="$STUB_PUSH_DIGEST"; fi
     echo "$digest" > "$STUB_DIR/registry/$(key "$3")" ;;
 esac
 """
@@ -82,7 +90,7 @@ class Outcome:
 def run_block(text: str, job: str, step: str) -> str:
     """Return the run script of a step, without the YAML indentation."""
     body = text.split(f"\n  {job}:\n", 1)[1]
-    body = re.split(r"\n  [a-z][a-z0-9-]*:\n", body, maxsplit=1)[0]
+    body = re.split(r"\n  (?:[a-z][a-z0-9-]*:\n|#)", body, maxsplit=1)[0]
     step_text = body.split(f"      - name: {step}\n", 1)[1]
     step_text = step_text.split("\n      - ", 1)[0]
     script = step_text.split("        run: |\n", 1)[1]
@@ -91,7 +99,7 @@ def run_block(text: str, job: str, step: str) -> str:
 
 def job_text(text: str, job: str) -> str:
     body = text.split(f"\n  {job}:\n", 1)[1]
-    return re.split(r"\n  [a-z][a-z0-9-]*:\n", body, maxsplit=1)[0]
+    return re.split(r"\n  (?:[a-z][a-z0-9-]*:\n|#)", body, maxsplit=1)[0]
 
 
 def bash(script: str, env: dict) -> Outcome:
@@ -158,6 +166,40 @@ class Fixture:
         }
         env.update(extra)
         result = bash(run_block(MIRROR, "mirror", "Mirror the image"), env)
+        result.summary = summary.read_text() if summary.exists() else ""
+        return result
+
+    def archive(self, manifests=1) -> Path:
+        """An OCI image layout archive with the given number of index entries."""
+        path = self.dir / "image.tar"
+        index = {
+            "schemaVersion": 2,
+            "manifests": [
+                {"digest": DIGEST if i == 0 else OTHER_DIGEST} for i in range(manifests)
+            ],
+        }
+        source = self.dir / "layout-source"
+        source.mkdir(exist_ok=True)
+        (source / "index.json").write_text(json.dumps(index))
+        with tarfile.open(path, "w") as tar:
+            tar.add(source / "index.json", arcname="index.json")
+        return path
+
+    def push(self, archive: Path, **extra) -> Outcome:
+        summary = self.dir / "summary"
+        env = {
+            "PATH": os.environ["PATH"],
+            "STUB_BIN": str(self.dir / "bin"),
+            "STUB_DIR": str(self.dir),
+            "RUNNER_TEMP": str(self.dir),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "ARCHIVE": str(archive),
+            "SHA": SHA,
+            "BRANCH": "feature/x",
+            "IMAGE": IMAGE,
+        }
+        env.update(extra)
+        result = bash(run_block(BRANCH, "branch-push", "Push the image"), env)
         result.summary = summary.read_text() if summary.exists() else ""
         return result
 
@@ -406,6 +448,186 @@ class TrustBoundaryTest(unittest.TestCase):
                 self.assertIn(f"digest: ${{{{ needs.{job}.outputs.digest }}}}", caller)
                 # Only the mirror job can request an OIDC token in these workflows.
                 self.assertEqual(text.count("id-token: write"), 1)
+
+
+class BranchPlanTest(unittest.TestCase):
+    def plan(self, targets: str) -> Outcome:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.write_text("")
+            result = bash(
+                run_block(BRANCH, "branch-plan", "Validate the targets"),
+                {
+                    "PATH": os.environ["PATH"],
+                    "STUB_BIN": tmp,
+                    "TARGETS": targets,
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            result.outputs = dict(
+                line.split("=", 1) for line in output.read_text().splitlines() if line
+            )
+        return result
+
+    @staticmethod
+    def target(source="multigres", account="111111111111", **extra):
+        item = {
+            "source": source,
+            "image": f"{account}.dkr.ecr.us-east-1.amazonaws.com/{source}",
+            "role": f"arn:aws:iam::{account}:role/push-role",
+        }
+        item.update(extra)
+        return item
+
+    def test_builds_and_pushes_are_planned_from_the_sources(self):
+        targets = [
+            self.target("multigres"),
+            self.target("multigres", "222222222222", environment="dev"),
+            self.target("multiadmin-web"),
+        ]
+        result = self.plan(json.dumps(targets))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        builds = json.loads(result.outputs["builds"])
+        pushes = json.loads(result.outputs["pushes"])
+        # One build for each source, however many targets it has.
+        self.assertEqual(
+            builds,
+            [
+                {
+                    "image": "multiadmin-web",
+                    "context": "web/multiadmin/",
+                    "file": "web/multiadmin/Dockerfile",
+                },
+                {"image": "multigres", "context": ".", "file": "./Dockerfile"},
+            ],
+        )
+        self.assertEqual(len(pushes), 3)
+        self.assertEqual(
+            pushes[0],
+            {
+                "source": "multigres",
+                "name": "multigres in 111111111111",
+                "image": IMAGE,
+                "role": ROLE,
+                "region": "us-east-1",
+                "environment": "",
+            },
+        )
+        self.assertEqual(pushes[1]["environment"], "dev")
+
+    def test_pgctld_has_its_own_dockerfile(self):
+        result = self.plan(json.dumps([self.target("pgctld")]))
+        builds = json.loads(result.outputs["builds"])
+        self.assertEqual(builds[0]["file"], "./Dockerfile.pgctld")
+
+    def test_invalid_lists_are_rejected(self):
+        good = self.target()
+        for bad in (
+            "",
+            "not json",
+            "{}",
+            "[]",
+            "[{}]",
+            json.dumps([{**good, "source": "other"}]),
+            json.dumps([{**good, "source": "../Dockerfile"}]),
+            json.dumps([{**good, "source": 1}]),
+            json.dumps([{**good, "image": "ghcr.io/example/multigres"}]),
+            json.dumps([{**good, "image": IMAGE + ":tag"}]),
+            json.dumps([{**good, "role": "arn:aws:iam::111111111111:user/x"}]),
+            json.dumps([{**good, "name": "$(id)"}]),
+            json.dumps([{**good, "environment": "a b"}]),
+            json.dumps([good, good]),
+        ):
+            with self.subTest(bad=bad):
+                result = self.plan(bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.outputs, {})
+
+
+class BranchPushTest(unittest.TestCase):
+    def test_new_image_is_pushed_from_the_layout_and_verified(self):
+        f = Fixture(self)
+        result = f.push(f.archive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(f.calls(), rf"crane push \S+/oci-layout {IMAGE}:{SHA}")
+        self.assertEqual(f.registry(f"{IMAGE}:{SHA}"), DIGEST)
+        self.assertIn(f"{IMAGE}:{SHA}@{DIGEST}", result.summary)
+        self.assertIn("feature/x", result.summary)
+
+    def test_same_digest_is_skipped_without_a_push(self):
+        f = Fixture(self)
+        f.set_ecr(SHA, DIGEST)
+        result = f.push(f.archive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipping the push", result.stdout)
+        self.assertNotIn("crane push", f.calls())
+
+    def test_other_digest_keeps_the_existing_image_with_a_warning(self):
+        f = Fixture(self)
+        f.set_ecr(SHA, OTHER_DIGEST)
+        result = f.push(f.archive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::", result.stdout)
+        self.assertNotIn("crane push", f.calls())
+
+    def test_other_ecr_errors_fail_without_a_push(self):
+        for error in ("An error occurred (AccessDeniedException)", "no credentials"):
+            with self.subTest(error=error):
+                f = Fixture(self)
+                result = f.push(f.archive(), STUB_ECR_ERROR=error)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertNotIn("crane push", f.calls())
+
+    def test_archive_without_exactly_one_index_fails(self):
+        f = Fixture(self)
+        result = f.push(f.archive(manifests=2))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one image index", result.stdout)
+        self.assertNotIn("aws ", f.calls())
+
+    def test_push_that_ends_with_another_digest_fails(self):
+        f = Fixture(self)
+        result = f.push(f.archive(), STUB_PUSH_DIGEST="sha256:" + "c" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Digest mismatch", result.stdout)
+        self.assertEqual(result.summary, "")
+
+
+class BranchTrustBoundaryTest(unittest.TestCase):
+    def test_workflow_runs_for_branches_and_is_off_by_default(self):
+        trigger = BRANCH.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("branches-ignore:\n      - main", trigger)
+        self.assertNotIn("pull_request", trigger)
+        self.assertIn("permissions: {}\n\nconcurrency:", BRANCH)
+        plan = job_text(BRANCH, "branch-plan")
+        self.assertIn("if: vars.BRANCH_IMAGE_TARGETS != ''", plan)
+        self.assertIn("permissions: {}", plan)
+
+    def test_build_job_has_no_credentials(self):
+        build = job_text(BRANCH, "branch-build")
+        self.assertIn("    permissions:\n      contents: read\n    strategy:", build)
+        self.assertNotIn("id-token", build)
+        self.assertNotIn("secrets.", build)
+        self.assertNotIn("aws-actions", build)
+        self.assertNotIn("push: true", build)
+        self.assertIn("outputs: type=oci,dest=image.tar", build)
+
+    def test_push_job_holds_the_role_and_nothing_else(self):
+        push = job_text(BRANCH, "branch-push")
+        self.assertIn("    permissions:\n      id-token: write\n    strategy:", push)
+        self.assertNotIn("actions/checkout", push)
+        self.assertNotIn("secrets.", push)
+        self.assertEqual(BRANCH.count("id-token: write"), 1)
+
+    def test_values_reach_scripts_only_through_env(self):
+        for job, step in (
+            ("branch-plan", "Validate the targets"),
+            ("branch-push", "Install crane"),
+            ("branch-push", "Push the image"),
+        ):
+            with self.subTest(step=step):
+                self.assertNotIn("${{", run_block(BRANCH, job, step))
 
 
 if __name__ == "__main__":

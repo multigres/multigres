@@ -1,0 +1,243 @@
+# Copyright 2026 Supabase, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Builds the images of each push to a branch other than main, and pushes them
+# to the ECR repositories that the repository variable BRANCH_IMAGE_TARGETS
+# lists. The variable is not set by default, so this repository and its forks
+# build and push nothing. A private mirror can set it, for example to a
+# development ECR repository, so that each branch has images to test.
+#
+# BRANCH_IMAGE_TARGETS has the format of IMAGE_MIRROR_TARGETS (see
+# mirror-image-to-ecr.yml): a JSON list where each item has source (multigres,
+# pgctld or multiadmin-web), image
+# (<account>.dkr.ecr.<region>.amazonaws.com/<repository>), role (the ARN of the
+# IAM role to assume with OIDC), and optionally name and environment. Only the
+# images that a target names as its source are built. The image tag is the full
+# commit SHA.
+#
+# Any branch can run this workflow, so the IAM role of each target decides
+# which refs can push. List only roles that may receive images from any branch,
+# never a production role.
+name: Branch images
+
+on:
+  push:
+    branches-ignore:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: branch-images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  branch-plan:
+    name: Plan branch images
+    if: vars.BRANCH_IMAGE_TARGETS != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      pushes: ${{ steps.plan.outputs.pushes }}
+    steps:
+      - name: Validate the targets
+        id: plan
+        env:
+          TARGETS: ${{ vars.BRANCH_IMAGE_TARGETS }}
+        run: |
+          set -euo pipefail
+          plan=$(jq -ce '
+            def builds: {
+              "multigres": {context: ".", file: "./Dockerfile"},
+              "pgctld": {context: ".", file: "./Dockerfile.pgctld"},
+              "multiadmin-web": {context: "web/multiadmin/", file: "web/multiadmin/Dockerfile"}
+            };
+            def check(cond; msg): if cond then . else error(msg) end;
+            check(type == "array" and length > 0; "BRANCH_IMAGE_TARGETS must be a non-empty JSON list")
+            | map(
+                check(type == "object"; "every target must be an object")
+                | check((.source | type) == "string"; "every target needs a source")
+                | . as $item
+                | check(builds | has($item.source); "source must be multigres, pgctld or multiadmin-web")
+                | check((.image | type) == "string"; "every target needs an image")
+                | check((.role | type) == "string"; "every target needs a role")
+                | [.image | capture("^(?<account>[0-9]{12})\\.dkr\\.ecr\\.(?<region>[a-z0-9-]+)\\.amazonaws\\.com/(?<repository>[a-z0-9][a-z0-9._/-]*)$")] as $found
+                | check(($found | length) == 1; "image must be <account>.dkr.ecr.<region>.amazonaws.com/<repository>")
+                | $found[0] as $parts
+                | check(.role | test("^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$"); "role must be an IAM role ARN")
+                | (.name // ($parts.repository + " in " + $parts.account)) as $name
+                | check(($name | type) == "string" and ($name | test("^[A-Za-z0-9 ._()/-]{1,80}$")); "name has unsupported characters")
+                | (.environment // "") as $environment
+                | check(($environment | type) == "string" and ($environment | test("^[A-Za-z0-9._-]{0,64}$")); "environment has unsupported characters")
+                | {source: .source, name: $name, image: .image, role: .role, region: $parts.region, environment: $environment}
+              )
+            | check((map([.source, .image]) | unique | length) == length; "every source and image pair can be listed once")
+            | . as $pushes
+            | {
+                pushes: $pushes,
+                builds: ([$pushes[].source] | unique | map({image: ., context: builds[.].context, file: builds[.].file}))
+              }
+          ' <<< "$TARGETS")
+          echo "builds=$(jq -c .builds <<< "$plan")" >> "$GITHUB_OUTPUT"
+          echo "pushes=$(jq -c .pushes <<< "$plan")" >> "$GITHUB_OUTPUT"
+
+  # The build has no registry or OIDC credentials. It builds only the images
+  # that a target names.
+  branch-build:
+    name: Build ${{ matrix.build.image }}
+    needs: branch-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ${{ fromJSON(needs.branch-plan.outputs.builds) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Read Go version from go.mod
+        id: goversion
+        uses: ./.github/actions/go-version
+
+      - name: Read commit date
+        id: commitdate
+        run: echo "date=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the OCI archive without publishing
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: ${{ matrix.build.context }}
+          file: ${{ matrix.build.file }}
+          build-args: |
+            GO_VERSION=${{ steps.goversion.outputs.version }}
+            GIT_COMMIT=${{ github.sha }}
+            COMMIT_DATE=${{ steps.commitdate.outputs.date }}
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
+          outputs: type=oci,dest=image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: branch-image-${{ matrix.build.image }}
+          path: image.tar
+          compression-level: 0
+          retention-days: 1
+
+  branch-push:
+    name: Push ${{ matrix.push.source }} (${{ matrix.push.name }})
+    needs: [branch-plan, branch-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # No checkout and no repository scripts: this job holds an AWS role.
+    environment: ${{ matrix.push.environment }}
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        push: ${{ fromJSON(needs.branch-plan.outputs.pushes) }}
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@254c19bd240aabef8777f48595e9d2d7b972184b # v6.2.1
+        with:
+          role-to-assume: ${{ matrix.push.role }}
+          aws-region: ${{ matrix.push.region }}
+
+      - name: Log into ECR
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2.1.6
+
+      # crane runs with AWS credentials, so install a pinned release and verify
+      # its checksum.
+      - name: Install crane
+        env:
+          CRANE_VERSION: v0.22.1
+          # sha256 of go-containerregistry_Linux_x86_64.tar.gz from the release's checksums.txt.
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          set -euo pipefail
+          TARBALL=go-containerregistry_Linux_x86_64.tar.gz
+          DIR="$RUNNER_TEMP/crane"
+          mkdir -p "$DIR"
+          curl -fsSL --retry 5 -o "$DIR/$TARBALL" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/$TARBALL"
+          echo "$CRANE_SHA256  $DIR/$TARBALL" | sha256sum --check --strict
+          tar -xzf "$DIR/$TARBALL" -C "$DIR" crane
+          echo "$DIR" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: branch-image-${{ matrix.push.source }}
+          path: ${{ runner.temp }}/image
+
+      - name: Push the image
+        env:
+          ARCHIVE: ${{ runner.temp }}/image/image.tar
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          IMAGE: ${{ matrix.push.image }}
+        run: |
+          set -euo pipefail
+          LAYOUT="$RUNNER_TEMP/oci-layout"
+          mkdir -p "$LAYOUT"
+          tar -xf "$ARCHIVE" -C "$LAYOUT"
+          # The archive is an OCI image layout with one multi-platform index.
+          if ! DIGEST=$(jq -er '.manifests | if length == 1 then .[0].digest else error("expected one index") end' "$LAYOUT/index.json"); then
+            echo "::error::The image archive does not hold exactly one image index"
+            exit 1
+          fi
+          # The ECR repository can be immutable. The tag is the commit SHA, so an
+          # existing tag is an earlier build of the same commit, for example from
+          # another branch: keep it.
+          if ECR_DIGEST=$(aws ecr describe-images --repository-name "${IMAGE#*/}" --image-ids "imageTag=$SHA" \
+              --query 'imageDetails[0].imageDigest' --output text 2>"$RUNNER_TEMP/describe.err"); then
+            if [[ "$ECR_DIGEST" != "$DIGEST" ]]; then
+              echo "::warning::$IMAGE:$SHA exists with digest $ECR_DIGEST, but this build is $DIGEST. The existing image stays."
+            else
+              echo "::notice::$IMAGE:$SHA already exists with this digest; skipping the push"
+            fi
+            exit 0
+          elif ! grep -q ImageNotFoundException "$RUNNER_TEMP/describe.err"; then
+            cat "$RUNNER_TEMP/describe.err" >&2
+            exit 1
+          fi
+          DST="$IMAGE:$SHA"
+          # Without --index, crane pushes the one entry of the layout (the
+          # multi-platform index) as it is, so the digest stays the same.
+          crane push "$LAYOUT" "$DST"
+          DST_DIGEST=$(crane digest "$DST")
+          if [[ "$DIGEST" != "$DST_DIGEST" ]]; then
+            echo "::error::Digest mismatch after the push: built $DIGEST, but $DST is $DST_DIGEST"
+            exit 1
+          fi
+          {
+            echo "## Image"
+            echo
+            echo "Built \`$BRANCH\` at \`$SHA\` and pushed"
+            echo
+            echo '```'
+            echo "$DST@$DST_DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
