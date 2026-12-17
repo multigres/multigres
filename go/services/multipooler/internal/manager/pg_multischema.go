@@ -133,8 +133,8 @@ func (pm *MultipoolerManager) isCatalogShard() bool {
 // Currently this is the shared multigres.shard_ref type, backend_vpid, the
 // heartbeat table's newer columns and the probe role's read grant on it on every
 // shard, plus, on the catalog shard, the versioned sharding catalog
-// (ensureCatalogSchema, which is idempotent via its format version rather than
-// IF NOT EXISTS) and the migrator's schema that depends on it
+// (ensureCatalogSchema, which converges it to its declaration and runs its
+// numbered migrations once) and the migrator's schema that depends on it
 // (ensureCatalogMigrationSchema), both skipped by ensureCatalogShard when
 // catalog_state records that this binary already applied them; add future
 // late-added sidecar tables here as they arise.
