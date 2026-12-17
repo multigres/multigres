@@ -18,7 +18,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -55,15 +54,11 @@ type Executor struct {
 	logger    *slog.Logger
 	planCache *plancache.PlanCache
 
-	// routingSnapshots and fenceWaitWindow drive the retry of a statement a
-	// fenced pooler refused (see runFenced and SetFenceRetry).
-	routingSnapshots RoutingSnapshots
-	fenceWaitWindow  time.Duration
-
-	// planEpochs is, for each database, the plan_epoch ObservePlanEpoch was
-	// last given. Guarded by planEpochsMu.
-	planEpochsMu sync.Mutex
-	planEpochs   map[string]int64
+	// catalog and fenceWaitWindow drive the retry of a statement a pooler
+	// refused (see runFenced and SetCatalog); plans record the plan_epoch of
+	// the catalog's DatabaseSchema.
+	catalog         Catalog
+	fenceWaitWindow time.Duration
 
 	metrics *executorMetrics
 }
@@ -98,41 +93,37 @@ func (e *Executor) SetTableGroupAdmin(admin engine.TableGroupAdmin) {
 	e.planner.SetTableGroupAdmin(admin)
 }
 
+// SetCatalog sets the catalog a refused statement waits on and plans record
+// the plan_epoch of, and window, which bounds the total wait of one
+// statement, and has the catalog invalidate the plan cache on every
+// plan_epoch change (InvalidatePlanCache). A window that is not positive
+// means a refused statement is retried once, and only when the installed
+// snapshot already shows its fence lifted, or its plan_epoch caught up. Must
+// be called before connections are accepted. Without it statements run once
+// and plans record plan_epoch 0: a gateway with a single pooler (minigres)
+// has nothing an operation could fence or move.
+func (e *Executor) SetCatalog(catalog Catalog, window time.Duration) {
+	e.catalog = catalog
+	e.fenceWaitWindow = window
+	catalog.OnPlanEpochChange(e.InvalidatePlanCache)
+}
+
 // InvalidatePlanCache discards every cached plan, so the next request for
 // any statement is re-planned from scratch. Call this whenever a dynamic
 // flag that affects planning decisions (e.g. enable-slot-based-replication)
 // changes value — see SetSlotBasedReplicationEnabled.
+//
+// The catalog also calls it when a database's plan_epoch changes, once the
+// database's DatabaseSchema with the new plan_epoch is current (SetCatalog
+// registers it, Catalog.OnPlanEpochChange): every cached plan of the database
+// was built under another plan_epoch, and a change is rare enough that the
+// other databases' plans can go too. A plan built before the invalidation
+// never enters the cache after it: the planner reads the cache's epoch, then
+// the plan_epoch, and Put drops a plan read under an older cache epoch. If
+// the planner read the invalidated epoch, the DatabaseSchema it was
+// invalidated for was already current, so it read that plan_epoch too.
 func (e *Executor) InvalidatePlanCache() {
 	e.planCache.Invalidate()
-}
-
-// ObservePlanEpoch is given the plan_epoch of each sharding catalog snapshot
-// installed for database, after it is installed. When it is not the one last
-// given for database, it invalidates the whole plan cache: every cached plan
-// of database was built under another plan_epoch, and a bump is rare enough
-// that the other databases' plans can go too. Plans built before a database's
-// first snapshot record 0, which no catalog has, so that snapshot invalidates
-// them too.
-//
-// A plan built before the invalidation never enters the cache after it: the
-// planner reads the cache's epoch, then the plan_epoch, and Put drops a plan
-// read under an older cache epoch. If the planner read the invalidated epoch,
-// the snapshot it was invalidated for was already installed, so it read that
-// snapshot's plan_epoch too. Between the install and the invalidation, a cached
-// plan of the older plan_epoch can still be served; its pooler calls carry that
-// plan_epoch, so a pooler that has learned the new one refuses them with MTF03,
-// and the retry finds the cache invalidated.
-func (e *Executor) ObservePlanEpoch(database string, planEpoch int64) {
-	e.planEpochsMu.Lock()
-	prev := e.planEpochs[database]
-	if e.planEpochs == nil {
-		e.planEpochs = map[string]int64{}
-	}
-	e.planEpochs[database] = planEpoch
-	e.planEpochsMu.Unlock()
-	if prev != planEpoch {
-		e.planCache.Invalidate()
-	}
 }
 
 // NewExecutor creates a new executor instance.
@@ -244,7 +235,7 @@ func (e *Executor) resolvePlan(
 	// any other statement whose plan depends on live connection state.
 	//
 	// Both epochs are read before planning, the cache's first (see
-	// ObservePlanEpoch for why that order).
+	// InvalidatePlanCache for why that order).
 	epochAtPlan := e.planCache.Epoch()
 	planEpoch := e.currentPlanEpoch(conn.Database())
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
@@ -288,7 +279,7 @@ func (e *Executor) resolvePlan(
 	// the captured epoch — now behind the current one — means the entry is
 	// immediately stale on the next Get, instead of Put silently caching a
 	// decision made under a policy that no longer holds. A plan_epoch change
-	// invalidates the cache the same way (ObservePlanEpoch), and the plan
+	// invalidates the cache the same way (InvalidatePlanCache), and the plan
 	// carries the plan_epoch read before planning, so its pooler calls are
 	// refused with MTF03 if one changed while it was built.
 	plan, err := e.planner.Plan(normalizedSQL, normResult.NormalizedAST, conn, planner.PlanOptions{})
