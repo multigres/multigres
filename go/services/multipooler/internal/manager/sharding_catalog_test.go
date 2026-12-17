@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -34,7 +33,7 @@ const (
 	otherOp  = "22222222-2222-2222-2222-222222222222"
 )
 
-// Tablegroup and shard ids of testRoutingCatalog.
+// Tablegroup and shard ids of testShardingCatalog.
 const (
 	tgDefault  = 1
 	tgSrc      = 2
@@ -53,12 +52,12 @@ const (
 	testRoutingV0 = 5
 )
 
-// testRoutingCatalog is a catalog with no fences: the default tablegroup,
+// testShardingCatalog is a catalog with no fences: the default tablegroup,
 // srctg, commerce (two active shards and a split of the first in preparation)
 // and orders (one active shard and a split in preparation). operation is
 // unfinished.
-func testRoutingCatalog() *routingCatalog {
-	cat := &routingCatalog{
+func testShardingCatalog() *shardingCatalog {
+	cat := &shardingCatalog{
 		routingVersion: testRoutingV0,
 		tablegroups: map[int64]*catalogTablegroup{
 			tgDefault:  {id: tgDefault, name: "default", state: "active"},
@@ -66,8 +65,8 @@ func testRoutingCatalog() *routingCatalog {
 			tgCommerce: {id: tgCommerce, name: "commerce", state: "active"},
 			tgOrders:   {id: tgOrders, name: "orders", state: "active"},
 		},
-		shards:    map[int64]*catalogShard{},
-		operation: &routingOperation{state: "preparing"},
+		shards:         map[int64]*catalogShard{},
+		operationState: new("preparing"),
 	}
 	for _, s := range []*catalogShard{
 		{id: shardDefault, tablegroupID: tgDefault, name: "0-inf", state: "active"},
@@ -80,11 +79,6 @@ func testRoutingCatalog() *routingCatalog {
 		{id: shardO0080, tablegroupID: tgOrders, name: "0-80", state: "preparing"},
 		{id: shardO80Inf, tablegroupID: tgOrders, name: "80-inf", state: "preparing"},
 	} {
-		kr, err := keyrange.ParseShardName(s.name)
-		if err != nil {
-			panic(err)
-		}
-		s.keyRange = kr
 		cat.shards[s.id] = s
 	}
 	return cat
@@ -106,27 +100,27 @@ func requireRoutingCode(t *testing.T, err error, code mtrpcpb.Code, contains str
 	assert.Contains(t, err.Error(), contains)
 }
 
-// fakeRoutingTx answers the routing catalog's reads from canned results and
+// fakeCatalogTx answers the routing catalog's reads from canned results and
 // records every statement with its arguments.
-type fakeRoutingTx struct {
+type fakeCatalogTx struct {
 	results map[string]*sqltypes.Result
-	calls   []fakeRoutingCall
+	calls   []fakeCatalogCall
 	// insertedFences counts insertFenceSQL calls, each of which returns fence
 	// id 500 plus its count.
 	insertedFences int64
 }
 
-type fakeRoutingCall struct {
+type fakeCatalogCall struct {
 	sql  string
 	args []any
 }
 
-func (f *fakeRoutingTx) Query(ctx context.Context, sql string) (*sqltypes.Result, error) {
+func (f *fakeCatalogTx) Query(ctx context.Context, sql string) (*sqltypes.Result, error) {
 	return f.QueryArgs(ctx, sql)
 }
 
-func (f *fakeRoutingTx) QueryArgs(_ context.Context, sql string, args ...any) (*sqltypes.Result, error) {
-	f.calls = append(f.calls, fakeRoutingCall{sql: sql, args: args})
+func (f *fakeCatalogTx) QueryArgs(_ context.Context, sql string, args ...any) (*sqltypes.Result, error) {
+	f.calls = append(f.calls, fakeCatalogCall{sql: sql, args: args})
 	if sql == insertFenceSQL {
 		f.insertedFences++
 		return mock.MakeQueryResult([]string{"fence_id"}, [][]any{{500 + f.insertedFences}}), nil
@@ -137,12 +131,12 @@ func (f *fakeRoutingTx) QueryArgs(_ context.Context, sql string, args ...any) (*
 	return mock.MakeQueryResult(nil, nil), nil
 }
 
-func (f *fakeRoutingTx) Commit(context.Context) error   { return nil }
-func (f *fakeRoutingTx) Rollback(context.Context) error { return nil }
+func (f *fakeCatalogTx) Commit(context.Context) error   { return nil }
+func (f *fakeCatalogTx) Rollback(context.Context) error { return nil }
 
 // writes returns the recorded statements after the catalog reads.
-func (f *fakeRoutingTx) writes() []fakeRoutingCall {
-	var out []fakeRoutingCall
+func (f *fakeCatalogTx) writes() []fakeCatalogCall {
+	var out []fakeCatalogCall
 	for _, c := range f.calls {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectOperationSQL, selectFencesSQL, selectFenceAcksSQL, selectShardPrimariesSQL,
@@ -159,16 +153,16 @@ func (f *fakeRoutingTx) writes() []fakeRoutingCall {
 // as writeCatalog would pass them.
 var testRoutingCurrent = catalogVersions{routingVersion: 5, planEpoch: 2}
 
-// newFakeRoutingTx returns the catalog reads of a catalog with the default
+// newFakeCatalogTx returns the catalog reads of a catalog with the default
 // tablegroup, srctg and a two-shard commerce, and the import operation with
 // FENCED fences on all three tablegroups.
-func newFakeRoutingTx() *fakeRoutingTx {
-	return &fakeRoutingTx{results: routingCatalogResults()}
+func newFakeCatalogTx() *fakeCatalogTx {
+	return &fakeCatalogTx{results: shardingCatalogResults()}
 }
 
-// routingCatalogResults returns newFakeRoutingTx's canned results, keyed by
+// shardingCatalogResults returns newFakeCatalogTx's canned results, keyed by
 // the query that reads them.
-func routingCatalogResults() map[string]*sqltypes.Result {
+func shardingCatalogResults() map[string]*sqltypes.Result {
 	return map[string]*sqltypes.Result{
 		selectTablegroupsSQL: mock.MakeQueryResult([]string{"tablegroup_id", "name", "state"}, [][]any{
 			{1, "default", "active"}, {2, "srctg", "active"}, {3, "commerce", "active"},
@@ -237,9 +231,9 @@ func (env *tableGroupTestEnv) expectCatalogWrite(results map[string]*sqltypes.Re
 	env.expectCommit()
 }
 
-func TestLoadRoutingCatalog(t *testing.T) {
-	tx := newFakeRoutingTx()
-	cat, err := loadRoutingCatalog(context.Background(), tx, testRoutingCurrent, importOp)
+func TestLoadShardingCatalog(t *testing.T) {
+	tx := newFakeCatalogTx()
+	cat, err := loadShardingCatalog(context.Background(), tx, testRoutingCurrent, importOp)
 	require.NoError(t, err)
 
 	for _, c := range tx.calls {
@@ -247,27 +241,18 @@ func TestLoadRoutingCatalog(t *testing.T) {
 	}
 	assert.Equal(t, int64(5), cat.routingVersion)
 	assert.Equal(t, "srctg", cat.tablegroups[2].name)
-	assert.Equal(t, "0-80", keyrange.ShardName(cat.shards[11].keyRange))
-	assert.Equal(t, "80-inf", keyrange.ShardName(cat.shards[12].keyRange))
-	assert.Equal(t, &routingOperation{state: "preparing"}, cat.operation)
+	assert.Equal(t, "0-80", cat.shards[11].name)
+	assert.Equal(t, "80-inf", cat.shards[12].name)
+	assert.Equal(t, new("preparing"), cat.operationState)
 	assert.Len(t, cat.fences, 3)
 }
 
-func TestLoadRoutingCatalog_RejectsANonCanonicalShardName(t *testing.T) {
-	tx := newFakeRoutingTx()
-	tx.results[selectShardsSQL] = mock.MakeQueryResult([]string{"shard_id", "tablegroup_id", "shard_name", "state"}, [][]any{
-		{11, 3, "00-80", "active"},
-	})
-	_, err := loadRoutingCatalog(context.Background(), tx, testRoutingCurrent, importOp)
-	require.ErrorContains(t, err, "shard 11 has an invalid name")
-}
-
 // An operation id that is not a uuid never reaches the ::uuid cast.
-func TestLoadRoutingCatalog_InvalidOperationID(t *testing.T) {
-	tx := newFakeRoutingTx()
-	cat, err := loadRoutingCatalog(context.Background(), tx, testRoutingCurrent, "nope")
+func TestLoadShardingCatalog_InvalidOperationID(t *testing.T) {
+	tx := newFakeCatalogTx()
+	cat, err := loadShardingCatalog(context.Background(), tx, testRoutingCurrent, "nope")
 	require.NoError(t, err)
-	assert.Nil(t, cat.operation)
+	assert.Nil(t, cat.operationState)
 	for _, c := range tx.calls {
 		assert.NotEqual(t, selectOperationSQL, c.sql)
 	}

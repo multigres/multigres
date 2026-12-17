@@ -19,18 +19,16 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 )
 
-// The routing catalog is the part of the sharding catalog that fence writes
-// validate against (admission_fences.go), read on the catalog shard's primary.
-// Every fence write is a writeCatalog writer (routing_snapshot.go), so it
-// loads the routing catalog with the catalog_state row already locked: the
-// validation sees a catalog no other writer is changing.
+// The rows of the sharding catalog that catalog writes validate against
+// (admission_fences.go), read on the catalog shard's primary. Every catalog
+// write is a writeCatalog writer (routing_snapshot.go), so it loads them with
+// the catalog_state row already locked: the validation sees a catalog no other
+// writer is changing.
 
 // The multigres.operation states of an operation that has finished, whatever
 // its kind. A cancelled operation ends failed.
@@ -46,8 +44,6 @@ var terminalOperationStates = []string{opStateDone, opStateFailed}
 const (
 	selectTablegroupsSQL = `SELECT tablegroup_id, name, state FROM multigres.tablegroup`
 
-	// A shard's key range is read from its name, which the catalog keeps
-	// equal to keyrange.ShardName of range_start and range_end.
 	selectShardsSQL = `SELECT shard_id, tablegroup_id, shard_name, state FROM multigres.shard`
 
 	// FOR SHARE keeps the operation's state from changing until the fence
@@ -68,25 +64,20 @@ type catalogShard struct {
 	tablegroupID int64
 	name         string
 	state        string
-	keyRange     *clustermetadatapb.KeyRange
 }
 
-// routingOperation is the multigres.operation row of the operation a change
-// belongs to.
-type routingOperation struct {
-	state string
-}
-
-// routingCatalog is the part of the catalog that fence validation reads, as
-// loaded inside the writing transaction (see loadRoutingCatalog).
-type routingCatalog struct {
+// shardingCatalog is the part of the sharding catalog that catalog writes
+// validate against, as loaded inside the writing transaction (see
+// loadShardingCatalog).
+type shardingCatalog struct {
 	routingVersion int64
 
 	tablegroups map[int64]*catalogTablegroup
 	shards      map[int64]*catalogShard
 
-	// operation is the changed operation's row, or nil if it does not exist.
-	operation *routingOperation
+	// operationState is the state of the changed operation, or nil if it does
+	// not exist.
+	operationState *string
 
 	// fences is every admission fence, in fence_id order.
 	fences []catalogFence
@@ -114,10 +105,10 @@ func canonicalOperationID(id string) string {
 	return u.String()
 }
 
-// loadRoutingCatalog reads what fence validation needs, in a transaction that
-// holds the catalog_state lock at current.
-func loadRoutingCatalog(ctx context.Context, tx executor.InternalTx, current catalogVersions, operationID string) (*routingCatalog, error) {
-	cat := &routingCatalog{
+// loadShardingCatalog reads what a catalog write validates against, in a
+// transaction that holds the catalog_state lock at current.
+func loadShardingCatalog(ctx context.Context, tx executor.InternalTx, current catalogVersions, operationID string) (*shardingCatalog, error) {
+	cat := &shardingCatalog{
 		routingVersion: current.routingVersion,
 		tablegroups:    map[int64]*catalogTablegroup{},
 		shards:         map[int64]*catalogShard{},
@@ -144,9 +135,6 @@ func loadRoutingCatalog(ctx context.Context, tx executor.InternalTx, current cat
 		if err := executor.ScanRow(row, &s.id, &s.tablegroupID, &s.name, &s.state); err != nil {
 			return nil, mterrors.Wrap(err, "failed to read shard")
 		}
-		if s.keyRange, err = keyrange.ParseShardName(s.name); err != nil {
-			return nil, mterrors.Wrapf(err, "shard %d has an invalid name", s.id)
-		}
 		cat.shards[s.id] = s
 	}
 
@@ -162,17 +150,17 @@ func loadRoutingCatalog(ctx context.Context, tx executor.InternalTx, current cat
 			return nil, mterrors.Wrap(err, "failed to read operation")
 		}
 		if len(result.Rows) > 0 {
-			op := &routingOperation{}
-			if err := executor.ScanRow(result.Rows[0], &op.state); err != nil {
+			var state string
+			if err := executor.ScanRow(result.Rows[0], &state); err != nil {
 				return nil, mterrors.Wrap(err, "failed to read operation")
 			}
-			cat.operation = op
+			cat.operationState = &state
 		}
 	}
 	return cat, nil
 }
 
-func (cat *routingCatalog) tablegroupByName(name string) *catalogTablegroup {
+func (cat *shardingCatalog) tablegroupByName(name string) *catalogTablegroup {
 	for _, tg := range cat.tablegroups {
 		if tg.name == name {
 			return tg
@@ -181,7 +169,7 @@ func (cat *routingCatalog) tablegroupByName(name string) *catalogTablegroup {
 	return nil
 }
 
-func (cat *routingCatalog) shardByName(tablegroupID int64, name string) *catalogShard {
+func (cat *shardingCatalog) shardByName(tablegroupID int64, name string) *catalogShard {
 	for _, s := range cat.shards {
 		if s.tablegroupID == tablegroupID && s.name == name {
 			return s

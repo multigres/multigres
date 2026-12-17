@@ -40,8 +40,8 @@ import (
 // routing_version it commits at; FenceScopes moves it to FENCED once every
 // shard in its scope has acknowledged it (fence_coordinator.go); lifting it
 // deletes the row and its acks. Fence writes are writeCatalog writers,
-// validated here against a routingCatalog loaded under the catalog_state row
-// lock (routing_catalog.go). One change fences or unfences a list of scopes,
+// validated here against a shardingCatalog loaded under the catalog_state row
+// lock (sharding_catalog.go). One change fences or unfences a list of scopes,
 // all or nothing, at one routing version.
 //
 // Only an unfinished operation holds fences: a fence can be raised only by an
@@ -195,7 +195,7 @@ func (pm *MultipoolerManager) changeFences(ctx context.Context, change fenceChan
 // their acks.
 func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64, change fenceChange) (catalogChange, fenceChangeResult, error) {
 	change.operationID = canonicalOperationID(change.operationID)
-	cat, err := loadRoutingCatalog(ctx, tx, current, change.operationID)
+	cat, err := loadShardingCatalog(ctx, tx, current, change.operationID)
 	if err != nil {
 		return catalogNoSnapshotChange, fenceChangeResult{}, err
 	}
@@ -262,7 +262,7 @@ func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catal
 //
 // A fence is checked against the catalog's routing version; a lift only
 // against the versions of the fences it lifts (see the comment at the lift).
-func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error) {
+func planFenceChange(cat *shardingCatalog, change fenceChange) (fencePlan, error) {
 	if err := checkFenceChangeRequest(change); err != nil {
 		return fencePlan{}, err
 	}
@@ -337,12 +337,12 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 			"routing version is %d, expected %d", cat.routingVersion, change.expectedRoutingVersion)
 	}
 
-	if cat.operation == nil {
+	if cat.operationState == nil {
 		return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "operation %s does not exist", change.operationID)
 	}
-	if slices.Contains(terminalOperationStates, cat.operation.state) {
+	if slices.Contains(terminalOperationStates, *cat.operationState) {
 		return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-			"operation %s is %s and may not change fences", change.operationID, cat.operation.state)
+			"operation %s is %s and may not change fences", change.operationID, *cat.operationState)
 	}
 
 	for _, r := range scopes {
@@ -362,7 +362,7 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 
 // fencedByOther refuses to fence a scope that overlaps f, a fence of another
 // operation.
-func (cat *routingCatalog) fencedByOther(f catalogFence) error {
+func (cat *shardingCatalog) fencedByOther(f catalogFence) error {
 	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 		"%s is fenced by operation %s, which has not finished", cat.describeFenceScope(f.scope), f.operationID)
 }
@@ -400,7 +400,7 @@ func (s fenceScopeSpec) String() string {
 }
 
 // fenceAt returns the fence row at exactly scope, or nil.
-func (cat *routingCatalog) fenceAt(scope fenceScope) *catalogFence {
+func (cat *shardingCatalog) fenceAt(scope fenceScope) *catalogFence {
 	for i := range cat.fences {
 		if cat.fences[i].scope == scope {
 			return &cat.fences[i]
@@ -410,7 +410,7 @@ func (cat *routingCatalog) fenceAt(scope fenceScope) *catalogFence {
 }
 
 // describeFenceScope names scope for error messages.
-func (cat *routingCatalog) describeFenceScope(scope fenceScope) string {
+func (cat *shardingCatalog) describeFenceScope(scope fenceScope) string {
 	desc := fmt.Sprintf("tablegroup %q", cat.tablegroups[scope.tablegroupID].name)
 	if s, ok := cat.shards[scope.shardID]; ok {
 		desc = fmt.Sprintf("shard %q of %s", s.name, desc)
