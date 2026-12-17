@@ -851,6 +851,17 @@ export class Snapshot extends Message<Snapshot> {
    */
   fences: Fence[] = [];
 
+  /**
+   * home_tablegroup_id is the database's home: the tablegroup that serves the
+   * statements no table places. 0 means the default tablegroup. The catalog
+   * itself stays on the default tablegroup whatever the home is, so a reader
+   * sends catalog reads and control statements there. An import moves the
+   * home to its source while it imports, and back when it switches.
+   *
+   * @generated from field: int64 home_tablegroup_id = 10;
+   */
+  homeTablegroupId = protoInt64.zero;
+
   constructor(data?: PartialMessage<Snapshot>) {
     super();
     proto3.util.initPartial(data, this);
@@ -868,6 +879,7 @@ export class Snapshot extends Message<Snapshot> {
     { no: 7, name: "shard_keys", kind: "message", T: ShardKey, repeated: true },
     { no: 8, name: "routing_rules", kind: "message", T: RoutingRule, repeated: true },
     { no: 9, name: "fences", kind: "message", T: Fence, repeated: true },
+    { no: 10, name: "home_tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Snapshot {

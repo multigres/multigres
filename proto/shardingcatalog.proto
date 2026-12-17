@@ -218,4 +218,10 @@ message Snapshot {
   repeated ShardKey shard_keys = 7;
   repeated RoutingRule routing_rules = 8;
   repeated Fence fences = 9;
+  // home_tablegroup_id is the database's home: the tablegroup that serves the
+  // statements no table places. 0 means the default tablegroup. The catalog
+  // itself stays on the default tablegroup whatever the home is, so a reader
+  // sends catalog reads and control statements there. An import moves the
+  // home to its source while it imports, and back when it switches.
+  int64 home_tablegroup_id = 10;
 }

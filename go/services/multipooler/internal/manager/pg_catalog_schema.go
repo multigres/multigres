@@ -450,6 +450,10 @@ var catalogTables = []string{
 	pooler_id        text   NOT NULL,
 	registered_at    timestamptz NOT NULL DEFAULT now()
 )`,
+	// home_tablegroup_id is the database's home: the tablegroup that serves
+	// the statements no table places (home_tablegroup.go). NULL is the
+	// default tablegroup. The foreign key keeps the home from being dropped.
+	`ALTER TABLE multigres.catalog_state ADD COLUMN IF NOT EXISTS home_tablegroup_id bigint REFERENCES multigres.tablegroup (tablegroup_id)`,
 }
 
 // catalogSeed inserts the catalog's initial rows. Every insert is idempotent

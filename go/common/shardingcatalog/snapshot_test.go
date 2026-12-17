@@ -294,6 +294,15 @@ func TestNew_Rejects(t *testing.T) {
 		{"partial layout on a creating tablegroup", func(t *testing.T, p *pb.Snapshot) {
 			p.Shards[4].State = shardActive
 		}, `active shards of tablegroup "analytics"`},
+		{"home that does not exist", func(t *testing.T, p *pb.Snapshot) {
+			p.HomeTablegroupId = 99
+		}, "the home tablegroup 99 does not exist"},
+		{"home that is not active", func(t *testing.T, p *pb.Snapshot) {
+			p.HomeTablegroupId = 3
+		}, `the home tablegroup "analytics" is`},
+		{"sharded home", func(t *testing.T, p *pb.Snapshot) {
+			p.HomeTablegroupId = 2
+		}, `the home tablegroup "commerce" must have the single active shard 0-inf`},
 		{"missing default", func(t *testing.T, p *pb.Snapshot) {
 			p.Tablegroups[0].Name = "base"
 		}, "the default tablegroup is missing"},
@@ -457,6 +466,20 @@ func TestSnapshot_RoutingRulesInIDOrder(t *testing.T) {
 		ids = append(ids, r.ID())
 	}
 	assert.Equal(t, []int64{40, 41, 42}, ids, "shard and table rules together, ordered by id")
+}
+
+func TestSnapshot_Home(t *testing.T) {
+	p := validSnapshot(t)
+	s, err := New(p)
+	require.NoError(t, err)
+	assert.Equal(t, "default", s.Home().Name(), "an unset home is the default tablegroup")
+
+	p.Tablegroups = append(p.Tablegroups, &pb.TableGroup{TablegroupId: 4, Name: "v2", State: tgActive})
+	p.Shards = append(p.Shards, shard(t, 7, 4, "0-inf", shardActive))
+	p.HomeTablegroupId = 4
+	s, err = New(p)
+	require.NoError(t, err)
+	assert.Equal(t, "v2", s.Home().Name())
 }
 
 func TestNew_RoutingRulesRoundTrip(t *testing.T) {
