@@ -208,6 +208,21 @@ transaction left open, or every catalog write waits on it.
   connection that already serves another foreign tablegroup, in any state, is
   also `FAILED_PRECONDITION` (see [Foreign tablegroups](#foreign-tablegroups)).
 
+`CreateTableGroup` also refuses a new managed tablegroup while an import is
+unfinished. An import is a migration whose connection serves a foreign
+tablegroup, and it is unfinished until it is finished or cancelled; a failed
+import still counts. An import copies the source's schemas into the default
+tablegroup only, so a tablegroup created during one would hold none of them.
+The refusal is `FAILED_PRECONDITION`, with an `object_not_in_prerequisite_state`
+(`55000`) diagnostic whose hint says to finish or cancel the import first. The
+check runs in the catalog transaction, after the name is claimed, and locks
+the connections of the foreign tablegroups, so an import whose insert is still
+in flight is seen once it commits. Tablegroups that already exist are not
+affected, `CreateForeignTableGroup` is never refused, and an import created
+after the tablegroup is not refused either. A repeat that joins a creation
+already recorded, or `IF NOT EXISTS` of an existing tablegroup, creates
+nothing and is not checked.
+
 Idempotency on the name:
 
 | Existing row | `CreateTableGroup` or `CreateForeignTableGroup`                                                                                                  | `DropTableGroup` or `DropForeignTableGroup`  |
