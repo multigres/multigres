@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/rpcclient"
@@ -46,6 +45,7 @@ type Config struct {
 	// schema token it reports on the health stream. Zero selects
 	// schematracker.DefaultInterval.
 	SchemaTokenInterval time.Duration
+	BackupControlSocket string
 	PgctldAddr          string // Address of pgctld gRPC service
 	ConsensusEnabled    bool   // Whether consensus gRPC service is enabled
 	// MigrationTargetAdvertiseHost is the gateway address an external source uses
@@ -86,16 +86,6 @@ type Config struct {
 	// PostgresUnrecoverableMinAttempts is the minimum-attempts floor described
 	// above. <= 0 falls back to defaultUnrecoverableMinAttempts.
 	PostgresUnrecoverableMinAttempts int
-
-	// pgBackRest TLS certificate paths for connecting to primary's pgBackRest server
-	PgBackRestCertFile string // TLS client certificate file path
-	PgBackRestKeyFile  string // TLS client key file path
-	PgBackRestCAFile   string // TLS CA certificate file path
-
-	// BackupCipherKeys holds the backup repository cipher keys resolved from
-	// the key file at startup (nil when no key file is configured). Loaded
-	// once at process start, like the postgres password.
-	BackupCipherKeys backup.CipherKeys
 
 	// StaticLeader makes this pooler its shard's leader without consensus, for a
 	// shard served by a single pooler (Minigres). Routing-role derivation uses a

@@ -16,11 +16,10 @@ package backup
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
+
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 
 	"github.com/stretchr/testify/require"
 )
@@ -63,14 +62,11 @@ func TestVerify_ExecPaths(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			binDir := t.TempDir()
-			script := fmt.Sprintf("#!/bin/bash\ncat <<'PGBR_EOF'\n%sPGBR_EOF\nexit %d\n", tt.stdout, tt.exitCode)
-			require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(script), 0o755))
-			t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
-			poolerDir := t.TempDir()
-			e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e, _ := newTestEngine(t, t.TempDir(), "", "", "/tmp/backups")
+			e.settings.Sidecar = func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+				require.Equal(t, pb.Command_COMMAND_VERIFY, req.GetCommand())
+				return exitReply(tt.stdout, "", int32(tt.exitCode))(ctx, req)
+			}
 
 			resp, err := e.Verify(context.Background())
 			if tt.wantErr {

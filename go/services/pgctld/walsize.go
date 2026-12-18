@@ -95,29 +95,38 @@ func clampMB(v, lo, hi uint64) uint64 {
 // supplied. Some unit-test and utility callers generate config before initdb;
 // for an absent pg_control, PostgreSQL's default segment size is used.
 func walSegmentSizeBytes(dataDir string) (uint64, error) {
+	size, err := ObserveWALSegmentSize(context.TODO(), dataDir)
+	if size == nil {
+		return defaultWalSegmentSizeBytes, err
+	}
+	return *size, err
+}
+
+// ObserveWALSegmentSize reads pg_control without a running postmaster.
+func ObserveWALSegmentSize(ctx context.Context, dataDir string) (*uint64, error) {
 	pgControlPath := filepath.Join(dataDir, "global", "pg_control")
 	if _, err := os.Stat(pgControlPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return defaultWalSegmentSizeBytes, nil
+			return nil, nil
 		}
-		return 0, fmt.Errorf("stat %s: %w", pgControlPath, err)
+		return nil, fmt.Errorf("stat %s: %w", pgControlPath, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := executil.Command(ctx, "pg_controldata", dataDir)
 	// pg_controldata localizes its labels. Force stable output for parsing.
 	cmd.AddEnv("LC_ALL=C", "LANG=C")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return 0, fmt.Errorf("pg_controldata %s: %w (output: %s)", dataDir, err, strings.TrimSpace(string(output)))
+		return nil, fmt.Errorf("pg_controldata %s: %w", dataDir, err)
 	}
 
 	segmentBytes, err := parseWalSegmentSizeBytes(string(output))
 	if err != nil {
-		return 0, fmt.Errorf("pg_controldata %s: %w", dataDir, err)
+		return nil, fmt.Errorf("pg_controldata %s: %w", dataDir, err)
 	}
-	return segmentBytes, nil
+	return &segmentBytes, nil
 }
 
 func parseWalSegmentSizeBytes(output string) (uint64, error) {

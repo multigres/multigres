@@ -15,11 +15,14 @@
 package command
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -49,22 +52,23 @@ func AddRestoreWrapperCommand(root *cobra.Command) {
 	})
 }
 
-// runRestoreWrapper is set as restore_command itself (see resetRestoreCommand
-// / the observer catch-up path in the multipooler manager). Postgres invokes
-// restore_command synchronously and has no way to cancel an in-flight
-// invocation on its own — only an external actor with OS-level process access
-// can. This wrapper makes that possible: it records its own PID (stable for
-// its whole lifetime, since it stays alive as a real parent rather than
-// exec-replacing itself) in a pidfile it keeps flock'd until it exits, so
-// StopRestoreCommand signals only a PID whose wrapper is still alive, and it
-// owns making sure the wrapped command's entire process group is actually dead
-// before it exits — callers never need to know pgbackrest's own process
-// structure.
+// runRestoreWrapper tracks the wrapped recovery command and can publish a
+// completed fetch only while its PID file is still current.
 func runRestoreWrapper(cmd *cobra.Command, args []string) error {
 	var pidfile string
 	if len(args) > 0 {
 		pidfile = args[0]
 		args = args[1:]
+	}
+	var publish func() error
+	if len(args) > 0 && args[0] == "--rename" {
+		if len(args) < 3 || args[1] == "" || args[2] == "" || args[1] == args[2] || filepath.Dir(args[1]) != filepath.Dir(args[2]) {
+			return errors.New("--rename requires distinct sibling source and destination paths")
+		}
+		tmp, dest := args[1], args[2]
+		args = args[3:]
+		defer os.Remove(tmp)
+		publish = func() error { return os.Rename(tmp, dest) } //nolint:gosec // G703: explicit sibling paths from the local recovery command.
 	}
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
@@ -73,8 +77,8 @@ func runRestoreWrapper(cmd *cobra.Command, args []string) error {
 		return errors.New("usage: pgctld restore-wrapper <pidfile> -- <command> [args...]")
 	}
 
-	err := runTrackedRestore(pidfile, args)
-	if errors.Is(err, errRestoreCanceled) {
+	err := runTrackedRestoreWithPublish(pidfile, args, publish)
+	if publish == nil && errors.Is(err, errRestoreCanceled) {
 		return nil
 	} // Preserve restore-wrapper's original cancellation contract.
 	return err
@@ -82,7 +86,7 @@ func runRestoreWrapper(cmd *cobra.Command, args []string) error {
 
 var errRestoreCanceled = errors.New("WAL restore canceled")
 
-func runTrackedRestore(pidfile string, args []string) error {
+func runTrackedRestoreWithPublish(pidfile string, args []string, publish func() error) error {
 	// Install the handler before publishing our PID so StopRestoreCommand cannot
 	// terminate the wrapper in the gap between discovering it and signal.Notify.
 	// SIGQUIT is how postgres's immediate shutdown reaches this process group;
@@ -99,7 +103,65 @@ func runTrackedRestore(pidfile string, args []string) error {
 	}
 	defer releasePidfile(pidfile, lock)
 
-	return runWrappedCommand(args[0], args[1:], sigCh)
+	if err := runWrappedCommand(args[0], args[1:], sigCh); err != nil || publish == nil {
+		return err
+	}
+	return publishIfOwner(pidfile, lock, func() error {
+		select {
+		case <-sigCh:
+			return errRestoreCanceled
+		default:
+			return publish()
+		}
+	})
+}
+
+func fetchTrackedWAL(socket, segment, dest, pidfile string) error {
+	ctx, stop := signal.NotifyContext(context.TODO(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	lock, err := publishPidfile(pidfile, os.Getpid())
+	if err != nil {
+		return err
+	}
+	defer releasePidfile(pidfile, lock)
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".multigres-wal-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := sendWAL(ctx, socket, segment, http.MethodGet, tmp); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return publishIfOwner(pidfile, lock, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return os.Rename(tmp.Name(), dest) //nolint:gosec // G703: PostgreSQL supplies the local destination; tmp is its private sibling.
+	})
+}
+
+// publishIfOwner serializes publication against a new invocation taking ownership.
+func publishIfOwner(path string, f *os.File, publish func() error) error {
+	unlock, err := lockPidfileGuard(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ours, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(path) //nolint:gosec // G703: trusted local PID file path.
+	if err != nil || !os.SameFile(ours, current) {
+		return errors.New("restore invocation no longer owns the PID file")
+	}
+	return publish()
 }
 
 // pidfileGuardPath is the sibling file whose lock serializes the steps that

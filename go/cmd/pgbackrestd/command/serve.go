@@ -93,12 +93,14 @@ func newServeCommand(logger func() *slog.Logger, tel *telemetry.Telemetry) *cobr
 	}
 
 	f := cmd.Flags()
+	f.StringVar(&cfg.PgBackRestBinary, "pgbackrest-binary", "", "Absolute pgBackRest executable for local installations")
 	f.StringVar(&cfg.WALSocket, "wal-socket", "/run/pgbackrest-wal/wal.sock", "Unix socket for the WAL archive API")
 	f.StringVar(&cfg.ControlSocket, "control-socket", "/run/pgbackrest-control/control.sock", "Unix socket for the control API")
 	f.StringVar(&cfg.StateDir, "state-dir", "/var/lib/pgbackrestd", "Private state directory")
 	f.StringVar(&cfg.DataVolume, "data-volume", "", "PostgreSQL data volume mount point (required with --s3-ca-file)")
 	f.StringVar(&cfg.PGData, "pgdata", "", "PostgreSQL data directory")
 	f.StringVar(&cfg.PGSocketDir, "pg-socket-dir", "", "PostgreSQL unix socket directory")
+	f.Uint32Var(&cfg.WALSegmentSizeBytes, "wal-segment-size-bytes", 0, "WAL segment size selected by initdb, in bytes")
 	f.IntVar(&cfg.PGPort, "pg-port", 5432, "PostgreSQL port")
 	f.StringVar(&cfg.PGUser, "pg-user", "", "PostgreSQL user")
 	f.StringVar(&cfg.PGPasswordFile, "pg-password-file", "", "File holding the PostgreSQL password")

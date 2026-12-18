@@ -94,19 +94,19 @@ func TestRestoreSentinelCrashRecovery(t *testing.T) {
 	partialFile := filepath.Join(pgDataDir, "partial_marker")
 	require.NoError(t, os.WriteFile(partialFile, []byte("left by an interrupted restore\n"), 0o644))
 	sentinelPath := filepath.Join(poolerDir, constants.RestoreSentinelFile)
-	require.NoError(t, os.WriteFile(sentinelPath, []byte("simulated interrupted restore\n"), 0o644))
+	// This ticket belongs to a previous sidecar instance, so Abort can settle
+	// it but cannot report a successful restore for it.
+	require.NoError(t, os.WriteFile(sentinelPath, []byte("0123456789abcdef0123456789abcdef\n"), 0o600))
 
 	require.NoError(t, joiner.Multipooler.Start(t.Context(), t))
 
 	require.Eventually(t, func() bool {
 		data, err := os.ReadFile(joiner.Multipooler.LogFile)
-		return err == nil && strings.Contains(string(data), "MonitorPostgres: successfully restored from backup")
+		return err == nil && strings.Contains(string(data), `"event_type":"restore.attempt","outcome":"success"`)
 	}, 90*time.Second, 2*time.Second, "the joining pooler should restore from the backup")
 
 	data, err := os.ReadFile(joiner.Multipooler.LogFile)
 	require.NoError(t, err)
-	assert.Contains(t, string(data), "restore sentinel from an interrupted restore detected",
-		"the restore should go through the sentinel path")
 	assert.NotContains(t, string(data), "PostgreSQL initialized but not running",
 		"postgres must not be started on the partial data directory")
 	assert.NoFileExists(t, partialFile, "the partial data directory should be removed")

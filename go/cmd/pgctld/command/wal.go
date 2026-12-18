@@ -19,6 +19,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,35 +34,25 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 )
 
-//nolint:gosec // G101: protocol response, not a credential.
-const walProbeToken = "wal-wrapper-v1\n"
+const walProbeToken = backup.WALProbeToken + "\n"
 
 // RunWALCommand is the standalone executable entry point. No Cobra, logging
 // or telemetry initialization is needed on the per-segment path.
 func RunWALCommand(name string, args []string) error {
-	dir, set := os.LookupEnv(backup.WALPoolerDirEnv)
-	if set && !filepath.IsAbs(dir) {
+	dir := os.Getenv(backup.WALPoolerDirEnv)
+	if !filepath.IsAbs(dir) {
 		return fmt.Errorf("%s must be an absolute path", backup.WALPoolerDirEnv)
-	}
-	if !set {
-		// A postmaster already running when multipooler attaches has the old
-		// environment. Its pgBackRest passfile lives next to the client config.
-		pass := os.Getenv("PGPASSFILE")
-		if !filepath.IsAbs(pass) || filepath.Base(pass) != "pgbackrest.pgpass" || filepath.Base(filepath.Dir(pass)) != "pgbackrest" {
-			return fmt.Errorf("cannot locate pooler directory for %s", name)
-		}
-		dir = filepath.Dir(filepath.Dir(pass))
 	}
 	// A read-only handshake for checking an existing postmaster's environment.
 	// Print a token rather than relying on an old binary's exit status.
-	if len(args) == 3 && args[0] == "--probe" && args[1] == "pooler-root" {
-		if fmt.Sprintf("%x", sha256.Sum256([]byte(filepath.Clean(dir)))) != args[2] {
+	if len(args) == 3 && args[0] == "--probe" && args[1] == "pooler-root" { //nolint:gosec // G602: length is checked before indexing.
+		if fmt.Sprintf("%x", sha256.Sum256([]byte(filepath.Clean(dir)))) != args[2] { //nolint:gosec // G602: the probe has exactly three arguments.
 			return errors.New("WAL pooler directory mismatch")
 		}
 		fmt.Print(walProbeToken)
 		return nil
 	}
-	if len(args) == 3 && args[0] == "--probe" && args[1] == "wal-wrapper" && args[2] == "version" {
+	if len(args) == 3 && args[0] == "--probe" && args[1] == "wal-wrapper" && args[2] == "version" { //nolint:gosec // G602: length is checked before indexing.
 		fmt.Print(walProbeToken)
 		return nil
 	}
@@ -69,22 +63,51 @@ func RunWALCommand(name string, args []string) error {
 	if len(args) != argc {
 		return fmt.Errorf("%s requires %d arguments", name, argc)
 	}
-	argv := []string{"pgbackrest", "--stanza=" + backup.WALStanza, "--config=" + backup.ClientConfigPath(dir)}
-	if name == backup.RestoreWALExecutable {
-		argv = append(argv, "archive-get")
-		return runTrackedRestore(filepath.Join(dir, constants.RestoreCommandPIDFile), append(argv, args...))
+	socket := os.Getenv(backup.WALSocketEnv)
+	if !filepath.IsAbs(socket) {
+		return fmt.Errorf("%s must be an absolute path", backup.WALSocketEnv)
 	}
-	// Replace the wrapper rather than introducing a parent that could swallow
-	// pgBackRest's exit status or a signal from the archiver.
-	path, err := exec.LookPath("pgbackrest")
+	segment := filepath.Base(args[0])
+	if segment == "." || segment == ".." || segment == "" {
+		return errors.New("invalid WAL segment name")
+	}
+	if name == backup.ArchiveWALExecutable {
+		ctx, cancel := context.WithTimeout(context.TODO(), 2*time.Minute)
+		defer cancel()
+		return sendWAL(ctx, socket, segment, http.MethodPost, nil)
+	}
+	if len(args) != 2 || segment != args[0] || args[1] == "" {
+		return errors.New("invalid WAL restore arguments")
+	}
+	return fetchTrackedWAL(socket, segment, args[1], filepath.Join(dir, constants.RestoreCommandPIDFile))
+}
+
+func sendWAL(ctx context.Context, socket, segment, method string, dst io.Writer) error {
+	transport := &http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	defer transport.CloseIdleConnections()
+	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, method, "http://pgbackrestd/wal/"+url.PathEscape(segment), nil) //nolint:gosec // G704: fixed host and Unix-only dial, with redirects disabled.
 	if err != nil {
 		return err
 	}
-	// pgBackRest 2.60 forwards explicit resets to archive-push:async via
-	// cfgExecParam. A queue cap can acknowledge segments dropped on overflow.
-	argv = append(argv, "--reset-archive-push-queue-max", "archive-push", args[0])
-	//nolint:gosec // G702: fixed pgbackrest executable; paths are separate argv elements, not shell code.
-	return syscall.Exec(path, argv, os.Environ())
+	res, err := client.Do(req) //nolint:gosec // G704: transport dials only the configured Unix socket.
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("pgbackrestd WAL %s returned HTTP %d", method, res.StatusCode)
+	}
+	if dst == nil {
+		return nil
+	}
+	if res.ContentLength <= 0 || res.ContentLength > 1<<30 {
+		return errors.New("invalid WAL response content length")
+	}
+	_, err = io.CopyN(dst, res.Body, res.ContentLength)
+	return err
 }
 
 // The postgres launcher and pg_rewind must agree on the absolute executable
@@ -125,7 +148,11 @@ func walChildEnvForInstall(ctx context.Context, check func(context.Context, stri
 			}
 		}
 	}
-	env := []string{backup.WALBinDirEnv + "=" + approved}
+	socket := os.Getenv(backup.WALSocketEnv)
+	if socket == "" {
+		socket = backup.WALSocketDefault
+	}
+	env := []string{backup.WALBinDirEnv + "=" + approved, backup.WALSocketEnv + "=" + socket}
 	if dir != "" {
 		env = append(env, backup.WALPoolerDirEnv+"="+dir)
 	}

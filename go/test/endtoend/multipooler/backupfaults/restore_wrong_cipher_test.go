@@ -102,13 +102,11 @@ func TestJoin_FailsWithWrongCipherKey(t *testing.T) {
 		[]byte(`{"1": "this-is-not-the-real-passphrase"}`), 0o600))
 
 	// Provision a second pooler pointed at the wrong key. CreateMultipoolerInstance
-	// does not inherit the shared (real) key flag, so the wrong key is the only
-	// --pgbackrest-cipher-key-file it sees.
+	// uses the wrong passphrase only for the joining sidecar.
 	const joinerName = "pooler-2"
 	joiner := setup.CreateMultipoolerInstance(t, joinerName,
 		utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t))
-	joiner.Multipooler.ExtraArgs = append(joiner.Multipooler.ExtraArgs,
-		"--pgbackrest-cipher-key-file", wrongKeyFile)
+	joiner.Pgctld.PgBackRestCipherFile = wrongKeyFile
 
 	require.NoError(t, joiner.Pgctld.Start(t.Context(), t))
 	require.NoError(t, joiner.Multipooler.Start(t.Context(), t))

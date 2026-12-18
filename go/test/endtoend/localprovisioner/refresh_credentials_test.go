@@ -16,265 +16,315 @@ package localprovisioner
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/tls"
+	"encoding/pem"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/backup/s3endpoint"
+	"github.com/multigres/multigres/go/common/constants"
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
+	rpc "github.com/multigres/multigres/go/pb/pgbackrestdservice/pgbackrestdserviceconnect"
+	"github.com/multigres/multigres/go/test/s3mock"
 	"github.com/multigres/multigres/go/test/utils"
 	"github.com/multigres/multigres/go/tools/executil"
 )
 
-// readCredentialsFile reads and returns the contents of the credentials file
-func readCredentialsFile(path string) (map[string]string, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	credentials := make(map[string]string)
-	for line := range strings.SplitSeq(string(content), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			credentials[parts[0]] = parts[1]
-		}
-	}
-
-	return credentials, nil
-}
-
-// TestCredentialRefreshIntegration tests the end-to-end credential refresh workflow
+// TestCredentialRefreshIntegration tests credential publication by the local CLI.
 func TestCredentialRefreshIntegration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping credential refresh integration test in short mode")
 	}
-
-	// Setup test directory
-	tempDir, err := os.MkdirTemp("/tmp", "multigres_cred_refresh_test_")
+	dir, err := os.MkdirTemp("/tmp", "br-refresh-")
 	require.NoError(t, err)
-	defer os.RemoveAll(tempDir)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	for _, mode := range []string{"relative", "absolute"} {
+		t.Run(mode, func(t *testing.T) {
+			s3, err := s3mock.NewServer(0)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s3.Stop() })
+			require.NoError(t, s3.CreateBucket("multigres"))
+			proxy, recorder := newCredentialRecorder(t, s3.Endpoint())
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "s3.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}), 0o600))
 
-	t.Logf("Test directory: %s", tempDir)
+			root := filepath.Join(dir, mode)
+			path := root
+			if mode == "relative" {
+				path = "./relative"
+			}
+			run := func(ctx context.Context, cwd, command string, args ...string) ([]byte, error) {
+				return executil.Command(ctx, "multigres", append([]string{"cluster", command}, args...)...).SetDir(cwd).CombinedOutput()
+			}
+			cli := func(ctx context.Context, command string, args ...string) ([]byte, error) {
+				return run(ctx, dir, command, append([]string{"--config-path", path}, args...)...)
+			}
+			t.Setenv("AWS_ACCESS_KEY_ID", "init-key")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "init-secret")
+			t.Setenv("AWS_SESSION_TOKEN", "init-token")
+			args := []string{"--backup-url=s3://multigres/backups/", "--region=us-east-1", "--s3-endpoint=" + proxy.URL}
+			if mode == "relative" {
+				out, err := cli(t.Context(), "init", args...)
+				require.Error(t, err)
+				require.True(t, strings.Contains(string(out), "certificate signed by unknown authority"), "untrusted HTTPS endpoint must fail validation")
+				require.NoFileExists(t, filepath.Join(root, "multigres.yaml"))
+			}
+			tlsFlag := "--s3-ca-file=./s3.pem"
+			if mode == "absolute" {
+				tlsFlag = "--s3-skip-tls-verify"
+			}
+			out, err := cli(t.Context(), "init", append(args, tlsFlag)...)
+			require.NoError(t, err, "CLI init failed")
+			require.False(t, strings.Contains(string(out), "init-secret") || strings.Contains(string(out), "init-token"), "CLI leaked credentials")
+			poolers, err := filepath.Glob(filepath.Join(root, "data", "br-pooler_*"))
+			require.NoError(t, err)
+			require.Len(t, poolers, 3)
+			check := func(name, want string) {
+				t.Helper()
+				for _, pooler := range poolers {
+					path := filepath.Join(pooler, "s3-keys", name)
+					if want == "" {
+						require.NoFileExists(t, path)
+						continue
+					}
+					got, err := os.ReadFile(path)
+					require.NoError(t, err)
+					require.True(t, want == string(got), "incorrect credential file for %s", name)
+					info, err := os.Stat(path)
+					require.NoError(t, err)
+					require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+				}
+			}
+			check("AWS_ACCESS_KEY_ID", "init-key")
+			check("AWS_SECRET_ACCESS_KEY", "init-secret")
+			check("AWS_SESSION_TOKEN", "init-token")
+			// The real launcher passes the same backup location to the daemon
+			// and the topology. Waiting for SQL exercises fingerprint agreement.
+			if !utils.ShouldSkipRealPostgres() {
+				configFile := filepath.Join(root, "multigres.yaml")
+				config := isolateRefreshTestPorts(t, configFile)
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+					defer cancel()
+					_, err := cli(ctx, "stop")
+					require.NoError(t, err)
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+				defer cancel()
+				walBytes := uint32(16 << 20)
+				if mode == "absolute" {
+					t.Setenv(constants.PgInitdbArgsEnvVar, "--wal-segsize=32")
+					walBytes = 32 << 20
+				} else {
+					t.Setenv(constants.PgInitdbArgsEnvVar, "")
+				}
+				out, err := cli(ctx, "start", "--wait-for-bootstrap")
+				require.NoError(t, err, "cluster startup failed; see %s", filepath.Join(root, "logs"))
+				require.False(t, strings.Contains(string(out), "init-secret") || strings.Contains(string(out), "init-token"), "CLI leaked credentials")
 
-	// Initial AWS credentials
-	initialAccessKey := "test-access-key"
-	initialSecretKey := "test-secret-key"
-
-	// Set initial credentials in environment
-	oldAccessKey := os.Getenv("AWS_ACCESS_KEY_ID")
-	oldSecretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
-	oldSessionToken := os.Getenv("AWS_SESSION_TOKEN")
-
-	// Restore original credentials after test
-	defer func() {
-		if oldAccessKey != "" {
-			os.Setenv("AWS_ACCESS_KEY_ID", oldAccessKey)
-		} else {
-			os.Unsetenv("AWS_ACCESS_KEY_ID")
-		}
-		if oldSecretKey != "" {
-			os.Setenv("AWS_SECRET_ACCESS_KEY", oldSecretKey)
-		} else {
-			os.Unsetenv("AWS_SECRET_ACCESS_KEY")
-		}
-		if oldSessionToken != "" {
-			os.Setenv("AWS_SESSION_TOKEN", oldSessionToken)
-		} else {
-			os.Unsetenv("AWS_SESSION_TOKEN")
-		}
-	}()
-
-	os.Setenv("AWS_ACCESS_KEY_ID", initialAccessKey)
-	os.Setenv("AWS_SECRET_ACCESS_KEY", initialSecretKey)
-	os.Unsetenv("AWS_SESSION_TOKEN")
-
-	// Step 1: Initialize cluster with S3 + UseEnvCredentials
-	t.Log("Step 1: Initializing cluster with S3 and UseEnvCredentials...")
-
-	initArgs := []string{
-		"cluster", "init",
-		"--config-path", tempDir,
-		"--backup-url", "s3://multigres/backups/",
-		"--region", "us-east-1",
+				tickets := make(map[string]string, len(poolers))
+				for _, pooler := range poolers {
+					tickets[pooler] = assertSidecarInfoKey(t, pooler, recorder, "init-key", walBytes)
+				}
+				other := t.TempDir()
+				for _, tc := range []struct{ name, cwd, configPath, shadow string }{
+					{"cluster-directory", root, ".", filepath.Join(root, "relative")},
+					{"other-directory", other, root, filepath.Join(other, "relative")},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						key, secret := "fixture-key-"+tc.name, "fixture-secret-"+tc.name
+						t.Setenv("AWS_ACCESS_KEY_ID", key)
+						t.Setenv("AWS_SECRET_ACCESS_KEY", secret)
+						t.Setenv("AWS_SESSION_TOKEN", "")
+						out, err := run(t.Context(), tc.cwd, "refresh-credentials", "--config-path", tc.configPath)
+						require.NoError(t, err, "cross-cwd refresh failed")
+						require.False(t, strings.Contains(string(out), secret), "CLI leaked credentials")
+						assert.NoDirExists(t, tc.shadow)
+						for _, pooler := range poolers {
+							require.Equal(t, tickets[pooler], assertSidecarInfoKey(t, pooler, recorder, key, walBytes), "rotation must retain the running sidecar and its configure state")
+						}
+						check("AWS_ACCESS_KEY_ID", key)
+						check("AWS_SECRET_ACCESS_KEY", secret)
+						check("AWS_SESSION_TOKEN", "")
+					})
+				}
+				// A selected YAML with no provisioned targets must not create a shadow tree.
+				if mode == "relative" {
+					require.NoError(t, os.WriteFile(filepath.Join(other, "multigres.yaml"), config, 0o600))
+					out, err = run(t.Context(), dir, "refresh-credentials", "--config-path", other)
+					require.Error(t, err)
+					require.True(t, strings.Contains(string(out), "sidecar credential directory"), "missing target should be diagnosed")
+					require.False(t, strings.Contains(string(out), "Credentials refreshed successfully"))
+					require.NoDirExists(t, filepath.Join(other, "data"))
+				}
+			} else {
+				t.Log("real sidecar signing checks not run: PostgreSQL fixture unavailable")
+			}
+			require.NoError(t, s3.Stop(), "refresh must work without reaching S3")
+			t.Setenv("AWS_ACCESS_KEY_ID", "refresh-key")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "refresh-secret")
+			t.Setenv("AWS_SESSION_TOKEN", "")
+			_, err = cli(t.Context(), "refresh-credentials")
+			require.NoError(t, err)
+			check("AWS_ACCESS_KEY_ID", "refresh-key")
+			check("AWS_SECRET_ACCESS_KEY", "refresh-secret")
+			check("AWS_SESSION_TOKEN", "")
+		})
 	}
-
-	initCmd := exec.Command("multigres", initArgs...)
-	initOutput, err := initCmd.CombinedOutput()
-	if err != nil {
-		// If S3 validation fails, skip the test - S3 endpoint may not be available
-		t.Logf("Init failed: %s", string(initOutput))
-		if strings.Contains(string(initOutput), "S3 validation failed") {
-			t.Skip("Cannot test credential refresh without accessible S3 - S3 endpoint likely not available")
-		}
-		require.NoError(t, err, "Init command failed with output: %s", string(initOutput))
-	}
-	t.Logf("Init output: %s", string(initOutput))
-
-	// Step 2: Verify initial credentials file exists
-	t.Log("Step 2: Verifying initial credentials file exists...")
-
-	credentialsFile := filepath.Join(tempDir, "pgbackrest-credentials.conf")
-	_, err = os.Stat(credentialsFile)
-	require.NoError(t, err, "Credentials file should exist after init")
-
-	// Check file permissions (should be 0600)
-	fileInfo, err := os.Stat(credentialsFile)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm(), "Credentials file should have 0600 permissions")
-
-	// Read initial credentials
-	initialCreds, err := readCredentialsFile(credentialsFile)
-	require.NoError(t, err, "Should be able to read credentials file")
-	t.Logf("Initial credentials: %v", initialCreds)
-
-	// Verify initial credentials contain expected keys
-	require.Contains(t, initialCreds, "repo1-s3-key", "Should have repo1-s3-key")
-	require.Contains(t, initialCreds, "repo1-s3-key-secret", "Should have repo1-s3-key-secret")
-	require.Contains(t, initialCreds, "repo1-s3-key-type", "Should have repo1-s3-key-type")
-
-	// Verify initial values
-	assert.Equal(t, initialAccessKey, initialCreds["repo1-s3-key"])
-	assert.Equal(t, initialSecretKey, initialCreds["repo1-s3-key-secret"])
-	assert.Equal(t, "shared", initialCreds["repo1-s3-key-type"])
-
-	// Step 3: Change AWS credentials in environment
-	t.Log("Step 3: Changing AWS credentials in environment...")
-
-	// Example credentials from AWS documentation (not real credentials)
-	newAccessKey := "AKIAIOSFODNN7EXAMPLE"
-	newSecretKey := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-	newSessionToken := "FwoGZXIvYXdzEBQaDEXAMPLETOKEN123456"
-
-	os.Setenv("AWS_ACCESS_KEY_ID", newAccessKey)
-	os.Setenv("AWS_SECRET_ACCESS_KEY", newSecretKey)
-	os.Setenv("AWS_SESSION_TOKEN", newSessionToken)
-
-	// Step 4: Run refresh-credentials command
-	t.Log("Step 4: Running refresh-credentials command...")
-
-	refreshArgs := []string{
-		"cluster", "refresh-credentials",
-		"--config-path", tempDir,
-	}
-
-	refreshCmd := exec.Command("multigres", refreshArgs...)
-	refreshOutput, err := refreshCmd.CombinedOutput()
-	require.NoError(t, err, "Refresh command failed with output: %s", string(refreshOutput))
-	t.Logf("Refresh output: %s", string(refreshOutput))
-
-	// Verify output contains success message
-	assert.Contains(t, string(refreshOutput), "Credentials refreshed successfully")
-
-	// Step 5: Verify credentials file updated with new values
-	t.Log("Step 5: Verifying credentials file updated with new values...")
-
-	// Read updated credentials
-	updatedCreds, err := readCredentialsFile(credentialsFile)
-	require.NoError(t, err, "Should be able to read updated credentials file")
-	t.Logf("Updated credentials: %v", updatedCreds)
-
-	// Verify updated credentials contain expected keys
-	require.Contains(t, updatedCreds, "repo1-s3-key", "Should have repo1-s3-key")
-	require.Contains(t, updatedCreds, "repo1-s3-key-secret", "Should have repo1-s3-key-secret")
-	require.Contains(t, updatedCreds, "repo1-s3-key-type", "Should have repo1-s3-key-type")
-
-	// Verify new values
-	assert.Equal(t, newAccessKey, updatedCreds["repo1-s3-key"], "Access key should be updated")
-	assert.Equal(t, newSecretKey, updatedCreds["repo1-s3-key-secret"], "Secret key should be updated")
-	assert.Equal(t, "shared", updatedCreds["repo1-s3-key-type"], "Key type should still be 'shared'")
-
-	// Verify session token is present if set
-	if newSessionToken != "" {
-		require.Contains(t, updatedCreds, "repo1-s3-token", "Should have repo1-s3-token when session token is set")
-		assert.Equal(t, newSessionToken, updatedCreds["repo1-s3-token"], "Session token should be updated")
-	}
-
-	// Step 6: Verify file permissions preserved (0600)
-	t.Log("Step 6: Verifying file permissions preserved...")
-
-	fileInfo, err = os.Stat(credentialsFile)
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm(), "Credentials file should still have 0600 permissions after refresh")
-
-	t.Log("Integration test completed successfully!")
 }
 
-// TestCredentialRefreshWithoutS3 tests refresh-credentials gracefully handles missing S3
-func TestCredentialRefreshWithoutS3(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping credential refresh test in short mode")
-	}
-
-	// Setup test directory
-	tempDir, err := os.MkdirTemp("/tmp", "multigres_cred_refresh_no_s3_")
+// Keep the generated layout and use the test port pool for every listener.
+func isolateRefreshTestPorts(t *testing.T, configFile string) []byte {
+	t.Helper()
+	config, err := os.ReadFile(configFile)
 	require.NoError(t, err)
-	defer os.RemoveAll(tempDir)
+	portLine := regexp.MustCompile(`(?m)^( +)([a-z-]*port): [0-9]+$`)
+	config = portLine.ReplaceAllFunc(config, func(line []byte) []byte {
+		parts := portLine.FindSubmatch(line)
+		indent, name := string(parts[1]), string(parts[2])
+		port := indent + name + ": " + strconv.Itoa(utils.GetFreePort(t))
+		if name == "port" { // etcd otherwise derives two adjacent ports.
+			port += "\n" + indent + "peer-port: " + strconv.Itoa(utils.GetFreePort(t)) +
+				"\n" + indent + "metrics-port: " + strconv.Itoa(utils.GetFreePort(t))
+		}
+		return []byte(port)
+	})
+	require.NoError(t, os.WriteFile(configFile, config, 0o600))
+	return config
+}
 
-	// Set test credentials
-	os.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
-	os.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
-	defer func() {
-		os.Unsetenv("AWS_ACCESS_KEY_ID")
-		os.Unsetenv("AWS_SECRET_ACCESS_KEY")
-	}()
+// Adapted from the T1 probe: retain only fake SigV4 key IDs for backup.info
+// GETs. Never store or print authorization headers, signatures or tokens.
+type credentialRecorder struct {
+	mu     sync.Mutex
+	ids    []string
+	verify atomic.Bool
+}
 
-	// Initialize cluster with S3 (will fail to validate S3 if endpoint not available, but that's ok for this test)
-	initArgs := []string{
-		"cluster", "init",
-		"--config-path", tempDir,
-		"--backup-url", "s3://test-bucket/test/",
-		"--region", "us-east-1",
+func (r *credentialRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.ids...)
+}
+
+func newCredentialRecorder(t *testing.T, endpoint string) (*httptest.Server, *credentialRecorder) {
+	t.Helper()
+	host, err := s3endpoint.Host(endpoint)
+	require.NoError(t, err)
+	target := &url.URL{Scheme: "https", Host: host}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // Isolated in-process S3 mock certificate.
+	proxy.Transport = transport
+	recorder := &credentialRecorder{}
+	credential := regexp.MustCompile(`Credential=([^/]+)/`)
+	fields := regexp.MustCompile(`SignedHeaders=([^,]+),\s*Signature=([a-f0-9]+)$`)
+	keys := map[string]aws.Credentials{
+		"init-key": {AccessKeyID: "init-key", SecretAccessKey: "init-secret", SessionToken: "init-token"},
 	}
-
-	initCmd := exec.Command("multigres", initArgs...)
-	initOutput, err := initCmd.CombinedOutput()
-	// Init may fail if S3 endpoint is not available - that's expected
-	// We're testing that the refresh command works with the config even if S3 is not accessible
-	if err != nil {
-		t.Logf("Init failed (expected if S3 endpoint not available): %s", string(initOutput))
-
-		// If init failed, we can't test refresh - skip this test
-		t.Skip("Cannot test refresh without successful init - S3 endpoint likely not available")
+	for _, name := range []string{"cluster-directory", "other-directory"} {
+		id := "fixture-key-" + name
+		keys[id] = aws.Credentials{AccessKeyID: id, SecretAccessKey: "fixture-secret-" + name}
 	}
+	signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if recorder.verify.Load() && req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/backup.info") {
+			id := ""
+			if m := credential.FindStringSubmatch(req.Header.Get("Authorization")); m != nil {
+				id = m[1]
+			}
+			auth := req.Header.Get("Authorization")
+			match := fields.FindStringSubmatch(auth)
+			key, known := keys[id]
+			signedAt, err := time.Parse("20060102T150405Z", req.Header.Get("X-Amz-Date"))
+			if !known || len(match) != 3 || err != nil || req.Header.Get("X-Amz-Security-Token") != key.SessionToken {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			check := req.Clone(req.Context())
+			check.Header = make(http.Header)
+			for h := range strings.SplitSeq(match[1], ";") {
+				if values := req.Header.Values(h); len(values) != 0 {
+					check.Header[http.CanonicalHeaderKey(h)] = values
+				}
+			}
+			if err := signer.SignHTTP(req.Context(), key, check, req.Header.Get("X-Amz-Content-Sha256"), "s3", "us-east-1", signedAt); err != nil ||
+				!hmac.Equal([]byte(match[2]), []byte(signatureSuffix(check.Header.Get("Authorization")))) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			recorder.mu.Lock()
+			recorder.ids = append(recorder.ids, id)
+			recorder.mu.Unlock()
+		}
+		proxy.ServeHTTP(w, req)
+	}))
+	t.Cleanup(func() { server.Close(); transport.CloseIdleConnections() })
+	return server, recorder
+}
 
-	// If we get here, init succeeded (S3 endpoint was available)
-	// Now change credentials and test refresh
-	os.Setenv("AWS_ACCESS_KEY_ID", "new-access-key")
-	os.Setenv("AWS_SECRET_ACCESS_KEY", "new-secret-key")
+func signatureSuffix(auth string) string {
+	_, signature, _ := strings.Cut(auth, "Signature=")
+	return signature
+}
 
-	// Run refresh command
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func assertSidecarInfoKey(t *testing.T, sidecarDir string, recorder *credentialRecorder, want string, walBytes uint32) string {
+	t.Helper()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(sidecarDir, "c", "control.sock"))
+	}}
+	defer transport.CloseIdleConnections()
+	api := rpc.NewPgBackRestdClient(&http.Client{Transport: transport}, "http://pgbackrestd")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-
-	refreshArgs := []string{
-		"cluster", "refresh-credentials",
-		"--config-path", tempDir,
+	var ticket string
+	require.Eventually(t, func() bool {
+		status, err := api.Status(ctx, connect.NewRequest(&pb.StatusRequest{}))
+		if err != nil || !status.Msg.GetConfigured() || !status.Msg.GetServerUp() {
+			return false
+		}
+		require.Equal(t, walBytes, status.Msg.GetWalSegmentSizeBytes(), "CLI must launch each sidecar with the matching custom initdb size")
+		ticket = status.Msg.GetNextRestoreId()
+		return ticket != ""
+	}, 25*time.Second, 200*time.Millisecond)
+	recorder.verify.Store(true)
+	defer recorder.verify.Store(false)
+	before := len(recorder.snapshot())
+	stream, err := api.Run(ctx, connect.NewRequest(&pb.RunRequest{Command: pb.Command_COMMAND_INFO}))
+	require.True(t, err == nil, "could not run INFO on live sidecar")
+	defer stream.Close()
+	var succeeded bool
+	for stream.Receive() {
+		if terminal, ok := stream.Msg().Chunk.(*pb.RunOutput_ExitCode); ok {
+			succeeded = terminal.ExitCode == 0 && !stream.Msg().GetOutputTruncated()
+		}
 	}
-
-	refreshCmd := executil.Command(ctx, "multigres", refreshArgs...)
-	refreshOutput, err := refreshCmd.CombinedOutput()
-
-	// Refresh should succeed even if S3 is not accessible
-	// (it only updates the credentials file, doesn't validate S3 connectivity)
-	require.NoError(t, err, "Refresh command failed with output: %s", string(refreshOutput))
-
-	// Verify credentials file was updated
-	credentialsFile := filepath.Join(tempDir, "pgbackrest-credentials.conf")
-	creds, err := readCredentialsFile(credentialsFile)
-	require.NoError(t, err)
-
-	assert.Equal(t, "new-access-key", creds["repo1-s3-key"])
-	assert.Equal(t, "new-secret-key", creds["repo1-s3-key-secret"])
+	require.True(t, stream.Err() == nil && succeeded, "live sidecar INFO did not complete successfully")
+	ids := recorder.snapshot()[before:]
+	require.NotEmpty(t, ids, "INFO made no backup metadata GET through the HTTPS recorder")
+	for _, id := range ids {
+		require.True(t, id == want, "INFO used the wrong SigV4 key ID")
+	}
+	t.Logf("live sidecar INFO succeeded; verified SigV4 on %d backup metadata GETs", len(ids))
+	return ticket
 }
 
 // TestCredentialRefreshErrors tests error cases for refresh-credentials

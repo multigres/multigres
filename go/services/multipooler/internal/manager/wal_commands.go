@@ -22,7 +22,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -33,48 +32,6 @@ import (
 	backupengine "github.com/multigres/multigres/go/services/multipooler/internal/manager/backup"
 	"github.com/multigres/multigres/go/tools/fileutil"
 )
-
-type walSetting struct{ name, stable string }
-
-// Match only commands that previous releases wrote for this pooler. Never
-// install a missing restore_command: consensus clears it on cohort members.
-var walSettings = [...]walSetting{
-	{"archive_command", backup.ArchiveWALCommand},
-	{"restore_command", backup.RestoreWALCommand},
-}
-
-// Extract a candidate former root, then reconstruct the entire known command.
-// Do not migrate a shell pipeline, extra options, or mismatched PID/config roots.
-var oldWALRoot = regexp.MustCompile(`--config='*(/[a-zA-Z0-9_./ -]+)/pgbackrest/pgbackrest\.conf`)
-
-func (s walSetting) matches(value, dir string) bool {
-	roots := []string{dir}
-	if match := oldWALRoot.FindStringSubmatch(value); match != nil && match[1] != dir {
-		// Old direct commands did not shell-quote paths. Do not mistake custom
-		// command-line arguments for part of a relocated directory name.
-		quotedRoot := strings.HasPrefix(strings.TrimPrefix(value, "'"), "pgctld restore-wrapper ")
-		if quotedRoot || !strings.Contains(match[1], " ") {
-			roots = append(roots, match[1])
-		}
-	}
-	for _, root := range roots {
-		archive, restore := backup.LegacyWALCommands(backup.ClientConfigPath(root), root)
-		forms := []string{archive}
-		if s.name == "restore_command" {
-			forms = []string{restore, fmt.Sprintf(`pgbackrest --config=%s --stanza=multigres archive-get %%f "%%p"`, backup.ClientConfigPath(root))}
-		}
-		for _, form := range forms {
-			form, err := ast.QuoteConfValue(form)
-			if err != nil {
-				continue
-			}
-			if value == form {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 // Force probes on persistent writes, never on ordinary health polls. Bound both
 // so an unresponsive pgctld cannot stall backup health or a pending Start.
@@ -157,15 +114,15 @@ func (pm *MultipoolerManager) migrateStoppedWALCommands(ctx context.Context) err
 	err := pm.editAutoConfWith(ctx, write, func(content string) (string, bool) {
 		lines := strings.Split(content, "\n")
 		changed := false
-		for _, s := range walSettings {
+		for _, s := range backup.WALSettings {
 			for i, line := range lines {
 				key, value := splitAutoConfSetting(line)
-				if !strings.EqualFold(key, s.name) {
+				if !strings.EqualFold(key, s.Name) {
 					continue
 				}
-				if s.matches(value, dir) {
-					stable, _ := ast.QuoteConfValue(s.stable)
-					lines[i] = s.name + " = " + stable
+				if s.Matches(value, dir) {
+					stable, _ := ast.QuoteConfValue(s.Stable)
+					lines[i] = s.Name + " = " + stable
 					changed = true
 				}
 			}
@@ -187,7 +144,7 @@ func postmasterWALProbeCommand(dir string) string {
 	root := sha256.Sum256([]byte(filepath.Clean(dir)))
 	var checks []string
 	for _, exe := range []string{archive, restore} {
-		checks = append(checks, fmt.Sprintf(`(case %[1]s in /*) test -f %[1]s && test ! -L %[1]s && test "$(%[1]s --probe pooler-root %[2]x)" = wal-wrapper-v1 ;; *) exit 1 ;; esac)`, exe, root))
+		checks = append(checks, fmt.Sprintf(`(case %[1]s in /*) test -f %[1]s && test ! -L %[1]s && test "$(%[1]s --probe pooler-root %[2]x)" = %[3]s ;; *) exit 1 ;; esac)`, exe, root, backup.WALProbeToken))
 	}
 	return strings.Join(checks, " && ")
 }
@@ -237,19 +194,19 @@ func (pm *MultipoolerManager) walCommandReadiness(ctx context.Context) string {
 	var values [2]string
 	for line := range strings.SplitSeq(string(content), "\n") {
 		key, v := splitAutoConfSetting(line)
-		for i, s := range walSettings {
-			if strings.EqualFold(key, s.name) {
+		for i, s := range backup.WALSettings {
+			if strings.EqualFold(key, s.Name) {
 				values[i] = v
 			}
 		}
 	}
 	stable, unrecognized := false, false
-	for i, s := range walSettings {
+	for i, s := range backup.WALSettings {
 		switch v := values[i]; {
 		case v == "" || v == "''":
-		case v == "'"+s.stable+"'":
+		case v == "'"+s.Stable+"'":
 			stable = true
-		case !s.matches(v, dir):
+		case !s.Matches(v, dir):
 			unrecognized = true
 		}
 	}

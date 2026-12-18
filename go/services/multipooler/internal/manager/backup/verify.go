@@ -56,26 +56,19 @@ type VerifyResult struct {
 // it still trips the stanza "status: error" check, such a run returns an error
 // and the caller should retry.
 func (e *Engine) Verify(ctx context.Context) (*VerifyResult, error) {
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return nil, mterrors.Wrap(err, "pgbackrest config not found")
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, commonbackup.StanzaVerifyTimeout)
 	defer cancel()
 
 	args := []string{
-		"--stanza=" + stanzaName,
-		"--config=" + configPath,
 		"verify",
 	}
-	cmd := e.pgbackrestCmd(ctx, args...)
+	cmd := e.command(ctx, args...)
 
 	start := time.Now()
 	var output []byte
-	err = telemetry.WithSpan(ctx, "verify-backups", func(ctx context.Context) error {
+	err := telemetry.WithSpan(ctx, "verify-backups", func(ctx context.Context) error {
 		var runErr error
-		output, runErr = e.run(ctx, cmd, "pgbackrest verify")
+		output, runErr = e.execute(ctx, cmd, "pgbackrest verify")
 		return runErr
 	})
 	duration := time.Since(start)
@@ -88,8 +81,7 @@ func (e *Engine) Verify(ctx context.Context) (*VerifyResult, error) {
 	// WAL segments.
 	if verifyStanzaErrorRe.Match(output) {
 		return nil, mterrors.New(mtrpcpb.Code_INTERNAL,
-			fmt.Sprintf("pgbackrest verify found problems in stanza %s\nOutput: %s",
-				stanzaName, string(output)))
+			"pgbackrest verify found problems in stanza "+stanzaName)
 	}
 	return &VerifyResult{Duration: duration, RawOutput: string(output)}, nil
 }

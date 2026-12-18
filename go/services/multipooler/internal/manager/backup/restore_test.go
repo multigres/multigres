@@ -16,17 +16,14 @@ package backup
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
+
+	pb "github.com/multigres/multigres/go/pb/pgbackrestdservice"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	commonbackup "github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
@@ -46,12 +43,11 @@ func TestRestore_ExecPaths(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stubPgbackrest(t, fmt.Sprintf("#!/bin/bash\nexit %d\n", tt.exitCode))
 			poolerDir := t.TempDir()
 			e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = exitReply("", "", int32(tt.exitCode))
 
-			err := e.Restore(context.Background(), tt.backupID, true, poolerDir)
+			err := e.Restore(context.Background(), tt.backupID, "ticket")
 			if tt.wantErr {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.errContains)
@@ -62,12 +58,12 @@ func TestRestore_ExecPaths(t *testing.T) {
 	}
 }
 
-func TestRestore_ErrorsWhenConfigPathMissing(t *testing.T) {
+func TestRestore_ErrorsWhenControlClientMissing(t *testing.T) {
 	poolerDir := t.TempDir()
 	e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-	err := e.Restore(context.Background(), "20250104-100000F", true, poolerDir)
+	err := e.Restore(context.Background(), "20250104-100000F", "ticket")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pgbackrest config not found")
+	assert.Contains(t, err.Error(), "pgbackrestd control client is not configured")
 	assert.True(t, e.Health().Snapshot().RestoreInProgressStart.IsZero())
 }
 
@@ -90,17 +86,17 @@ func TestRestore_InProgressMetrics(t *testing.T) {
 			t.Cleanup(func() { _ = setup.Telemetry.ShutdownTelemetry(context.Background()) })
 			reader := setup.MetricReader
 			poolerDir := t.TempDir()
-			started := filepath.Join(poolerDir, "started")
-			release := filepath.Join(poolerDir, "release")
-			t.Setenv("RESTORE_TEST_STARTED", started)
-			t.Setenv("RESTORE_TEST_RELEASE", release)
-			stubPgbackrest(t, fmt.Sprintf(`#!/bin/sh
-: > "$RESTORE_TEST_STARTED"
-while [ ! -f "$RESTORE_TEST_RELEASE" ]; do sleep 0.01; done
-exit %d
-`, tt.exitCode))
+			started, release := make(chan struct{}), make(chan struct{})
 			e, _ := newTestEngine(t, poolerDir, "", "", "/tmp/backups")
-			e.SetConfigPath(setupMockPgBackRestConfig(t, poolerDir))
+			e.settings.Sidecar = func(ctx context.Context, req *pb.RunRequest) ([]byte, []byte, int32, error) {
+				close(started)
+				select {
+				case <-release:
+					return nil, nil, int32(tt.exitCode), nil
+				case <-ctx.Done():
+					return nil, nil, -1, ctx.Err()
+				}
+			}
 
 			assertIdle := func() {
 				t.Helper()
@@ -118,7 +114,7 @@ exit %d
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)
-				done <- e.Restore(ctx, "20250104-100000F", true, poolerDir)
+				done <- e.Restore(ctx, "20250104-100000F", "ticket")
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -128,10 +124,11 @@ exit %d
 					t.Error("restore command did not stop")
 				}
 			})
-			require.Eventually(t, func() bool {
-				_, err := os.Stat(started)
-				return err == nil
-			}, 5*time.Second, 5*time.Millisecond)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("restore did not start")
+			}
 
 			active, ok := gaugeInt64(t, reader, "pgbackrest.restore.in_progress")
 			require.True(t, ok)
@@ -149,7 +146,7 @@ exit %d
 			if tt.cancel {
 				cancel()
 			} else {
-				require.NoError(t, os.WriteFile(release, nil, 0o600))
+				close(release)
 			}
 			select {
 			case err := <-done:
@@ -165,19 +162,4 @@ exit %d
 			assertIdle()
 		})
 	}
-}
-
-func TestRestoreCommand(t *testing.T) {
-	e := NewEngine(slog.New(slog.DiscardHandler), nil, nil, Settings{})
-
-	_, err := e.RestoreCommand(true, "/pooler")
-	require.Error(t, err, "no pgbackrest config yet")
-
-	e.SetConfigPath("/etc/pgbackrest.conf")
-	cmd, err := e.RestoreCommand(true, "/pooler")
-	require.NoError(t, err)
-	assert.Equal(t, commonbackup.RestoreWALCommand, cmd)
-	cmd, err = e.RestoreCommand(false, "/pooler")
-	require.NoError(t, err)
-	require.Equal(t, `pgctld restore-wrapper '/pooler/restore_command.pid' -- pgbackrest --stanza='multigres' --config='/etc/pgbackrest.conf' archive-get %f "%p"`, cmd)
 }

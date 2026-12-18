@@ -25,7 +25,7 @@ import (
 
 // RepositoryInfo is what one `pgbackrest info` reports about the stanza.
 type RepositoryInfo struct {
-	// Backups are this shard's backups; those annotated for another shard are left out.
+	// Backups are this shard's backups, newest first; those annotated for another shard are left out.
 	Backups []*multipoolermanagerdata.BackupMetadata
 	// TotalBackups counts every backup under the stanza, whichever shard made
 	// it. Repositories from before shard-scoped paths can hold several shards' backups.
@@ -37,16 +37,11 @@ type RepositoryInfo struct {
 // RepositoryInfo runs `pgbackrest info` once, uncached. Callers reset the
 // stanza on an empty answer, so unlike ListBackups any failed run is an error.
 func (e *Engine) RepositoryInfo(ctx context.Context) (RepositoryInfo, error) {
-	configPath, err := e.requireConfigPath()
-	if err != nil {
-		return RepositoryInfo{}, mterrors.Wrap(err, "pgbackrest config not found")
-	}
-
 	if _, err := e.requireBackupConfig(); err != nil {
 		return RepositoryInfo{}, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "backup config not loaded from topology")
 	}
 
-	output, err := e.runInfoCmd(ctx, configPath)
+	output, err := e.runInfoCmd(ctx)
 	if err != nil {
 		return RepositoryInfo{}, mterrors.New(mtrpcpb.Code_INTERNAL,
 			fmt.Sprintf("pgbackrest info failed: %v\nOutput: %s", err, output))
@@ -64,6 +59,7 @@ func (e *Engine) RepositoryInfo(ctx context.Context) (RepositoryInfo, error) {
 		Backups:      e.parseBackups(ctx, infoData),
 		StanzaExists: stanzaExists(infoData),
 	}
+	sortBackupsNewestFirst(info.Backups)
 	if len(infoData) > 0 {
 		info.TotalBackups = len(infoData[0].Backup)
 	}

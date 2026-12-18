@@ -35,6 +35,11 @@ const multigresInitMarker = "MULTIGRES_INITIALIZED"
 // isInitialized checks if the pooler has been initialized (has data directory and multigres schema)
 // This should return true even when postgres is not running, as long as the node was previously initialized.
 func (pm *MultipoolerManager) isInitialized(ctx context.Context) bool {
+	if pm.sidecar != nil {
+		if present, err := pm.restoreMarkerPresent(); present || err != nil {
+			return false
+		}
+	}
 	// Fast path: check cached state first
 	if func() bool {
 		pm.mu.Lock()
@@ -218,6 +223,9 @@ func (pm *MultipoolerManager) removeDataDirectory() error {
 		return fmt.Errorf("refusing to delete unsafe directory: %s", absDataDir)
 	}
 
+	pm.mu.Lock()
+	pm.initialized = false
+	pm.mu.Unlock()
 	pm.logger.Warn("removing data directory", "path", absDataDir)
 	return os.RemoveAll(absDataDir)
 }

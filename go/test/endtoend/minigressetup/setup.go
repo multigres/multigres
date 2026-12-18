@@ -36,6 +36,7 @@ import (
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	"github.com/multigres/multigres/go/provisioner/local"
 	"github.com/multigres/multigres/go/test/endtoend/clustersetup"
 	"github.com/multigres/multigres/go/test/endtoend/testconst"
 	"github.com/multigres/multigres/go/test/utils"
@@ -193,10 +194,11 @@ func New(t *testing.T, opts ...Option) *Setup {
 		s.TLSCertPaths = clustersetup.GenerateMultigatewayTLSCerts(t, filepath.Join(tempDir, "minigres-tls"))
 	}
 
-	// pgctld runs PostgreSQL. No pgBackRest TLS server: a static leader backs
-	// up and restores locally.
+	certDir := filepath.Join(tempDir, "certs")
+	_, err = local.GeneratePgBackRestCerts(certDir)
+	require.NoError(t, err)
 	s.Pgctld = clustersetup.CreatePgctldInstance(t, serviceID, tempDir,
-		utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t), 0, "", backupLocation)
+		utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t), certDir, backupLocation)
 	s.Pgctld.PgInitdbArgs = cfg.pgInitdbArgs
 	s.Pgctld.PgInitdbExtraConfFiles = append(s.Pgctld.PgInitdbExtraConfFiles, cfg.pgInitdbExtraConfFiles...)
 	s.Minigres = s.newMinigresInstance(t, cfg)
@@ -247,6 +249,7 @@ func (s *Setup) newMinigresInstance(t *testing.T, cfg *config) *clustersetup.Pro
 		GrpcPort:   utils.GetFreePort(t),
 		HttpPort:   utils.GetFreePort(t),
 		PgctldAddr: fmt.Sprintf("localhost:%d", s.Pgctld.GrpcPort),
+		PoolerDir:  s.Pgctld.PoolerDir,
 		EtcdAddr:   s.EtcdClientAddr,
 		GlobalRoot: clustersetup.GlobalTopologyRoot,
 		ExtraArgs:  cfg.extraArgs,

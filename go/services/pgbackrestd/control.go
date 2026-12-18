@@ -70,7 +70,8 @@ func (s *Server) Status(_ context.Context, _ *connect.Request[pb.StatusRequest])
 	s.mu.Lock()
 	result := &pb.StatusResponse{
 		Configured: s.segment != 0, ServerUp: s.pgUp.Load(), ServerPort: uint32(s.cfg.serverPort()),
-		NextRestoreId: s.ticket, LastSettledRestoreId: s.lastID, LastRestoreOutcome: s.outcome,
+		WalSegmentSizeBytes: s.cfg.WALSegmentSizeBytes,
+		NextRestoreId:       s.ticket, LastSettledRestoreId: s.lastID, LastRestoreOutcome: s.outcome,
 	}
 	if s.restore != nil {
 		result.RunningRestoreId = s.restore.id
