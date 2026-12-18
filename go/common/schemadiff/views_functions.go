@@ -179,7 +179,7 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 		return nil, nil, err
 	}
 
-	dropOrder, err := order(have, dropped, true)
+	dropOrder, err := order(dropped, func(u Use) []Use { return have[u].uses() }, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -190,7 +190,7 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 		w, kept := want[u]
 		drops = append(drops, Change{Object: u.Name, SQL: dropSQL(have[u]), Breaking: !kept || !have[u].equal(w)})
 	}
-	createOrder, err := order(want, created, false)
+	createOrder, err := order(created, func(u Use) []Use { return want[u].uses() }, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -211,15 +211,16 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 
 // order returns the members of set in an order in which each comes before
 // what it uses (dependentsFirst) or after it, otherwise in kind and name
-// order. Only uses within set constrain it.
-func order(objs map[Use]*object, set map[Use]bool, dependentsFirst bool) ([]Use, error) {
+// order. uses returns what a member uses; only uses within set constrain the
+// order.
+func order(set map[Use]bool, uses func(Use) []Use, dependentsFirst bool) ([]Use, error) {
 	// before[u] are the members that must come before u.
 	before := map[Use]map[Use]bool{}
 	for u := range set {
 		before[u] = map[Use]bool{}
 	}
 	for u := range set {
-		for _, used := range objs[u].uses() {
+		for _, used := range uses(u) {
 			if !set[used] || used == u {
 				continue
 			}
