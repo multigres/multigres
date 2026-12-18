@@ -92,14 +92,17 @@ did not ask to end it.
   fails. Logical-replication connections have no inactivity timeout.
 
   A running operation is bounded by what bounded it before: the gateway's
-  statement timeout and the client going away, which both cancel the request and
-  with it the statement on the backend, and a drain. The exception is
-  `COPY ... FROM STDIN`, whose steps (start, each chunk of data, finish, abort)
-  do not watch for cancellation: one that blocks in PostgreSQL (on a lock, in a
-  trigger) holds its backend until PostgreSQL answers or a drain ends it, even
-  if the client has gone. Each chunk the client sends is its own operation, so a
-  client that sends nothing for longer than the timeout in the middle of a COPY
-  is still reaped.
+  statement timeout and a cancel request from the client, which both cancel the
+  request and with it the statement on the backend, and a drain. A client that
+  only disconnects is noticed when the gateway next reads from or writes to it.
+  The exception is `COPY ... FROM STDIN`, whose steps (start, each chunk of
+  data, finish, abort) do not watch for cancellation: a timeout or a cancel
+  request is reported to the client but does not reach PostgreSQL. A step that
+  blocks there (on a lock, in a trigger) holds its backend until PostgreSQL
+  answers or a drain ends it, and a COPY outside a transaction can still commit
+  afterwards. Each chunk the client sends is its own operation, so a client that
+  sends nothing for longer than the timeout in the middle of a COPY is still
+  reaped.
 
   In use is a count, not a lock. A second operation that arrives while one is
   running is let through, as it was before in-use tracking existed, and the
