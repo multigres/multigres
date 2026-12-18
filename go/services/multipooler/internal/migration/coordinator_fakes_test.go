@@ -1084,6 +1084,10 @@ func (tc *testCoord) seed(m *Migration) *Migration {
 	if len(m.Tables) == 0 {
 		m.Tables = []string{"public.orders"}
 	}
+	// An import reads from the test's source tablegroup.
+	if m.OperationID != "" && m.SourceTableGroup == "" {
+		m.SourceTableGroup = testSourceTableGroup
+	}
 	tc.store.put(m)
 	return m
 }

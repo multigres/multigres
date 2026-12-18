@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -710,10 +711,11 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "migration", m.ID, "warning", w)
 	}
-	// Check again what CREATE MIGRATION checked of the schemas, their
+	// Check again what CREATE MIGRATION checked: the schemas, their
 	// privileges, roles, extensions and references, the login roles'
-	// verifiers, and pg_dump, before the drain, so a failing check never
-	// drains the shard. create are the schemas the copy creates.
+	// verifiers, pg_dump, the migration's tables and its quiesce roles. They
+	// run before the drain, so a failing check never drains the shard, and
+	// just before the dump. create are the schemas the copy creates.
 	if err := checkSourceVersion(info.ServerVersionNum); err != nil {
 		return err
 	}
@@ -734,6 +736,12 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 	}
 	create, err := c.checkTargetSchemas(ctx, importSchemas(m.Tables))
 	if err != nil {
+		return err
+	}
+	if err := c.checkMigrationTables(ctx, m, srcConn); err != nil {
+		return err
+	}
+	if err := src.checkQuiesceRoles(m.QuiesceRoles); err != nil {
 		return err
 	}
 
@@ -1087,22 +1095,133 @@ func noImportTables(source string) error {
 func staleImportTables(source string, selectors []TableSelector, missing, extra []string) error {
 	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
 		fmt.Sprintf("the tables of foreign tablegroup %q no longer match its external database", source), "")
+	diag.Detail = staleTablesDetail("Not in the tablegroup", missing, extra)
+	diag.Hint = registerAgain(source, selectors) + ", registers its current tables."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// staleMigrationTables is the error for the first PHASE IMPORT of m when its
+// tables are no longer the tables the selectors of its source resolve to:
+// missing are tables the external database has that m does not, extra m's
+// tables it no longer has. A migration's tables are fixed when it is created,
+// so the hint cancels it, registers the tables again and creates it again.
+func staleMigrationTables(m *Migration, selectors []TableSelector, missing, extra []string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the tables of migration %q no longer match the external database of foreign tablegroup %q",
+			m.displayName(), m.SourceTableGroup), "")
+	diag.Detail = staleTablesDetail("Not in the migration", missing, extra)
+	diag.Hint = recreateMigrationHint(m, selectors)
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// recreateMigrationHint is the hint of a refused setup of m whose tables no
+// longer match: cancel it, register the source's tables again from
+// selectors, and create it again.
+func recreateMigrationHint(m *Migration, selectors []TableSelector) string {
+	drop := "DROP MIGRATION ... FORCE"
+	if m.Name != "" {
+		drop = "DROP MIGRATION " + ast.QuoteIdentifier(m.Name) + " FORCE"
+	}
+	return fmt.Sprintf("A migration's tables are fixed when it is created. %s cancels it; then %s registers the current tables, and CREATE MIGRATION creates it again.",
+		drop, registerAgain(m.SourceTableGroup, selectors))
+}
+
+// staleTablesDetail names the tables missing, under notIn, and extra.
+func staleTablesDetail(notIn string, missing, extra []string) string {
 	var detail []string
 	if len(missing) > 0 {
-		detail = append(detail, "Not in the tablegroup: "+namedTables(missing)+".")
+		detail = append(detail, notIn+": "+namedTables(missing)+".")
 	}
 	if len(extra) > 0 {
 		detail = append(detail, "No longer in the external database: "+namedTables(extra)+".")
 	}
-	diag.Detail = strings.Join(detail, " ")
+	return strings.Join(detail, " ")
+}
+
+// registerAgain is the statements that register the current tables of the
+// foreign tablegroup source again, from the schemas of selectors.
+func registerAgain(source string, selectors []TableSelector) string {
 	schemas := make([]string, 0, len(selectors))
 	for _, s := range selectors {
 		if s.Kind == SelectorSchema {
 			schemas = append(schemas, ast.QuoteIdentifier(s.Schema))
 		}
 	}
-	diag.Hint = fmt.Sprintf("ALTER FOREIGN TABLEGROUP %[1]s DROP ALL TABLES, then ALTER FOREIGN TABLEGROUP %[1]s ADD TABLES IN SCHEMA %[2]s, registers its current tables.",
+	return fmt.Sprintf("ALTER FOREIGN TABLEGROUP %[1]s DROP ALL TABLES, then ALTER FOREIGN TABLEGROUP %[1]s ADD TABLES IN SCHEMA %[2]s",
 		source, strings.Join(schemas, ", "))
+}
+
+// checkMigrationTables refuses the setup of m unless its tables are still
+// the members of its source in the catalog, and every table the selectors of
+// the source resolve to on the source srcConn, each one the connection's role
+// owns and none unlogged: the checks CREATE MIGRATION ran. The tables stay
+// members of the source until the cutover, and ALTER FOREIGN TABLEGROUP is
+// refused while the import exists, so the members change only if the catalog
+// was changed some other way. The schema copy dumps the schemas whole, so a
+// table created on the source since would be copied empty, and one dropped
+// since cannot be published.
+func (c *Coordinator) checkMigrationTables(ctx context.Context, m *Migration, srcConn *backingconn.Conn) error {
+	if c.catalog == nil {
+		return errors.New("migrations are not available on this pooler: it does not serve the catalog")
+	}
+	source, err := c.catalog.ResolveImportSource(ctx, m.SourceTableGroup)
+	if err != nil {
+		return err
+	}
+	if missing, extra := diffTableNames(source.Tables, m.Tables); len(missing) > 0 || len(extra) > 0 {
+		return changedMigrationTables(m, source.Selectors, missing, extra)
+	}
+	diff, err := c.diffSourceTables(ctx, srcConn, source.Selectors, m.Tables)
+	if err != nil {
+		return err
+	}
+	if len(diff.Missing) > 0 || len(diff.Extra) > 0 {
+		return staleMigrationTables(m, source.Selectors, diff.Missing, diff.Extra)
+	}
+	return checkImportTables(m.SourceTableGroup, diff)
+}
+
+// diffTableNames compares members, a foreign tablegroup's tables, with tables,
+// a migration's: missing are the members the migration lacks, extra the
+// migration's tables that are not members. Both are sorted and unique.
+func diffTableNames(members, tables []string) (missing, extra []string) {
+	inTables := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		inTables[t] = true
+	}
+	inMembers := make(map[string]bool, len(members))
+	for _, m := range members {
+		inMembers[m] = true
+		if !inTables[m] {
+			missing = append(missing, m)
+		}
+	}
+	for _, t := range tables {
+		if !inMembers[t] {
+			extra = append(extra, t)
+		}
+	}
+	slices.Sort(missing)
+	slices.Sort(extra)
+	return slices.Compact(missing), slices.Compact(extra)
+}
+
+// changedMigrationTables is the refusal of the setup of m when the members of
+// its source are no longer its tables: missing are the members it lacks,
+// extra its tables that are no longer members.
+func changedMigrationTables(m *Migration, selectors []TableSelector, missing, extra []string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the tables of foreign tablegroup %q changed since migration %q was created",
+			m.SourceTableGroup, m.displayName()), "")
+	var detail []string
+	if len(missing) > 0 {
+		detail = append(detail, "Not in the migration: "+namedTables(missing)+".")
+	}
+	if len(extra) > 0 {
+		detail = append(detail, "No longer in the tablegroup: "+namedTables(extra)+".")
+	}
+	diag.Detail = strings.Join(detail, " ")
+	diag.Hint = recreateMigrationHint(m, selectors)
 	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 

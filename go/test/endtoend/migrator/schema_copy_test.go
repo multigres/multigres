@@ -221,6 +221,29 @@ func TestImportCopiesWholeSchemas(t *testing.T) {
 		require.False(t, schemaExists(t, ctx, admin, "app"), "the trial run is rolled back")
 	})
 
+	t.Run("a table created on the source after CREATE MIGRATION fails the first PHASE IMPORT", func(t *testing.T) {
+		resp, err := create()
+		require.NoError(t, err)
+		id := resp.GetMigration().GetId()
+		_, err = src.Query(ctx, "CREATE TABLE app.late (id bigint PRIMARY KEY)")
+		require.NoError(t, err)
+		defer func() {
+			_, err := src.Query(ctx, "DROP TABLE app.late")
+			require.NoError(t, err)
+		}()
+		_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{
+			Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT,
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+		var diag *mterrors.PgDiagnostic
+		require.ErrorAs(t, mterrors.FromGRPC(err), &diag)
+		require.Equal(t, "Not in the migration: app.late.", diag.Detail)
+		require.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE cancels it")
+		require.False(t, schemaExists(t, ctx, admin, "app"), "nothing is copied")
+		_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
+		require.NoError(t, err)
+	})
+
 	resp, err := create()
 	require.NoError(t, err)
 	id := resp.GetMigration().GetId()

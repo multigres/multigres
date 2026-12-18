@@ -33,9 +33,11 @@ import (
 
 func importParams() CreateParams {
 	return CreateParams{
-		SourceTableGroup: testSourceTableGroup, TargetDatabase: "app",
+		SourceTableGroup: testSourceTableGroup,
+		TargetDatabase:   "app",
 		TargetTableGroup: "default",
-		Name:             "v2_in", Tables: []string{"*"},
+		Name:             "v2_in",
+		Tables:           []string{"*"},
 	}
 }
 
@@ -311,4 +313,104 @@ func TestDropMigration_ImportLeavesTheSourceTables(t *testing.T) {
 			strings.HasPrefix(call, "source.SetReadOnly(false)"),
 			"teardown must only undo replication on the source, got %s", call)
 	}
+}
+
+// The first PHASE IMPORT checks the migration's tables against the source
+// again, just before the dump and before the drain: the dump copies whole
+// schemas, so a table created since would be copied empty.
+func TestImportSetup_ChecksTheTablesAgain(t *testing.T) {
+	// started creates the import, then makes the source change as change
+	// does, and runs the first PHASE IMPORT, counting the drains.
+	started := func(t *testing.T, change func(tc *testCoord)) (*testCoord, int, error) {
+		t.Helper()
+		tc := importCoord(t)
+		ctx := context.Background()
+		p, err := tc.c.CreateMigration(ctx, importParams())
+		require.NoError(t, err)
+		tc.diffed, tc.diffedSelectors = nil, nil
+		tc.log = tc.log[:0]
+		change(tc)
+		drained := 0
+		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
+		return tc, drained, err
+	}
+
+	t.Run("unchanged", func(t *testing.T) {
+		tc, drained, err := started(t, func(*testCoord) {})
+		require.NoError(t, err)
+		assert.Equal(t, 1, drained)
+		assert.Equal(t, [][]string{{"app.items", "public.orders"}}, tc.diffed, "the migration's own tables are compared")
+		assert.Equal(t, [][]TableSelector{SchemaSelectors([]string{"app", "public"})}, tc.diffedSelectors,
+			"with the source's stored selectors")
+	})
+	t.Run("a table created and one dropped since", func(t *testing.T) {
+		tc, drained, err := started(t, func(tc *testCoord) {
+			tc.missing, tc.extra = []string{"app.new"}, []string{"public.orders"}
+		})
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, `the tables of migration "v2_in" no longer match the external database of foreign tablegroup "v2"`, diag.Message)
+		assert.Equal(t, "Not in the migration: app.new. No longer in the external database: public.orders.", diag.Detail)
+		assert.Equal(t, "A migration's tables are fixed when it is created. DROP MIGRATION v2_in FORCE cancels it; "+
+			"then ALTER FOREIGN TABLEGROUP v2 DROP ALL TABLES, then ALTER FOREIGN TABLEGROUP v2 ADD TABLES IN SCHEMA app, public "+
+			"registers the current tables, and CREATE MIGRATION creates it again.", diag.Hint)
+		assert.Zero(t, drained, "the shard is not drained")
+		assert.NotContains(t, tc.log, "source.DumpSchemas", "nothing is dumped")
+		assert.Equal(t, PhaseFailed, tc.store.migs[mustOnlyID(t, tc)].Phase)
+	})
+	t.Run("a migration without a name", func(t *testing.T) {
+		err := staleMigrationTables(&Migration{ID: 7, SourceTableGroup: "v2"}, SchemaSelectors([]string{"app"}), []string{"app.new"}, nil)
+		var diag *mterrors.PgDiagnostic
+		require.ErrorAs(t, err, &diag)
+		assert.Contains(t, diag.Message, `migration "7"`)
+		assert.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE cancels it")
+	})
+	t.Run("a table no longer owned", func(t *testing.T) {
+		_, drained, err := started(t, func(tc *testCoord) { tc.notOwned = []string{"app.items"} })
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Contains(t, diag.Message, "hold tables the connection's role does not own: app.items")
+		assert.Zero(t, drained)
+	})
+	t.Run("a table made unlogged", func(t *testing.T) {
+		_, drained, err := started(t, func(tc *testCoord) { tc.unlogged = []string{"app.items"} })
+		_ = requirePgCode(t, err, mtrpcpb.Code_UNIMPLEMENTED, mterrors.PgSSFeatureNotSupported)
+		assert.Zero(t, drained)
+	})
+	t.Run("the catalog cannot be read", func(t *testing.T) {
+		_, drained, err := started(t, func(tc *testCoord) { tc.catalog.resolveErr = errors.New("catalog unavailable") })
+		require.ErrorContains(t, err, "catalog unavailable")
+		assert.Zero(t, drained)
+	})
+	t.Run("the tablegroup's members changed since", func(t *testing.T) {
+		tc, drained, err := started(t, func(tc *testCoord) {
+			tc.catalog.members[testSourceTableGroup] = []string{"app.items", "app.new"}
+			tc.catalog.selectors[testSourceTableGroup] = SchemaSelectors([]string{"app", "public"})
+		})
+		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
+		assert.Equal(t, `the tables of foreign tablegroup "v2" changed since migration "v2_in" was created`, diag.Message)
+		assert.Equal(t, "Not in the migration: app.new. No longer in the tablegroup: public.orders.", diag.Detail)
+		assert.Contains(t, diag.Hint, "DROP MIGRATION v2_in FORCE cancels it")
+		assert.Empty(t, tc.diffed, "the external database is not compared")
+		assert.Zero(t, drained)
+	})
+	t.Run("the source cannot be compared", func(t *testing.T) {
+		_, drained, err := started(t, func(tc *testCoord) { tc.diffErr = errors.New("connection refused") })
+		require.ErrorContains(t, err, "connection refused")
+		assert.Zero(t, drained)
+	})
+	t.Run("a quiesce role gone since", func(t *testing.T) {
+		_, drained, err := started(t, func(tc *testCoord) { tc.src.checkRolesErr = errors.New(`quiesce role "app" does not exist`) })
+		require.ErrorContains(t, err, `quiesce role "app" does not exist`)
+		assert.Zero(t, drained)
+	})
+}
+
+// mustOnlyID returns the id of the one migration in tc's store.
+func mustOnlyID(t *testing.T, tc *testCoord) int64 {
+	t.Helper()
+	require.Len(t, tc.store.migs, 1)
+	for id := range tc.store.migs {
+		return id
+	}
+	return 0
 }
