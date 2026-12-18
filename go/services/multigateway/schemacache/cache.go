@@ -84,7 +84,8 @@
 //
 // # One DatabaseSchema per database
 //
-// The sharding catalog cache pushes each snapshot it installs to this cache
+// The cache owns the gateway's sharding catalog cache (shardingcatalogcache,
+// Sharding), which pushes each snapshot it installs to this cache
 // (SetShardingSnapshot). For each database the cache keeps one
 // DatabaseSchema: that snapshot, the catalog of each loaded tablegroup, and
 // the generation. A DatabaseSchema is immutable. A load that is installed,
@@ -93,6 +94,22 @@
 // what the relation takes from the sharding catalog: its TableGroup, Sharding
 // and Global flags. It also drops the catalog of a tablegroup the snapshot
 // does not have.
+//
+// # The executor's catalog
+//
+// The executor takes a database's DatabaseSchema once per statement, and
+// stamps the statement's plan with its plan_epoch (Version), so the
+// plan_epoch a plan claims is that of the snapshot it was built from. A
+// pushed snapshot with a new plan_epoch calls the hook OnPlanEpochChange
+// registers, once the database's DatabaseSchema is the new one; the executor
+// invalidates its plan cache there. The waits a refused statement makes
+// (WaitForUnfenced, WaitForPlanEpoch) are the sharding catalog cache's, which
+// notifies a plan_epoch to waiters only once its push to this cache, hook
+// included, has returned.
+//
+// Without --enable-schema-catalog the gateway reports no schema tokens to the
+// cache (Observe), so it loads nothing, and each DatabaseSchema holds only
+// the sharding catalog snapshot.
 //
 // # Lookup
 //
@@ -161,6 +178,8 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	"github.com/multigres/multigres/go/services/multigateway/shardingcatalogcache"
+	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
 // SchemaInformation is what the planner asks about a database: the schema of
@@ -212,6 +231,14 @@ type Options struct {
 	Logger *slog.Logger
 	// Fetch reads a shard primary's schema catalog. Required.
 	Fetch FetchFunc
+	// ShardingFetch reads a database's sharding catalog snapshot from its
+	// catalog primary, for the sharding catalog cache the Cache owns.
+	// Required.
+	ShardingFetch shardingcatalogcache.FetchFunc
+	// ShardingPollInterval is how often the sharding catalog cache refetches a
+	// database's snapshot with no newer version reported (none when not
+	// positive).
+	ShardingPollInterval time.Duration
 }
 
 // Cache holds the schema of each tablegroup and answers lookups with it and
@@ -229,6 +256,12 @@ type Cache struct {
 	// databases is every database the cache was given a sharding catalog
 	// snapshot of.
 	databases map[string]*database
+
+	// sharding is the sharding catalog cache, which pushes its snapshots to
+	// this one.
+	sharding *shardingcatalogcache.Cache
+	// onPlanEpochChange is the hook OnPlanEpochChange registered, nil before.
+	onPlanEpochChange atomic.Pointer[func()]
 }
 
 var _ SchemaInformation = (*Cache)(nil)
@@ -328,13 +361,54 @@ func New(ctx context.Context, opts Options) *Cache {
 	if err != nil {
 		logger.WarnContext(ctx, "failed to initialise some schema catalog metrics", "error", err)
 	}
-	return &Cache{
+	c := &Cache{
 		ctx:       ctx,
 		logger:    logger.With("component", "schema_catalog_cache"),
 		fetch:     opts.Fetch,
 		metrics:   m,
 		groups:    make(map[groupKey]*group),
 		databases: make(map[string]*database),
+	}
+	c.sharding = shardingcatalogcache.New(telemetry.WithTask(ctx, "sharding-catalog"), logger,
+		opts.ShardingFetch, opts.ShardingPollInterval, c.SetShardingSnapshot)
+	return c
+}
+
+// Sharding returns the sharding catalog cache the Cache owns, for what reads
+// it directly: the catalog shard's health stream (ObserveCatalogShard) and its
+// status page.
+func (c *Cache) Sharding() *shardingcatalogcache.Cache {
+	return c.sharding
+}
+
+// OnPlanEpochChange registers f, which is called each time a database's
+// DatabaseSchema becomes one with another plan_epoch than the one it
+// replaces, or with the database's first, after it is current. f runs on the
+// sharding catalog cache's fetch loop, before the waiters of the new
+// plan_epoch return (WaitForPlanEpoch). Snapshots pushed before f is
+// registered call nothing.
+func (c *Cache) OnPlanEpochChange(f func()) {
+	c.onPlanEpochChange.Store(&f)
+}
+
+// WaitForUnfenced is the sharding catalog cache's
+// (shardingcatalogcache.Cache.WaitForUnfenced).
+func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard string) error {
+	return c.sharding.WaitForUnfenced(ctx, name, tableGroup, shard)
+}
+
+// WaitForPlanEpoch is the sharding catalog cache's
+// (shardingcatalogcache.Cache.WaitForPlanEpoch). It returns only once the
+// snapshot with the plan_epoch has been pushed to this cache, and
+// OnPlanEpochChange's hook has returned for it.
+func (c *Cache) WaitForPlanEpoch(ctx context.Context, name string, planEpoch int64) error {
+	return c.sharding.WaitForPlanEpoch(ctx, name, planEpoch)
+}
+
+// planEpochChanged calls the OnPlanEpochChange hook, if any.
+func (c *Cache) planEpochChanged() {
+	if f := c.onPlanEpochChange.Load(); f != nil {
+		(*f)()
 	}
 }
 
@@ -344,7 +418,9 @@ func New(ctx context.Context, opts Options) *Cache {
 // by one on the snapshot: every loaded relation takes its TableGroup, Sharding
 // and Global flags from it, and the catalog of a tablegroup the snapshot does
 // not have is dropped, with its loader when the previous snapshot had the
-// tablegroup. The work is done on the caller's goroutine.
+// tablegroup. When the database's plan_epoch changes, or it is the
+// database's first snapshot, the OnPlanEpochChange hook is called once the
+// new DatabaseSchema is current. The work is done on the caller's goroutine.
 func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snapshot) {
 	c.mu.Lock()
 	db := c.databases[name]
@@ -355,6 +431,9 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 		db.current.Store(&DatabaseSchema{name: name, sharding: snapshot, tableGroups: map[string]*loadedCatalog{}})
 		c.databases[name] = db
 		c.mu.Unlock()
+		// Plans built before the database's first snapshot claim no
+		// plan_epoch.
+		c.planEpochChanged()
 		return
 	}
 	c.mu.Unlock()
@@ -396,6 +475,9 @@ func (c *Cache) SetShardingSnapshot(name string, snapshot *shardingcatalog.Snaps
 	}
 	c.mu.Unlock()
 	db.mu.Unlock()
+	if next.sharding.PlanEpoch() != cur.sharding.PlanEpoch() {
+		c.planEpochChanged()
+	}
 }
 
 // hasTableGroup reports whether the sharding catalog snapshot has the

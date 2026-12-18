@@ -42,7 +42,7 @@ func runSelectOn(ctx context.Context, t *testing.T, e *Executor, conn *server.Co
 // not.
 func TestPlanEpoch_SentOnEveryCallOfAPlan(t *testing.T) {
 	exec := newFencedExec()
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch(epochDB, 5)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	conn := testConnWithDB(epochDB)
@@ -66,7 +66,7 @@ func TestPlanEpoch_SentOnEveryCallOfAPlan(t *testing.T) {
 // (minigres), a plan records plan_epoch 0, which claims nothing.
 func TestPlanEpoch_NothingSentWithoutASnapshot(t *testing.T) {
 	exec := newFencedExec()
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch("other", 5)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	_, err := runSelectOn(t.Context(), t, e, testConnWithDB(epochDB))
@@ -83,7 +83,7 @@ func TestPlanEpoch_NothingSentWithoutASnapshot(t *testing.T) {
 
 // A plan_epoch change in any database invalidates the whole plan cache.
 func TestPlanEpoch_ABumpInvalidatesThePlanCache(t *testing.T) {
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch("a", 1)
 	snapshots.setPlanEpoch("b", 1)
 	e := newFenceTestExecutor(t, newFencedExec(), snapshots, 10*time.Second)
@@ -118,10 +118,10 @@ func TestPlanEpoch_ABumpInvalidatesThePlanCache(t *testing.T) {
 // and its calls carry the older plan_epoch, for the pooler to refuse.
 func TestPlanEpoch_ABumpDuringPlanningIsNotCachedAsFresh(t *testing.T) {
 	exec := newFencedExec()
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch(epochDB, 1)
 	bumped := false
-	snapshots.afterPlanEpoch = func() {
+	snapshots.afterDatabase = func() {
 		if !bumped {
 			bumped = true
 			snapshots.setPlanEpoch(epochDB, 2)
@@ -146,7 +146,7 @@ func TestPlanEpoch_ABumpDuringPlanningIsNotCachedAsFresh(t *testing.T) {
 // portal's plan through the cache on every Execute.
 func TestPlanEpoch_APreparedStatementIsReplannedAfterABump(t *testing.T) {
 	exec := newFencedExec()
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch(epochDB, 1)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	conn := testConnWithDB(epochDB)
@@ -179,7 +179,7 @@ func TestPlanEpoch_APreparedStatementIsReplannedAfterABump(t *testing.T) {
 // it.
 func TestPlanEpoch_MTF03IsRetriedOnceTheSnapshotCatchesUp(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF03.New(7), mterrors.MTF03.New(7))
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch(epochDB, 5)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	conn := testConnWithDB(epochDB)
@@ -215,7 +215,7 @@ func TestPlanEpoch_MTF03IsRetriedOnceTheSnapshotCatchesUp(t *testing.T) {
 // client gets the last refusal.
 func TestPlanEpoch_SharesTheWindowWithMTF02(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New(), mterrors.MTF03.New(9))
-	snapshots := newFakeSnapshots(true)
+	snapshots := newFakeCatalog(true)
 	snapshots.setPlanEpoch(epochDB, 5)
 	exec.onCall = func(i int) {
 		if i == 0 {
@@ -241,7 +241,7 @@ func TestPlanEpoch_SharesTheWindowWithMTF02(t *testing.T) {
 // the client gets the pooler's MTF03 as it was.
 func TestPlanEpoch_MTF03ReachesTheClientWhenTheWindowRunsOut(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF03.New(9))
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch(epochDB, 5)
 	e := newFenceTestExecutor(t, exec, snapshots, 50*time.Millisecond)
 
@@ -255,7 +255,7 @@ func TestPlanEpoch_MTF03ReachesTheClientWhenTheWindowRunsOut(t *testing.T) {
 // again after MTF03 either: the client gets it.
 func TestPlanEpoch_MTF03NotRetriedInATransactionThatReachedAPooler(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF03.New(9))
-	snapshots := newFakeSnapshots(false)
+	snapshots := newFakeCatalog(false)
 	snapshots.setPlanEpoch(epochDB, 9)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
 	conn := testConnWithDB(epochDB)
@@ -268,22 +268,4 @@ func TestPlanEpoch_MTF03NotRetriedInATransactionThatReachedAPooler(t *testing.T)
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF03.ID), "got %v", err)
 	assert.Equal(t, 1, exec.calls())
 	assert.Empty(t, snapshots.planEpochWaits())
-}
-
-// An installed snapshot invalidates the plan cache only when its plan_epoch
-// is not the database's last one: a snapshot that changes only fences keeps
-// the cached plans. The first snapshot of a database does invalidate, since
-// plans built before it record 0, which no catalog has.
-func TestPlanEpoch_OnlyAChangedPlanEpochInvalidates(t *testing.T) {
-	e := newFenceTestExecutor(t, newFencedExec(), newFakeSnapshots(false), 10*time.Second)
-	epoch := e.planCache.Epoch()
-
-	e.ObservePlanEpoch("a", 3)
-	assert.Equal(t, epoch+1, e.planCache.Epoch(), "the first snapshot of a invalidates")
-	e.ObservePlanEpoch("a", 3)
-	assert.Equal(t, epoch+1, e.planCache.Epoch(), "the same plan_epoch does not")
-	e.ObservePlanEpoch("b", 3)
-	assert.Equal(t, epoch+2, e.planCache.Epoch(), "the first snapshot of b invalidates")
-	e.ObservePlanEpoch("a", 2)
-	assert.Equal(t, epoch+3, e.planCache.Epoch(), "a lower plan_epoch invalidates too")
 }
