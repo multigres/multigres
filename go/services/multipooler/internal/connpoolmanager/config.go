@@ -203,7 +203,7 @@ func NewConfig(reg *viperutil.Registry) *Config {
 		userRegularMaxLifetime = 1 * time.Hour
 
 		// Per-user reserved pool defaults (for transactions)
-		userReservedInactivityTimeout = 30 * time.Second // Aggressive - kills reserved connections if client inactive
+		userReservedInactivityTimeout = 30 * time.Second // Aggressive - kills reserved connections left idle between operations
 		userReservedIdleTimeout       = 5 * time.Minute  // Less aggressive - for pool size reduction
 		userReservedMaxLifetime       = 1 * time.Hour
 
@@ -374,7 +374,7 @@ func (c *Config) RegisterFlags(fs *pflag.FlagSet) {
 	fs.Duration("connpool-user-regular-max-lifetime", c.userRegularMaxLifetime.Default(), "Maximum lifetime of a user's regular connection before recycling")
 
 	// Per-user reserved pool flags (for transactions)
-	fs.Duration("connpool-user-reserved-inactivity-timeout", c.userReservedInactivityTimeout.Default(), "How long a reserved connection can be inactive (no client activity) before being killed")
+	fs.Duration("connpool-user-reserved-inactivity-timeout", c.userReservedInactivityTimeout.Default(), "How long a reserved connection can stay idle (no operation running on it) before being killed. Time spent running a statement does not count. Zero selects the default")
 	fs.Duration("connpool-user-reserved-idle-timeout", c.userReservedIdleTimeout.Default(), "How long a connection in the reserved pool can remain idle before being closed")
 	fs.Duration("connpool-user-reserved-max-lifetime", c.userReservedMaxLifetime.Default(), "Maximum lifetime of a user's reserved connection before recycling")
 
@@ -588,7 +588,8 @@ func (c *Config) UserRegularMaxLifetime() time.Duration {
 }
 
 // UserReservedInactivityTimeout returns the reserved connection inactivity timeout.
-// This is how long a reserved connection can be inactive before being killed.
+// This is how long a reserved connection can stay idle, with no operation
+// running on it, before being killed.
 func (c *Config) UserReservedInactivityTimeout() time.Duration {
 	return c.userReservedInactivityTimeout.Get()
 }
