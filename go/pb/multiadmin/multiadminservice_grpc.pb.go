@@ -24,6 +24,7 @@ import (
 	context "context"
 	migrator "github.com/multigres/multigres/go/pb/migrator"
 	multipoolermanagerdata "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalog "github.com/multigres/multigres/go/pb/shardingcatalog"
 	grpc "google.golang.org/grpc"
 	codes "google.golang.org/grpc/codes"
 	status "google.golang.org/grpc/status"
@@ -65,6 +66,7 @@ const (
 	MultiadminService_GetConnection_FullMethodName              = "/multiadmin.MultiadminService/GetConnection"
 	MultiadminService_ListConnections_FullMethodName            = "/multiadmin.MultiadminService/ListConnections"
 	MultiadminService_DropConnection_FullMethodName             = "/multiadmin.MultiadminService/DropConnection"
+	MultiadminService_GetShardingCatalog_FullMethodName         = "/multiadmin.MultiadminService/GetShardingCatalog"
 	MultiadminService_FenceScopes_FullMethodName                = "/multiadmin.MultiadminService/FenceScopes"
 	MultiadminService_UnfenceScopes_FullMethodName              = "/multiadmin.MultiadminService/UnfenceScopes"
 )
@@ -280,6 +282,13 @@ type MultiadminServiceClient interface {
 	ListConnections(ctx context.Context, in *migrator.ListConnectionsRequest, opts ...grpc.CallOption) (*migrator.ListConnectionsResponse, error)
 	// DropConnection removes a connection.
 	DropConnection(ctx context.Context, in *migrator.DropConnectionRequest, opts ...grpc.CallOption) (*migrator.DropConnectionResponse, error)
+	// GetShardingCatalog returns a database's whole sharding catalog, read in
+	// one transaction on its catalog primary: every tablegroup, shard, table,
+	// shard index, shard key and admission fence, with the catalog's
+	// routing_version and plan_epoch. A fence change is based on the
+	// routing_version it returns (FenceScopesRequest.expected_routing_version),
+	// and an unfence on the versions of the fences it lifts.
+	GetShardingCatalog(ctx context.Context, in *GetShardingCatalogRequest, opts ...grpc.CallOption) (*shardingcatalog.Snapshot, error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
@@ -604,6 +613,16 @@ func (c *multiadminServiceClient) DropConnection(ctx context.Context, in *migrat
 	return out, nil
 }
 
+func (c *multiadminServiceClient) GetShardingCatalog(ctx context.Context, in *GetShardingCatalogRequest, opts ...grpc.CallOption) (*shardingcatalog.Snapshot, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(shardingcatalog.Snapshot)
+	err := c.cc.Invoke(ctx, MultiadminService_GetShardingCatalog_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multiadminServiceClient) FenceScopes(ctx context.Context, in *multipoolermanagerdata.FenceScopesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.FenceScopesResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.FenceScopesResponse)
@@ -835,6 +854,13 @@ type MultiadminServiceServer interface {
 	ListConnections(context.Context, *migrator.ListConnectionsRequest) (*migrator.ListConnectionsResponse, error)
 	// DropConnection removes a connection.
 	DropConnection(context.Context, *migrator.DropConnectionRequest) (*migrator.DropConnectionResponse, error)
+	// GetShardingCatalog returns a database's whole sharding catalog, read in
+	// one transaction on its catalog primary: every tablegroup, shard, table,
+	// shard index, shard key and admission fence, with the catalog's
+	// routing_version and plan_epoch. A fence change is based on the
+	// routing_version it returns (FenceScopesRequest.expected_routing_version),
+	// and an unfence on the versions of the fences it lifts.
+	GetShardingCatalog(context.Context, *GetShardingCatalogRequest) (*shardingcatalog.Snapshot, error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
@@ -948,6 +974,9 @@ func (UnimplementedMultiadminServiceServer) ListConnections(context.Context, *mi
 }
 func (UnimplementedMultiadminServiceServer) DropConnection(context.Context, *migrator.DropConnectionRequest) (*migrator.DropConnectionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DropConnection not implemented")
+}
+func (UnimplementedMultiadminServiceServer) GetShardingCatalog(context.Context, *GetShardingCatalogRequest) (*shardingcatalog.Snapshot, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetShardingCatalog not implemented")
 }
 func (UnimplementedMultiadminServiceServer) FenceScopes(context.Context, *multipoolermanagerdata.FenceScopesRequest) (*multipoolermanagerdata.FenceScopesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method FenceScopes not implemented")
@@ -1516,6 +1545,24 @@ func _MultiadminService_DropConnection_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultiadminService_GetShardingCatalog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetShardingCatalogRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultiadminServiceServer).GetShardingCatalog(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultiadminService_GetShardingCatalog_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultiadminServiceServer).GetShardingCatalog(ctx, req.(*GetShardingCatalogRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultiadminService_FenceScopes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(multipoolermanagerdata.FenceScopesRequest)
 	if err := dec(in); err != nil {
@@ -1678,6 +1725,10 @@ var MultiadminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DropConnection",
 			Handler:    _MultiadminService_DropConnection_Handler,
+		},
+		{
+			MethodName: "GetShardingCatalog",
+			Handler:    _MultiadminService_GetShardingCatalog_Handler,
 		},
 		{
 			MethodName: "FenceScopes",

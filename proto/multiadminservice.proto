@@ -25,6 +25,7 @@ import "migratorservice.proto";
 import "multigatewaymanagerdata.proto";
 import "multipoolermanagerdata.proto";
 import "openapiv3/annotations.proto";
+import "shardingcatalog.proto";
 
 option go_package = "github.com/multigres/multigres/go/pb/multiadmin";
 
@@ -823,9 +824,29 @@ service MultiadminService {
     option (google.api.http) = {delete: "/api/v1/connections/{ref.id}"};
   }
   //
-  // Admission fences. These forward to the primary of the database's default
-  // tablegroup, which holds its catalog.
+  // The sharding catalog and its admission fences. These forward to the
+  // primary of the database's default tablegroup, which holds its catalog.
   //
+
+  // GetShardingCatalog returns a database's whole sharding catalog, read in
+  // one transaction on its catalog primary: every tablegroup, shard, table,
+  // shard index, shard key and admission fence, with the catalog's
+  // routing_version and plan_epoch. A fence change is based on the
+  // routing_version it returns (FenceScopesRequest.expected_routing_version),
+  // and an unfence on the versions of the fences it lifts.
+  rpc GetShardingCatalog(GetShardingCatalogRequest) returns (shardingcatalog.Snapshot) {
+    option (openapi.v3.operation) = {
+      summary: "Get a database's sharding catalog"
+      tags: "routing"
+      responses: {
+        response_or_reference: {name: "default" value: {reference: {_ref: "#/components/responses/RPCError"}}}
+        response_or_reference: {name: "400" value: {reference: {_ref: "#/components/responses/RPCError"}}}
+        response_or_reference: {name: "401" value: {reference: {_ref: "#/components/responses/RPCError"}}}
+        response_or_reference: {name: "404" value: {reference: {_ref: "#/components/responses/RPCError"}}}
+      }
+    };
+    option (google.api.http) = {get: "/api/v1/databases/{database}/sharding-catalog"};
+  }
 
   // FenceScopes raises an operation's admission fences on a list of scopes
   // and returns once the primary of every shard in them has drained and
@@ -874,6 +895,12 @@ service MultiadminService {
       body: "*"
     };
   }
+}
+
+// GetShardingCatalogRequest asks for a database's sharding catalog.
+message GetShardingCatalogRequest {
+  // database is the database whose catalog to read.
+  string database = 1;
 }
 
 // GetCellRequest specifies the cell to retrieve

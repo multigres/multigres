@@ -224,6 +224,7 @@ See [the migrator SQL interface](../migration/migrator_sql_interface.md) and
 | GET    | `/api/v1/connections/{ref.id}`                                                                 | GetConnection              | connections |
 | GET    | `/api/v1/connections`                                                                          | ListConnections            | connections |
 | DELETE | `/api/v1/connections/{ref.id}`                                                                 | DropConnection             | connections |
+| GET    | `/api/v1/databases/{database}/sharding-catalog`                                                | GetShardingCatalog         | routing     |
 | POST   | `/api/v1/databases/{database}/routing/operations/{operation_id}/fence`                         | FenceScopes                | routing     |
 | POST   | `/api/v1/databases/{database}/routing/operations/{operation_id}/unfence`                       | UnfenceScopes              | routing     |
 

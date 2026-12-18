@@ -404,13 +404,18 @@ Rows with `acked = false` are the shards still missing an ack.
 The catalog primary serves the RPCs on its manager service; multiadmin
 forwards them to it.
 
-| Multiadmin RPC  | Multiadmin REST                                                               | Pooler RPC      |
-| --------------- | ----------------------------------------------------------------------------- | --------------- |
-| `FenceScopes`   | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/fence`   | `FenceScopes`   |
-| `UnfenceScopes` | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/unfence` | `UnfenceScopes` |
+| Multiadmin RPC       | Multiadmin REST                                                               | Pooler RPC           |
+| -------------------- | ----------------------------------------------------------------------------- | -------------------- |
+| `GetShardingCatalog` | `GET /api/v1/databases/{database}/sharding-catalog`                           | `GetRoutingSnapshot` |
+| `FenceScopes`        | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/fence`   | `FenceScopes`        |
+| `UnfenceScopes`      | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/unfence` | `UnfenceScopes`      |
 
-Every catalog write advances the routing version, so a raise based on an
-older read fails and the caller reads again.
+`GetShardingCatalog` returns the catalog primary's whole snapshot: every
+tablegroup, shard, table, shard index, shard key and fence, by catalog id,
+with the catalog's `routingVersion` and `planEpoch`. A raise passes that
+`routingVersion` as its expected version; an unfence passes a version at
+which it read the fences it lifts. Every catalog write advances the routing
+version, so a raise based on an older read fails and the caller reads again.
 
 The fence RPCs name their scopes in the request body; an empty `shard` fences
 the whole tablegroup:

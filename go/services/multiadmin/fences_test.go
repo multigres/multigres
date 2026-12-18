@@ -20,11 +20,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/rpcclient"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 )
 
 // newFenceTestServer returns a server whose db1 catalog primary is "leader"
@@ -90,4 +93,33 @@ func TestMultiadminFenceForwarders_NoCatalogPrimary(t *testing.T) {
 
 	_, err = s.UnfenceScopes(ctx, &multipoolermanagerdatapb.UnfenceScopesRequest{})
 	assert.Equal(t, codes.InvalidArgument, status.Code(err), "no database: %v", err)
+}
+
+func TestMultiadminGetShardingCatalog(t *testing.T) {
+	ctx := t.Context()
+	s, fake := newFenceTestServer(t)
+	leader := topoclient.ComponentIDString(poolerID("cell1", "leader"))
+
+	snap := &shardingcatalogpb.Snapshot{
+		RoutingVersion: 7, PlanEpoch: 2,
+		Tablegroups: []*shardingcatalogpb.TableGroup{{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE}},
+		Fences:      []*shardingcatalogpb.Fence{{FenceId: 3, OperationId: "op", TablegroupId: 1, State: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, Version: 6}},
+	}
+	fake.GetRoutingSnapshotResponses[leader] = &multipoolermanagerdatapb.GetRoutingSnapshotResponse{
+		RoutingVersion: 7, PlanEpoch: 2, Snapshot: snap,
+	}
+	got, err := s.GetShardingCatalog(ctx, &multiadminpb.GetShardingCatalogRequest{Database: "db1"})
+	require.NoError(t, err)
+	assert.True(t, proto.Equal(snap, got), "the catalog primary's snapshot, as it served it: %v", got)
+	assert.Equal(t, []string{"GetRoutingSnapshot(" + string(leader) + ")"}, fake.GetCallLog(), "read from the catalog primary")
+
+	t.Run("a primary that returns no snapshot", func(t *testing.T) {
+		fake.GetRoutingSnapshotResponses[leader] = &multipoolermanagerdatapb.GetRoutingSnapshotResponse{Unchanged: true}
+		_, err := s.GetShardingCatalog(ctx, &multiadminpb.GetShardingCatalogRequest{Database: "db1"})
+		assert.Equal(t, codes.Internal, status.Code(err), "error: %v", err)
+	})
+	t.Run("no database", func(t *testing.T) {
+		_, err := s.GetShardingCatalog(ctx, &multiadminpb.GetShardingCatalogRequest{})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err), "error: %v", err)
+	})
 }

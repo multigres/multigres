@@ -15,7 +15,10 @@
 package multipooler
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,4 +233,105 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 			{tablegroup: "default", shard: "0-inf", operationID: routingFenceOtherOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: version},
 		}, fences, "the fence on default is untouched")
 	})
+}
+
+// TestAdmissionFences_WritersSerialize races two catalog writers on the
+// routing version against a real catalog: two operations raise fences on
+// disjoint scopes, both based on the same routing version. writeCatalog
+// takes the catalog_state row lock first, so they run one after the other:
+// exactly one commits, and the other then finds the version it advanced and
+// fails, writing nothing.
+//
+// Uses an isolated shard: it writes catalog rows.
+func TestAdmissionFences_WritersSerialize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping end-to-end tests in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("skipping: PostgreSQL binaries not found")
+	}
+
+	setup, cleanup := shardsetup.NewIsolated(t, shardsetup.WithMultipoolerCount(2))
+	defer cleanup()
+
+	primary := setup.GetPrimary(t)
+	pc := newRoutingClients(t, primary.Multipooler.GrpcPort)
+	db := connectToPostgresViaSocket(t, getPostgresSocketPath(primary.Pgctld.PoolerDir), primary.Pgctld.PgPort)
+	defer db.Close()
+	ctx := t.Context()
+
+	// Two operations, each with a tablegroup of one shard to fence. Neither
+	// tablegroup has poolers, so standInAcks acknowledges for them.
+	writers := []struct{ op, tg string }{
+		{"aaaaaaaa-0000-0000-0000-0000000000a1", "race_a"},
+		{"aaaaaaaa-0000-0000-0000-0000000000a2", "race_b"},
+	}
+	for _, w := range writers {
+		for _, stmt := range []string{
+			`INSERT INTO multigres.operation (operation_id, kind, state) VALUES ('` + w.op + `', 'reshard', 'preparing')`,
+			`INSERT INTO multigres.tablegroup (name, state) VALUES ('` + w.tg + `', 'active')`,
+			`INSERT INTO multigres.shard (tablegroup_id, shard_name, state)
+SELECT tablegroup_id, '0-inf', 'active' FROM multigres.tablegroup WHERE name = '` + w.tg + `'`,
+		} {
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+	}
+	base := pc.routingVersion(t)
+
+	// Hold the catalog_state lock so both writers block on it, then let them
+	// go: the first to get it commits its FENCING fence at base+1, and the
+	// second then reads base+1 and must fail its expected version of base.
+	lockTx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = lockTx.Rollback() }()
+	_, err = lockTx.ExecContext(ctx, `SELECT 1 FROM multigres.catalog_state FOR UPDATE`)
+	require.NoError(t, err)
+
+	ackCtx, stopAcks := context.WithCancel(ctx)
+	defer stopAcks()
+	var wg sync.WaitGroup
+	errs := make([]error, len(writers))
+	for i, w := range writers {
+		go pc.standInAcks(ackCtx, w.op)
+		wg.Go(func() {
+			_, errs[i] = pc.manager.FenceScopes(ctx, &mdpb.FenceScopesRequest{
+				Database: routingE2EDatabase, OperationId: w.op, ExpectedRoutingVersion: base,
+				Scopes: []*mdpb.FenceScopeSpec{fenceSpec(w.tg, "")},
+			})
+		})
+	}
+	waitForCatalogStateWaiters(t, db, 2)
+	require.NoError(t, lockTx.Rollback())
+	wg.Wait()
+
+	var winner string
+	for i, err := range errs {
+		if err == nil {
+			require.Empty(t, winner, "exactly one writer commits: %v", errs)
+			winner = writers[i].tg
+			continue
+		}
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err), "error: %v", err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("routing version is %d, expected %d", base+1, base))
+	}
+	require.NotEmpty(t, winner, "exactly one writer commits: %v", errs)
+
+	v, fences := pc.fences(t)
+	assert.Equal(t, base+2, v, "the winner's FENCING and FENCED writes; the loser wrote nothing")
+	require.Len(t, fences, 1)
+	assert.Equal(t, winner, fences[0].tablegroup)
+	assert.Equal(t, shardingcatalogpb.FenceState_FENCE_STATE_FENCED, fences[0].state)
+}
+
+// waitForCatalogStateWaiters waits until n sessions are blocked taking the
+// catalog_state row lock of a catalog write.
+func waitForCatalogStateWaiters(t *testing.T, db *sql.DB, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := db.QueryRow(`SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%FROM multigres.catalog_state FOR UPDATE%'`).Scan(&waiting)
+		return err == nil && waiting >= n
+	}, 10*time.Second, 50*time.Millisecond, "both writers should wait for the catalog_state lock")
 }

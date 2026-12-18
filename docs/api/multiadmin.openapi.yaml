@@ -649,6 +649,42 @@ paths:
       summary: Lift an operation's fences on scopes
       tags:
         - routing
+  /api/v1/databases/{database}/sharding-catalog:
+    get:
+      description: |-
+        GetShardingCatalog returns a database's whole sharding catalog, read in
+         one transaction on its catalog primary: every tablegroup, shard, table,
+         shard index, shard key and admission fence, with the catalog's
+         routing_version and plan_epoch. A fence change is based on the
+         routing_version it returns (FenceScopesRequest.expected_routing_version),
+         and an unfence on the versions of the fences it lifts.
+      operationId: multiadmin.MultiadminService.GetShardingCatalog
+      parameters:
+        - description: database is the database whose catalog to read.
+          in: path
+          name: database
+          required: true
+          schema:
+            title: database
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/shardingcatalog.Snapshot'
+          description: Success
+        "400":
+          $ref: '#/components/responses/RPCError'
+        "401":
+          $ref: '#/components/responses/RPCError'
+        "404":
+          $ref: '#/components/responses/RPCError'
+        default:
+          $ref: '#/components/responses/RPCError'
+      summary: Get a database's sharding catalog
+      tags:
+        - routing
   /api/v1/databases/{database}/tablegroups:
     get:
       description: |-
@@ -4523,6 +4559,273 @@ components:
           title: routing_version
           type: string
       title: UnfenceScopesResponse
+      type: object
+    shardingcatalog.Fence:
+      additionalProperties: false
+      description: |-
+        Fence is an admission fence: a scope of a tablegroup that the operation
+         owning the fence closes to application work while it changes where the
+         scope's traffic goes. A scope holds at most one fence, and a lifted fence
+         is removed from the catalog.
+      properties:
+        fenceId:
+          pattern: ^-?[0-9]+$
+          title: fence_id
+          type: string
+        operationId:
+          description: operation_id is the uuid of the operation that owns the fence.
+          title: operation_id
+          type: string
+        shardId:
+          description: |-
+            shard_id is the fenced shard of tablegroup_id; unset fences the whole
+             tablegroup.
+          pattern: ^-?[0-9]+$
+          title: shard_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.FenceState'
+          title: state
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+        version:
+          description: version is the routing_version the fence was set at.
+          pattern: ^-?[0-9]+$
+          title: version
+          type: string
+      title: Fence
+      type: object
+    shardingcatalog.FenceState:
+      description: |-
+        FenceState is the state of an admission fence. A reader treats a state it
+         does not know, including UNSPECIFIED, as an invalid snapshot.
+      enum:
+        - FENCE_STATE_UNSPECIFIED
+        - FENCE_STATE_FENCING
+        - FENCE_STATE_FENCED
+      title: FenceState
+      type: string
+    shardingcatalog.Shard:
+      additionalProperties: false
+      description: Shard is one key range of a tablegroup.
+      properties:
+        keyRange:
+          $ref: '#/components/schemas/clustermetadata.KeyRange'
+          description: |-
+            key_range is the range of routing identifiers the shard owns. An empty
+             start is the start of the keyspace; an empty end is the end (exclusive).
+          title: key_range
+        name:
+          description: name is the canonical name of key_range, e.g. "0-80" or "80-inf".
+          title: name
+          type: string
+        shardId:
+          pattern: ^-?[0-9]+$
+          title: shard_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.ShardState'
+          title: state
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+      title: Shard
+      type: object
+    shardingcatalog.ShardIndex:
+      additionalProperties: false
+      description: |-
+        ShardIndex is a database-wide, named way to compute a routing identifier
+         from column values.
+      properties:
+        name:
+          title: name
+          type: string
+        params:
+          description: |-
+            params is the type's settings as a JSON object, exactly as the catalog
+             stores it. It is text rather than a google.protobuf.Struct because Struct
+             carries every number as a double, which would lose precision in integer
+             settings, and because only the code for the given type knows its shape.
+          title: params
+          type: string
+        shardIndexId:
+          pattern: ^-?[0-9]+$
+          title: shard_index_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.ShardIndexState'
+          title: state
+        type:
+          description: |-
+            type is the shard index type, e.g. "hash" or "lookup". Users can define
+             their own types, so it is free text.
+          title: type
+          type: string
+      title: ShardIndex
+      type: object
+    shardingcatalog.ShardIndexState:
+      description: ShardIndexState is the lifecycle state of a shard index.
+      enum:
+        - SHARD_INDEX_STATE_UNSPECIFIED
+        - SHARD_INDEX_STATE_PREPARING
+        - SHARD_INDEX_STATE_ACTIVE
+        - SHARD_INDEX_STATE_RETIRED
+      title: ShardIndexState
+      type: string
+    shardingcatalog.ShardKey:
+      additionalProperties: false
+      description: ShardKey binds a table's columns to a shard index.
+      properties:
+        columns:
+          description: columns are the key's column names, in key order.
+          items:
+            type: string
+          title: columns
+          type: array
+        name:
+          title: name
+          type: string
+        role:
+          $ref: '#/components/schemas/shardingcatalog.ShardKeyRole'
+          title: role
+        shardIndexId:
+          pattern: ^-?[0-9]+$
+          title: shard_index_id
+          type: string
+        shardKeyId:
+          pattern: ^-?[0-9]+$
+          title: shard_key_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.ShardKeyState'
+          title: state
+        tableId:
+          pattern: ^-?[0-9]+$
+          title: table_id
+          type: string
+      title: ShardKey
+      type: object
+    shardingcatalog.ShardKeyRole:
+      description: ShardKeyRole says what a shard key is for.
+      enum:
+        - SHARD_KEY_ROLE_UNSPECIFIED
+        - SHARD_KEY_ROLE_PRIMARY
+        - SHARD_KEY_ROLE_SECONDARY
+      title: ShardKeyRole
+      type: string
+    shardingcatalog.ShardKeyState:
+      description: ShardKeyState is the lifecycle state of a shard key.
+      enum:
+        - SHARD_KEY_STATE_UNSPECIFIED
+        - SHARD_KEY_STATE_PREPARING
+        - SHARD_KEY_STATE_ACTIVE
+        - SHARD_KEY_STATE_RETIRED
+      title: ShardKeyState
+      type: string
+    shardingcatalog.ShardState:
+      description: ShardState is the lifecycle state of a shard.
+      enum:
+        - SHARD_STATE_UNSPECIFIED
+        - SHARD_STATE_PREPARING
+        - SHARD_STATE_ACTIVE
+        - SHARD_STATE_RETIRED
+      title: ShardState
+      type: string
+    shardingcatalog.Snapshot:
+      additionalProperties: false
+      description: |-
+        Snapshot is the whole sharding catalog of one database, read in a single
+         transaction. Entities in every state are included; a reader decides which
+         ones it uses. References between entities are by id.
+      properties:
+        fences:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Fence'
+          title: fences
+          type: array
+        planEpoch:
+          description: |-
+            plan_epoch advances with every catalog change that can change how an
+             existing query is planned, so a reader invalidates cached plans when it
+             moves. Every such change also advances routing_version.
+          pattern: ^-?[0-9]+$
+          title: plan_epoch
+          type: string
+        routingVersion:
+          description: |-
+            routing_version advances with every catalog change that alters a
+             snapshot. Two snapshots of the same database with the same
+             routing_version are identical.
+          pattern: ^-?[0-9]+$
+          title: routing_version
+          type: string
+        shardIndices:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.ShardIndex'
+          title: shard_indices
+          type: array
+        shardKeys:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.ShardKey'
+          title: shard_keys
+          type: array
+        shards:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Shard'
+          title: shards
+          type: array
+        tablegroups:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.TableGroup'
+          title: tablegroups
+          type: array
+        tables:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Table'
+          title: tables
+          type: array
+      title: Snapshot
+      type: object
+    shardingcatalog.Table:
+      additionalProperties: false
+      description: Table is a table placed in a tablegroup.
+      properties:
+        schemaName:
+          title: schema_name
+          type: string
+        tableId:
+          pattern: ^-?[0-9]+$
+          title: table_id
+          type: string
+        tableName:
+          title: table_name
+          type: string
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+      title: Table
+      type: object
+    shardingcatalog.TableGroup:
+      additionalProperties: false
+      description: |-
+        TableGroup is a tablegroup: a set of tables sharded the same way. It is
+         sharded exactly when it has more than one active shard.
+      properties:
+        name:
+          title: name
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.TableGroupState'
+          title: state
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+      title: TableGroup
       type: object
     shardingcatalog.TableGroupState:
       description: |-

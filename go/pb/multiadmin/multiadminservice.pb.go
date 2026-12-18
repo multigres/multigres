@@ -26,6 +26,7 @@ import (
 	migrator "github.com/multigres/multigres/go/pb/migrator"
 	multigatewaymanagerdata "github.com/multigres/multigres/go/pb/multigatewaymanagerdata"
 	multipoolermanagerdata "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalog "github.com/multigres/multigres/go/pb/shardingcatalog"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
@@ -202,6 +203,52 @@ func (BackupStatus) EnumDescriptor() ([]byte, []int) {
 	return file_multiadminservice_proto_rawDescGZIP(), []int{2}
 }
 
+// GetShardingCatalogRequest asks for a database's sharding catalog.
+type GetShardingCatalogRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// database is the database whose catalog to read.
+	Database      string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetShardingCatalogRequest) Reset() {
+	*x = GetShardingCatalogRequest{}
+	mi := &file_multiadminservice_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetShardingCatalogRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetShardingCatalogRequest) ProtoMessage() {}
+
+func (x *GetShardingCatalogRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_multiadminservice_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetShardingCatalogRequest.ProtoReflect.Descriptor instead.
+func (*GetShardingCatalogRequest) Descriptor() ([]byte, []int) {
+	return file_multiadminservice_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *GetShardingCatalogRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
 // GetCellRequest specifies the cell to retrieve
 type GetCellRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -213,7 +260,7 @@ type GetCellRequest struct {
 
 func (x *GetCellRequest) Reset() {
 	*x = GetCellRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[0]
+	mi := &file_multiadminservice_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -225,7 +272,7 @@ func (x *GetCellRequest) String() string {
 func (*GetCellRequest) ProtoMessage() {}
 
 func (x *GetCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[0]
+	mi := &file_multiadminservice_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -238,7 +285,7 @@ func (x *GetCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCellRequest.ProtoReflect.Descriptor instead.
 func (*GetCellRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{0}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *GetCellRequest) GetName() string {
@@ -259,7 +306,7 @@ type GetCellResponse struct {
 
 func (x *GetCellResponse) Reset() {
 	*x = GetCellResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[1]
+	mi := &file_multiadminservice_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -271,7 +318,7 @@ func (x *GetCellResponse) String() string {
 func (*GetCellResponse) ProtoMessage() {}
 
 func (x *GetCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[1]
+	mi := &file_multiadminservice_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -284,7 +331,7 @@ func (x *GetCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCellResponse.ProtoReflect.Descriptor instead.
 func (*GetCellResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{1}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *GetCellResponse) GetCell() *clustermetadata.Cell {
@@ -305,7 +352,7 @@ type GetDatabaseRequest struct {
 
 func (x *GetDatabaseRequest) Reset() {
 	*x = GetDatabaseRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[2]
+	mi := &file_multiadminservice_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -317,7 +364,7 @@ func (x *GetDatabaseRequest) String() string {
 func (*GetDatabaseRequest) ProtoMessage() {}
 
 func (x *GetDatabaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[2]
+	mi := &file_multiadminservice_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -330,7 +377,7 @@ func (x *GetDatabaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDatabaseRequest.ProtoReflect.Descriptor instead.
 func (*GetDatabaseRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{2}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *GetDatabaseRequest) GetName() string {
@@ -351,7 +398,7 @@ type GetDatabaseResponse struct {
 
 func (x *GetDatabaseResponse) Reset() {
 	*x = GetDatabaseResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[3]
+	mi := &file_multiadminservice_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -363,7 +410,7 @@ func (x *GetDatabaseResponse) String() string {
 func (*GetDatabaseResponse) ProtoMessage() {}
 
 func (x *GetDatabaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[3]
+	mi := &file_multiadminservice_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -376,7 +423,7 @@ func (x *GetDatabaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDatabaseResponse.ProtoReflect.Descriptor instead.
 func (*GetDatabaseResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{3}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *GetDatabaseResponse) GetDatabase() *clustermetadata.Database {
@@ -397,7 +444,7 @@ type ListDesiredTableGroupsRequest struct {
 
 func (x *ListDesiredTableGroupsRequest) Reset() {
 	*x = ListDesiredTableGroupsRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[4]
+	mi := &file_multiadminservice_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -409,7 +456,7 @@ func (x *ListDesiredTableGroupsRequest) String() string {
 func (*ListDesiredTableGroupsRequest) ProtoMessage() {}
 
 func (x *ListDesiredTableGroupsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[4]
+	mi := &file_multiadminservice_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -422,7 +469,7 @@ func (x *ListDesiredTableGroupsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDesiredTableGroupsRequest.ProtoReflect.Descriptor instead.
 func (*ListDesiredTableGroupsRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{4}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ListDesiredTableGroupsRequest) GetDatabase() string {
@@ -442,7 +489,7 @@ type ListDesiredTableGroupsResponse struct {
 
 func (x *ListDesiredTableGroupsResponse) Reset() {
 	*x = ListDesiredTableGroupsResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[5]
+	mi := &file_multiadminservice_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -454,7 +501,7 @@ func (x *ListDesiredTableGroupsResponse) String() string {
 func (*ListDesiredTableGroupsResponse) ProtoMessage() {}
 
 func (x *ListDesiredTableGroupsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[5]
+	mi := &file_multiadminservice_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -467,7 +514,7 @@ func (x *ListDesiredTableGroupsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDesiredTableGroupsResponse.ProtoReflect.Descriptor instead.
 func (*ListDesiredTableGroupsResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{5}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ListDesiredTableGroupsResponse) GetTableGroups() []*multipoolermanagerdata.TableGroup {
@@ -486,7 +533,7 @@ type GetCellNamesRequest struct {
 
 func (x *GetCellNamesRequest) Reset() {
 	*x = GetCellNamesRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[6]
+	mi := &file_multiadminservice_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -498,7 +545,7 @@ func (x *GetCellNamesRequest) String() string {
 func (*GetCellNamesRequest) ProtoMessage() {}
 
 func (x *GetCellNamesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[6]
+	mi := &file_multiadminservice_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -511,7 +558,7 @@ func (x *GetCellNamesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCellNamesRequest.ProtoReflect.Descriptor instead.
 func (*GetCellNamesRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{6}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{7}
 }
 
 // GetCellNamesResponse contains all cell names
@@ -524,7 +571,7 @@ type GetCellNamesResponse struct {
 
 func (x *GetCellNamesResponse) Reset() {
 	*x = GetCellNamesResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[7]
+	mi := &file_multiadminservice_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -536,7 +583,7 @@ func (x *GetCellNamesResponse) String() string {
 func (*GetCellNamesResponse) ProtoMessage() {}
 
 func (x *GetCellNamesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[7]
+	mi := &file_multiadminservice_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -549,7 +596,7 @@ func (x *GetCellNamesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCellNamesResponse.ProtoReflect.Descriptor instead.
 func (*GetCellNamesResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{7}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *GetCellNamesResponse) GetNames() []string {
@@ -568,7 +615,7 @@ type GetDatabaseNamesRequest struct {
 
 func (x *GetDatabaseNamesRequest) Reset() {
 	*x = GetDatabaseNamesRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[8]
+	mi := &file_multiadminservice_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -580,7 +627,7 @@ func (x *GetDatabaseNamesRequest) String() string {
 func (*GetDatabaseNamesRequest) ProtoMessage() {}
 
 func (x *GetDatabaseNamesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[8]
+	mi := &file_multiadminservice_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -593,7 +640,7 @@ func (x *GetDatabaseNamesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDatabaseNamesRequest.ProtoReflect.Descriptor instead.
 func (*GetDatabaseNamesRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{8}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{9}
 }
 
 // GetDatabaseNamesResponse contains all database names
@@ -606,7 +653,7 @@ type GetDatabaseNamesResponse struct {
 
 func (x *GetDatabaseNamesResponse) Reset() {
 	*x = GetDatabaseNamesResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[9]
+	mi := &file_multiadminservice_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -618,7 +665,7 @@ func (x *GetDatabaseNamesResponse) String() string {
 func (*GetDatabaseNamesResponse) ProtoMessage() {}
 
 func (x *GetDatabaseNamesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[9]
+	mi := &file_multiadminservice_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -631,7 +678,7 @@ func (x *GetDatabaseNamesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDatabaseNamesResponse.ProtoReflect.Descriptor instead.
 func (*GetDatabaseNamesResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{9}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *GetDatabaseNamesResponse) GetNames() []string {
@@ -655,7 +702,7 @@ type GetGatewaysRequest struct {
 
 func (x *GetGatewaysRequest) Reset() {
 	*x = GetGatewaysRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[10]
+	mi := &file_multiadminservice_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -667,7 +714,7 @@ func (x *GetGatewaysRequest) String() string {
 func (*GetGatewaysRequest) ProtoMessage() {}
 
 func (x *GetGatewaysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[10]
+	mi := &file_multiadminservice_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -680,7 +727,7 @@ func (x *GetGatewaysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGatewaysRequest.ProtoReflect.Descriptor instead.
 func (*GetGatewaysRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{10}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *GetGatewaysRequest) GetCells() []string {
@@ -708,7 +755,7 @@ type GetGatewaysResponse struct {
 
 func (x *GetGatewaysResponse) Reset() {
 	*x = GetGatewaysResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[11]
+	mi := &file_multiadminservice_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -720,7 +767,7 @@ func (x *GetGatewaysResponse) String() string {
 func (*GetGatewaysResponse) ProtoMessage() {}
 
 func (x *GetGatewaysResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[11]
+	mi := &file_multiadminservice_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -733,7 +780,7 @@ func (x *GetGatewaysResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGatewaysResponse.ProtoReflect.Descriptor instead.
 func (*GetGatewaysResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{11}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *GetGatewaysResponse) GetGateways() []*clustermetadata.Multigateway {
@@ -758,7 +805,7 @@ type GetPoolersRequest struct {
 
 func (x *GetPoolersRequest) Reset() {
 	*x = GetPoolersRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[12]
+	mi := &file_multiadminservice_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -770,7 +817,7 @@ func (x *GetPoolersRequest) String() string {
 func (*GetPoolersRequest) ProtoMessage() {}
 
 func (x *GetPoolersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[12]
+	mi := &file_multiadminservice_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -783,7 +830,7 @@ func (x *GetPoolersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoolersRequest.ProtoReflect.Descriptor instead.
 func (*GetPoolersRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{12}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetPoolersRequest) GetCells() []string {
@@ -818,7 +865,7 @@ type GetPoolersResponse struct {
 
 func (x *GetPoolersResponse) Reset() {
 	*x = GetPoolersResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[13]
+	mi := &file_multiadminservice_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -830,7 +877,7 @@ func (x *GetPoolersResponse) String() string {
 func (*GetPoolersResponse) ProtoMessage() {}
 
 func (x *GetPoolersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[13]
+	mi := &file_multiadminservice_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -843,7 +890,7 @@ func (x *GetPoolersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoolersResponse.ProtoReflect.Descriptor instead.
 func (*GetPoolersResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{13}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetPoolersResponse) GetPoolers() []*clustermetadata.Multipooler {
@@ -864,7 +911,7 @@ type GetOrchsRequest struct {
 
 func (x *GetOrchsRequest) Reset() {
 	*x = GetOrchsRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[14]
+	mi := &file_multiadminservice_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -876,7 +923,7 @@ func (x *GetOrchsRequest) String() string {
 func (*GetOrchsRequest) ProtoMessage() {}
 
 func (x *GetOrchsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[14]
+	mi := &file_multiadminservice_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -889,7 +936,7 @@ func (x *GetOrchsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOrchsRequest.ProtoReflect.Descriptor instead.
 func (*GetOrchsRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{14}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetOrchsRequest) GetCells() []string {
@@ -911,7 +958,7 @@ type GetOrchsResponse struct {
 
 func (x *GetOrchsResponse) Reset() {
 	*x = GetOrchsResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[15]
+	mi := &file_multiadminservice_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -923,7 +970,7 @@ func (x *GetOrchsResponse) String() string {
 func (*GetOrchsResponse) ProtoMessage() {}
 
 func (x *GetOrchsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[15]
+	mi := &file_multiadminservice_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -936,7 +983,7 @@ func (x *GetOrchsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOrchsResponse.ProtoReflect.Descriptor instead.
 func (*GetOrchsResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{15}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetOrchsResponse) GetOrchs() []*clustermetadata.Multiorch {
@@ -966,7 +1013,7 @@ type BackupRequest struct {
 
 func (x *BackupRequest) Reset() {
 	*x = BackupRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[16]
+	mi := &file_multiadminservice_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -978,7 +1025,7 @@ func (x *BackupRequest) String() string {
 func (*BackupRequest) ProtoMessage() {}
 
 func (x *BackupRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[16]
+	mi := &file_multiadminservice_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -991,7 +1038,7 @@ func (x *BackupRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupRequest.ProtoReflect.Descriptor instead.
 func (*BackupRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{16}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *BackupRequest) GetDatabase() string {
@@ -1040,7 +1087,7 @@ type BackupResponse struct {
 
 func (x *BackupResponse) Reset() {
 	*x = BackupResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[17]
+	mi := &file_multiadminservice_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1052,7 +1099,7 @@ func (x *BackupResponse) String() string {
 func (*BackupResponse) ProtoMessage() {}
 
 func (x *BackupResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[17]
+	mi := &file_multiadminservice_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1065,7 +1112,7 @@ func (x *BackupResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupResponse.ProtoReflect.Descriptor instead.
 func (*BackupResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{17}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *BackupResponse) GetJobId() string {
@@ -1091,7 +1138,7 @@ type GetBackupJobStatusRequest struct {
 
 func (x *GetBackupJobStatusRequest) Reset() {
 	*x = GetBackupJobStatusRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[18]
+	mi := &file_multiadminservice_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1103,7 +1150,7 @@ func (x *GetBackupJobStatusRequest) String() string {
 func (*GetBackupJobStatusRequest) ProtoMessage() {}
 
 func (x *GetBackupJobStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[18]
+	mi := &file_multiadminservice_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1116,7 +1163,7 @@ func (x *GetBackupJobStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBackupJobStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetBackupJobStatusRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{18}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *GetBackupJobStatusRequest) GetJobId() string {
@@ -1176,7 +1223,7 @@ type GetBackupJobStatusResponse struct {
 
 func (x *GetBackupJobStatusResponse) Reset() {
 	*x = GetBackupJobStatusResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[19]
+	mi := &file_multiadminservice_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1188,7 +1235,7 @@ func (x *GetBackupJobStatusResponse) String() string {
 func (*GetBackupJobStatusResponse) ProtoMessage() {}
 
 func (x *GetBackupJobStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[19]
+	mi := &file_multiadminservice_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1201,7 +1248,7 @@ func (x *GetBackupJobStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBackupJobStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetBackupJobStatusResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{19}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetBackupJobStatusResponse) GetJobId() string {
@@ -1291,7 +1338,7 @@ type GetBackupsRequest struct {
 
 func (x *GetBackupsRequest) Reset() {
 	*x = GetBackupsRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[20]
+	mi := &file_multiadminservice_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1303,7 +1350,7 @@ func (x *GetBackupsRequest) String() string {
 func (*GetBackupsRequest) ProtoMessage() {}
 
 func (x *GetBackupsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[20]
+	mi := &file_multiadminservice_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1316,7 +1363,7 @@ func (x *GetBackupsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBackupsRequest.ProtoReflect.Descriptor instead.
 func (*GetBackupsRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{20}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetBackupsRequest) GetDatabase() string {
@@ -1358,7 +1405,7 @@ type GetBackupsResponse struct {
 
 func (x *GetBackupsResponse) Reset() {
 	*x = GetBackupsResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[21]
+	mi := &file_multiadminservice_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1370,7 +1417,7 @@ func (x *GetBackupsResponse) String() string {
 func (*GetBackupsResponse) ProtoMessage() {}
 
 func (x *GetBackupsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[21]
+	mi := &file_multiadminservice_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1383,7 +1430,7 @@ func (x *GetBackupsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBackupsResponse.ProtoReflect.Descriptor instead.
 func (*GetBackupsResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{21}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetBackupsResponse) GetBackups() []*BackupInfo {
@@ -1410,7 +1457,7 @@ type ExpireBackupsRequest struct {
 
 func (x *ExpireBackupsRequest) Reset() {
 	*x = ExpireBackupsRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[22]
+	mi := &file_multiadminservice_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1422,7 +1469,7 @@ func (x *ExpireBackupsRequest) String() string {
 func (*ExpireBackupsRequest) ProtoMessage() {}
 
 func (x *ExpireBackupsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[22]
+	mi := &file_multiadminservice_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1435,7 +1482,7 @@ func (x *ExpireBackupsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireBackupsRequest.ProtoReflect.Descriptor instead.
 func (*ExpireBackupsRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{22}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ExpireBackupsRequest) GetDatabase() string {
@@ -1477,7 +1524,7 @@ type ExpireBackupsResponse struct {
 
 func (x *ExpireBackupsResponse) Reset() {
 	*x = ExpireBackupsResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[23]
+	mi := &file_multiadminservice_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1489,7 +1536,7 @@ func (x *ExpireBackupsResponse) String() string {
 func (*ExpireBackupsResponse) ProtoMessage() {}
 
 func (x *ExpireBackupsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[23]
+	mi := &file_multiadminservice_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1502,7 +1549,7 @@ func (x *ExpireBackupsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpireBackupsResponse.ProtoReflect.Descriptor instead.
 func (*ExpireBackupsResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{23}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ExpireBackupsResponse) GetExpiredBackupIds() []string {
@@ -1527,7 +1574,7 @@ type VerifyBackupsRequest struct {
 
 func (x *VerifyBackupsRequest) Reset() {
 	*x = VerifyBackupsRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[24]
+	mi := &file_multiadminservice_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1539,7 +1586,7 @@ func (x *VerifyBackupsRequest) String() string {
 func (*VerifyBackupsRequest) ProtoMessage() {}
 
 func (x *VerifyBackupsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[24]
+	mi := &file_multiadminservice_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1552,7 +1599,7 @@ func (x *VerifyBackupsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyBackupsRequest.ProtoReflect.Descriptor instead.
 func (*VerifyBackupsRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{24}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *VerifyBackupsRequest) GetDatabase() string {
@@ -1589,7 +1636,7 @@ type VerifyBackupsResponse struct {
 
 func (x *VerifyBackupsResponse) Reset() {
 	*x = VerifyBackupsResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[25]
+	mi := &file_multiadminservice_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1601,7 +1648,7 @@ func (x *VerifyBackupsResponse) String() string {
 func (*VerifyBackupsResponse) ProtoMessage() {}
 
 func (x *VerifyBackupsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[25]
+	mi := &file_multiadminservice_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1614,7 +1661,7 @@ func (x *VerifyBackupsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyBackupsResponse.ProtoReflect.Descriptor instead.
 func (*VerifyBackupsResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{25}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *VerifyBackupsResponse) GetDuration() *durationpb.Duration {
@@ -1674,7 +1721,7 @@ type BackupInfo struct {
 
 func (x *BackupInfo) Reset() {
 	*x = BackupInfo{}
-	mi := &file_multiadminservice_proto_msgTypes[26]
+	mi := &file_multiadminservice_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1686,7 +1733,7 @@ func (x *BackupInfo) String() string {
 func (*BackupInfo) ProtoMessage() {}
 
 func (x *BackupInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[26]
+	mi := &file_multiadminservice_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1699,7 +1746,7 @@ func (x *BackupInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupInfo.ProtoReflect.Descriptor instead.
 func (*BackupInfo) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{26}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *BackupInfo) GetBackupId() string {
@@ -1818,7 +1865,7 @@ type GetPoolerStatusRequest struct {
 
 func (x *GetPoolerStatusRequest) Reset() {
 	*x = GetPoolerStatusRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[27]
+	mi := &file_multiadminservice_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1830,7 +1877,7 @@ func (x *GetPoolerStatusRequest) String() string {
 func (*GetPoolerStatusRequest) ProtoMessage() {}
 
 func (x *GetPoolerStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[27]
+	mi := &file_multiadminservice_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1843,7 +1890,7 @@ func (x *GetPoolerStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoolerStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetPoolerStatusRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{27}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetPoolerStatusRequest) GetPoolerId() *clustermetadata.ID {
@@ -1866,7 +1913,7 @@ type GetPoolerStatusResponse struct {
 
 func (x *GetPoolerStatusResponse) Reset() {
 	*x = GetPoolerStatusResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[28]
+	mi := &file_multiadminservice_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1878,7 +1925,7 @@ func (x *GetPoolerStatusResponse) String() string {
 func (*GetPoolerStatusResponse) ProtoMessage() {}
 
 func (x *GetPoolerStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[28]
+	mi := &file_multiadminservice_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1891,7 +1938,7 @@ func (x *GetPoolerStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPoolerStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetPoolerStatusResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{28}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *GetPoolerStatusResponse) GetStatus() *multipoolermanagerdata.Status {
@@ -1921,7 +1968,7 @@ type SetPostgresRestartsEnabledRequest struct {
 
 func (x *SetPostgresRestartsEnabledRequest) Reset() {
 	*x = SetPostgresRestartsEnabledRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[29]
+	mi := &file_multiadminservice_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1933,7 +1980,7 @@ func (x *SetPostgresRestartsEnabledRequest) String() string {
 func (*SetPostgresRestartsEnabledRequest) ProtoMessage() {}
 
 func (x *SetPostgresRestartsEnabledRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[29]
+	mi := &file_multiadminservice_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1946,7 +1993,7 @@ func (x *SetPostgresRestartsEnabledRequest) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use SetPostgresRestartsEnabledRequest.ProtoReflect.Descriptor instead.
 func (*SetPostgresRestartsEnabledRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{29}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SetPostgresRestartsEnabledRequest) GetPoolerId() *clustermetadata.ID {
@@ -1973,7 +2020,7 @@ type SetPostgresRestartsEnabledResponse struct {
 
 func (x *SetPostgresRestartsEnabledResponse) Reset() {
 	*x = SetPostgresRestartsEnabledResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[30]
+	mi := &file_multiadminservice_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1985,7 +2032,7 @@ func (x *SetPostgresRestartsEnabledResponse) String() string {
 func (*SetPostgresRestartsEnabledResponse) ProtoMessage() {}
 
 func (x *SetPostgresRestartsEnabledResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[30]
+	mi := &file_multiadminservice_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1998,7 +2045,7 @@ func (x *SetPostgresRestartsEnabledResponse) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use SetPostgresRestartsEnabledResponse.ProtoReflect.Descriptor instead.
 func (*SetPostgresRestartsEnabledResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{30}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{31}
 }
 
 // GetGatewayQueriesRequest specifies which gateway to query and how to bound
@@ -2019,7 +2066,7 @@ type GetGatewayQueriesRequest struct {
 
 func (x *GetGatewayQueriesRequest) Reset() {
 	*x = GetGatewayQueriesRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[31]
+	mi := &file_multiadminservice_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2031,7 +2078,7 @@ func (x *GetGatewayQueriesRequest) String() string {
 func (*GetGatewayQueriesRequest) ProtoMessage() {}
 
 func (x *GetGatewayQueriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[31]
+	mi := &file_multiadminservice_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2044,7 +2091,7 @@ func (x *GetGatewayQueriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGatewayQueriesRequest.ProtoReflect.Descriptor instead.
 func (*GetGatewayQueriesRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{31}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetGatewayQueriesRequest) GetGatewayId() *clustermetadata.ID {
@@ -2079,7 +2126,7 @@ type GetGatewayQueriesResponse struct {
 
 func (x *GetGatewayQueriesResponse) Reset() {
 	*x = GetGatewayQueriesResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[32]
+	mi := &file_multiadminservice_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2091,7 +2138,7 @@ func (x *GetGatewayQueriesResponse) String() string {
 func (*GetGatewayQueriesResponse) ProtoMessage() {}
 
 func (x *GetGatewayQueriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[32]
+	mi := &file_multiadminservice_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2104,7 +2151,7 @@ func (x *GetGatewayQueriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGatewayQueriesResponse.ProtoReflect.Descriptor instead.
 func (*GetGatewayQueriesResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{32}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *GetGatewayQueriesResponse) GetSnapshot() *multigatewaymanagerdata.QueryRegistrySnapshot {
@@ -2125,7 +2172,7 @@ type GetGatewayConsolidatorRequest struct {
 
 func (x *GetGatewayConsolidatorRequest) Reset() {
 	*x = GetGatewayConsolidatorRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[33]
+	mi := &file_multiadminservice_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2137,7 +2184,7 @@ func (x *GetGatewayConsolidatorRequest) String() string {
 func (*GetGatewayConsolidatorRequest) ProtoMessage() {}
 
 func (x *GetGatewayConsolidatorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[33]
+	mi := &file_multiadminservice_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2150,7 +2197,7 @@ func (x *GetGatewayConsolidatorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGatewayConsolidatorRequest.ProtoReflect.Descriptor instead.
 func (*GetGatewayConsolidatorRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{33}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *GetGatewayConsolidatorRequest) GetGatewayId() *clustermetadata.ID {
@@ -2171,7 +2218,7 @@ type GetGatewayConsolidatorResponse struct {
 
 func (x *GetGatewayConsolidatorResponse) Reset() {
 	*x = GetGatewayConsolidatorResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[34]
+	mi := &file_multiadminservice_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2183,7 +2230,7 @@ func (x *GetGatewayConsolidatorResponse) String() string {
 func (*GetGatewayConsolidatorResponse) ProtoMessage() {}
 
 func (x *GetGatewayConsolidatorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[34]
+	mi := &file_multiadminservice_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2196,7 +2243,7 @@ func (x *GetGatewayConsolidatorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGatewayConsolidatorResponse.ProtoReflect.Descriptor instead.
 func (*GetGatewayConsolidatorResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{34}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *GetGatewayConsolidatorResponse) GetStats() *multigatewaymanagerdata.ConsolidatorStats {
@@ -2248,7 +2295,7 @@ type ApplyCertifiedRuleChangeRequest struct {
 
 func (x *ApplyCertifiedRuleChangeRequest) Reset() {
 	*x = ApplyCertifiedRuleChangeRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[35]
+	mi := &file_multiadminservice_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2260,7 +2307,7 @@ func (x *ApplyCertifiedRuleChangeRequest) String() string {
 func (*ApplyCertifiedRuleChangeRequest) ProtoMessage() {}
 
 func (x *ApplyCertifiedRuleChangeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[35]
+	mi := &file_multiadminservice_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2273,7 +2320,7 @@ func (x *ApplyCertifiedRuleChangeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyCertifiedRuleChangeRequest.ProtoReflect.Descriptor instead.
 func (*ApplyCertifiedRuleChangeRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{35}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ApplyCertifiedRuleChangeRequest) GetShardRef() *clustermetadata.ShardRef {
@@ -2368,7 +2415,7 @@ type UnsafeDeriveCertOptions struct {
 
 func (x *UnsafeDeriveCertOptions) Reset() {
 	*x = UnsafeDeriveCertOptions{}
-	mi := &file_multiadminservice_proto_msgTypes[36]
+	mi := &file_multiadminservice_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2380,7 +2427,7 @@ func (x *UnsafeDeriveCertOptions) String() string {
 func (*UnsafeDeriveCertOptions) ProtoMessage() {}
 
 func (x *UnsafeDeriveCertOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[36]
+	mi := &file_multiadminservice_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2393,7 +2440,7 @@ func (x *UnsafeDeriveCertOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnsafeDeriveCertOptions.ProtoReflect.Descriptor instead.
 func (*UnsafeDeriveCertOptions) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{36}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{37}
 }
 
 // ApplyCertifiedRuleChangeResponse contains the installed rule and the certificate used.
@@ -2412,7 +2459,7 @@ type ApplyCertifiedRuleChangeResponse struct {
 
 func (x *ApplyCertifiedRuleChangeResponse) Reset() {
 	*x = ApplyCertifiedRuleChangeResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[37]
+	mi := &file_multiadminservice_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2424,7 +2471,7 @@ func (x *ApplyCertifiedRuleChangeResponse) String() string {
 func (*ApplyCertifiedRuleChangeResponse) ProtoMessage() {}
 
 func (x *ApplyCertifiedRuleChangeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[37]
+	mi := &file_multiadminservice_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2437,7 +2484,7 @@ func (x *ApplyCertifiedRuleChangeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyCertifiedRuleChangeResponse.ProtoReflect.Descriptor instead.
 func (*ApplyCertifiedRuleChangeResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{37}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ApplyCertifiedRuleChangeResponse) GetInstalledRule() *clustermetadata.ShardRule {
@@ -2467,7 +2514,7 @@ type SwitchPrimaryRequest struct {
 
 func (x *SwitchPrimaryRequest) Reset() {
 	*x = SwitchPrimaryRequest{}
-	mi := &file_multiadminservice_proto_msgTypes[38]
+	mi := &file_multiadminservice_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2479,7 +2526,7 @@ func (x *SwitchPrimaryRequest) String() string {
 func (*SwitchPrimaryRequest) ProtoMessage() {}
 
 func (x *SwitchPrimaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[38]
+	mi := &file_multiadminservice_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2492,7 +2539,7 @@ func (x *SwitchPrimaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchPrimaryRequest.ProtoReflect.Descriptor instead.
 func (*SwitchPrimaryRequest) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{38}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SwitchPrimaryRequest) GetShardRef() *clustermetadata.ShardRef {
@@ -2520,7 +2567,7 @@ type SwitchPrimaryResponse struct {
 
 func (x *SwitchPrimaryResponse) Reset() {
 	*x = SwitchPrimaryResponse{}
-	mi := &file_multiadminservice_proto_msgTypes[39]
+	mi := &file_multiadminservice_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2532,7 +2579,7 @@ func (x *SwitchPrimaryResponse) String() string {
 func (*SwitchPrimaryResponse) ProtoMessage() {}
 
 func (x *SwitchPrimaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multiadminservice_proto_msgTypes[39]
+	mi := &file_multiadminservice_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2545,7 +2592,7 @@ func (x *SwitchPrimaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchPrimaryResponse.ProtoReflect.Descriptor instead.
 func (*SwitchPrimaryResponse) Descriptor() ([]byte, []int) {
-	return file_multiadminservice_proto_rawDescGZIP(), []int{39}
+	return file_multiadminservice_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *SwitchPrimaryResponse) GetOldLeaderId() *clustermetadata.ID {
@@ -2560,7 +2607,9 @@ var File_multiadminservice_proto protoreflect.FileDescriptor
 const file_multiadminservice_proto_rawDesc = "" +
 	"\n" +
 	"\x17multiadminservice.proto\x12\n" +
-	"multiadmin\x1a\x15clustermetadata.proto\x1a\x15consensus_state.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x15migratorservice.proto\x1a\x1dmultigatewaymanagerdata.proto\x1a\x1cmultipoolermanagerdata.proto\x1a\x1bopenapiv3/annotations.proto\"$\n" +
+	"multiadmin\x1a\x15clustermetadata.proto\x1a\x15consensus_state.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x15migratorservice.proto\x1a\x1dmultigatewaymanagerdata.proto\x1a\x1cmultipoolermanagerdata.proto\x1a\x1bopenapiv3/annotations.proto\x1a\x15shardingcatalog.proto\"7\n" +
+	"\x19GetShardingCatalogRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\"$\n" +
 	"\x0eGetCellRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"<\n" +
 	"\x0fGetCellResponse\x12)\n" +
@@ -2733,7 +2782,7 @@ const file_multiadminservice_proto_rawDesc = "" +
 	"\x15BACKUP_STATUS_UNKNOWN\x10\x00\x12\x1c\n" +
 	"\x18BACKUP_STATUS_INCOMPLETE\x10\x01\x12\x1a\n" +
 	"\x16BACKUP_STATUS_COMPLETE\x10\x02\x12\x18\n" +
-	"\x14BACKUP_STATUS_FAILED\x10\x032\xc3c\n" +
+	"\x14BACKUP_STATUS_FAILED\x10\x032\xbbf\n" +
 	"\x11MultiadminService\x12\xaf\x02\n" +
 	"\aGetCell\x12\x1a.multiadmin.GetCellRequest\x1a\x1b.multiadmin.GetCellResponse\"\xea\x01\xbaG\xca\x01\n" +
 	"\x05cells\x12\n" +
@@ -3092,7 +3141,17 @@ const file_multiadminservice_proto_rawDesc = "" +
 	"\x03401\x12#\x12!\n" +
 	"\x1f#/components/responses/RPCError\x12*\n" +
 	"\x03404\x12#\x12!\n" +
-	"\x1f#/components/responses/RPCError\x82\xd3\xe4\x93\x02\x1e*\x1c/api/v1/connections/{ref.id}\x12\x9b\x03\n" +
+	"\x1f#/components/responses/RPCError\x82\xd3\xe4\x93\x02\x1e*\x1c/api/v1/connections/{ref.id}\x12\xf5\x02\n" +
+	"\x12GetShardingCatalog\x12%.multiadmin.GetShardingCatalogRequest\x1a\x19.shardingcatalog.Snapshot\"\x9c\x02\xbaG\xe3\x01\n" +
+	"\arouting\x12!Get a database's sharding catalogB\xb4\x01\x12.\n" +
+	"\adefault\x12#\x12!\n" +
+	"\x1f#/components/responses/RPCError\x12*\n" +
+	"\x03400\x12#\x12!\n" +
+	"\x1f#/components/responses/RPCError\x12*\n" +
+	"\x03401\x12#\x12!\n" +
+	"\x1f#/components/responses/RPCError\x12*\n" +
+	"\x03404\x12#\x12!\n" +
+	"\x1f#/components/responses/RPCError\x82\xd3\xe4\x93\x02/\x12-/api/v1/databases/{database}/sharding-catalog\x12\x9b\x03\n" +
 	"\vFenceScopes\x12*.multipoolermanagerdata.FenceScopesRequest\x1a+.multipoolermanagerdata.FenceScopesResponse\"\xb2\x02\xbaG\xdf\x01\n" +
 	"\arouting\x12\x1dFence scopes for an operationB\xb4\x01\x12.\n" +
 	"\adefault\x12#\x12!\n" +
@@ -3164,195 +3223,199 @@ func file_multiadminservice_proto_rawDescGZIP() []byte {
 }
 
 var file_multiadminservice_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_multiadminservice_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
+var file_multiadminservice_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_multiadminservice_proto_goTypes = []any{
 	(JobType)(0),                                          // 0: multiadmin.JobType
 	(JobStatus)(0),                                        // 1: multiadmin.JobStatus
 	(BackupStatus)(0),                                     // 2: multiadmin.BackupStatus
-	(*GetCellRequest)(nil),                                // 3: multiadmin.GetCellRequest
-	(*GetCellResponse)(nil),                               // 4: multiadmin.GetCellResponse
-	(*GetDatabaseRequest)(nil),                            // 5: multiadmin.GetDatabaseRequest
-	(*GetDatabaseResponse)(nil),                           // 6: multiadmin.GetDatabaseResponse
-	(*ListDesiredTableGroupsRequest)(nil),                 // 7: multiadmin.ListDesiredTableGroupsRequest
-	(*ListDesiredTableGroupsResponse)(nil),                // 8: multiadmin.ListDesiredTableGroupsResponse
-	(*GetCellNamesRequest)(nil),                           // 9: multiadmin.GetCellNamesRequest
-	(*GetCellNamesResponse)(nil),                          // 10: multiadmin.GetCellNamesResponse
-	(*GetDatabaseNamesRequest)(nil),                       // 11: multiadmin.GetDatabaseNamesRequest
-	(*GetDatabaseNamesResponse)(nil),                      // 12: multiadmin.GetDatabaseNamesResponse
-	(*GetGatewaysRequest)(nil),                            // 13: multiadmin.GetGatewaysRequest
-	(*GetGatewaysResponse)(nil),                           // 14: multiadmin.GetGatewaysResponse
-	(*GetPoolersRequest)(nil),                             // 15: multiadmin.GetPoolersRequest
-	(*GetPoolersResponse)(nil),                            // 16: multiadmin.GetPoolersResponse
-	(*GetOrchsRequest)(nil),                               // 17: multiadmin.GetOrchsRequest
-	(*GetOrchsResponse)(nil),                              // 18: multiadmin.GetOrchsResponse
-	(*BackupRequest)(nil),                                 // 19: multiadmin.BackupRequest
-	(*BackupResponse)(nil),                                // 20: multiadmin.BackupResponse
-	(*GetBackupJobStatusRequest)(nil),                     // 21: multiadmin.GetBackupJobStatusRequest
-	(*GetBackupJobStatusResponse)(nil),                    // 22: multiadmin.GetBackupJobStatusResponse
-	(*GetBackupsRequest)(nil),                             // 23: multiadmin.GetBackupsRequest
-	(*GetBackupsResponse)(nil),                            // 24: multiadmin.GetBackupsResponse
-	(*ExpireBackupsRequest)(nil),                          // 25: multiadmin.ExpireBackupsRequest
-	(*ExpireBackupsResponse)(nil),                         // 26: multiadmin.ExpireBackupsResponse
-	(*VerifyBackupsRequest)(nil),                          // 27: multiadmin.VerifyBackupsRequest
-	(*VerifyBackupsResponse)(nil),                         // 28: multiadmin.VerifyBackupsResponse
-	(*BackupInfo)(nil),                                    // 29: multiadmin.BackupInfo
-	(*GetPoolerStatusRequest)(nil),                        // 30: multiadmin.GetPoolerStatusRequest
-	(*GetPoolerStatusResponse)(nil),                       // 31: multiadmin.GetPoolerStatusResponse
-	(*SetPostgresRestartsEnabledRequest)(nil),             // 32: multiadmin.SetPostgresRestartsEnabledRequest
-	(*SetPostgresRestartsEnabledResponse)(nil),            // 33: multiadmin.SetPostgresRestartsEnabledResponse
-	(*GetGatewayQueriesRequest)(nil),                      // 34: multiadmin.GetGatewayQueriesRequest
-	(*GetGatewayQueriesResponse)(nil),                     // 35: multiadmin.GetGatewayQueriesResponse
-	(*GetGatewayConsolidatorRequest)(nil),                 // 36: multiadmin.GetGatewayConsolidatorRequest
-	(*GetGatewayConsolidatorResponse)(nil),                // 37: multiadmin.GetGatewayConsolidatorResponse
-	(*ApplyCertifiedRuleChangeRequest)(nil),               // 38: multiadmin.ApplyCertifiedRuleChangeRequest
-	(*UnsafeDeriveCertOptions)(nil),                       // 39: multiadmin.UnsafeDeriveCertOptions
-	(*ApplyCertifiedRuleChangeResponse)(nil),              // 40: multiadmin.ApplyCertifiedRuleChangeResponse
-	(*SwitchPrimaryRequest)(nil),                          // 41: multiadmin.SwitchPrimaryRequest
-	(*SwitchPrimaryResponse)(nil),                         // 42: multiadmin.SwitchPrimaryResponse
-	nil,                                                   // 43: multiadmin.ExpireBackupsRequest.OverridesEntry
-	(*clustermetadata.Cell)(nil),                          // 44: clustermetadata.Cell
-	(*clustermetadata.Database)(nil),                      // 45: clustermetadata.Database
-	(*multipoolermanagerdata.TableGroup)(nil),             // 46: multipoolermanagerdata.TableGroup
-	(*clustermetadata.Multigateway)(nil),                  // 47: clustermetadata.Multigateway
-	(*clustermetadata.Multipooler)(nil),                   // 48: clustermetadata.Multipooler
-	(*clustermetadata.Multiorch)(nil),                     // 49: clustermetadata.Multiorch
-	(*durationpb.Duration)(nil),                           // 50: google.protobuf.Duration
-	(clustermetadata.RoutingRole)(0),                      // 51: clustermetadata.RoutingRole
-	(*timestamppb.Timestamp)(nil),                         // 52: google.protobuf.Timestamp
-	(*clustermetadata.ID)(nil),                            // 53: clustermetadata.ID
-	(*multipoolermanagerdata.Status)(nil),                 // 54: multipoolermanagerdata.Status
-	(*clustermetadata.ConsensusStatus)(nil),               // 55: clustermetadata.ConsensusStatus
-	(*multigatewaymanagerdata.QueryRegistrySnapshot)(nil), // 56: multigatewaymanagerdata.QueryRegistrySnapshot
-	(*multigatewaymanagerdata.ConsolidatorStats)(nil),     // 57: multigatewaymanagerdata.ConsolidatorStats
-	(*clustermetadata.ShardRef)(nil),                      // 58: clustermetadata.ShardRef
-	(*clustermetadata.RulePosition)(nil),                  // 59: clustermetadata.RulePosition
-	(*clustermetadata.ExternallyCertifiedRevocation)(nil), // 60: clustermetadata.ExternallyCertifiedRevocation
-	(*clustermetadata.ShardRule)(nil),                     // 61: clustermetadata.ShardRule
-	(*migrator.CreateMigrationRequest)(nil),               // 62: migrator.CreateMigrationRequest
-	(*migrator.GetMigrationRequest)(nil),                  // 63: migrator.GetMigrationRequest
-	(*migrator.ListMigrationsRequest)(nil),                // 64: migrator.ListMigrationsRequest
-	(*migrator.GetMigrationJournalRequest)(nil),           // 65: migrator.GetMigrationJournalRequest
-	(*migrator.SetMigrationDirectionRequest)(nil),         // 66: migrator.SetMigrationDirectionRequest
-	(*migrator.DropMigrationRequest)(nil),                 // 67: migrator.DropMigrationRequest
-	(*migrator.ReseedReverseLinkRequest)(nil),             // 68: migrator.ReseedReverseLinkRequest
-	(*migrator.CreateConnectionRequest)(nil),              // 69: migrator.CreateConnectionRequest
-	(*migrator.GetConnectionRequest)(nil),                 // 70: migrator.GetConnectionRequest
-	(*migrator.ListConnectionsRequest)(nil),               // 71: migrator.ListConnectionsRequest
-	(*migrator.DropConnectionRequest)(nil),                // 72: migrator.DropConnectionRequest
-	(*multipoolermanagerdata.FenceScopesRequest)(nil),     // 73: multipoolermanagerdata.FenceScopesRequest
-	(*multipoolermanagerdata.UnfenceScopesRequest)(nil),   // 74: multipoolermanagerdata.UnfenceScopesRequest
-	(*migrator.CreateMigrationResponse)(nil),              // 75: migrator.CreateMigrationResponse
-	(*migrator.GetMigrationResponse)(nil),                 // 76: migrator.GetMigrationResponse
-	(*migrator.ListMigrationsResponse)(nil),               // 77: migrator.ListMigrationsResponse
-	(*migrator.GetMigrationJournalResponse)(nil),          // 78: migrator.GetMigrationJournalResponse
-	(*migrator.SetMigrationDirectionResponse)(nil),        // 79: migrator.SetMigrationDirectionResponse
-	(*migrator.DropMigrationResponse)(nil),                // 80: migrator.DropMigrationResponse
-	(*migrator.ReseedReverseLinkResponse)(nil),            // 81: migrator.ReseedReverseLinkResponse
-	(*migrator.CreateConnectionResponse)(nil),             // 82: migrator.CreateConnectionResponse
-	(*migrator.GetConnectionResponse)(nil),                // 83: migrator.GetConnectionResponse
-	(*migrator.ListConnectionsResponse)(nil),              // 84: migrator.ListConnectionsResponse
-	(*migrator.DropConnectionResponse)(nil),               // 85: migrator.DropConnectionResponse
-	(*multipoolermanagerdata.FenceScopesResponse)(nil),    // 86: multipoolermanagerdata.FenceScopesResponse
-	(*multipoolermanagerdata.UnfenceScopesResponse)(nil),  // 87: multipoolermanagerdata.UnfenceScopesResponse
+	(*GetShardingCatalogRequest)(nil),                     // 3: multiadmin.GetShardingCatalogRequest
+	(*GetCellRequest)(nil),                                // 4: multiadmin.GetCellRequest
+	(*GetCellResponse)(nil),                               // 5: multiadmin.GetCellResponse
+	(*GetDatabaseRequest)(nil),                            // 6: multiadmin.GetDatabaseRequest
+	(*GetDatabaseResponse)(nil),                           // 7: multiadmin.GetDatabaseResponse
+	(*ListDesiredTableGroupsRequest)(nil),                 // 8: multiadmin.ListDesiredTableGroupsRequest
+	(*ListDesiredTableGroupsResponse)(nil),                // 9: multiadmin.ListDesiredTableGroupsResponse
+	(*GetCellNamesRequest)(nil),                           // 10: multiadmin.GetCellNamesRequest
+	(*GetCellNamesResponse)(nil),                          // 11: multiadmin.GetCellNamesResponse
+	(*GetDatabaseNamesRequest)(nil),                       // 12: multiadmin.GetDatabaseNamesRequest
+	(*GetDatabaseNamesResponse)(nil),                      // 13: multiadmin.GetDatabaseNamesResponse
+	(*GetGatewaysRequest)(nil),                            // 14: multiadmin.GetGatewaysRequest
+	(*GetGatewaysResponse)(nil),                           // 15: multiadmin.GetGatewaysResponse
+	(*GetPoolersRequest)(nil),                             // 16: multiadmin.GetPoolersRequest
+	(*GetPoolersResponse)(nil),                            // 17: multiadmin.GetPoolersResponse
+	(*GetOrchsRequest)(nil),                               // 18: multiadmin.GetOrchsRequest
+	(*GetOrchsResponse)(nil),                              // 19: multiadmin.GetOrchsResponse
+	(*BackupRequest)(nil),                                 // 20: multiadmin.BackupRequest
+	(*BackupResponse)(nil),                                // 21: multiadmin.BackupResponse
+	(*GetBackupJobStatusRequest)(nil),                     // 22: multiadmin.GetBackupJobStatusRequest
+	(*GetBackupJobStatusResponse)(nil),                    // 23: multiadmin.GetBackupJobStatusResponse
+	(*GetBackupsRequest)(nil),                             // 24: multiadmin.GetBackupsRequest
+	(*GetBackupsResponse)(nil),                            // 25: multiadmin.GetBackupsResponse
+	(*ExpireBackupsRequest)(nil),                          // 26: multiadmin.ExpireBackupsRequest
+	(*ExpireBackupsResponse)(nil),                         // 27: multiadmin.ExpireBackupsResponse
+	(*VerifyBackupsRequest)(nil),                          // 28: multiadmin.VerifyBackupsRequest
+	(*VerifyBackupsResponse)(nil),                         // 29: multiadmin.VerifyBackupsResponse
+	(*BackupInfo)(nil),                                    // 30: multiadmin.BackupInfo
+	(*GetPoolerStatusRequest)(nil),                        // 31: multiadmin.GetPoolerStatusRequest
+	(*GetPoolerStatusResponse)(nil),                       // 32: multiadmin.GetPoolerStatusResponse
+	(*SetPostgresRestartsEnabledRequest)(nil),             // 33: multiadmin.SetPostgresRestartsEnabledRequest
+	(*SetPostgresRestartsEnabledResponse)(nil),            // 34: multiadmin.SetPostgresRestartsEnabledResponse
+	(*GetGatewayQueriesRequest)(nil),                      // 35: multiadmin.GetGatewayQueriesRequest
+	(*GetGatewayQueriesResponse)(nil),                     // 36: multiadmin.GetGatewayQueriesResponse
+	(*GetGatewayConsolidatorRequest)(nil),                 // 37: multiadmin.GetGatewayConsolidatorRequest
+	(*GetGatewayConsolidatorResponse)(nil),                // 38: multiadmin.GetGatewayConsolidatorResponse
+	(*ApplyCertifiedRuleChangeRequest)(nil),               // 39: multiadmin.ApplyCertifiedRuleChangeRequest
+	(*UnsafeDeriveCertOptions)(nil),                       // 40: multiadmin.UnsafeDeriveCertOptions
+	(*ApplyCertifiedRuleChangeResponse)(nil),              // 41: multiadmin.ApplyCertifiedRuleChangeResponse
+	(*SwitchPrimaryRequest)(nil),                          // 42: multiadmin.SwitchPrimaryRequest
+	(*SwitchPrimaryResponse)(nil),                         // 43: multiadmin.SwitchPrimaryResponse
+	nil,                                                   // 44: multiadmin.ExpireBackupsRequest.OverridesEntry
+	(*clustermetadata.Cell)(nil),                          // 45: clustermetadata.Cell
+	(*clustermetadata.Database)(nil),                      // 46: clustermetadata.Database
+	(*multipoolermanagerdata.TableGroup)(nil),             // 47: multipoolermanagerdata.TableGroup
+	(*clustermetadata.Multigateway)(nil),                  // 48: clustermetadata.Multigateway
+	(*clustermetadata.Multipooler)(nil),                   // 49: clustermetadata.Multipooler
+	(*clustermetadata.Multiorch)(nil),                     // 50: clustermetadata.Multiorch
+	(*durationpb.Duration)(nil),                           // 51: google.protobuf.Duration
+	(clustermetadata.RoutingRole)(0),                      // 52: clustermetadata.RoutingRole
+	(*timestamppb.Timestamp)(nil),                         // 53: google.protobuf.Timestamp
+	(*clustermetadata.ID)(nil),                            // 54: clustermetadata.ID
+	(*multipoolermanagerdata.Status)(nil),                 // 55: multipoolermanagerdata.Status
+	(*clustermetadata.ConsensusStatus)(nil),               // 56: clustermetadata.ConsensusStatus
+	(*multigatewaymanagerdata.QueryRegistrySnapshot)(nil), // 57: multigatewaymanagerdata.QueryRegistrySnapshot
+	(*multigatewaymanagerdata.ConsolidatorStats)(nil),     // 58: multigatewaymanagerdata.ConsolidatorStats
+	(*clustermetadata.ShardRef)(nil),                      // 59: clustermetadata.ShardRef
+	(*clustermetadata.RulePosition)(nil),                  // 60: clustermetadata.RulePosition
+	(*clustermetadata.ExternallyCertifiedRevocation)(nil), // 61: clustermetadata.ExternallyCertifiedRevocation
+	(*clustermetadata.ShardRule)(nil),                     // 62: clustermetadata.ShardRule
+	(*migrator.CreateMigrationRequest)(nil),               // 63: migrator.CreateMigrationRequest
+	(*migrator.GetMigrationRequest)(nil),                  // 64: migrator.GetMigrationRequest
+	(*migrator.ListMigrationsRequest)(nil),                // 65: migrator.ListMigrationsRequest
+	(*migrator.GetMigrationJournalRequest)(nil),           // 66: migrator.GetMigrationJournalRequest
+	(*migrator.SetMigrationDirectionRequest)(nil),         // 67: migrator.SetMigrationDirectionRequest
+	(*migrator.DropMigrationRequest)(nil),                 // 68: migrator.DropMigrationRequest
+	(*migrator.ReseedReverseLinkRequest)(nil),             // 69: migrator.ReseedReverseLinkRequest
+	(*migrator.CreateConnectionRequest)(nil),              // 70: migrator.CreateConnectionRequest
+	(*migrator.GetConnectionRequest)(nil),                 // 71: migrator.GetConnectionRequest
+	(*migrator.ListConnectionsRequest)(nil),               // 72: migrator.ListConnectionsRequest
+	(*migrator.DropConnectionRequest)(nil),                // 73: migrator.DropConnectionRequest
+	(*multipoolermanagerdata.FenceScopesRequest)(nil),     // 74: multipoolermanagerdata.FenceScopesRequest
+	(*multipoolermanagerdata.UnfenceScopesRequest)(nil),   // 75: multipoolermanagerdata.UnfenceScopesRequest
+	(*migrator.CreateMigrationResponse)(nil),              // 76: migrator.CreateMigrationResponse
+	(*migrator.GetMigrationResponse)(nil),                 // 77: migrator.GetMigrationResponse
+	(*migrator.ListMigrationsResponse)(nil),               // 78: migrator.ListMigrationsResponse
+	(*migrator.GetMigrationJournalResponse)(nil),          // 79: migrator.GetMigrationJournalResponse
+	(*migrator.SetMigrationDirectionResponse)(nil),        // 80: migrator.SetMigrationDirectionResponse
+	(*migrator.DropMigrationResponse)(nil),                // 81: migrator.DropMigrationResponse
+	(*migrator.ReseedReverseLinkResponse)(nil),            // 82: migrator.ReseedReverseLinkResponse
+	(*migrator.CreateConnectionResponse)(nil),             // 83: migrator.CreateConnectionResponse
+	(*migrator.GetConnectionResponse)(nil),                // 84: migrator.GetConnectionResponse
+	(*migrator.ListConnectionsResponse)(nil),              // 85: migrator.ListConnectionsResponse
+	(*migrator.DropConnectionResponse)(nil),               // 86: migrator.DropConnectionResponse
+	(*shardingcatalog.Snapshot)(nil),                      // 87: shardingcatalog.Snapshot
+	(*multipoolermanagerdata.FenceScopesResponse)(nil),    // 88: multipoolermanagerdata.FenceScopesResponse
+	(*multipoolermanagerdata.UnfenceScopesResponse)(nil),  // 89: multipoolermanagerdata.UnfenceScopesResponse
 }
 var file_multiadminservice_proto_depIdxs = []int32{
-	44, // 0: multiadmin.GetCellResponse.cell:type_name -> clustermetadata.Cell
-	45, // 1: multiadmin.GetDatabaseResponse.database:type_name -> clustermetadata.Database
-	46, // 2: multiadmin.ListDesiredTableGroupsResponse.table_groups:type_name -> multipoolermanagerdata.TableGroup
-	47, // 3: multiadmin.GetGatewaysResponse.gateways:type_name -> clustermetadata.Multigateway
-	48, // 4: multiadmin.GetPoolersResponse.poolers:type_name -> clustermetadata.Multipooler
-	49, // 5: multiadmin.GetOrchsResponse.orchs:type_name -> clustermetadata.Multiorch
+	45, // 0: multiadmin.GetCellResponse.cell:type_name -> clustermetadata.Cell
+	46, // 1: multiadmin.GetDatabaseResponse.database:type_name -> clustermetadata.Database
+	47, // 2: multiadmin.ListDesiredTableGroupsResponse.table_groups:type_name -> multipoolermanagerdata.TableGroup
+	48, // 3: multiadmin.GetGatewaysResponse.gateways:type_name -> clustermetadata.Multigateway
+	49, // 4: multiadmin.GetPoolersResponse.poolers:type_name -> clustermetadata.Multipooler
+	50, // 5: multiadmin.GetOrchsResponse.orchs:type_name -> clustermetadata.Multiorch
 	0,  // 6: multiadmin.GetBackupJobStatusResponse.job_type:type_name -> multiadmin.JobType
 	1,  // 7: multiadmin.GetBackupJobStatusResponse.status:type_name -> multiadmin.JobStatus
-	29, // 8: multiadmin.GetBackupsResponse.backups:type_name -> multiadmin.BackupInfo
-	43, // 9: multiadmin.ExpireBackupsRequest.overrides:type_name -> multiadmin.ExpireBackupsRequest.OverridesEntry
-	50, // 10: multiadmin.VerifyBackupsResponse.duration:type_name -> google.protobuf.Duration
+	30, // 8: multiadmin.GetBackupsResponse.backups:type_name -> multiadmin.BackupInfo
+	44, // 9: multiadmin.ExpireBackupsRequest.overrides:type_name -> multiadmin.ExpireBackupsRequest.OverridesEntry
+	51, // 10: multiadmin.VerifyBackupsResponse.duration:type_name -> google.protobuf.Duration
 	2,  // 11: multiadmin.BackupInfo.status:type_name -> multiadmin.BackupStatus
-	51, // 12: multiadmin.BackupInfo.routing_role:type_name -> clustermetadata.RoutingRole
-	52, // 13: multiadmin.BackupInfo.start_timestamp:type_name -> google.protobuf.Timestamp
-	52, // 14: multiadmin.BackupInfo.stop_timestamp:type_name -> google.protobuf.Timestamp
-	53, // 15: multiadmin.GetPoolerStatusRequest.pooler_id:type_name -> clustermetadata.ID
-	54, // 16: multiadmin.GetPoolerStatusResponse.status:type_name -> multipoolermanagerdata.Status
-	55, // 17: multiadmin.GetPoolerStatusResponse.consensus_status:type_name -> clustermetadata.ConsensusStatus
-	53, // 18: multiadmin.SetPostgresRestartsEnabledRequest.pooler_id:type_name -> clustermetadata.ID
-	53, // 19: multiadmin.GetGatewayQueriesRequest.gateway_id:type_name -> clustermetadata.ID
-	56, // 20: multiadmin.GetGatewayQueriesResponse.snapshot:type_name -> multigatewaymanagerdata.QueryRegistrySnapshot
-	53, // 21: multiadmin.GetGatewayConsolidatorRequest.gateway_id:type_name -> clustermetadata.ID
-	57, // 22: multiadmin.GetGatewayConsolidatorResponse.stats:type_name -> multigatewaymanagerdata.ConsolidatorStats
-	58, // 23: multiadmin.ApplyCertifiedRuleChangeRequest.shard_ref:type_name -> clustermetadata.ShardRef
-	59, // 24: multiadmin.ApplyCertifiedRuleChangeRequest.proposed_transition:type_name -> clustermetadata.RulePosition
-	60, // 25: multiadmin.ApplyCertifiedRuleChangeRequest.cert:type_name -> clustermetadata.ExternallyCertifiedRevocation
-	39, // 26: multiadmin.ApplyCertifiedRuleChangeRequest.unsafe_derive_cert:type_name -> multiadmin.UnsafeDeriveCertOptions
-	61, // 27: multiadmin.ApplyCertifiedRuleChangeResponse.installed_rule:type_name -> clustermetadata.ShardRule
-	60, // 28: multiadmin.ApplyCertifiedRuleChangeResponse.cert_used:type_name -> clustermetadata.ExternallyCertifiedRevocation
-	58, // 29: multiadmin.SwitchPrimaryRequest.shard_ref:type_name -> clustermetadata.ShardRef
-	53, // 30: multiadmin.SwitchPrimaryResponse.old_leader_id:type_name -> clustermetadata.ID
-	3,  // 31: multiadmin.MultiadminService.GetCell:input_type -> multiadmin.GetCellRequest
-	5,  // 32: multiadmin.MultiadminService.GetDatabase:input_type -> multiadmin.GetDatabaseRequest
-	7,  // 33: multiadmin.MultiadminService.ListDesiredTableGroups:input_type -> multiadmin.ListDesiredTableGroupsRequest
-	9,  // 34: multiadmin.MultiadminService.GetCellNames:input_type -> multiadmin.GetCellNamesRequest
-	11, // 35: multiadmin.MultiadminService.GetDatabaseNames:input_type -> multiadmin.GetDatabaseNamesRequest
-	13, // 36: multiadmin.MultiadminService.GetGateways:input_type -> multiadmin.GetGatewaysRequest
-	15, // 37: multiadmin.MultiadminService.GetPoolers:input_type -> multiadmin.GetPoolersRequest
-	17, // 38: multiadmin.MultiadminService.GetOrchs:input_type -> multiadmin.GetOrchsRequest
-	19, // 39: multiadmin.MultiadminService.Backup:input_type -> multiadmin.BackupRequest
-	21, // 40: multiadmin.MultiadminService.GetBackupJobStatus:input_type -> multiadmin.GetBackupJobStatusRequest
-	23, // 41: multiadmin.MultiadminService.GetBackups:input_type -> multiadmin.GetBackupsRequest
-	25, // 42: multiadmin.MultiadminService.ExpireBackups:input_type -> multiadmin.ExpireBackupsRequest
-	27, // 43: multiadmin.MultiadminService.VerifyBackups:input_type -> multiadmin.VerifyBackupsRequest
-	30, // 44: multiadmin.MultiadminService.GetPoolerStatus:input_type -> multiadmin.GetPoolerStatusRequest
-	32, // 45: multiadmin.MultiadminService.SetPostgresRestartsEnabled:input_type -> multiadmin.SetPostgresRestartsEnabledRequest
-	34, // 46: multiadmin.MultiadminService.GetGatewayQueries:input_type -> multiadmin.GetGatewayQueriesRequest
-	36, // 47: multiadmin.MultiadminService.GetGatewayConsolidator:input_type -> multiadmin.GetGatewayConsolidatorRequest
-	38, // 48: multiadmin.MultiadminService.ApplyCertifiedRuleChange:input_type -> multiadmin.ApplyCertifiedRuleChangeRequest
-	41, // 49: multiadmin.MultiadminService.SwitchPrimary:input_type -> multiadmin.SwitchPrimaryRequest
-	62, // 50: multiadmin.MultiadminService.CreateMigration:input_type -> migrator.CreateMigrationRequest
-	63, // 51: multiadmin.MultiadminService.GetMigration:input_type -> migrator.GetMigrationRequest
-	64, // 52: multiadmin.MultiadminService.ListMigrations:input_type -> migrator.ListMigrationsRequest
-	65, // 53: multiadmin.MultiadminService.GetMigrationJournal:input_type -> migrator.GetMigrationJournalRequest
-	66, // 54: multiadmin.MultiadminService.SetMigrationDirection:input_type -> migrator.SetMigrationDirectionRequest
-	67, // 55: multiadmin.MultiadminService.DropMigration:input_type -> migrator.DropMigrationRequest
-	68, // 56: multiadmin.MultiadminService.ReseedReverseLink:input_type -> migrator.ReseedReverseLinkRequest
-	69, // 57: multiadmin.MultiadminService.CreateConnection:input_type -> migrator.CreateConnectionRequest
-	70, // 58: multiadmin.MultiadminService.GetConnection:input_type -> migrator.GetConnectionRequest
-	71, // 59: multiadmin.MultiadminService.ListConnections:input_type -> migrator.ListConnectionsRequest
-	72, // 60: multiadmin.MultiadminService.DropConnection:input_type -> migrator.DropConnectionRequest
-	73, // 61: multiadmin.MultiadminService.FenceScopes:input_type -> multipoolermanagerdata.FenceScopesRequest
-	74, // 62: multiadmin.MultiadminService.UnfenceScopes:input_type -> multipoolermanagerdata.UnfenceScopesRequest
-	4,  // 63: multiadmin.MultiadminService.GetCell:output_type -> multiadmin.GetCellResponse
-	6,  // 64: multiadmin.MultiadminService.GetDatabase:output_type -> multiadmin.GetDatabaseResponse
-	8,  // 65: multiadmin.MultiadminService.ListDesiredTableGroups:output_type -> multiadmin.ListDesiredTableGroupsResponse
-	10, // 66: multiadmin.MultiadminService.GetCellNames:output_type -> multiadmin.GetCellNamesResponse
-	12, // 67: multiadmin.MultiadminService.GetDatabaseNames:output_type -> multiadmin.GetDatabaseNamesResponse
-	14, // 68: multiadmin.MultiadminService.GetGateways:output_type -> multiadmin.GetGatewaysResponse
-	16, // 69: multiadmin.MultiadminService.GetPoolers:output_type -> multiadmin.GetPoolersResponse
-	18, // 70: multiadmin.MultiadminService.GetOrchs:output_type -> multiadmin.GetOrchsResponse
-	20, // 71: multiadmin.MultiadminService.Backup:output_type -> multiadmin.BackupResponse
-	22, // 72: multiadmin.MultiadminService.GetBackupJobStatus:output_type -> multiadmin.GetBackupJobStatusResponse
-	24, // 73: multiadmin.MultiadminService.GetBackups:output_type -> multiadmin.GetBackupsResponse
-	26, // 74: multiadmin.MultiadminService.ExpireBackups:output_type -> multiadmin.ExpireBackupsResponse
-	28, // 75: multiadmin.MultiadminService.VerifyBackups:output_type -> multiadmin.VerifyBackupsResponse
-	31, // 76: multiadmin.MultiadminService.GetPoolerStatus:output_type -> multiadmin.GetPoolerStatusResponse
-	33, // 77: multiadmin.MultiadminService.SetPostgresRestartsEnabled:output_type -> multiadmin.SetPostgresRestartsEnabledResponse
-	35, // 78: multiadmin.MultiadminService.GetGatewayQueries:output_type -> multiadmin.GetGatewayQueriesResponse
-	37, // 79: multiadmin.MultiadminService.GetGatewayConsolidator:output_type -> multiadmin.GetGatewayConsolidatorResponse
-	40, // 80: multiadmin.MultiadminService.ApplyCertifiedRuleChange:output_type -> multiadmin.ApplyCertifiedRuleChangeResponse
-	42, // 81: multiadmin.MultiadminService.SwitchPrimary:output_type -> multiadmin.SwitchPrimaryResponse
-	75, // 82: multiadmin.MultiadminService.CreateMigration:output_type -> migrator.CreateMigrationResponse
-	76, // 83: multiadmin.MultiadminService.GetMigration:output_type -> migrator.GetMigrationResponse
-	77, // 84: multiadmin.MultiadminService.ListMigrations:output_type -> migrator.ListMigrationsResponse
-	78, // 85: multiadmin.MultiadminService.GetMigrationJournal:output_type -> migrator.GetMigrationJournalResponse
-	79, // 86: multiadmin.MultiadminService.SetMigrationDirection:output_type -> migrator.SetMigrationDirectionResponse
-	80, // 87: multiadmin.MultiadminService.DropMigration:output_type -> migrator.DropMigrationResponse
-	81, // 88: multiadmin.MultiadminService.ReseedReverseLink:output_type -> migrator.ReseedReverseLinkResponse
-	82, // 89: multiadmin.MultiadminService.CreateConnection:output_type -> migrator.CreateConnectionResponse
-	83, // 90: multiadmin.MultiadminService.GetConnection:output_type -> migrator.GetConnectionResponse
-	84, // 91: multiadmin.MultiadminService.ListConnections:output_type -> migrator.ListConnectionsResponse
-	85, // 92: multiadmin.MultiadminService.DropConnection:output_type -> migrator.DropConnectionResponse
-	86, // 93: multiadmin.MultiadminService.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
-	87, // 94: multiadmin.MultiadminService.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
-	63, // [63:95] is the sub-list for method output_type
-	31, // [31:63] is the sub-list for method input_type
+	52, // 12: multiadmin.BackupInfo.routing_role:type_name -> clustermetadata.RoutingRole
+	53, // 13: multiadmin.BackupInfo.start_timestamp:type_name -> google.protobuf.Timestamp
+	53, // 14: multiadmin.BackupInfo.stop_timestamp:type_name -> google.protobuf.Timestamp
+	54, // 15: multiadmin.GetPoolerStatusRequest.pooler_id:type_name -> clustermetadata.ID
+	55, // 16: multiadmin.GetPoolerStatusResponse.status:type_name -> multipoolermanagerdata.Status
+	56, // 17: multiadmin.GetPoolerStatusResponse.consensus_status:type_name -> clustermetadata.ConsensusStatus
+	54, // 18: multiadmin.SetPostgresRestartsEnabledRequest.pooler_id:type_name -> clustermetadata.ID
+	54, // 19: multiadmin.GetGatewayQueriesRequest.gateway_id:type_name -> clustermetadata.ID
+	57, // 20: multiadmin.GetGatewayQueriesResponse.snapshot:type_name -> multigatewaymanagerdata.QueryRegistrySnapshot
+	54, // 21: multiadmin.GetGatewayConsolidatorRequest.gateway_id:type_name -> clustermetadata.ID
+	58, // 22: multiadmin.GetGatewayConsolidatorResponse.stats:type_name -> multigatewaymanagerdata.ConsolidatorStats
+	59, // 23: multiadmin.ApplyCertifiedRuleChangeRequest.shard_ref:type_name -> clustermetadata.ShardRef
+	60, // 24: multiadmin.ApplyCertifiedRuleChangeRequest.proposed_transition:type_name -> clustermetadata.RulePosition
+	61, // 25: multiadmin.ApplyCertifiedRuleChangeRequest.cert:type_name -> clustermetadata.ExternallyCertifiedRevocation
+	40, // 26: multiadmin.ApplyCertifiedRuleChangeRequest.unsafe_derive_cert:type_name -> multiadmin.UnsafeDeriveCertOptions
+	62, // 27: multiadmin.ApplyCertifiedRuleChangeResponse.installed_rule:type_name -> clustermetadata.ShardRule
+	61, // 28: multiadmin.ApplyCertifiedRuleChangeResponse.cert_used:type_name -> clustermetadata.ExternallyCertifiedRevocation
+	59, // 29: multiadmin.SwitchPrimaryRequest.shard_ref:type_name -> clustermetadata.ShardRef
+	54, // 30: multiadmin.SwitchPrimaryResponse.old_leader_id:type_name -> clustermetadata.ID
+	4,  // 31: multiadmin.MultiadminService.GetCell:input_type -> multiadmin.GetCellRequest
+	6,  // 32: multiadmin.MultiadminService.GetDatabase:input_type -> multiadmin.GetDatabaseRequest
+	8,  // 33: multiadmin.MultiadminService.ListDesiredTableGroups:input_type -> multiadmin.ListDesiredTableGroupsRequest
+	10, // 34: multiadmin.MultiadminService.GetCellNames:input_type -> multiadmin.GetCellNamesRequest
+	12, // 35: multiadmin.MultiadminService.GetDatabaseNames:input_type -> multiadmin.GetDatabaseNamesRequest
+	14, // 36: multiadmin.MultiadminService.GetGateways:input_type -> multiadmin.GetGatewaysRequest
+	16, // 37: multiadmin.MultiadminService.GetPoolers:input_type -> multiadmin.GetPoolersRequest
+	18, // 38: multiadmin.MultiadminService.GetOrchs:input_type -> multiadmin.GetOrchsRequest
+	20, // 39: multiadmin.MultiadminService.Backup:input_type -> multiadmin.BackupRequest
+	22, // 40: multiadmin.MultiadminService.GetBackupJobStatus:input_type -> multiadmin.GetBackupJobStatusRequest
+	24, // 41: multiadmin.MultiadminService.GetBackups:input_type -> multiadmin.GetBackupsRequest
+	26, // 42: multiadmin.MultiadminService.ExpireBackups:input_type -> multiadmin.ExpireBackupsRequest
+	28, // 43: multiadmin.MultiadminService.VerifyBackups:input_type -> multiadmin.VerifyBackupsRequest
+	31, // 44: multiadmin.MultiadminService.GetPoolerStatus:input_type -> multiadmin.GetPoolerStatusRequest
+	33, // 45: multiadmin.MultiadminService.SetPostgresRestartsEnabled:input_type -> multiadmin.SetPostgresRestartsEnabledRequest
+	35, // 46: multiadmin.MultiadminService.GetGatewayQueries:input_type -> multiadmin.GetGatewayQueriesRequest
+	37, // 47: multiadmin.MultiadminService.GetGatewayConsolidator:input_type -> multiadmin.GetGatewayConsolidatorRequest
+	39, // 48: multiadmin.MultiadminService.ApplyCertifiedRuleChange:input_type -> multiadmin.ApplyCertifiedRuleChangeRequest
+	42, // 49: multiadmin.MultiadminService.SwitchPrimary:input_type -> multiadmin.SwitchPrimaryRequest
+	63, // 50: multiadmin.MultiadminService.CreateMigration:input_type -> migrator.CreateMigrationRequest
+	64, // 51: multiadmin.MultiadminService.GetMigration:input_type -> migrator.GetMigrationRequest
+	65, // 52: multiadmin.MultiadminService.ListMigrations:input_type -> migrator.ListMigrationsRequest
+	66, // 53: multiadmin.MultiadminService.GetMigrationJournal:input_type -> migrator.GetMigrationJournalRequest
+	67, // 54: multiadmin.MultiadminService.SetMigrationDirection:input_type -> migrator.SetMigrationDirectionRequest
+	68, // 55: multiadmin.MultiadminService.DropMigration:input_type -> migrator.DropMigrationRequest
+	69, // 56: multiadmin.MultiadminService.ReseedReverseLink:input_type -> migrator.ReseedReverseLinkRequest
+	70, // 57: multiadmin.MultiadminService.CreateConnection:input_type -> migrator.CreateConnectionRequest
+	71, // 58: multiadmin.MultiadminService.GetConnection:input_type -> migrator.GetConnectionRequest
+	72, // 59: multiadmin.MultiadminService.ListConnections:input_type -> migrator.ListConnectionsRequest
+	73, // 60: multiadmin.MultiadminService.DropConnection:input_type -> migrator.DropConnectionRequest
+	3,  // 61: multiadmin.MultiadminService.GetShardingCatalog:input_type -> multiadmin.GetShardingCatalogRequest
+	74, // 62: multiadmin.MultiadminService.FenceScopes:input_type -> multipoolermanagerdata.FenceScopesRequest
+	75, // 63: multiadmin.MultiadminService.UnfenceScopes:input_type -> multipoolermanagerdata.UnfenceScopesRequest
+	5,  // 64: multiadmin.MultiadminService.GetCell:output_type -> multiadmin.GetCellResponse
+	7,  // 65: multiadmin.MultiadminService.GetDatabase:output_type -> multiadmin.GetDatabaseResponse
+	9,  // 66: multiadmin.MultiadminService.ListDesiredTableGroups:output_type -> multiadmin.ListDesiredTableGroupsResponse
+	11, // 67: multiadmin.MultiadminService.GetCellNames:output_type -> multiadmin.GetCellNamesResponse
+	13, // 68: multiadmin.MultiadminService.GetDatabaseNames:output_type -> multiadmin.GetDatabaseNamesResponse
+	15, // 69: multiadmin.MultiadminService.GetGateways:output_type -> multiadmin.GetGatewaysResponse
+	17, // 70: multiadmin.MultiadminService.GetPoolers:output_type -> multiadmin.GetPoolersResponse
+	19, // 71: multiadmin.MultiadminService.GetOrchs:output_type -> multiadmin.GetOrchsResponse
+	21, // 72: multiadmin.MultiadminService.Backup:output_type -> multiadmin.BackupResponse
+	23, // 73: multiadmin.MultiadminService.GetBackupJobStatus:output_type -> multiadmin.GetBackupJobStatusResponse
+	25, // 74: multiadmin.MultiadminService.GetBackups:output_type -> multiadmin.GetBackupsResponse
+	27, // 75: multiadmin.MultiadminService.ExpireBackups:output_type -> multiadmin.ExpireBackupsResponse
+	29, // 76: multiadmin.MultiadminService.VerifyBackups:output_type -> multiadmin.VerifyBackupsResponse
+	32, // 77: multiadmin.MultiadminService.GetPoolerStatus:output_type -> multiadmin.GetPoolerStatusResponse
+	34, // 78: multiadmin.MultiadminService.SetPostgresRestartsEnabled:output_type -> multiadmin.SetPostgresRestartsEnabledResponse
+	36, // 79: multiadmin.MultiadminService.GetGatewayQueries:output_type -> multiadmin.GetGatewayQueriesResponse
+	38, // 80: multiadmin.MultiadminService.GetGatewayConsolidator:output_type -> multiadmin.GetGatewayConsolidatorResponse
+	41, // 81: multiadmin.MultiadminService.ApplyCertifiedRuleChange:output_type -> multiadmin.ApplyCertifiedRuleChangeResponse
+	43, // 82: multiadmin.MultiadminService.SwitchPrimary:output_type -> multiadmin.SwitchPrimaryResponse
+	76, // 83: multiadmin.MultiadminService.CreateMigration:output_type -> migrator.CreateMigrationResponse
+	77, // 84: multiadmin.MultiadminService.GetMigration:output_type -> migrator.GetMigrationResponse
+	78, // 85: multiadmin.MultiadminService.ListMigrations:output_type -> migrator.ListMigrationsResponse
+	79, // 86: multiadmin.MultiadminService.GetMigrationJournal:output_type -> migrator.GetMigrationJournalResponse
+	80, // 87: multiadmin.MultiadminService.SetMigrationDirection:output_type -> migrator.SetMigrationDirectionResponse
+	81, // 88: multiadmin.MultiadminService.DropMigration:output_type -> migrator.DropMigrationResponse
+	82, // 89: multiadmin.MultiadminService.ReseedReverseLink:output_type -> migrator.ReseedReverseLinkResponse
+	83, // 90: multiadmin.MultiadminService.CreateConnection:output_type -> migrator.CreateConnectionResponse
+	84, // 91: multiadmin.MultiadminService.GetConnection:output_type -> migrator.GetConnectionResponse
+	85, // 92: multiadmin.MultiadminService.ListConnections:output_type -> migrator.ListConnectionsResponse
+	86, // 93: multiadmin.MultiadminService.DropConnection:output_type -> migrator.DropConnectionResponse
+	87, // 94: multiadmin.MultiadminService.GetShardingCatalog:output_type -> shardingcatalog.Snapshot
+	88, // 95: multiadmin.MultiadminService.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
+	89, // 96: multiadmin.MultiadminService.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
+	64, // [64:97] is the sub-list for method output_type
+	31, // [31:64] is the sub-list for method input_type
 	31, // [31:31] is the sub-list for extension type_name
 	31, // [31:31] is the sub-list for extension extendee
 	0,  // [0:31] is the sub-list for field type_name
@@ -3363,7 +3426,7 @@ func file_multiadminservice_proto_init() {
 	if File_multiadminservice_proto != nil {
 		return
 	}
-	file_multiadminservice_proto_msgTypes[35].OneofWrappers = []any{
+	file_multiadminservice_proto_msgTypes[36].OneofWrappers = []any{
 		(*ApplyCertifiedRuleChangeRequest_Cert)(nil),
 		(*ApplyCertifiedRuleChangeRequest_UnsafeDeriveCert)(nil),
 	}
@@ -3373,7 +3436,7 @@ func file_multiadminservice_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_multiadminservice_proto_rawDesc), len(file_multiadminservice_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   41,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

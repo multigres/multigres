@@ -25,6 +25,7 @@ import (
 	migrator "github.com/multigres/multigres/go/pb/migrator"
 	multiadmin "github.com/multigres/multigres/go/pb/multiadmin"
 	multipoolermanagerdata "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalog "github.com/multigres/multigres/go/pb/shardingcatalog"
 	http "net/http"
 	strings "strings"
 )
@@ -139,6 +140,9 @@ const (
 	// MultiadminServiceDropConnectionProcedure is the fully-qualified name of the MultiadminService's
 	// DropConnection RPC.
 	MultiadminServiceDropConnectionProcedure = "/multiadmin.MultiadminService/DropConnection"
+	// MultiadminServiceGetShardingCatalogProcedure is the fully-qualified name of the
+	// MultiadminService's GetShardingCatalog RPC.
+	MultiadminServiceGetShardingCatalogProcedure = "/multiadmin.MultiadminService/GetShardingCatalog"
 	// MultiadminServiceFenceScopesProcedure is the fully-qualified name of the MultiadminService's
 	// FenceScopes RPC.
 	MultiadminServiceFenceScopesProcedure = "/multiadmin.MultiadminService/FenceScopes"
@@ -354,6 +358,13 @@ type MultiadminServiceClient interface {
 	ListConnections(context.Context, *connect.Request[migrator.ListConnectionsRequest]) (*connect.Response[migrator.ListConnectionsResponse], error)
 	// DropConnection removes a connection.
 	DropConnection(context.Context, *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error)
+	// GetShardingCatalog returns a database's whole sharding catalog, read in
+	// one transaction on its catalog primary: every tablegroup, shard, table,
+	// shard index, shard key and admission fence, with the catalog's
+	// routing_version and plan_epoch. A fence change is based on the
+	// routing_version it returns (FenceScopesRequest.expected_routing_version),
+	// and an unfence on the versions of the fences it lifts.
+	GetShardingCatalog(context.Context, *connect.Request[multiadmin.GetShardingCatalogRequest]) (*connect.Response[shardingcatalog.Snapshot], error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
@@ -561,6 +572,12 @@ func NewMultiadminServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			connect.WithSchema(multiadminServiceMethods.ByName("DropConnection")),
 			connect.WithClientOptions(opts...),
 		),
+		getShardingCatalog: connect.NewClient[multiadmin.GetShardingCatalogRequest, shardingcatalog.Snapshot](
+			httpClient,
+			baseURL+MultiadminServiceGetShardingCatalogProcedure,
+			connect.WithSchema(multiadminServiceMethods.ByName("GetShardingCatalog")),
+			connect.WithClientOptions(opts...),
+		),
 		fenceScopes: connect.NewClient[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse](
 			httpClient,
 			baseURL+MultiadminServiceFenceScopesProcedure,
@@ -608,6 +625,7 @@ type multiadminServiceClient struct {
 	getConnection              *connect.Client[migrator.GetConnectionRequest, migrator.GetConnectionResponse]
 	listConnections            *connect.Client[migrator.ListConnectionsRequest, migrator.ListConnectionsResponse]
 	dropConnection             *connect.Client[migrator.DropConnectionRequest, migrator.DropConnectionResponse]
+	getShardingCatalog         *connect.Client[multiadmin.GetShardingCatalogRequest, shardingcatalog.Snapshot]
 	fenceScopes                *connect.Client[multipoolermanagerdata.FenceScopesRequest, multipoolermanagerdata.FenceScopesResponse]
 	unfenceScopes              *connect.Client[multipoolermanagerdata.UnfenceScopesRequest, multipoolermanagerdata.UnfenceScopesResponse]
 }
@@ -760,6 +778,11 @@ func (c *multiadminServiceClient) ListConnections(ctx context.Context, req *conn
 // DropConnection calls multiadmin.MultiadminService.DropConnection.
 func (c *multiadminServiceClient) DropConnection(ctx context.Context, req *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error) {
 	return c.dropConnection.CallUnary(ctx, req)
+}
+
+// GetShardingCatalog calls multiadmin.MultiadminService.GetShardingCatalog.
+func (c *multiadminServiceClient) GetShardingCatalog(ctx context.Context, req *connect.Request[multiadmin.GetShardingCatalogRequest]) (*connect.Response[shardingcatalog.Snapshot], error) {
+	return c.getShardingCatalog.CallUnary(ctx, req)
 }
 
 // FenceScopes calls multiadmin.MultiadminService.FenceScopes.
@@ -979,6 +1002,13 @@ type MultiadminServiceHandler interface {
 	ListConnections(context.Context, *connect.Request[migrator.ListConnectionsRequest]) (*connect.Response[migrator.ListConnectionsResponse], error)
 	// DropConnection removes a connection.
 	DropConnection(context.Context, *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error)
+	// GetShardingCatalog returns a database's whole sharding catalog, read in
+	// one transaction on its catalog primary: every tablegroup, shard, table,
+	// shard index, shard key and admission fence, with the catalog's
+	// routing_version and plan_epoch. A fence change is based on the
+	// routing_version it returns (FenceScopesRequest.expected_routing_version),
+	// and an unfence on the versions of the fences it lifts.
+	GetShardingCatalog(context.Context, *connect.Request[multiadmin.GetShardingCatalogRequest]) (*connect.Response[shardingcatalog.Snapshot], error)
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// and returns once the primary of every shard in them has drained and
 	// acknowledged. Scopes already fenced are skipped. A call that fails lifts
@@ -1182,6 +1212,12 @@ func NewMultiadminServiceHandler(svc MultiadminServiceHandler, opts ...connect.H
 		connect.WithSchema(multiadminServiceMethods.ByName("DropConnection")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multiadminServiceGetShardingCatalogHandler := connect.NewUnaryHandler(
+		MultiadminServiceGetShardingCatalogProcedure,
+		svc.GetShardingCatalog,
+		connect.WithSchema(multiadminServiceMethods.ByName("GetShardingCatalog")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multiadminServiceFenceScopesHandler := connect.NewUnaryHandler(
 		MultiadminServiceFenceScopesProcedure,
 		svc.FenceScopes,
@@ -1256,6 +1292,8 @@ func NewMultiadminServiceHandler(svc MultiadminServiceHandler, opts ...connect.H
 			multiadminServiceListConnectionsHandler.ServeHTTP(w, r)
 		case MultiadminServiceDropConnectionProcedure:
 			multiadminServiceDropConnectionHandler.ServeHTTP(w, r)
+		case MultiadminServiceGetShardingCatalogProcedure:
+			multiadminServiceGetShardingCatalogHandler.ServeHTTP(w, r)
 		case MultiadminServiceFenceScopesProcedure:
 			multiadminServiceFenceScopesHandler.ServeHTTP(w, r)
 		case MultiadminServiceUnfenceScopesProcedure:
@@ -1387,6 +1425,10 @@ func (UnimplementedMultiadminServiceHandler) ListConnections(context.Context, *c
 
 func (UnimplementedMultiadminServiceHandler) DropConnection(context.Context, *connect.Request[migrator.DropConnectionRequest]) (*connect.Response[migrator.DropConnectionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multiadmin.MultiadminService.DropConnection is not implemented"))
+}
+
+func (UnimplementedMultiadminServiceHandler) GetShardingCatalog(context.Context, *connect.Request[multiadmin.GetShardingCatalogRequest]) (*connect.Response[shardingcatalog.Snapshot], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multiadmin.MultiadminService.GetShardingCatalog is not implemented"))
 }
 
 func (UnimplementedMultiadminServiceHandler) FenceScopes(context.Context, *connect.Request[multipoolermanagerdata.FenceScopesRequest]) (*connect.Response[multipoolermanagerdata.FenceScopesResponse], error) {

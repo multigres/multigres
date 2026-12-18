@@ -21,12 +21,14 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 )
 
-// The fence RPCs are thin forwarders to the primary of the database's default
-// tablegroup, which holds the database's catalog and validates every request
-// itself. multiadmin holds no routing state.
+// The sharding catalog and fence RPCs are thin forwarders to the primary of
+// the database's default tablegroup, which holds the database's catalog and
+// validates every request itself. multiadmin holds no routing state.
 
 // catalogPrimary returns the pooler that holds database's catalog: the leader
 // of its default tablegroup.
@@ -39,6 +41,24 @@ func (s *MultiadminServer) catalogPrimary(ctx context.Context, database string) 
 		return nil, status.Errorf(codes.Unavailable, "no catalog primary for database %q: %v", database, err)
 	}
 	return pooler, nil
+}
+
+// GetShardingCatalog reads the whole sharding catalog from the database's
+// catalog primary. The request names no version it already holds, so the
+// primary always answers with the full snapshot.
+func (s *MultiadminServer) GetShardingCatalog(ctx context.Context, req *multiadminpb.GetShardingCatalogRequest) (*shardingcatalogpb.Snapshot, error) {
+	pooler, err := s.catalogPrimary(ctx, req.GetDatabase())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.rpcClient.GetRoutingSnapshot(ctx, pooler, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+	if err != nil {
+		return nil, err
+	}
+	if resp.GetSnapshot() == nil {
+		return nil, status.Errorf(codes.Internal, "the catalog primary of database %q returned no snapshot", req.GetDatabase())
+	}
+	return resp.GetSnapshot(), nil
 }
 
 // FenceScopes forwards to the database's catalog primary.
