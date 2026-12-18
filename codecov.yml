@@ -26,7 +26,7 @@ ignore:
   - "go/tools/pgcataloggen/**"
   - "go/common/pgcatalog/*_generated.go"
   # PostgreSQL regression / isolation harness lives behind opt-in env
-  # gates (RUN_PGREGRESS, RUN_PGISOLATION, RUN_EXTENDED_QUERY_SERVING_TESTS),
+  # gates (RUN_PGREGRESS, RUN_PGISOLATION, RUN_PGPIPELINE, RUN_EXTENDED_QUERY_SERVING_TESTS),
   # so coverage-collecting CI never executes any of it — every new line
   # would otherwise show as missing patch coverage. The suite itself is
   # exercised by the dedicated extended-suite workflow.
