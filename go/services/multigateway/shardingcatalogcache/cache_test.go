@@ -85,7 +85,7 @@ func (f *fakePrimary) setRule(term int64) {
 	f.rule = rule(term)
 }
 
-func (f *fakePrimary) fetch(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (f *fakePrimary) fetch(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, since)
 	gate := f.gate
@@ -104,9 +104,9 @@ func (f *fakePrimary) fetch(ctx context.Context, database string, since *Positio
 	}
 	v := f.catalog.GetRoutingVersion()
 	if since != nil && since.Compare(Position{Rule: f.rule, RoutingVersion: v}) == 0 {
-		return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{Unchanged: true, RoutingVersion: v, ConsensusRule: f.rule}, nil
+		return &multipoolermanagerdatapb.GetShardingCatalogResponse{Unchanged: true, RoutingVersion: v, ConsensusRule: f.rule}, nil
 	}
-	return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{RoutingVersion: v, Snapshot: f.catalog, ConsensusRule: f.rule}, nil
+	return &multipoolermanagerdatapb.GetShardingCatalogResponse{RoutingVersion: v, Snapshot: f.catalog, ConsensusRule: f.rule}, nil
 }
 
 func (f *fakePrimary) callCount() int {

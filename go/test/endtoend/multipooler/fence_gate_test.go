@@ -461,7 +461,7 @@ func TestFenceGate(t *testing.T) {
 // hasFenceOf reports whether the pooler's snapshot holds a fence of op.
 func (c routingClients) hasFenceOf(t *testing.T, op string) bool {
 	t.Helper()
-	resp, err := c.manager.GetRoutingSnapshot(t.Context(), &mdpb.GetRoutingSnapshotRequest{})
+	resp, err := c.manager.GetShardingCatalog(t.Context(), &mdpb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	s, err := shardingcatalog.New(resp.GetSnapshot())
 	require.NoError(t, err)

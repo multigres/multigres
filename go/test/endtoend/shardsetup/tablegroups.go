@@ -248,7 +248,7 @@ func (s *ShardSetup) AddTableGroups(t *testing.T, specs ...TableGroupSpec) []*Pr
 			t.Fatalf("creation of tablegroup %s never completed; last operation state: %v", name, last)
 		}
 	}
-	snap, err := primary.Manager.GetRoutingSnapshot(ctx, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+	snap, err := primary.Manager.GetShardingCatalog(ctx, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	states := map[string]shardingcatalogpb.TableGroupState{}
 	for _, tg := range snap.GetSnapshot().GetTablegroups() {

@@ -53,7 +53,7 @@ func newRoutingClients(t *testing.T, grpcPort int) routingClients {
 // routing version.
 func (c routingClients) routingVersion(t *testing.T) int64 {
 	t.Helper()
-	resp, err := c.manager.GetRoutingSnapshot(t.Context(), &mdpb.GetRoutingSnapshotRequest{})
+	resp, err := c.manager.GetShardingCatalog(t.Context(), &mdpb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	require.NotNil(t, resp.GetSnapshot())
 	return resp.GetSnapshot().GetRoutingVersion()
@@ -84,7 +84,7 @@ func (c routingClients) fence(t *testing.T, op string, expected int64, scopes ..
 // tablegroup but default, for each of their shards that is not retired.
 func (c routingClients) standInAcks(ctx context.Context, op string) {
 	for {
-		resp, err := c.manager.GetRoutingSnapshot(ctx, &mdpb.GetRoutingSnapshotRequest{})
+		resp, err := c.manager.GetShardingCatalog(ctx, &mdpb.GetShardingCatalogRequest{})
 		if err == nil {
 			if s, err := shardingcatalog.New(resp.GetSnapshot()); err == nil {
 				var acks []*mdpb.FenceAck

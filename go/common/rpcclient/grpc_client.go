@@ -298,8 +298,8 @@ func (c *Client) SetPostgresRestartsEnabled(ctx context.Context, pooler *cluster
 // Manager Service Methods - Sharding Catalog
 //
 
-// GetRoutingSnapshot reads the sharding catalog snapshot from the catalog primary pooler.
-func (c *Client) GetRoutingSnapshot(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+// GetShardingCatalog reads the sharding catalog snapshot from the catalog primary pooler.
+func (c *Client) GetShardingCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	conn, closer, err := c.dialPersistent(ctx, pooler)
 	if err != nil {
 		return nil, err
@@ -308,7 +308,7 @@ func (c *Client) GetRoutingSnapshot(ctx context.Context, pooler *clustermetadata
 		_ = closer()
 	}()
 
-	return conn.managerClient.GetRoutingSnapshot(ctx, request)
+	return conn.managerClient.GetShardingCatalog(ctx, request)
 }
 
 // FenceScopes raises an operation's admission fences on a list of scopes on the catalog primary pooler.

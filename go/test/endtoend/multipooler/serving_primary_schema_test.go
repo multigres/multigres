@@ -135,7 +135,7 @@ func requireServingWithCurrentCatalog(t *testing.T, inst *shardsetup.Multipooler
 
 	rc := newRoutingClients(t, inst.Multipooler.GrpcPort)
 	require.Eventually(t, func() bool {
-		_, err := rc.manager.GetRoutingSnapshot(t.Context(), &mdpb.GetRoutingSnapshotRequest{})
+		_, err := rc.manager.GetShardingCatalog(t.Context(), &mdpb.GetShardingCatalogRequest{})
 		return err == nil
 	}, utils.ScaleTimeout(30*time.Second), 200*time.Millisecond, "the new primary should serve its routing snapshot")
 

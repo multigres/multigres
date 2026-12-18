@@ -91,7 +91,7 @@ func TestRoleGuardrails_ValidateWithoutLogging(t *testing.T) {
 	}
 }
 
-func TestGetRoutingSnapshot_DemotionIsQuiet(t *testing.T) {
+func TestGetShardingCatalog_DemotionIsQuiet(t *testing.T) {
 	for _, afterRead := range []bool{false, true} {
 		name := "before read"
 		if afterRead {
@@ -108,7 +108,7 @@ func TestGetRoutingSnapshot_DemotionIsQuiet(t *testing.T) {
 			}
 			env.qs.AddQueryPattern("SELECT pg_is_in_recovery", mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{true}}))
 
-			resp, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(9))
+			resp, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(9))
 
 			require.Error(t, err)
 			assert.Nil(t, resp)

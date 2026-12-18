@@ -51,7 +51,7 @@ import (
 
 // FetchFunc asks the catalog primary of database for its snapshot. since is
 // the cached snapshot's position, nil when there is none.
-type FetchFunc func(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error)
+type FetchFunc func(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error)
 
 // Position orders snapshots (see shardingcatalog.Position).
 type Position = shardingcatalog.Position
