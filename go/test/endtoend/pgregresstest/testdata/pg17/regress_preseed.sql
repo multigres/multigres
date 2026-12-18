@@ -290,3 +290,15 @@ begin
     end loop;
 end;
 $$;
+
+-- rowtypes_alter.sql
+-- rta_exec runs a dynamic EXECUTE of the DDL passed in (ALTER TABLE / ALTER
+-- TYPE on the test's own objects) — no session-state change — so it is safe to
+-- seed, like check_ddl_rewrite. Seeding lets the queries that alter a row type
+-- while it is being read run instead of failing with "function does not exist".
+-- The test's final DROP FUNCTION runs as the superuser and drops it.
+CREATE OR REPLACE FUNCTION rta_exec(cmd text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE cmd;
+END;
+$$;

@@ -1,0 +1,195 @@
+# Known divergences (by design):
+# - rta_exec runs a dynamic EXECUTE, so the gateway rejects the test's CREATE.
+#   It is pre-seeded (testdata/pg17/regress_preseed.sql), so the queries that
+#   call it still run; only the rejected CREATE line remains for it.
+# - SQL-level EXECUTE is materialized at the gateway by substituting the
+#   arguments into the prepared body and running plain SQL, so each EXECUTE is
+#   planned against the current row type. Where PostgreSQL rejects running a
+#   statement prepared before an ALTER TABLE / ALTER TYPE changed the row type
+#   ("row type of datum tuple was altered after the datum's creation",
+#   "attribute 2 has wrong type"), multigres returns the rows with the new
+#   type. The values are correct: the bytea data comes back as its escaped text,
+#   never as the 'FIXME' the test uses to detect a wrong deform. Where the
+#   argument is a record literal, substitution reports "malformed record
+#   literal" instead. EXPLAIN EXECUTE rta_stmt(NULL) under force_generic_plan
+#   plans the query with NULL substituted, so it shows a folded plan instead of
+#   PostgreSQL's parallel generic plan.
+--- a
++++ b
+@@ -14,6 +14,7 @@
+ EXECUTE cmd;
+ END;
+ $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ --
+ -- Portals
+ --
+@@ -169,18 +170,32 @@
+ 
+ ALTER TABLE rta_tab ALTER COLUMN b TYPE bytea;
+ EXECUTE rta_const;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_tab
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ EXECUTE rta_field;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++b
++----------------
++\x4649584d45
++\x464958544f4f
++(2 rows)
++
+ ALTER TABLE rta_tab ALTER COLUMN b TYPE text;
+ EXECUTE rta_const;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_tab
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ EXECUTE rta_field;
+-ERROR: attribute 2 has wrong type
+-DETAIL: Table has type text, but query expects bytea.
++b
++----------------
++\x4649584d45
++\x464958544f4f
++(2 rows)
++
+ DEALLOCATE rta_const;
+ DEALLOCATE rta_field;
+ DROP TABLE rta_tab;
+@@ -205,18 +220,32 @@
+ 
+ ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE bytea;
+ EXECUTE rta_const;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_type
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ EXECUTE rta_field;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++b
++----------------
++\x4649584d45
++\x464958544f4f
++(2 rows)
++
+ ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;
+ EXECUTE rta_const;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_type
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ EXECUTE rta_field;
+-ERROR: attribute 2 has wrong type
+-DETAIL: Table has type text, but query expects bytea.
++b
++----------------
++\x4649584d45
++\x464958544f4f
++(2 rows)
++
+ DEALLOCATE rta_const;
+ DEALLOCATE rta_field;
+ DROP TYPE rta_type;
+@@ -233,8 +262,11 @@
+ 
+ ALTER TABLE rta_tab ALTER COLUMN b TYPE text;
+ EXECUTE rta_const;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_range
++-----------------------------------------------------------
++["(aaa,""\\\\x4649584d45"")","(bbb,""\\\\x4649584d45"")")
++(1 row)
++
+ DEALLOCATE rta_const;
+ DROP TYPE rta_range;
+ DROP TABLE rta_tab;
+@@ -254,9 +286,11 @@
+ 
+ ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;
+ EXECUTE rta_const;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
+-CONTEXT: PL/pgSQL function rta_func(rta_type) while storing call arguments into local variables
++rta_func
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ DEALLOCATE rta_const;
+ DROP FUNCTION rta_func(rta_type);
+ DROP TYPE rta_type;
+@@ -1232,12 +1266,17 @@
+ 
+ ROLLBACK;
+ EXECUTE rta_stmt;
+-ERROR: using outdated tuple descriptor when deforming row type
+-HINT: See server log for additional details.
++ERROR: malformed record literal: "(1,\\x4649584d45)"
++LINE 1: EXECUTE rta_stmt;
++^
++DETAIL: Too many columns.
+ ALTER TYPE rta_type ADD ATTRIBUTE b text;
+ EXECUTE rta_stmt;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_type
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ DEALLOCATE rta_stmt;
+ DROP TYPE rta_type;
+ -- Same, with a rolled back subtransaction
+@@ -1255,8 +1294,11 @@
+ ROLLBACK TO SAVEPOINT s;
+ ALTER TYPE rta_type ADD ATTRIBUTE b text;
+ EXECUTE rta_stmt;
+-ERROR: row type of datum tuple was altered after the datum's creation
+-HINT: See server log for additional details.
++rta_type
++---------------------
++(1,"\\x4649584d45")
++(1 row)
++
+ COMMIT;
+ DEALLOCATE rta_stmt;
+ DROP TYPE rta_type;
+@@ -1656,13 +1698,14 @@
+ PREPARE rta_stmt(rta_type) AS SELECT min($1::text || id) FROM rta_par;
+ EXPLAIN (COSTS OFF) EXECUTE rta_stmt(NULL);
+ QUERY PLAN
+-------------------------------------------------
+-Finalize Aggregate
+--> Gather
+-Workers Planned: 2
+--> Partial Aggregate
+--> Parallel Seq Scan on rta_par
+-(5 rows)
++-----------------------------------------------------------
++Result
++InitPlan 1
++-> Limit
++-> Result
++One-Time Filter: (NULL::text IS NOT NULL)
++-> Seq Scan on rta_par
++(6 rows)
+ 
+ DEALLOCATE rta_stmt;
+ CREATE FUNCTION rta_func() RETURNS SETOF text LANGUAGE plpgsql AS $$
