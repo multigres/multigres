@@ -136,6 +136,12 @@ type managerMetrics struct {
 	// refusing to serve.
 	servingPrimaryEnsures metric.Int64Counter
 
+	// catalogBreakingChanges counts the statements a committed catalog ensure
+	// applied that drop or retype what the catalog had. Within a catalog
+	// format that is a binary converging the catalog back from what a newer
+	// binary added, as after a rollback, and a dropped column loses its data.
+	catalogBreakingChanges metric.Int64Counter
+
 	// shardPrimaryRegistrationWait is how long a routing primary's catalog read
 	// waited for its registration as its shard's primary in the catalog,
 	// labelled by status: registered, or timed_out when the wait hit its
@@ -250,6 +256,12 @@ func newManagerMetrics() (*managerMetrics, error) {
 		metric.WithUnit("{ensure}"),
 	)
 
+	breakingChanges, breakingChangesErr := meter.Int64Counter(
+		"mg.pooler.catalog.breaking_changes",
+		metric.WithDescription("Statements a catalog ensure applied that drop or retype what the sharding catalog had, as a binary does to what a newer binary added"),
+		metric.WithUnit("{statement}"),
+	)
+
 	registrationWait, registrationWaitErr := meter.Float64Histogram(
 		"mg.pooler.fence.shard_primary_registration_wait.duration",
 		metric.WithDescription("Time a routing primary's fence read waited for its registration as its shard's primary in the catalog, labelled by status (registered, timed_out)"),
@@ -263,9 +275,10 @@ func newManagerMetrics() (*managerMetrics, error) {
 		logicalFailoverCount:         failoverCount,
 		logicalFailoverSlotsDropped:  slotsDropped,
 		servingPrimaryEnsures:        ensures,
+		catalogBreakingChanges:       breakingChanges,
 		shardPrimaryRegistrationWait: registrationWait,
 	}
-	errs := []error{waitErr, execErr, failoverDurationErr, failoverCountErr, slotsDroppedErr, ensuresErr, registrationWaitErr}
+	errs := []error{waitErr, execErr, failoverDurationErr, failoverCountErr, slotsDroppedErr, ensuresErr, breakingChangesErr, registrationWaitErr}
 
 	// Steady-state failover-slot readiness, labelled by status (ready/unready),
 	// so an operator can see whether a node is failover-ready before it is ever
@@ -370,6 +383,15 @@ func (m *managerMetrics) recordServingPrimaryEnsure(ctx context.Context, err err
 		status = "failure"
 	}
 	m.servingPrimaryEnsures.Add(ctx, 1, metric.WithAttributes(attribute.String("status", status)))
+}
+
+// recordCatalogBreakingChanges counts n breaking statements a committed catalog
+// ensure applied. Nil-receiver safe.
+func (m *managerMetrics) recordCatalogBreakingChanges(ctx context.Context, n int) {
+	if m == nil || m.catalogBreakingChanges == nil {
+		return
+	}
+	m.catalogBreakingChanges.Add(ctx, int64(n))
 }
 
 // recordShardPrimaryRegistrationWait records how long a catalog read waited for

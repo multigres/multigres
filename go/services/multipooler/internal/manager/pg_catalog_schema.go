@@ -457,6 +457,7 @@ func (pm *MultipoolerManager) ensureCatalogSchema(ctx context.Context, rule *clu
 	if err := tx.Commit(execCtx); err != nil {
 		return mterrors.Wrap(err, "failed to commit catalog schema")
 	}
+	pm.reportBreakingCatalogChanges(ctx, changes)
 	// During a serving transition the health streamer does not yet advertise
 	// this pooler as the primary under rule, so it drops this; the gateways
 	// refetch the snapshot of a new primary anyway, and the catalog version
@@ -546,4 +547,24 @@ func readCatalogFormat(ctx context.Context, tx executor.InternalTx) (int, bool, 
 		return 0, true, mterrors.Wrap(err, "failed to read catalog format version")
 	}
 	return version, true, nil
+}
+
+// reportBreakingCatalogChanges warns about, and counts, the statements a
+// committed convergence applied that drop or retype what the catalog had
+// (schemadiff.Change.Breaking). Within a format, that is what a binary does to
+// what a newer binary added, as after a rollback: a dropped column loses its
+// data.
+func (pm *MultipoolerManager) reportBreakingCatalogChanges(ctx context.Context, changes []schemadiff.Change) {
+	var breaking []string
+	for _, c := range changes {
+		if c.Breaking {
+			breaking = append(breaking, c.SQL)
+		}
+	}
+	if len(breaking) == 0 {
+		return
+	}
+	pm.logger.WarnContext(ctx, "the catalog ensure dropped or retyped what the catalog had, as a binary does to what a newer one added",
+		"statements", breaking)
+	pm.metrics.recordCatalogBreakingChanges(ctx, len(breaking))
 }

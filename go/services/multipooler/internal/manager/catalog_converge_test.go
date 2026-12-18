@@ -29,14 +29,27 @@ import (
 // and a mock error on it is a failed convergence.
 const convergeCatalogStubSQL = "SELECT 'converge the catalog'"
 
+// stubChanges is what the stub convergence reports it applied.
+var stubChanges []schemadiff.Change
+
+// withStubChanges makes the stub convergence report changes for the length
+// of the test.
+func withStubChanges(t *testing.T, changes []schemadiff.Change) {
+	t.Helper()
+	stubChanges = changes
+	t.Cleanup(func() { stubChanges = nil })
+}
+
 // realConvergeCatalog is the convergence the tests against a real postgres
 // run (useRealCatalogConvergence).
 var realConvergeCatalog = convergeCatalog
 
 func TestMain(m *testing.M) {
 	convergeCatalog = func(ctx context.Context, tx executor.InternalTx) ([]schemadiff.Change, error) {
-		_, err := tx.Query(ctx, convergeCatalogStubSQL)
-		return nil, err
+		if _, err := tx.Query(ctx, convergeCatalogStubSQL); err != nil {
+			return nil, err
+		}
+		return stubChanges, nil
 	}
 	os.Exit(m.Run()) //nolint:forbidigo // TestMain returns the suite status.
 }
