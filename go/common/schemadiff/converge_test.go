@@ -118,7 +118,7 @@ func TestConverge(t *testing.T) {
 		{
 			name:     "the diff",
 			declared: [][]string{tableRow("t"), serialColumnRow("t", "id")},
-			want:     "column t.id is a serial column",
+			want:     "column t.id is a serial column whose default nextval('ids'::regclass)",
 		},
 		{name: "applying the diff", fault: fault{query: createT, err: errFake}, want: "failed to apply a change to t"},
 		{name: "the introspection after the diff", fault: fault{query: selectSchemaSQL, at: 3, err: errFake}, want: "failed to read schema app"},
