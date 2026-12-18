@@ -113,16 +113,17 @@ const (
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
 // column that becomes or stops being an identity, generated or serial column,
-// changes its identity kind, or changes its generation expression. It fails to
-// create a serial column, whose sequence the model does not hold. It fails on
-// a change to a composite type other than creating it or adding attributes
-// after its last one (see diffTypes). With opts.KeepExtra it also fails when a
-// table only from has holds a foreign key referencing a table whose keys or
-// persistence change, or a view or function only from has uses something Diff
-// drops or retypes, since that foreign key, view or function would have to
-// change and Diff leaves it alone. Statements that PostgreSQL rejects for the
-// data the table holds (a NOT NULL over NULLs, a type the old values do not
-// cast to) fail when they run.
+// changes its identity kind, or changes its generation expression. It creates
+// a serial column only as PostgreSQL's serial types create one, and fails on
+// any other (see checkSerialCreatable). It fails on a change to a composite
+// type other than creating it or adding attributes after its last one (see
+// diffTypes). With opts.KeepExtra it also fails when a table only from has
+// holds a foreign key referencing a table whose keys or persistence change, or
+// a view or function only from has uses something Diff drops or retypes, since
+// that foreign key, view or function would have to change and Diff leaves it
+// alone. Statements that PostgreSQL rejects for the data the table holds (a
+// NOT NULL over NULLs, a type the old values do not cast to) fail when they
+// run.
 func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	var phases [numPhases][]Change
 	add := func(p phase, object, sql string, breaking bool) {
@@ -178,8 +179,8 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 		have, ok := from.Tables[name]
 		if !ok {
 			for _, col := range want.Columns {
-				if col.Serial {
-					return nil, serialError(name, col)
+				if err := checkSerialCreatable(name, col); err != nil {
+					return nil, err
 				}
 			}
 			add(phaseCreateTables, name, createTableSQL(want), false)
@@ -224,8 +225,8 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 		for _, col := range want.Columns {
 			old := have.column(col.Name)
 			if old == nil {
-				if col.Serial {
-					return nil, serialError(name, col)
+				if err := checkSerialCreatable(name, col); err != nil {
+					return nil, err
 				}
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", quote(name), columnSQL(col)), false)
 				continue
@@ -318,9 +319,36 @@ func addConstraint(add func(p phase, table, sql string, breaking bool), t *Table
 	add(p, t.Name, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", quote(t.Name), quote(c.Name), c.Definition), false)
 }
 
-// serialError is the error for a serial column Diff would have to create.
-func serialError(table string, col *Column) error {
-	return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "column %s.%s is a serial column, whose sequence schemadiff cannot create; use an identity column", table, col.Name)
+// serialTypes maps the type of a serial column to the type that creates it.
+var serialTypes = map[string]string{"smallint": "smallserial", "integer": "serial", "bigint": "bigserial"}
+
+// checkSerialCreatable fails when col is a serial column Diff cannot create
+// in table. Diff creates a serial column as smallserial, serial or bigserial,
+// which makes PostgreSQL create the sequence <table>_<column>_seq, owned by
+// the column, with the default options. So col must have one of those types,
+// and its Default must call nextval on that sequence: a sequence of another
+// name, as an explicit CREATE SEQUENCE ... OWNED BY declares, or one whose
+// name PostgreSQL shortens past 63 bytes, would not be the one created.
+func checkSerialCreatable(table string, col *Column) error {
+	if !col.Serial {
+		return nil
+	}
+	if _, ok := serialTypes[col.Type]; !ok {
+		return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+			"column %s.%s is a serial column of type %s, which schemadiff can only create as smallint, integer or bigint", table, col.Name, col.Type)
+	}
+	if col.Default != serialDefault(table, col.Name) {
+		return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+			"column %s.%s is a serial column whose default %s is not %s, which schemadiff cannot create", table, col.Name, col.Default, serialDefault(table, col.Name))
+	}
+	return nil
+}
+
+// serialDefault returns the default of a serial column created as a serial
+// type: a call of nextval on the sequence <table>_<column>_seq, as
+// pg_get_expr prints it with the sequence visible.
+func serialDefault(table, column string) string {
+	return "nextval('" + quote(table+"_"+column+"_seq") + "'::regclass)"
 }
 
 // dropConstraintSQL returns the statement that drops constraint cname of
@@ -405,6 +433,12 @@ func publicSelectSQL(relation string, public bool) string {
 // columnSQL returns the column definition of c, as CREATE TABLE and ADD
 // COLUMN take it.
 func columnSQL(c *Column) string {
+	if c.Serial {
+		// The serial type creates the sequence and the default; Diff only
+		// creates a serial column whose Default is that one
+		// (checkSerialCreatable). A serial type is always NOT NULL.
+		return quote(c.Name) + " " + serialTypes[c.Type] + " NOT NULL"
+	}
 	sql := quote(c.Name) + " " + c.Type
 	switch c.Generated {
 	case ast.ATTRIBUTE_GENERATED_STORED:

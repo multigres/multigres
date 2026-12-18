@@ -256,11 +256,10 @@ func changeSQL(changes []schemadiff.Change) []string {
 // TestCatalogHistory_EverySnapshotToEveryOther diffs the empty catalog of every
 // snapshot to every other, upgrades and downgrades alike, both dropping the
 // tables the target does not have and keeping them, and requires each diff to
-// converge. Diff refuses every downgrade to legacy: legacy's keys are serial
-// columns, which Diff does not create; and when it keeps the extra tables, it
-// refuses earlier, since legacy re-keys tablegroup, tablegroup_table and
-// shard, which tables legacy does not have (shard_key and later ones)
-// reference.
+// converge. Dropping the extra tables, a downgrade to legacy recreates its
+// tables with their serial keys. Keeping them, Diff refuses it: legacy re-keys
+// tablegroup, tablegroup_table and shard, which tables legacy does not have
+// (shard_key and later ones) reference.
 func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)
@@ -279,13 +278,9 @@ func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 				}
 				t.Run(mode.name+"/"+from.name+"_to_"+to.name, func(t *testing.T) {
 					c := s.createDB(t, ctx, "have", from.tables...)
-					if to.name == "legacy" {
-						want := "is a serial column"
-						if mode.opts.KeepExtra {
-							want = "which the target schema does not have, references table"
-						}
+					if to.name == "legacy" && mode.opts.KeepExtra {
 						_, err := schemadiff.Diff(introspectCatalog(t, ctx, c), s.want[to.name], mode.opts)
-						require.ErrorContains(t, err, want)
+						require.ErrorContains(t, err, "which the target schema does not have, references table")
 						return
 					}
 					changes := requireConverges(t, ctx, c, s.want[to.name], mode.opts)

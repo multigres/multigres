@@ -257,18 +257,58 @@ func TestDiff_DropsTheTablesOnlyInFrom(t *testing.T) {
 	require.ErrorContains(t, err, "foreign key b_p_fkey of table b")
 }
 
-func TestDiff_RefusesToCreateASerialColumn(t *testing.T) {
-	serial := &Column{Name: "id", Type: "bigint", NotNull: true, Default: "nextval('t_id_seq'::regclass)", Serial: true}
-	_, err := Diff(schema(), schema(table("t", []*Column{serial}, nil, nil)), Options{})
-	require.ErrorContains(t, err, "column t.id is a serial column")
-	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
-	_, err = Diff(schema(table("t", nil, nil, nil)), schema(table("t", []*Column{serial}, nil, nil)), Options{})
-	require.ErrorContains(t, err, "column t.id is a serial column")
+func TestDiff_CreatesSerialColumnsAsSerialTypes(t *testing.T) {
+	serial := func(name, typ, table string) *Column {
+		return &Column{Name: name, Type: typ, NotNull: true, Default: serialDefault(table, name), Serial: true}
+	}
+	created := table("T", []*Column{
+		serial("a", "smallint", "T"),
+		serial("b", "integer", "T"),
+		serial("c", "bigint", "T"),
+	}, nil, nil)
+	assert.Equal(t, `nextval('"T_c_seq"'::regclass)`, created.Columns[2].Default, "the sequence name is quoted as regclass prints it")
+	changes, err := Diff(schema(), schema(created), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE \"T\" (\n\ta smallserial NOT NULL,\n\tb serial NOT NULL,\n\tc bigserial NOT NULL\n)"}, sqls(changes))
+
+	// Added to a table that exists.
+	added := table("t", []*Column{{Name: "x", Type: "text"}, serial("seq", "bigint", "t")}, nil, nil)
+	changes, err = Diff(schema(table("t", []*Column{{Name: "x", Type: "text"}}, nil, nil)), schema(added), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE t ADD COLUMN seq bigserial NOT NULL"}, sqls(changes))
+
 	// An existing serial column is compared like any other.
-	s := schema(table("t", []*Column{serial}, nil, nil))
-	changes, err := Diff(s, s, Options{})
+	changes, err = Diff(schema(added), schema(added), Options{})
 	require.NoError(t, err)
 	assert.Empty(t, changes)
+}
+
+func TestDiff_RefusesASerialColumnItCannotCreate(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		col  *Column
+		err  string
+	}{
+		{
+			// A sequence created and owned explicitly, under another name.
+			"another sequence name",
+			&Column{Name: "id", Type: "bigint", NotNull: true, Default: "nextval('ids'::regclass)", Serial: true},
+			"column t.id is a serial column whose default nextval('ids'::regclass) is not nextval('t_id_seq'::regclass)",
+		},
+		{
+			"a type no serial type has",
+			&Column{Name: "id", Type: "numeric", NotNull: true, Default: "nextval('t_id_seq'::regclass)", Serial: true},
+			"column t.id is a serial column of type numeric",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Diff(schema(), schema(table("t", []*Column{tt.col}, nil, nil)), Options{})
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+			_, err = Diff(schema(table("t", nil, nil, nil)), schema(table("t", []*Column{tt.col}, nil, nil)), Options{})
+			require.ErrorContains(t, err, tt.err, "adding the column")
+		})
+	}
 }
 
 func TestDiff_KeyColumnTypeChangeRebuildsTheForeignKeysReferencingIt(t *testing.T) {

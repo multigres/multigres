@@ -284,6 +284,18 @@ func TestDiffConverges(t *testing.T) {
 			},
 		},
 		{
+			name: "serial columns created and added",
+			have: `CREATE TABLE t (x text);
+				INSERT INTO t VALUES ('a'), ('b')`,
+			want: `CREATE TABLE "J" (seq bigserial PRIMARY KEY, a serial, b smallserial);
+				CREATE TABLE t (x text, seq bigserial)`,
+			changes: []string{
+				"CREATE TABLE \"J\" (\n\tseq bigserial NOT NULL,\n\ta serial NOT NULL,\n\tb smallserial NOT NULL\n)",
+				"ALTER TABLE t ADD COLUMN seq bigserial NOT NULL",
+				"ALTER TABLE \"J\" ADD CONSTRAINT \"J_pkey\" PRIMARY KEY (seq)",
+			},
+		},
+		{
 			name: "a composite type and a table that uses it",
 			have: `CREATE TABLE other (id integer)`,
 			want: `CREATE TABLE other (id integer);
@@ -614,6 +626,82 @@ func TestIntrospectRecordsUses(t *testing.T) {
 	_, err = schemadiff.Diff(s, &want, schemadiff.Options{})
 	require.ErrorContains(t, err, "table t calls function f(integer)")
 	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+}
+
+// TestConvergeSerialColumns converges a declaration with a serial column, as
+// the migration journal declares one: on a fresh schema it creates the column
+// and its sequence; on a schema created from the same DDL, with rows, it
+// changes nothing; a serial column added to a table with rows numbers them;
+// and a serial column whose sequence Diff would not create is refused.
+func TestConvergeSerialColumns(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	const journal = `CREATE TABLE app.journal (seq BIGSERIAL PRIMARY KEY, event text NOT NULL);`
+	read := func(sql string) string {
+		t.Helper()
+		res, err := c.QueryArgs(ctx, sql)
+		require.NoError(t, err, sql)
+		require.Len(t, res.Rows, 1, sql)
+		return string(res.Rows[0].Values[0])
+	}
+	converge := func(script string) []string {
+		t.Helper()
+		changes, err := schemadiff.Converge(ctx, c, "app", script, "scratch")
+		require.NoError(t, err)
+		got := make([]string, len(changes))
+		for i, ch := range changes {
+			got[i] = ch.SQL
+		}
+		return got
+	}
+
+	t.Run("fresh schema", func(t *testing.T) {
+		run(t, ctx, c, "BEGIN")
+		defer run(t, ctx, c, "ROLLBACK")
+		run(t, ctx, c, "CREATE SCHEMA app")
+		assert.Equal(t, []string{
+			"CREATE TABLE journal (\n\tseq bigserial NOT NULL,\n\tevent text NOT NULL\n)",
+			"ALTER TABLE journal ADD CONSTRAINT journal_pkey PRIMARY KEY (seq)",
+		}, converge(journal))
+		assert.Equal(t, "app.journal_seq_seq", read("SELECT pg_get_serial_sequence('app.journal', 'seq')"))
+		assert.Equal(t, "1", read("INSERT INTO app.journal (event) VALUES ('x') RETURNING seq"))
+		assert.Empty(t, converge(journal), "converged once, the schema stays converged")
+	})
+
+	t.Run("existing table with rows", func(t *testing.T) {
+		run(t, ctx, c, "BEGIN")
+		defer run(t, ctx, c, "ROLLBACK")
+		run(t, ctx, c, "CREATE SCHEMA app; "+journal+" INSERT INTO app.journal (event) VALUES ('a'), ('b')")
+		assert.Empty(t, converge(journal))
+		assert.Equal(t, "3", read("INSERT INTO app.journal (event) VALUES ('c') RETURNING seq"), "the sequence is untouched")
+	})
+
+	t.Run("serial column added to a table with rows", func(t *testing.T) {
+		run(t, ctx, c, "BEGIN")
+		defer run(t, ctx, c, "ROLLBACK")
+		run(t, ctx, c, "CREATE SCHEMA app; CREATE TABLE app.journal (event text NOT NULL); INSERT INTO app.journal VALUES ('a'), ('b')")
+		assert.Equal(t, []string{
+			"ALTER TABLE journal ADD COLUMN seq bigserial NOT NULL",
+			"ALTER TABLE journal ADD CONSTRAINT journal_pkey PRIMARY KEY (seq)",
+		}, converge(`CREATE TABLE app.journal (event text NOT NULL, seq BIGSERIAL PRIMARY KEY);`))
+		assert.Equal(t, "1,2", read("SELECT string_agg(seq::text, ',' ORDER BY seq) FROM app.journal"))
+	})
+
+	t.Run("a sequence of another name is refused", func(t *testing.T) {
+		run(t, ctx, c, "BEGIN")
+		defer run(t, ctx, c, "ROLLBACK")
+		run(t, ctx, c, "CREATE SCHEMA app; CREATE SCHEMA want; SET LOCAL search_path = want")
+		run(t, ctx, c, `CREATE SEQUENCE ids; CREATE TABLE journal (id bigint NOT NULL DEFAULT nextval('ids'));
+			ALTER SEQUENCE ids OWNED BY journal.id; SET LOCAL search_path = public`)
+		have, err := schemadiff.Introspect(ctx, c, "app")
+		require.NoError(t, err)
+		want, err := schemadiff.Introspect(ctx, c, "want")
+		require.NoError(t, err)
+		require.True(t, want.Tables["journal"].Columns[0].Serial)
+		_, err = schemadiff.Diff(have, want, schemadiff.Options{})
+		require.ErrorContains(t, err, "column journal.id is a serial column whose default nextval('ids'::regclass) is not nextval('journal_id_seq'::regclass)")
+		assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+	})
 }
 
 // TestIntrospectReadsCompositeTypes checks the composite types Introspect
