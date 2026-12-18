@@ -133,9 +133,12 @@ primary:
 
 **A change is upgrade and downgrade safe when whichever binary becomes the
 primary serves.** A downgrade that serves but drops what a newer binary added
-within the same format is accepted. A change that leaves either binary unable
-to serve is not safe, since a rollback or a failover during a roll would take
-the catalog shard down.
+within the same format is accepted. The ensure warns about each statement it
+applied that drops or retypes what the catalog had, and counts them in
+`mg_pooler_catalog_breaking_changes_total`, so a rollback that deleted catalog
+data shows up. A change that leaves either binary unable to serve is not safe,
+since a rollback or a failover during a roll would take the catalog shard
+down.
 
 To make an unsafe change of shape safe, pair it with a migration, so that the
 format bump makes older binaries leave the catalog's shape alone. A migration
@@ -194,6 +197,13 @@ routing snapshot reads and the gateway's writes reach it, and the catalog's
 format does not change. On a failure, the test logs which step broke and how
 to fix it. `Upgrade (multipooler)` is a required check, so an unsafe change
 cannot merge.
+
+The check compares each pull request with its base only. Safety does not
+compose: two changes that are each safe against their base can together break
+a rollback that spans both, such as a column added in one and a view reading
+it added in the next, rolled back to before either. Covering a rollback across
+releases needs a baseline of the oldest binary a rollback can go to, which
+waits on a release cadence.
 
 Outside upgrade mode, both tests skip. To run them locally, build the binaries
 of the commit to compare against, such as your branch's base:
