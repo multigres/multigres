@@ -870,6 +870,82 @@ func TestPgCtldService_ManagePgBackRest_Lifecycle(t *testing.T) {
 	assert.True(t, true, "should complete without hanging")
 }
 
+func setupMockPgBackRestService(t *testing.T, mockScript string) *PgCtldService {
+	t.Helper()
+
+	tmpDir := t.TempDir()
+	t.Setenv(constants.PgDataDirEnvVar, filepath.Join(tmpDir, "pg_data"))
+
+	pgbackrestDir := filepath.Join(tmpDir, "pgbackrest")
+	require.NoError(t, os.MkdirAll(pgbackrestDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pgbackrestDir, "pgbackrest-server.conf"), []byte("[global]\n"), 0o644))
+
+	binDir := filepath.Join(tmpDir, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	testutil.MockBinary(t, binDir, "pgbackrest", mockScript)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	service, err := NewPgCtldService(testLogger(), testServiceConfig, 60, tmpDir, "localhost", 0, "")
+	require.NoError(t, err)
+	return service
+}
+
+func TestPgCtldService_Close_GracefullyStopsPgBackRest(t *testing.T) {
+	tmpDir := t.TempDir()
+	startedFile := filepath.Join(tmpDir, "pgbackrest-started")
+	gracefulFile := filepath.Join(tmpDir, "pgbackrest-graceful")
+	// Sleep longer than Close()'s old 100ms SIGKILL timeout on SIGTERM to prove
+	// Close() lets managePgBackRest's graceful 5s shutdown complete.
+	service := setupMockPgBackRestService(t, fmt.Sprintf(`
+on_term() {
+	sleep 0.25
+	touch %q
+	exit 0
+}
+trap on_term TERM
+touch %q
+while true; do
+	sleep 1 &
+	wait $!
+done
+`, gracefulFile, startedFile))
+
+	service.StartPgBackRestManagement()
+
+	require.Eventually(t, func() bool {
+		if _, err := os.Stat(startedFile); err != nil {
+			return false
+		}
+		return service.getPgBackRestStatus().Running
+	}, 5*time.Second, 20*time.Millisecond)
+
+	service.Close()
+
+	assert.FileExists(t, gracefulFile, "pgBackRest should finish graceful SIGTERM shutdown without premature SIGKILL")
+	assert.False(t, service.getPgBackRestStatus().Running)
+}
+
+func TestPgCtldService_Close_DuringStartup(t *testing.T) {
+	tmpDir := t.TempDir()
+	startedFile := filepath.Join(tmpDir, "pgbackrest-started")
+	service := setupMockPgBackRestService(t, fmt.Sprintf(`
+touch %q
+trap 'exit 0' TERM
+while true; do
+	sleep 1 &
+	wait $!
+done
+`, startedFile))
+
+	service.StartPgBackRestManagement()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+
+	service.Close()
+}
+
 func TestPgCtldService_Status_IncludesPgBackRest(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	tmpDir := t.TempDir()
