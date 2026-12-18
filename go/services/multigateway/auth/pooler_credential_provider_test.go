@@ -26,6 +26,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/pgprotocol/scram"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 )
 
@@ -122,6 +123,25 @@ func TestPoolerCredentialProvider_GetCredentials(t *testing.T) {
 		_, err := provider.GetCredentials(context.Background(), "expired_user", "testdb")
 		require.Error(t, err)
 		assert.ErrorIs(t, err, scram.ErrPasswordExpired)
+	})
+
+	t.Run("unknown database (via PgDiagnostic 3D000) is forwarded, not user-not-found", func(t *testing.T) {
+		// The gateway reports an unregistered database as 3D000 with a
+		// NotFound code. The SQLSTATE must win over the NotFound mapping so
+		// the client sees invalid_catalog_name instead of an auth failure.
+		diag := mterrors.NewPgError("ERROR", mterrors.PgSSInvalidCatalogName,
+			"database \"no_such_db\" does not exist", "")
+		client := &mockPoolerSystemClient{
+			err: mterrors.WithCode(diag, mtrpcpb.Code_NOT_FOUND),
+		}
+		provider := NewPoolerCredentialProvider(client, nil)
+
+		_, err := provider.GetCredentials(context.Background(), "alice", "no_such_db")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, scram.ErrUserNotFound)
+		var got *mterrors.PgDiagnostic
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, mterrors.PgSSInvalidCatalogName, got.Code)
 	})
 
 	t.Run("transport-level PermissionDenied does NOT misclassify as login-disabled", func(t *testing.T) {

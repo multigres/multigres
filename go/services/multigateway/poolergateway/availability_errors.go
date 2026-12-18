@@ -16,6 +16,7 @@ package poolergateway
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -48,6 +49,16 @@ func newNoWritablePrimaryError(internalFormat string, args ...any) error {
 func isNoWritablePrimaryError(err error) bool {
 	var target *noWritablePrimaryError
 	return errors.As(err, &target)
+}
+
+// newUnknownDatabaseError reports that the topology's database registry has no
+// record of database, matching PostgreSQL's 3D000 for an unknown catalog.
+// It is deliberately not UNAVAILABLE or a noWritablePrimaryError: retrying or
+// buffering cannot make an unregistered database appear.
+func newUnknownDatabaseError(database string) error {
+	diagnostic := mterrors.NewPgError("ERROR", mterrors.PgSSInvalidCatalogName,
+		fmt.Sprintf("database %q does not exist", database), "")
+	return mterrors.WithCode(diagnostic, mtrpcpb.Code_NOT_FOUND)
 }
 
 // translatePreExecutionUnavailable removes the internal retry marker after the
