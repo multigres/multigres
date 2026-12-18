@@ -30,6 +30,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/eventlog"
+	"github.com/multigres/multigres/go/common/faultinject"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/common/timeouts"
@@ -1045,6 +1046,10 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		return nil, writeErr
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Success, proposeEvent)
+
+	if err := faultinject.Check(ctx, faultinject.RuleBeforeDecide); err != nil {
+		return nil, err
+	}
 
 	// Finalize: promote the just-written proposal to decision.
 	//
