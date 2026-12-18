@@ -27,8 +27,8 @@ import (
 
 // Change is one DDL statement of a diff.
 type Change struct {
-	// Object is the table or view the statement changes or creates, by name,
-	// or the function, by Function.Key.
+	// Object is the table, view or composite type the statement changes or
+	// creates, by name, or the function, by Function.Key.
 	Object string
 	// SQL is the statement, with names unqualified (see the package comment).
 	SQL string
@@ -41,9 +41,9 @@ type Change struct {
 // Options choose what Diff leaves alone. The zero value turns from into to
 // completely.
 type Options struct {
-	// KeepExtra leaves the tables, views and functions only from has in place:
-	// Diff drops none of them, and fails when it cannot leave one alone (see
-	// Diff).
+	// KeepExtra leaves the tables, views, functions and composite types only
+	// from has in place: Diff drops none of them, and fails when it cannot
+	// leave one alone (see Diff).
 	KeepExtra bool
 }
 
@@ -68,6 +68,10 @@ const (
 	// phaseDropConstraints drops the other constraints, and the indexes,
 	// that to removes or changes.
 	phaseDropConstraints
+	// phaseTypes creates the composite types to adds, dependencies first, and
+	// adds the attributes to adds to the types both have (see diffTypes),
+	// before any table needs them.
+	phaseTypes
 	// phaseCreateTables creates the tables to adds, with their columns only.
 	phaseCreateTables
 	// phaseColumns drops, alters and adds the columns of the tables both
@@ -88,29 +92,32 @@ const (
 	numPhases
 )
 
-// Diff returns the statements that turn the tables, views and functions of
-// from into those of to, in an order in which they can run one after another:
-// the phases above, in order. Within a phase, tables come in name order, and the members of a
-// table in name order, except columns, which come in to's column order.
+// Diff returns the statements that turn the tables, views, functions and
+// composite types of from into those of to, in an order in which they can run
+// one after another: the phases above, in order. Within a phase, tables come
+// in name order, and the members of a table in name order, except columns,
+// which come in to's column order.
 //
 // A changed constraint or index is dropped and created again. A foreign key
 // depends on the unique index of the table it references, and on the types of
 // that index's columns, so when Diff drops a primary key, unique or exclusion
 // constraint, or an index, of a table, or changes the type of one of its
-// columns, it also drops and adds again every foreign key that references
-// that table.
+// columns, it also drops and adds again every foreign key that references that
+// table.
 // Column order is not compared, since PostgreSQL cannot reorder columns.
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
 // column that becomes or stops being an identity, generated or serial column,
-// changes its identity kind, or changes its generation expression. It fails
-// to create a serial column, whose sequence the model does not hold. With
-// opts.KeepExtra it also fails when a table only from has holds a foreign key
-// referencing a table whose keys change, or a view or function only from has
-// uses something Diff drops or retypes, since that foreign key, view or
-// function would have to change and Diff leaves it alone. Statements that
-// PostgreSQL rejects for the data the table holds (a NOT NULL over NULLs, a
-// type the old values do not cast to) fail when they run.
+// changes its identity kind, or changes its generation expression. It fails to
+// create a serial column, whose sequence the model does not hold. It fails on
+// a change to a composite type other than creating it or adding attributes
+// after its last one (see diffTypes). With opts.KeepExtra it also fails when a
+// table only from has holds a foreign key referencing a table whose keys
+// change, or a view or function only from has uses something Diff drops or
+// retypes, since that foreign key, view or function would have to change and
+// Diff leaves it alone. Statements that PostgreSQL rejects for the data the
+// table holds (a NOT NULL over NULLs, a type the old values do not cast to)
+// fail when they run.
 func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	var phases [numPhases][]Change
 	add := func(p phase, object, sql string, breaking bool) {
@@ -123,6 +130,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	}
 	phases[phaseDropViewsAndFunctions] = drops
 	phases[phaseCreateViewsAndFunctions] = creates
+	if phases[phaseTypes], err = diffTypes(from, to, opts); err != nil {
+		return nil, err
+	}
 
 	rekeyed := rekeyedTables(from, to)
 	for _, name := range slices.Sorted(maps.Keys(from.Tables)) {

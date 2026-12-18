@@ -84,3 +84,69 @@ func TestIntrospect_SearchPath(t *testing.T) {
 		assert.ErrorContains(t, err, "failed to restore search_path")
 	})
 }
+
+// schemaRows returns a fakeQuerier that answers selectSchemaSQL for schema s
+// with rows.
+func schemaRows(rows [][]string) *fakeQuerier {
+	q := newFakeQuerier(fault{})
+	q.schemas["s"] = [][][]string{rows}
+	return q
+}
+
+// catalogRow returns a row of selectSchemaSQL: kind, table, ordinal and
+// name, then v1..v6, the missing ones empty.
+func catalogRow(kind, table, name string, v ...string) []string {
+	return append([]string{kind, table, "0", name}, append(v, make([]string, 6-len(v))...)...)
+}
+
+// TestIntrospect_RowsOutOfOrder checks the rows Introspect refuses because
+// they name an object that no earlier row created, which the sort of a single
+// snapshot rules out.
+func TestIntrospect_RowsOutOfOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		rows [][]string
+		err  string
+	}{
+		{"attribute of an unknown type", [][]string{catalogRow(rowAttribute, "r", "a", "text")}, "schema s: attribute a of unknown type r"},
+		{"use by an unknown type", [][]string{catalogRow(rowUse, "y:r", "y:other")}, "schema s: use by unknown y:r"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Introspect(t.Context(), schemaRows(tt.rows), "s")
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
+		})
+	}
+}
+
+// TestIntrospect_TypeRows checks how Introspect reads the rows of a
+// composite type, its attributes, and its uses.
+func TestIntrospect_TypeRows(t *testing.T) {
+	s, err := Introspect(t.Context(), schemaRows([][]string{
+		catalogRow(rowTable, "t", "", "r"),
+		catalogRow(rowType, "pair", ""),
+		catalogRow(rowType, "r", ""),
+		catalogRow(rowAttribute, "pair", "a", "r"),
+		catalogRow(rowAttribute, "r", "x", "text"),
+		catalogRow(rowAttribute, "r", "y", `text COLLATE "C"`),
+		catalogRow(rowUse, "t:t", "y:pair"),
+		catalogRow(rowUse, "y:pair", "y:r"),
+	}), "s")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]*Type{
+		"pair": {Name: "pair", Attributes: []*Attribute{{Name: "a", Type: "r"}}, Uses: []Use{{Kind: UseType, Name: "r"}}},
+		"r":    {Name: "r", Attributes: []*Attribute{{Name: "x", Type: "text"}, {Name: "y", Type: `text COLLATE "C"`}}},
+	}, s.Types)
+	assert.Equal(t, []Use{{Kind: UseType, Name: "pair"}}, s.Tables["t"].Uses)
+}
+
+// TestIntrospect_TypeDependingOnAConstraint checks that a use of a constraint
+// names its user by kind, a type as one.
+func TestIntrospect_TypeDependingOnAConstraint(t *testing.T) {
+	_, err := Introspect(t.Context(), schemaRows([][]string{
+		catalogRow(rowType, "r", ""),
+		catalogRow(rowUse, "y:r", "k:t_pkey", "t"),
+	}), "s")
+	require.ErrorContains(t, err, "type s.r depends on constraint t_pkey of table t")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+}

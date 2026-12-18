@@ -283,6 +283,34 @@ func TestDiffConverges(t *testing.T) {
 				"REVOKE EXECUTE ON FUNCTION h() FROM PUBLIC",
 			},
 		},
+		{
+			name: "a composite type and a table that uses it",
+			have: `CREATE TABLE other (id integer)`,
+			want: `CREATE TABLE other (id integer);
+				CREATE TYPE shard_ref AS (database text, table_group text, shard text COLLATE "C");
+				CREATE TYPE pair AS (a shard_ref, rest shard_ref[]);
+				CREATE TABLE m (id bigint PRIMARY KEY, target shard_ref NOT NULL, pairs pair[])`,
+			changes: []string{
+				"CREATE TYPE shard_ref AS (\n\tdatabase text,\n\ttable_group text,\n\tshard text COLLATE \"C\"\n)",
+				"CREATE TYPE pair AS (\n\ta shard_ref,\n\trest shard_ref[]\n)",
+				"CREATE TABLE m (\n\tid bigint NOT NULL,\n\ttarget shard_ref NOT NULL,\n\tpairs pair[]\n)",
+				"ALTER TABLE m ADD CONSTRAINT m_pkey PRIMARY KEY (id)",
+			},
+		},
+		{
+			name: "attributes added to a type a table and a view use",
+			have: `CREATE TYPE r AS (a text);
+				CREATE TABLE t (x r);
+				CREATE VIEW v AS SELECT (x).a FROM t;
+				INSERT INTO t VALUES (ROW('kept'))`,
+			want: `CREATE TYPE r AS (a text, b bigint, c text COLLATE "C");
+				CREATE TABLE t (x r);
+				CREATE VIEW v AS SELECT (x).a FROM t`,
+			changes: []string{
+				"ALTER TYPE r ADD ATTRIBUTE b bigint",
+				"ALTER TYPE r ADD ATTRIBUTE c text COLLATE \"C\"",
+			},
+		},
 	}
 
 	ctx := t.Context()
@@ -353,7 +381,8 @@ func TestIntrospectRequiresATransaction(t *testing.T) {
 func TestIntrospectDeclared(t *testing.T) {
 	ctx := t.Context()
 	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
-	const script = `CREATE TABLE app.t (id bigint PRIMARY KEY, p bigint REFERENCES app.t (id));
+	const script = `CREATE TYPE app.ref AS (shard text);
+CREATE TABLE app.t (id bigint PRIMARY KEY, p bigint REFERENCES app.t (id), r app.ref);
 CREATE VIEW app.v AS SELECT id FROM app.t;`
 	scratchExists := func() bool {
 		t.Helper()
@@ -368,6 +397,9 @@ CREATE VIEW app.v AS SELECT id FROM app.t;`
 	assert.Equal(t, []string{"t"}, slices.Sorted(maps.Keys(declared.Tables)))
 	assert.Equal(t, "SELECT id\n   FROM t", declared.Views["v"].Query)
 	assert.Equal(t, "FOREIGN KEY (p) REFERENCES t(id)", declared.Tables["t"].Constraints["t_p_fkey"].Definition, "names in scratch render unqualified")
+	require.Contains(t, declared.Types, "ref")
+	assert.Equal(t, "ref", declared.Tables["t"].Columns[2].Type, "the type is requalified into scratch")
+	assert.Equal(t, []schemadiff.Use{{Kind: schemadiff.UseType, Name: "ref"}}, declared.Tables["t"].Uses)
 	assert.False(t, scratchExists())
 	run(t, ctx, c, "COMMIT")
 	assert.False(t, scratchExists())
@@ -377,7 +409,8 @@ CREATE VIEW app.v AS SELECT id FROM app.t;`
 	}{
 		{"a statement fails", "CREATE TABLE app.t (id bigint); CREATE VIEW app.v AS SELECT missing FROM app.t;", "", "failed to run statement 2 of the declared schema"},
 		{"the scratch schema exists", script, "CREATE SCHEMA scratch", "failed to create schema scratch for the declared schema"},
-		{"a statement it cannot requalify", "CREATE TYPE app.e AS ENUM ('x')", "", "requalify does not support"},
+		// A composite type is requalified; an enum is not.
+		{"a statement it cannot requalify", "CREATE TYPE app.r AS (x text); CREATE TYPE app.e AS ENUM ('x')", "", "requalify does not support"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			run(t, ctx, c, "BEGIN")
@@ -517,6 +550,48 @@ func TestIntrospectRecordsUses(t *testing.T) {
 	_, err = schemadiff.Diff(s, &want, schemadiff.Options{})
 	require.ErrorContains(t, err, "table t calls function f(integer)")
 	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+}
+
+// TestIntrospectReadsCompositeTypes checks the composite types Introspect
+// reads, and the uses of them it records.
+func TestIntrospectReadsCompositeTypes(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	run(t, ctx, c, "BEGIN")
+	defer run(t, ctx, c, "ROLLBACK")
+	run(t, ctx, c, `CREATE SCHEMA s; SET LOCAL search_path = s;
+		CREATE TYPE r AS (database text, gone integer, n varchar(10) COLLATE "C");
+		ALTER TYPE r DROP ATTRIBUTE gone;
+		CREATE TYPE pair AS (a r, rest r[]);
+		CREATE TYPE mood AS ENUM ('ok');
+		CREATE TABLE t (id integer, target r, pairs pair[], m mood);
+		CREATE VIEW v AS SELECT (target).database FROM t;
+		CREATE FUNCTION f(r) RETURNS text LANGUAGE sql AS 'SELECT $1.database';
+		SET LOCAL search_path = public`)
+
+	s, err := schemadiff.Introspect(ctx, c, "s")
+	require.NoError(t, err)
+	// The enum and the row type of t are not composite types of the model.
+	assert.Equal(t, []string{"pair", "r"}, slices.Sorted(maps.Keys(s.Types)))
+	assert.Equal(t, &schemadiff.Type{
+		Name: "r",
+		Attributes: []*schemadiff.Attribute{
+			{Name: "database", Type: "text"},
+			{Name: "n", Type: `character varying(10) COLLATE "C"`},
+		},
+	}, s.Types["r"])
+	assert.Equal(t, &schemadiff.Type{
+		Name:       "pair",
+		Attributes: []*schemadiff.Attribute{{Name: "a", Type: "r"}, {Name: "rest", Type: "r[]"}},
+		Uses:       []schemadiff.Use{{Kind: schemadiff.UseType, Name: "r"}},
+	}, s.Types["pair"])
+	// A column of a type, or of an array of it, uses the type.
+	assert.Equal(t, []schemadiff.Use{
+		{Kind: schemadiff.UseType, Name: "pair"},
+		{Kind: schemadiff.UseType, Name: "r"},
+	}, s.Tables["t"].Uses)
+	assert.Contains(t, s.Views["v"].Uses, schemadiff.Use{Kind: schemadiff.UseType, Name: "r"})
+	assert.Contains(t, s.Functions["f(r)"].Uses, schemadiff.Use{Kind: schemadiff.UseType, Name: "r"})
 }
 
 func nilIfEmpty(s []string) []string {

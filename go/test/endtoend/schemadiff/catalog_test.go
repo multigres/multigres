@@ -602,11 +602,12 @@ func readMigrationSchema(t *testing.T) []string {
 }
 
 // TestCatalogDeclaration_KeepsTheMigratorSchema diffs a catalog shard's
-// multigres schema, which also holds the migrator's tables and its
-// stat_migration view, granted to PUBLIC, to the declaration. Introspect must
-// read it, recording the view's grant as Unmodeled; the convergence, which
-// diffs with KeepExtra, changes nothing; a diff without KeepExtra would drop
-// the migrator's schema.
+// multigres schema, which also holds the migrator's tables, the shard_ref type
+// they use, and the stat_migration view, granted to PUBLIC, to the
+// declaration. Introspect must read it, recording the view's grant as
+// Unmodeled; the convergence, which diffs with KeepExtra, changes nothing; a
+// diff without KeepExtra refuses to drop the type, and without it would drop
+// the migrator's tables and view.
 func TestCatalogDeclaration_KeepsTheMigratorSchema(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)
@@ -619,9 +620,13 @@ func TestCatalogDeclaration_KeepsTheMigratorSchema(t *testing.T) {
 	live := introspectCatalog(t, ctx, c)
 	require.Contains(t, live.Views, "stat_migration")
 	assert.Equal(t, "grants", live.Views["stat_migration"].Unmodeled)
+	require.Contains(t, live.Types, "shard_ref")
 
 	assert.Empty(t, changeSQL(convergeCatalog(t, ctx, c)))
 
+	_, err := schemadiff.Diff(live, declared, schemadiff.Options{})
+	require.ErrorContains(t, err, "type shard_ref, which the target schema does not have, would have to be dropped")
+	delete(live.Types, "shard_ref")
 	changes, err := schemadiff.Diff(live, declared, schemadiff.Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{

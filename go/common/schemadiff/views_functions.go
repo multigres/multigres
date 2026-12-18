@@ -240,7 +240,7 @@ func order(set map[Use]bool, uses func(Use) []Use, dependentsFirst bool) ([]Use,
 			}
 		}
 		if len(ready) == 0 {
-			return nil, mterrors.New(mtrpcpb.Code_INTERNAL, "views and functions use each other in a cycle")
+			return nil, mterrors.New(mtrpcpb.Code_INTERNAL, "objects use each other in a cycle")
 		}
 		slices.SortFunc(ready, compareUses)
 		for _, u := range ready {
@@ -297,6 +297,8 @@ func kindName(k UseKind) string {
 		return "table"
 	case UseView:
 		return "view"
+	case UseType:
+		return "type"
 	}
 	return "function"
 }

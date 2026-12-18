@@ -43,7 +43,7 @@ func TestIntrospectDeclared_Fails(t *testing.T) {
 		// rolledBack reports that the savepoint was rolled back to.
 		rolledBack bool
 	}{
-		{"the script does not requalify", "CREATE TYPE app.c AS (a int)", fault{}, "", false},
+		{"the script does not requalify", "CREATE TYPE app.e AS ENUM ('x')", fault{}, "", false},
 		{"the savepoint", convergeScript, fault{query: "SAVEPOINT " + declaredSavepoint, err: errFake}, "failed to set a savepoint for the declared schema", false},
 		{"the scratch schema", convergeScript, fault{query: "CREATE SCHEMA", err: errFake}, "failed to create schema scratch for the declared schema", true},
 		{"a statement", convergeScript, fault{query: "CREATE TABLE", err: errFake}, "failed to run statement 1 of the declared schema", true},

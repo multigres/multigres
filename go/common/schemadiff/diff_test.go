@@ -522,3 +522,98 @@ func TestDiff_RefusesACycleOfViews(t *testing.T) {
 	require.ErrorContains(t, err, "cycle")
 	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
 }
+
+func compositeType(name string, attrs ...string) *Type {
+	t := &Type{Name: name}
+	for i := 0; i+1 < len(attrs); i += 2 {
+		t.Attributes = append(t.Attributes, &Attribute{Name: attrs[i], Type: attrs[i+1]})
+	}
+	return t
+}
+
+func withTypes(s *Schema, types ...*Type) *Schema {
+	s.Types = map[string]*Type{}
+	for _, t := range types {
+		s.Types[t.Name] = t
+	}
+	return s
+}
+
+func TestDiff_CreatesTypesBeforeTheTablesThatUseThem(t *testing.T) {
+	ref := compositeType("shard_ref", "database", "text", "table_group", "text", "shard", "text COLLATE \"C\"")
+	// a_pair has a shard_ref attribute, so shard_ref comes first despite its
+	// name.
+	pair := compositeType("a_pair", "left", "shard_ref", "right", "shard_ref[]")
+	pair.Uses = []Use{{Kind: UseType, Name: "shard_ref"}}
+	empty := compositeType("empty")
+	tbl := table("t", []*Column{{Name: "target", Type: "shard_ref"}}, nil, nil)
+	tbl.Uses = []Use{{Kind: UseType, Name: "shard_ref"}}
+
+	changes, err := Diff(schema(), withTypes(schema(tbl), pair, empty, ref), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "empty", SQL: "CREATE TYPE empty AS ()"},
+		{Object: "shard_ref", SQL: "CREATE TYPE shard_ref AS (\n\tdatabase text,\n\ttable_group text,\n\tshard text COLLATE \"C\"\n)"},
+		{Object: "a_pair", SQL: "CREATE TYPE a_pair AS (\n\t\"left\" shard_ref,\n\t\"right\" shard_ref[]\n)"},
+		{Object: "t", SQL: "CREATE TABLE t (\n\ttarget shard_ref\n)"},
+	}, changes)
+
+	// Identical types diff to nothing.
+	changes, err = Diff(withTypes(schema(tbl), pair, empty, ref), withTypes(schema(tbl), pair, empty, ref), Options{})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+}
+
+func TestDiff_AddsAttributesAfterTheLastOne(t *testing.T) {
+	from := withTypes(schema(), compositeType("r", "a", "text"), compositeType("s", "x", "integer"))
+	to := withTypes(schema(),
+		compositeType("r", "a", "text", "b", "bigint", "c", "text COLLATE \"C\""),
+		compositeType("s", "x", "integer", "y", "r"))
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "r", SQL: "ALTER TYPE r ADD ATTRIBUTE b bigint"},
+		{Object: "r", SQL: "ALTER TYPE r ADD ATTRIBUTE c text COLLATE \"C\""},
+		{Object: "s", SQL: "ALTER TYPE s ADD ATTRIBUTE y r"},
+	}, changes)
+}
+
+func TestDiff_RefusesOtherTypeChanges(t *testing.T) {
+	from := withTypes(schema(), compositeType("r", "a", "text", "b", "text"))
+	for _, tt := range []struct {
+		name string
+		to   *Schema
+		err  string
+	}{
+		{"dropped attribute", withTypes(schema(), compositeType("r", "a", "text")), "type r drops attribute b"},
+		{"retyped attribute", withTypes(schema(), compositeType("r", "a", "text", "b", "bigint")), "type r changes attribute b from text to bigint"},
+		{"attribute added before another", withTypes(schema(), compositeType("r", "a", "text", "c", "text", "b", "text")), "type r has attribute b where the target schema has c"},
+		{"dropped type", schema(), "type r, which the target schema does not have, would have to be dropped"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Diff(from, tt.to, Options{})
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+
+	// KeepExtra leaves a type only from has alone, even one a kept table
+	// uses.
+	tbl := table("t", []*Column{{Name: "r", Type: "r"}}, nil, nil)
+	tbl.Uses = []Use{{Kind: UseType, Name: "r"}}
+	changes, err := Diff(withTypes(schema(tbl), compositeType("r", "a", "text")), schema(), Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+}
+
+func TestDiff_RefusesACycleOfTypes(t *testing.T) {
+	// PostgreSQL cannot create such types; a model with a cycle is refused,
+	// not looped over.
+	a := compositeType("a", "b", "b")
+	a.Uses = []Use{{Kind: UseType, Name: "b"}}
+	b := compositeType("b", "a", "a")
+	b.Uses = []Use{{Kind: UseType, Name: "a"}}
+	_, err := Diff(schema(), withTypes(schema(), a, b), Options{})
+	require.ErrorContains(t, err, "cycle")
+	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
+}
