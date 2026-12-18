@@ -7,7 +7,9 @@
 -- declares there, and applies the diff. The diff keeps what the schema has
 -- beyond the catalog, such as the migrator's tables.
 --
--- How to change the catalog:
+-- How to change the catalog (the full picture, including what is upgrade and
+-- downgrade safe and which tests check it, is in
+-- docs/sharding/catalog-schema.md):
 --
 --   1. A change of shape (add or change a table, view or function; add, drop
 --      or change a column, constraint or index) is an edit of this file, and
