@@ -25,4 +25,9 @@ const (
 	// ShardBootstrapTimeout is the maximum time waitForShardBootstrap will wait
 	// for all poolers to report a primary and complete initialization.
 	ShardBootstrapTimeout = 60 * time.Second
+
+	// FailoverSettleTimeout is the maximum time a shared-fixture setup waits for
+	// a leadership change started by a previous test to finish settling before
+	// it treats the cluster as dirty.
+	FailoverSettleTimeout = 30 * time.Second
 )
