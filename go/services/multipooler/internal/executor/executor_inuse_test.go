@@ -16,6 +16,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -192,6 +193,37 @@ func TestEntryPointsLeaveReservedConnIdle(t *testing.T) {
 			assert.Zero(t, stats.InUse, "the entry point returned with the reserved connection it created still in use")
 		})
 	}
+}
+
+// TestCopySendData_CancelledRequest: a COPY data chunk of a request that is
+// already cancelled is not written, and its backend is not cancelled a second
+// time. The caller gets the cancellation and aborts the COPY, for which the
+// reservation must still be there, untouched.
+func TestCopySendData_CancelledRequest(t *testing.T) {
+	e, pool, cache := newInUseTestExecutor(t)
+
+	rconn, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
+	require.NoError(t, err)
+	rconn.AddReservationReason(protoutil.ReasonCopy)
+	rconn.EndUse()
+	opts := &query.ExecuteOptions{ReservedConnectionId: uint64(rconn.ConnID())}
+
+	cause := errors.New("the client cancelled its COPY")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+
+	err = e.CopySendData(ctx, nil, []byte("1\t2\n"), opts)
+	require.ErrorIs(t, err, cause)
+
+	stats := pool.Stats()
+	assert.Equal(t, 1, stats.Active, "the reservation must be left for the abort that follows")
+	assert.Zero(t, stats.InUse)
+	assert.True(t, protoutil.HasCopyReason(rconn.RemainingReasons()))
+
+	// Without an admin pool, as here, cancelling a backend closes its
+	// connection: a statement that still runs shows that nothing was cancelled.
+	_, _, err = e.ExecuteQuery(t.Context(), nil, "SELECT 1", opts)
+	require.NoError(t, err, "the connection must be as it was before the cancelled chunk")
 }
 
 // TestBegin_KeepsReservedConnInUse: the transaction handle Begin returns holds
