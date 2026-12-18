@@ -129,10 +129,9 @@ re-compares. Every result is therefore one of three buckets:
 - **`fail`** - output differs in a way no patch explains. A genuine residual.
 
 There are **127 committed patch files** today (66 core, 4 contrib, 48 external,
-6 isolation, 3 libpq_pipeline); a meaningful share of every suite is
-`pass`-with-patch. Those
-files _are_ the reviewable list of divergences - [Known
-divergences](#known-divergences-the-complete-list) is their inventory.
+6 isolation, 3 libpq pipeline); a meaningful share of every suite is
+`pass`-with-patch. Those files _are_ the reviewable list of divergences -
+[Known divergences](#known-divergences-the-complete-list) is their inventory.
 
 The harness **replaces** `pg_regress`'s own strict-diff verdict: it recomputes
 pass/fail per test from the normalized comparison plus the patch, and overrides
