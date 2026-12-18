@@ -313,9 +313,9 @@ an older cache epoch.
 | Flag                                  | Default | Description                                                                                                                                           |
 | ------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--buffer-enabled`                    | `false` | Enable failover buffering                                                                                                                             |
-| `--buffer-window`                     | `10s`   | Max time a single request stays buffered, or waits for routing past a fence (`MTF02`) or a newer `plan_epoch` (`MTF03`), even with buffering disabled |
+| `--buffer-window`                     | `30s`   | Max time a single request stays buffered, or waits for routing past a fence (`MTF02`) or a newer `plan_epoch` (`MTF03`), even with buffering disabled |
 | `--buffer-size`                       | `1000`  | Max total buffered requests (global across all shards)                                                                                                |
-| `--buffer-max-failover-duration`      | `20s`   | Force-stop buffering if failover exceeds this                                                                                                         |
+| `--buffer-max-failover-duration`      | `40s`   | Force-stop buffering if failover exceeds this                                                                                                         |
 | `--buffer-min-time-between-failovers` | `1m`    | Min gap between failovers per shard                                                                                                                   |
 | `--buffer-drain-concurrency`          | `1`     | Parallel retries during drain phase                                                                                                                   |
 
