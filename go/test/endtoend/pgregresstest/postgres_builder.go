@@ -1558,7 +1558,7 @@ func (pb *PostgresBuilder) PrepareExpectedVariants(ctx context.Context) error {
 // the PostgreSQL version this test targets. Pinned to pg17 today; add a case
 // when PostgresVersion advances.
 func pgMajorDir() string {
-	// "REL_17_6" → "pg17"
+	// "REL_17_12" → "pg17"
 	if strings.HasPrefix(PostgresVersion, "REL_17") {
 		return "pg17"
 	}
