@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -184,6 +184,47 @@ func TestRoutingSnapshot(t *testing.T) {
 		assert.Equal(t, []string{"0-80", "80-inf"}, groups["commerce"])
 		assert.Equal(t, []string{"0-inf"}, groups["default"])
 		assert.Equal(t, freshVersion+1, createdVersion, "one creation advances routing_version once")
+	})
+
+	// A transaction that is creating or dropping a sharded table holds the
+	// table's tablegroup with multigres.lock_tablegroup until it ends. DROP
+	// TABLEGROUP does not wait for it, and says why it is refused. The
+	// tablegroup here is a fixture, active without shards of its own to
+	// provision, and is removed again: nothing else in the test knows it.
+	t.Run("DROP TABLEGROUP is refused while a transaction holds the tablegroup", func(t *testing.T) {
+		catalog := connectToCatalog(t, setup)
+		defer catalog.Close()
+		_, err := catalog.ExecContext(t.Context(), `WITH tg AS (
+				INSERT INTO multigres.tablegroup (name, state) VALUES ('held', 'active') RETURNING tablegroup_id)
+			INSERT INTO multigres.shard (tablegroup_id, shard_name, state) SELECT tablegroup_id, '0-inf', 'active' FROM tg`)
+		require.NoError(t, err)
+		defer func() {
+			_, err := catalog.ExecContext(t.Context(), `WITH gone AS (
+					DELETE FROM multigres.shard s USING multigres.tablegroup tg
+					WHERE s.tablegroup_id = tg.tablegroup_id AND tg.name = 'held' RETURNING s.tablegroup_id)
+				DELETE FROM multigres.tablegroup WHERE tablegroup_id IN (SELECT tablegroup_id FROM gone)`)
+			assert.NoError(t, err, "the fixture tablegroup is removed")
+		}()
+
+		holder, err := catalog.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		defer func() { _ = holder.Rollback() }()
+		var shards []string
+		require.NoError(t, holder.QueryRowContext(t.Context(), `SELECT multigres.lock_tablegroup('held')`).Scan(pq.Array(&shards)))
+		assert.Equal(t, []string{"0-inf"}, shards)
+
+		began := time.Now()
+		_, err = gatewayConn(t, setup).ExecContext(t.Context(), `DROP TABLEGROUP held`)
+		var pqErr *pq.Error
+		require.ErrorAs(t, err, &pqErr)
+		assert.Equal(t, "55006", string(pqErr.Code), "object_in_use: %v", err)
+		assert.Equal(t, `tablegroup "held" is being used by an open transaction`, pqErr.Message)
+		assert.Contains(t, pqErr.Hint, "Retry once that transaction has committed or rolled back")
+		assert.Less(t, time.Since(began), 5*time.Second, "the statement waited for the transaction")
+
+		var state string
+		require.NoError(t, catalog.QueryRowContext(t.Context(), `SELECT state FROM multigres.tablegroup WHERE name = 'held'`).Scan(&state))
+		assert.Equal(t, "active", state, "the refused drop changed nothing")
 	})
 
 	// CREATE FOREIGN TABLEGROUP waits for its creation to end, as CREATE

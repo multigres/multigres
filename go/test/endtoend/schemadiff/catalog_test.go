@@ -247,6 +247,23 @@ func changeSQL(changes []schemadiff.Change) []string {
 	return out
 }
 
+// changeObjects returns what each change is made to.
+func changeObjects(changes []schemadiff.Change) []string {
+	out := make([]string, len(changes))
+	for i, ch := range changes {
+		out[i] = ch.Object
+	}
+	return out
+}
+
+// declaredSincePR1807 is what the declaration has that the catalog of pr1807,
+// the last frozen snapshot, does not: the objects a convergence gives a
+// catalog of that shape, in order. Everything here is an addition, which an
+// older binary's ensure keeps or converges back without losing a row.
+var declaredSincePR1807 = []string{
+	"lock_tablegroup(tablegroup_name text)",
+}
+
 // TestCatalogHistory_EverySnapshotToEveryOther diffs the empty catalog of every
 // snapshot to every other, upgrades and downgrades alike, both dropping the
 // tables the target does not have and keeping them, and requires each diff to
@@ -493,9 +510,10 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 // (TestCatalogHistory_LegacyNeedsAMigration), and loses its seed rows with
 // the tables format 1 drops; every snapshot runs format 3, as the ensure does
 // before the convergence. pr1777 then, and pr1807, the last shape
-// catalogTables created, and current already have everything, so switching
-// the ensure from catalogTables to the convergence changes nothing on an
-// up-to-date catalog. A snapshot that has routing_rule keeps it: the
+// catalogTables created, have every table and view as the declaration has
+// it, so the convergence gives them only what the declaration has gained
+// since (declaredSincePR1807), and current, which is the declaration, gets
+// nothing. A snapshot that has routing_rule keeps it: the
 // declaration no longer has it, and no migration drops it, since binaries
 // from before routing rules were removed read it.
 func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
@@ -513,7 +531,10 @@ func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 			stmts = append(stmts, catalogFormat3SQL)
 			c := s.createDB(t, ctx, "have", stmts...)
 			applied := convergeCatalog(t, ctx, c)
-			if snap.name == "pr1777" || snap.name == "pr1807" || snap.name == "current" {
+			switch snap.name {
+			case "pr1777", "pr1807":
+				assert.Equal(t, declaredSincePR1807, changeObjects(applied), "%v", changeSQL(applied))
+			case "current":
 				assert.Empty(t, changeSQL(applied))
 			}
 			if snap.name != "legacy" {

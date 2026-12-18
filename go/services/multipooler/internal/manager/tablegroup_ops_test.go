@@ -123,7 +123,7 @@ func (env *tableGroupTestEnv) nameTaken(id int64, state string) {
 // connection; empty is a managed tablegroup.
 func (env *tableGroupTestEnv) nameTakenBy(id int64, state, connection string) {
 	env.expect("ON CONFLICT \\(name\\) DO NOTHING", []string{"tablegroup_id"}, nil)
-	env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR UPDATE", []string{"tablegroup_id", "state"}, [][]any{{id, state}})
+	env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR SHARE", []string{"tablegroup_id", "state"}, [][]any{{id, state}})
 	var served [][]any
 	if connection != "" {
 		served = [][]any{{connection}}
@@ -444,7 +444,7 @@ func TestCreateTableGroup_ExistingCreating(t *testing.T) {
 		env.expectPrimary()
 		env.expectLock()
 		env.expect("ON CONFLICT \\(name\\) DO NOTHING", []string{"tablegroup_id"}, nil)
-		env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR UPDATE", []string{"tablegroup_id", "state"}, nil)
+		env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR SHARE", []string{"tablegroup_id", "state"}, nil)
 
 		_, err := env.pm.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "commerce"})
 		require.Error(t, err)

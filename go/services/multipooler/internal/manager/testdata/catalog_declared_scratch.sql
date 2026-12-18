@@ -40,3 +40,33 @@ CREATE FUNCTION scratch.cancel_operation (UUID) RETURNS BOOLEAN LANGUAGE plpgsql
 		$$;
 
 REVOKE EXECUTE ON FUNCTION scratch.cancel_operation(UUID) FROM PUBLIC;
+
+CREATE FUNCTION scratch.lock_tablegroup (tablegroup_name TEXT) RETURNS TEXT[] LANGUAGE plpgsql SECURITY DEFINER SET search_path = 'pg_catalog', 'pg_temp' AS $$
+DECLARE
+	locked_id bigint;
+	found_state text;
+	shards text[];
+BEGIN
+	LOOP
+		SELECT t.tablegroup_id INTO locked_id FROM multigres.tablegroup t
+		WHERE t.name = tablegroup_name AND t.state = 'active' FOR SHARE;
+		EXIT WHEN FOUND;
+		SELECT t.state INTO found_state FROM multigres.tablegroup t WHERE t.name = tablegroup_name;
+		IF NOT FOUND THEN
+			RAISE EXCEPTION 'tablegroup "%" does not exist', tablegroup_name USING ERRCODE = 'undefined_object';
+		END IF;
+		CONTINUE WHEN found_state = 'active';
+		RAISE EXCEPTION 'tablegroup "%" is %, not active', tablegroup_name, found_state
+			USING ERRCODE = 'object_not_in_prerequisite_state';
+	END LOOP;
+	IF EXISTS (SELECT 1 FROM multigres.foreign_tablegroup f WHERE f.tablegroup_id = locked_id) THEN
+		RAISE EXCEPTION 'tablegroup "%" is a foreign tablegroup', tablegroup_name USING ERRCODE = 'wrong_object_type';
+	END IF;
+	SELECT coalesce(array_agg(l.shard_name ORDER BY l.range_start NULLS FIRST), '{}') INTO shards
+	FROM (
+		SELECT s.shard_name, s.range_start FROM multigres.shard s
+		WHERE s.tablegroup_id = locked_id AND s.state = 'active' FOR SHARE
+	) l;
+	RETURN shards;
+END
+$$;

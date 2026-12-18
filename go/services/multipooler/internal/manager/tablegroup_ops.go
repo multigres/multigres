@@ -388,8 +388,11 @@ func createTableGroupTx(ctx context.Context, tx executor.InternalTx, c *tableGro
 		return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to insert tablegroup")
 	}
 	if len(res.Rows) == 0 {
+		// FOR SHARE: nothing below writes the row, and FOR UPDATE would wait,
+		// with the catalog_state lock held, for every transaction that holds
+		// the tablegroup with multigres.lock_tablegroup.
 		res, err = tx.QueryArgs(ctx,
-			"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR UPDATE", c.name)
+			"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR SHARE", c.name)
 		if err != nil {
 			return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to look up tablegroup")
 		}
@@ -848,12 +851,36 @@ func (pm *MultipoolerManager) dropTableGroup(ctx context.Context, req *multipool
 	return resp, nil
 }
 
+// lockTableGroupForDropSQL locks the row of the tablegroup a drop names. A
+// transaction that is creating or dropping a table in the tablegroup holds
+// the row with multigres.lock_tablegroup (FOR SHARE) until it ends, which may
+// be never for all the drop knows. NOWAIT, because the drop holds the
+// catalog_state lock here: waiting would stop every other catalog write for
+// as long, the one that transaction makes as it commits included.
+const lockTableGroupForDropSQL = "SELECT tablegroup_id FROM multigres.tablegroup WHERE tablegroup_id = $1 FOR UPDATE NOWAIT"
+
+// selectTableGroupForDropSQL reads the tablegroup a drop names, without a row
+// lock: the drop holds the catalog_state lock, so no catalog write changes
+// the row under it, and a transaction that holds the tablegroup changes
+// nothing in it.
+const selectTableGroupForDropSQL = "SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1"
+
+// errTableGroupHeld refuses the drop of a tablegroup that a transaction holds
+// with multigres.lock_tablegroup, as PostgreSQL refuses to drop a database
+// that has sessions.
+func errTableGroupHeld(name string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectInUse,
+		fmt.Sprintf("tablegroup %q is being used by an open transaction", name),
+		"A transaction that has not ended is creating or dropping a table in the tablegroup.")
+	diag.Hint = "Retry once that transaction has committed or rolled back."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
 // dropTableGroupTx is DropTableGroup's catalog transaction. Only moving an
 // active tablegroup to dropping changes a snapshot; cancelling a creation or
 // recording a drop operation touches operation rows alone.
 func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoolermanagerdatapb.DropTableGroupRequest, foreign bool) (*multipoolermanagerdatapb.DropTableGroupResponse, catalogChange, error) {
-	res, err := tx.QueryArgs(ctx,
-		"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR UPDATE", req.GetName())
+	res, err := tx.QueryArgs(ctx, selectTableGroupForDropSQL, req.GetName())
 	if err != nil {
 		return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to look up tablegroup")
 	}
@@ -898,8 +925,17 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 		return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id, CancelledCreation: true}, catalogNoSnapshotChange, nil
 
 	case tableGroupStateActive:
+		// Only an active tablegroup can be held (multigres.lock_tablegroup),
+		// so this is the one state a drop locks the row in, after every
+		// refusal that does not depend on who holds it.
+		if _, err := tx.QueryArgs(ctx, lockTableGroupForDropSQL, id); err != nil {
+			if mterrors.ExtractSQLSTATE(err) == mterrors.PgSSLockNotAvailable {
+				return nil, catalogNoSnapshotChange, errTableGroupHeld(req.GetName())
+			}
+			return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to lock tablegroup")
+		}
 		// Whatever assigns tables to a tablegroup must check state = active
-		// under the row lock taken above, or a table could be assigned to a
+		// under a lock on its row, or a table could be assigned to a
 		// tablegroup that is already dropping, which the foreign key would
 		// then keep from being deleted.
 		res, err := tx.QueryArgs(ctx, "SELECT count(*) FROM multigres.tablegroup_table WHERE tablegroup_id = $1", id)

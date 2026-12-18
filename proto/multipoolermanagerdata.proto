@@ -960,6 +960,75 @@ message DropForeignTableGroupResponse {
   bool cancelled_creation = 4;
 }
 
+// ShardedTableRegistration records a sharded table: a table with a primary
+// shard key in a managed tablegroup other than the default one.
+message ShardedTableRegistration {
+  // tablegroup is the tablegroup the table was created in.
+  string tablegroup = 1;
+  // schema_name and table_name are the table's resolved name. Table names are
+  // unique within a schema across all tablegroups.
+  string schema_name = 2;
+  string table_name = 3;
+  // shard_key_name names the primary shard key. Empty generates
+  // <table_name>_shard_key.
+  string shard_key_name = 4;
+  // shard_key_columns are the key's columns, in key order. The shard index
+  // decides how many it takes; the built-in hash index takes one.
+  repeated string shard_key_columns = 5;
+  // shard_index names the shard index the key uses. It must be active.
+  string shard_index = 6;
+  // if_not_exists makes the registration of a name that is already
+  // registered in the same tablegroup change nothing, whatever its shard
+  // key, instead of failing the call: the shards skipped the statement. A
+  // name registered in another tablegroup is refused all the same, since
+  // the statement did create a table on this tablegroup's shards.
+  bool if_not_exists = 7;
+  // shards are the shards the gateway created the table on. They must be the
+  // tablegroup's active shards, in any order.
+  repeated string shards = 8;
+}
+
+// ShardedTableRemoval removes a sharded table from the catalog: one that was
+// registered before the transaction that dropped it began.
+message ShardedTableRemoval {
+  // schema_name and table_name are the table's resolved name.
+  string schema_name = 1;
+  string table_name = 2;
+  // table_id is the table's catalog id in the snapshot the gateway dropped it
+  // under. A name that is not registered, or is registered under another id,
+  // changes nothing: the table the gateway dropped is already gone from the
+  // catalog. Required.
+  int64 table_id = 3;
+  // shards are the shards the gateway dropped the table on. They must be the
+  // active shards of the table's tablegroup, in any order.
+  repeated string shards = 4;
+}
+
+// ShardedTableChange is one change of a ChangeShardedTablesRequest.
+message ShardedTableChange {
+  oneof change {
+    ShardedTableRegistration register = 1;
+    ShardedTableRemoval unregister = 2;
+  }
+}
+
+// ChangeShardedTablesRequest carries the sharded tables a client transaction
+// created and dropped. See the RPC's comment.
+message ChangeShardedTablesRequest {
+  // changes are applied in order, so a transaction that drops a table and
+  // creates it again sends the removal first.
+  repeated ShardedTableChange changes = 1;
+}
+
+message ChangeShardedTablesResponse {
+  // routing_version and plan_epoch are the catalog's versions once the
+  // changes have committed: a gateway whose snapshot is at routing_version or
+  // later sees them. When no change wrote anything, they are the versions the
+  // catalog already had.
+  int64 routing_version = 1;
+  int64 plan_epoch = 2;
+}
+
 // ListTableGroupsRequest lists the tablegroups the provisioner should have
 // and the ones it should remove.
 message ListTableGroupsRequest {
