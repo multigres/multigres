@@ -117,7 +117,7 @@ func TestPostgreSQLSqlLogicTest(t *testing.T) {
 	// against multigateway, skipping the standalone postgres baseline.
 	regressionMode := os.Getenv("SLT_REGRESSION_MODE") == "1"
 
-	// Phase 1: build PostgreSQL 17.6 from source (cached across runs).
+	// Phase 1: build the pinned PostgreSQL from source (cached across runs).
 	buildCtx := utils.WithTimeout(t, defaultBuildTimeout)
 	builder := pgbuilder.New(t)
 	t.Cleanup(builder.Cleanup)

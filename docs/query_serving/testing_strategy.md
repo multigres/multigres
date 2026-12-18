@@ -82,7 +82,7 @@ subject. Everything else lives in the _expected-output_ comparison.
 The suites do not run against a stock `postgres`; they run against a purpose-built
 cluster, and several build/config choices are load-bearing:
 
-- **PostgreSQL source.** Pinned to `REL_17_6`, shallow-cloned from
+- **PostgreSQL source.** Pinned to `REL_17_12` (set in `tools/postgres_version.sh`), shallow-cloned from
   `github.com/postgres/postgres` and built from source so the server and
   `regress.so` share an ABI. The built `bin/` is prepended to `PATH` so pgctld
   runs the exact PG the regress library was compiled against.

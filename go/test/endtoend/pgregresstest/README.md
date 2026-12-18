@@ -7,7 +7,7 @@ suites against a multigres cluster.
 
 The test performs the following steps:
 
-1. **Checkout PostgreSQL source**: Clones PostgreSQL 17.6 (REL_17_6) from GitHub
+1. **Checkout PostgreSQL source**: Clones PostgreSQL 17.12 (REL_17_12, set in `tools/postgres_version.sh`) from GitHub
 2. **Build with make**: Compiles PostgreSQL using traditional ./configure and make
 3. **Build isolation tools** (if enabled): Builds `isolationtester` and `pg_isolation_regress`
 4. **Configure PATH**: Prepends the built PostgreSQL bin directory to PATH
@@ -500,7 +500,7 @@ RUN_EXTENDED_QUERY_SERVING_TESTS=1 go test -v -timeout 60m ./go/test/endtoend/pg
 
 1. Check network connectivity
 2. Verify GitHub is accessible
-3. Try manual clone: `git clone --depth=1 --branch REL_17_6 https://github.com/postgres/postgres /tmp/test-clone`
+3. Try manual clone: `git clone --depth=1 --branch REL_17_12 https://github.com/postgres/postgres /tmp/test-clone`
 
 ### Connection failures
 
@@ -599,14 +599,14 @@ GitHub Pages must be enabled once for the badges to resolve:
 │       ▼              ▼               ▼                      │
 │ ┌────────-─┐   ┌──-───────┐   ┌-─────────┐                  │
 │ │PostgreSQL│   │PostgreSQL│   │  Proxy   │                  │
-│ │ (17.6)   │   │ (17.6)   │   │          │                  │
+│ │ (17.12)  │   │ (17.12)  │   │          │                  │
 │ └────────-─┘   └────────-─┘   └──-───────┘                  │
 └─────────────────────────────────────────────────────────────┘
                             ▲
                             │
                 ┌───────────┴──────────┐
                 │ PostgreSQL Tests     │
-                │ + regress.so (17.6)  │
+                │ + regress.so (17.12) │
                 │ (PGHOST=localhost)   │
                 │ (PGPORT=multigateway)│
                 └──────────────────────┘
@@ -614,7 +614,7 @@ GitHub Pages must be enabled once for the badges to resolve:
 
 <!-- markdownlint-enable MD013 -->
 
-**Version Consistency**: The test builds PostgreSQL 17.6 from source and uses those binaries for both the cluster (via
+**Version Consistency**: The test builds PostgreSQL 17.12 from source and uses those binaries for both the cluster (via
 pgctld) and the regression test library (`regress.so`). This ensures symbol compatibility - the regression tests load
 shared libraries that must match the running PostgreSQL version.
 

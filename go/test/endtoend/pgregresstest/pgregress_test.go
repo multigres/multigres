@@ -33,7 +33,7 @@ import (
 // PostgreSQL regression and isolation test suites against a multigres cluster.
 //
 // This test performs the following steps:
-// 1. Checks out PostgreSQL source code (REL_17_6) from GitHub
+// 1. Checks out PostgreSQL source code (pgbuilder.PostgresVersion) from GitHub
 // 2. Builds PostgreSQL using ./configure and make
 // 3. Builds isolation test tools (only when the isolation suite will run)
 // 4. Prepends the built PostgreSQL bin directory to PATH

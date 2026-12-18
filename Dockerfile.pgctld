@@ -29,10 +29,14 @@ RUN GIT_COMMIT="${GIT_COMMIT}" COMMIT_DATE="${COMMIT_DATE}" make build-release
 # =========================================================================
 # Stage 2: Final PostgreSQL + pgctld
 # =========================================================================
-FROM postgres:17.7
+# Pinned by digest; must match POSTGRES_IMAGE in tools/postgres_version.sh
+# (go/test/endtoend/pgbuilder/version_test.go checks).
+FROM postgres:17.12@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
 
-# Install pgBackRest from PostgreSQL APT repository and procps
-RUN apt-get update && \
+# Install pgBackRest from PostgreSQL APT repository and procps. Hold the base
+# image's PostgreSQL server so no dependency can upgrade it past the pinned minor.
+RUN apt-mark hold "postgresql-${PG_MAJOR}" && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
