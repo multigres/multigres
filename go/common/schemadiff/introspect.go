@@ -49,7 +49,8 @@ type Querier interface {
 // definition; Introspect assumes no such DDL.
 // Each row is (kind, table, ordinal, name, v1..v6), all text:
 //
-//   - kind 0, a table: v1 and v2 are relkind and relpersistence.
+//   - kind 0, a table: v1..v3 are relkind, relpersistence, and whether
+//     PUBLIC may SELECT from it.
 //   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
 //     collation when not the type's default), NOT NULL, attidentity,
 //     attgenerated, the default expression, and whether the column owns a
@@ -57,10 +58,12 @@ type Querier interface {
 //   - kind 2, a constraint: v1..v3 are contype, the definition, and the
 //     referenced table when it is in the same schema.
 //   - kind 3, an index that backs no constraint: v1 is its definition.
-//   - kind 4, a view (table is its name): v1..v4 are relkind, its query, its
-//     options, and what a DROP VIEW would lose, such as "grants, rules"
-//     (empty for nothing): grants, when anyone but its owner holds a
-//     privilege on it, column grants, rules, triggers, comments.
+//   - kind 4, a view (table is its name): v1..v5 are relkind, its query, its
+//     options, what a DROP VIEW would lose, such as "grants, rules" (empty
+//     for nothing), and whether PUBLIC may SELECT from it. What a DROP VIEW
+//     would lose is: grants, when anyone but its owner holds a privilege on
+//     it other than PUBLIC's SELECT; column grants; rules; triggers;
+//     comments.
 //   - kind 5, a function or procedure (table is its name, name its identity
 //     arguments): v1..v5 are prokind, its definition (NULL for an aggregate
 //     or window function, which pg_get_functiondef refuses), its name
@@ -81,7 +84,7 @@ type Querier interface {
 //     a primary key, has the "k:" prefix and v1 the constraint's table.
 //
 // A NULL ACL stands for the default one (acldefault): for a function, PUBLIC
-// may execute it; for a view, only its owner holds privileges.
+// may execute it; for a table or view, only its owner holds privileges.
 //
 // Every rendering function runs in pretty mode, the only mode in which
 // pg_get_indexdef leaves the table name unqualified when it is visible. The
@@ -90,7 +93,9 @@ type Querier interface {
 const selectSchemaSQL = `SELECT kind::text, tbl, ord::text, name, v1, v2, v3, v4, v5, v6 FROM (
 SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text AS v1,
 	c.relpersistence::text AS v2,
-	NULL::text AS v3, NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')::text AS v3,
+	NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -137,7 +142,7 @@ SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, tr
 	coalesce(pg_catalog.array_to_string(c.reloptions, ', '), ''),
 	pg_catalog.concat_ws(', ',
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
-			WHERE a.grantee <> c.relowner) THEN 'grants' END,
+			WHERE a.grantee <> c.relowner AND NOT (a.grantee = 0 AND a.privilege_type = 'SELECT')) THEN 'grants' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute va
 			WHERE va.attrelid = c.oid AND va.attacl IS NOT NULL) THEN 'column grants' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite vr
@@ -145,7 +150,9 @@ SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, tr
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_trigger vt WHERE vt.tgrelid = c.oid) THEN 'triggers' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_description vd
 			WHERE vd.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND vd.objoid = c.oid) THEN 'comments' END),
-	NULL, NULL
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')::text,
+	NULL
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
@@ -318,10 +325,11 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[1])
 			}
 			s.Tables[r[1]] = &Table{
-				Name:        r[1],
-				Unlogged:    v[1] == "u",
-				Constraints: map[string]*Constraint{},
-				Indexes:     map[string]string{},
+				Name:         r[1],
+				Unlogged:     v[1] == "u",
+				PublicSelect: v[2] == "true",
+				Constraints:  map[string]*Constraint{},
+				Indexes:      map[string]string{},
 			}
 			continue
 		}
@@ -366,9 +374,10 @@ func readView(schema, name string, v []string) (*View, error) {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has options (%s), which schemadiff does not support", schema, name, v[2])
 	}
 	return &View{
-		Name:      name,
-		Query:     strings.TrimSuffix(strings.TrimSpace(v[1]), ";"),
-		Unmodeled: v[3],
+		Name:         name,
+		Query:        strings.TrimSuffix(strings.TrimSpace(v[1]), ";"),
+		PublicSelect: v[4] == "true",
+		Unmodeled:    v[3],
 	}, nil
 }
 

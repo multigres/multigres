@@ -523,6 +523,51 @@ func TestDiff_RefusesACycleOfViews(t *testing.T) {
 	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
 }
 
+func TestDiff_PublicSelectOnATable(t *testing.T) {
+	cols := []*Column{{Name: "id", Type: "integer"}}
+	private := table("t", cols, nil, nil)
+	public := table("t", cols, nil, nil)
+	public.PublicSelect = true
+
+	changes, err := Diff(schema(), schema(public), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE t (\n\tid integer\n)", "GRANT SELECT ON t TO PUBLIC"}, sqls(changes))
+
+	changes, err = Diff(schema(private), schema(public), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "GRANT SELECT ON t TO PUBLIC"}}, changes)
+
+	changes, err = Diff(schema(public), schema(private), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "REVOKE SELECT ON t FROM PUBLIC"}}, changes)
+}
+
+func TestDiff_PublicSelectOnAView(t *testing.T) {
+	private := view("v", "SELECT 1 AS one")
+	public := view("v", "SELECT 1 AS one")
+	public.PublicSelect = true
+
+	changes, err := Diff(schema(), withObjects(schema(), []*View{public}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE VIEW v AS SELECT 1 AS one", "GRANT SELECT ON v TO PUBLIC"}, sqls(changes))
+
+	// Alone, it is a GRANT or REVOKE.
+	changes, err = Diff(withObjects(schema(), []*View{private}, nil), withObjects(schema(), []*View{public}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "v", SQL: "GRANT SELECT ON v TO PUBLIC"}}, changes)
+	changes, err = Diff(withObjects(schema(), []*View{public}, nil), withObjects(schema(), []*View{private}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "v", SQL: "REVOKE SELECT ON v FROM PUBLIC"}}, changes)
+
+	// A rebuilt view gets the grant again; PUBLIC's SELECT is no Unmodeled
+	// grant that would stop the rebuild.
+	changed := view("v", "SELECT 2 AS one")
+	changed.PublicSelect = true
+	changes, err = Diff(withObjects(schema(), []*View{public}, nil), withObjects(schema(), []*View{changed}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"DROP VIEW v", "CREATE VIEW v AS SELECT 2 AS one", "GRANT SELECT ON v TO PUBLIC"}, sqls(changes))
+}
+
 func TestDiff_Unlogged(t *testing.T) {
 	cols := []*Column{{Name: "id", Type: "integer"}}
 	logged := table("t", cols, nil, nil)

@@ -30,11 +30,12 @@
 // are therefore unqualified too, and must run with the search_path set to the
 // schema being changed.
 //
-// The model covers ordinary tables: whether they are UNLOGGED, columns (type,
-// collation, default, NOT NULL, identity, stored or virtual generation),
-// constraints (primary key, unique, check, foreign key, exclusion) and the
-// indexes that back no constraint. It covers views (their query), functions
-// and procedures (their definition, and whether PUBLIC may execute them), and
+// The model covers ordinary tables: whether they are UNLOGGED, whether PUBLIC
+// may SELECT them, columns (type, collation, default, NOT NULL, identity,
+// stored or virtual generation), constraints (primary key, unique, check,
+// foreign key, exclusion) and the indexes that back no constraint. It covers
+// views (their query, and whether PUBLIC may SELECT them), functions and
+// procedures (their definition, and whether PUBLIC may execute them), and
 // composite types (their attributes), with what each uses in the schema, and
 // the functions a table's defaults, constraints, indexes and triggers call and
 // the composite types its columns have. It does not cover sequences, other
@@ -43,8 +44,8 @@
 // model faithfully: a partitioned table, a materialized view, a view with
 // options, a view or function that depends on a constraint, an aggregate or
 // window function. What a view or function has that dropping it would lose
-// (grants, column grants, rules, triggers, comments) Introspect records as
-// Unmodeled.
+// (grants other than PUBLIC's, column grants, rules, triggers, comments)
+// Introspect records as Unmodeled.
 //
 // Diff fails when it would drop an object with something Unmodeled to create
 // it again, and on an object of the target schema with something Unmodeled,
@@ -95,10 +96,14 @@ type View struct {
 	// Query is pg_get_viewdef of the view: its SELECT, without the trailing
 	// semicolon.
 	Query string
+	// PublicSelect reports whether PUBLIC may SELECT from the view, as it may
+	// once SELECT is granted to PUBLIC.
+	PublicSelect bool
 	// Uses are what the view's query reads in the schema (see Use).
 	Uses []Use
 	// Unmodeled is what the view has that the model does not hold and a DROP
-	// VIEW would lose, such as "grants, rules"; empty for nothing.
+	// VIEW would lose, such as "grants, rules"; empty for nothing. PUBLIC's
+	// SELECT is PublicSelect, not a grant here.
 	Unmodeled string
 }
 
@@ -166,6 +171,9 @@ type Table struct {
 	Name string
 	// Unlogged reports an UNLOGGED table (relpersistence 'u').
 	Unlogged bool
+	// PublicSelect reports whether PUBLIC may SELECT from the table, as it
+	// may once SELECT is granted to PUBLIC.
+	PublicSelect bool
 	// Columns are in attribute-number order.
 	Columns []*Column
 	// Constraints are by name. NOT NULL is a column property, not a

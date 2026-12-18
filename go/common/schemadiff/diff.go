@@ -73,10 +73,12 @@ const (
 	// adds the attributes to adds to the types both have (see diffTypes),
 	// before any table needs them.
 	phaseTypes
-	// phaseCreateTables creates the tables to adds, with their columns only.
+	// phaseCreateTables creates the tables to adds, with their columns only,
+	// and grants PUBLIC's SELECT on them.
 	phaseCreateTables
-	// phaseColumns changes whether the tables both have are UNLOGGED, and
-	// drops, alters and adds their columns.
+	// phaseColumns changes whether the tables both have are UNLOGGED, drops,
+	// alters and adds their columns, and grants or revokes PUBLIC's SELECT on
+	// them.
 	phaseColumns
 	// phaseAddConstraints adds the new and changed constraints other than
 	// foreign keys, and creates the new and changed indexes.
@@ -86,8 +88,8 @@ const (
 	phaseAddForeignKeys
 	// phaseCreateViewsAndFunctions creates the new, changed and rebuilt views
 	// and functions, dependencies first, once every table they use is in its
-	// final shape, and grants or revokes PUBLIC's EXECUTE on the functions
-	// that change only in that.
+	// final shape, and grants or revokes PUBLIC's SELECT on the views and
+	// PUBLIC's EXECUTE on the functions that change only in that.
 	phaseCreateViewsAndFunctions
 
 	numPhases
@@ -181,6 +183,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 				}
 			}
 			add(phaseCreateTables, name, createTableSQL(want), false)
+			if want.PublicSelect {
+				add(phaseCreateTables, name, publicSelectSQL(name, true), false)
+			}
 			for _, cname := range slices.Sorted(maps.Keys(want.Constraints)) {
 				addConstraint(add, want, want.Constraints[cname])
 			}
@@ -230,6 +235,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 				return nil, err
 			}
 			phases[phaseColumns] = append(phases[phaseColumns], changes...)
+		}
+		if have.PublicSelect != want.PublicSelect {
+			add(phaseColumns, name, publicSelectSQL(name, want.PublicSelect), false)
 		}
 
 		for _, cname := range slices.Sorted(maps.Keys(want.Constraints)) {
@@ -382,6 +390,16 @@ func persistence(t *Table) string {
 		return "UNLOGGED"
 	}
 	return "LOGGED"
+}
+
+// publicSelectSQL returns the GRANT or REVOKE that gives PUBLIC the SELECT
+// privilege on the table or view relation when public, and takes it away
+// otherwise.
+func publicSelectSQL(relation string, public bool) string {
+	if public {
+		return "GRANT SELECT ON " + quote(relation) + " TO PUBLIC"
+	}
+	return "REVOKE SELECT ON " + quote(relation) + " FROM PUBLIC"
 }
 
 // columnSQL returns the column definition of c, as CREATE TABLE and ADD

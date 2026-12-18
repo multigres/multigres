@@ -312,6 +312,49 @@ func TestDiffConverges(t *testing.T) {
 			},
 		},
 		{
+			name: "PUBLIC SELECT granted and revoked",
+			have: `CREATE TABLE granted (id integer);
+				CREATE TABLE revoked (id integer);
+				GRANT SELECT ON revoked TO PUBLIC;
+				CREATE VIEW v_granted AS SELECT id FROM granted;
+				CREATE VIEW v_revoked AS SELECT id FROM revoked;
+				GRANT SELECT, INSERT ON v_revoked TO PUBLIC`,
+			want: `CREATE TABLE granted (id integer);
+				GRANT SELECT ON granted TO PUBLIC;
+				CREATE TABLE revoked (id integer);
+				CREATE TABLE created (id integer);
+				GRANT SELECT ON created TO PUBLIC;
+				CREATE VIEW v_granted AS SELECT id FROM granted;
+				GRANT SELECT ON v_granted TO PUBLIC;
+				CREATE VIEW v_revoked AS SELECT id FROM revoked`,
+			// PUBLIC's INSERT on v_revoked is no grant the model holds, and
+			// stays: Introspect records it as Unmodeled on have only, which
+			// Diff, leaving the view in place, does not refuse.
+			changes: []string{
+				"CREATE TABLE created (\n\tid integer\n)",
+				"GRANT SELECT ON created TO PUBLIC",
+				"GRANT SELECT ON granted TO PUBLIC",
+				"REVOKE SELECT ON revoked FROM PUBLIC",
+				"GRANT SELECT ON v_granted TO PUBLIC",
+				"REVOKE SELECT ON v_revoked FROM PUBLIC",
+			},
+		},
+		{
+			name: "a rebuilt view gets PUBLIC SELECT again",
+			have: `CREATE TABLE t (a integer);
+				CREATE VIEW v AS SELECT a FROM t;
+				GRANT SELECT ON v TO PUBLIC`,
+			want: `CREATE TABLE t (a bigint);
+				CREATE VIEW v AS SELECT a FROM t;
+				GRANT SELECT ON v TO PUBLIC`,
+			changes: []string{
+				"DROP VIEW v",
+				"ALTER TABLE t ALTER COLUMN a TYPE bigint",
+				"CREATE VIEW v AS SELECT a\n   FROM t",
+				"GRANT SELECT ON v TO PUBLIC",
+			},
+		},
+		{
 			name: "UNLOGGED tables created and changed",
 			have: `CREATE TABLE p (id integer PRIMARY KEY);
 				CREATE TABLE c (p integer REFERENCES p);
@@ -495,7 +538,9 @@ func TestIntrospectRecordsWhatADropWouldLose(t *testing.T) {
 		view, function string
 		unmodeled      string
 	}{
-		{"view grants", "CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT ON s.v TO PUBLIC", "v", "", "grants"},
+		// PUBLIC's SELECT is PublicSelect; its other privileges are not.
+		{"view grants", "CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT, INSERT ON s.v TO PUBLIC", "v", "", "grants"},
+		{"PUBLIC SELECT alone", "CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT ON s.v TO PUBLIC", "v", "", ""},
 		{"column grants", "CREATE VIEW s.v AS SELECT 1 AS one; GRANT SELECT (one) ON s.v TO reader", "v", "", "column grants"},
 		{"comments", "CREATE VIEW s.v AS SELECT 1 AS one; COMMENT ON VIEW s.v IS 'x'", "v", "", "comments"},
 		{
@@ -613,18 +658,33 @@ func TestIntrospectReadsCompositeTypes(t *testing.T) {
 	assert.Contains(t, s.Functions["f(r)"].Uses, schemadiff.Use{Kind: schemadiff.UseType, Name: "r"})
 }
 
-// TestIntrospectReadsPersistence checks Table.Unlogged.
-func TestIntrospectReadsPersistence(t *testing.T) {
+// TestIntrospectReadsPersistenceAndPublicSelect checks Table.Unlogged and
+// the PublicSelect of tables and views.
+func TestIntrospectReadsPersistenceAndPublicSelect(t *testing.T) {
 	ctx := t.Context()
 	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
 	run(t, ctx, c, "BEGIN")
 	defer run(t, ctx, c, "ROLLBACK")
-	run(t, ctx, c, "CREATE SCHEMA s; CREATE UNLOGGED TABLE s.u (id integer); CREATE TABLE s.p (id integer)")
+	run(t, ctx, c, `CREATE SCHEMA s; SET LOCAL search_path = s;
+		CREATE UNLOGGED TABLE u (id integer);
+		CREATE TABLE p (id integer);
+		GRANT SELECT ON u TO PUBLIC;
+		CREATE TABLE inserts (id integer);
+		GRANT INSERT ON inserts TO PUBLIC;
+		CREATE VIEW v AS SELECT 1 AS one;
+		GRANT SELECT ON v TO PUBLIC;
+		CREATE VIEW private AS SELECT 1 AS one;
+		SET LOCAL search_path = public`)
 
 	s, err := schemadiff.Introspect(ctx, c, "s")
 	require.NoError(t, err)
 	assert.True(t, s.Tables["u"].Unlogged)
+	assert.True(t, s.Tables["u"].PublicSelect)
 	assert.False(t, s.Tables["p"].Unlogged)
+	assert.False(t, s.Tables["p"].PublicSelect)
+	assert.False(t, s.Tables["inserts"].PublicSelect, "only SELECT counts")
+	assert.True(t, s.Views["v"].PublicSelect)
+	assert.False(t, s.Views["private"].PublicSelect)
 }
 
 func nilIfEmpty(s []string) []string {
