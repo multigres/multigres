@@ -171,6 +171,7 @@ func normalizeTestOutput(name, patchDir string, input []byte) []byte {
 	}
 	if name == "stats" {
 		input = normalizeDatabaseSessionsCheck(input)
+		input = normalizeTenk2IndexScanCheck(input)
 	}
 	if name == "event_trigger_login" {
 		input = normalizeEventTriggerLoginCount(input)
@@ -203,6 +204,70 @@ func normalizeDatabaseSessionsCheck(input []byte) []byte {
 	return maskScalarResult(input,
 		"SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database());",
 		isPsqlBool, "<sessions_incremented>")
+}
+
+// tenk2ScanCheckQuery is the stats test's tenk2 scan-counter check, one entry
+// per echoed line, whitespace-trimmed. The WHERE line alone also ends the
+// pg_statio_user_tables check that follows it, so the whole query is matched.
+var tenk2ScanCheckQuery = []string{
+	"SELECT st.seq_scan >= pr.seq_scan + 1,",
+	"st.seq_tup_read >= pr.seq_tup_read + cl.reltuples,",
+	"st.idx_scan >= pr.idx_scan + 1,",
+	"st.idx_tup_fetch >= pr.idx_tup_fetch + 1",
+	"FROM pg_stat_user_tables AS st, pg_class AS cl, prevstats AS pr",
+	"WHERE st.relname='tenk2' AND cl.relname='tenk2';",
+}
+
+// normalizeTenk2IndexScanCheck masks the idx_scan and idx_tup_fetch columns
+// of the stats test's tenk2 scan-counter check. The test's enable_bitmapscan=off
+// index scan runs on whichever pooled backend serves that settings bucket, and
+// a backend flushes its pending stats only when idle and at most once per
+// second; pg_stat_force_next_flush() arms only the backend that runs it. Whether
+// the index-scan counters reach pg_stat_user_tables before the check reads them
+// is therefore timing (observed as both t and f across runs), so those two
+// columns are masked on both the expected and actual output before comparison.
+// The seq_scan and seq_tup_read columns stay strict.
+func normalizeTenk2IndexScanCheck(input []byte) []byte {
+	lines := strings.Split(string(input), "\n")
+	n := len(tenk2ScanCheckQuery)
+	// psql prints the result three lines below the last echoed query line
+	// (header, separator, value).
+	for i := 0; i+n+2 < len(lines); i++ {
+		// The header must follow directly; an errored query prints no result
+		// table there, and nothing is masked.
+		if !linesMatchTrimmed(lines[i:i+n], tenk2ScanCheckQuery) ||
+			strings.TrimSpace(lines[i+n]) != "?column? | ?column? | ?column? | ?column?" {
+			continue
+		}
+		valueLine := i + n + 2
+		cells := strings.Split(lines[valueLine], "|")
+		if len(cells) != 4 {
+			continue
+		}
+		allBool := true
+		for _, cell := range cells {
+			if !isPsqlBool(strings.TrimSpace(cell)) {
+				allBool = false
+				break
+			}
+		}
+		if !allBool {
+			continue
+		}
+		cells[2] = strings.Replace(cells[2], strings.TrimSpace(cells[2]), "<idx_scan_advanced>", 1)
+		cells[3] = strings.Replace(cells[3], strings.TrimSpace(cells[3]), "<idx_tup_fetch_advanced>", 1)
+		lines[valueLine] = strings.Join(cells, "|")
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+func linesMatchTrimmed(lines, want []string) bool {
+	for k, w := range want {
+		if strings.TrimSpace(lines[k]) != w {
+			return false
+		}
+	}
+	return true
 }
 
 // maskScalarResult replaces the single-column, single-row result of every
