@@ -259,6 +259,9 @@ type fakeTarget struct {
 	// roleRights is what RoleRights reports.
 	roleRights    []RoleRights
 	roleRightsErr error
+	// verifiers is what RoleVerifiers reports, by role name.
+	verifiers    map[string]string
+	verifiersErr error
 	// hasObjects are the objects HasObject finds, by their first name
 	// joined with "."; lookedUp counts its calls.
 	hasObjects map[string]bool
@@ -328,6 +331,11 @@ func (t *fakeTarget) MissingRolesAndExtensions(_ context.Context, roles, extensi
 func (t *fakeTarget) RoleRights(context.Context, []string) ([]RoleRights, error) {
 	t.record("RoleRights")
 	return t.roleRights, t.roleRightsErr
+}
+
+func (t *fakeTarget) RoleVerifiers(context.Context, []string) (map[string]string, error) {
+	t.record("RoleVerifiers")
+	return t.verifiers, t.verifiersErr
 }
 
 func (t *fakeTarget) HasObject(_ context.Context, _ string, names, _ []string) (bool, error) {
@@ -521,6 +529,9 @@ type fakeSource struct {
 	ownersErr  error
 	extRows    []string
 	extRowsErr error
+	// logins is what LoginRoleVerifiers reports.
+	logins    []RoleVerifier
+	loginsErr error
 	// outside is what OutsideReferences reports.
 	outside    []OutsideReference
 	outsideErr error
@@ -671,6 +682,11 @@ func (s *fakeSource) SchemaDependencies([]string) ([]string, []string, error) {
 func (s *fakeSource) OwnerRights([]string) ([]RoleRights, error) {
 	s.record("OwnerRights")
 	return s.owners, s.ownersErr
+}
+
+func (s *fakeSource) LoginRoleVerifiers() ([]RoleVerifier, error) {
+	s.record("LoginRoleVerifiers")
+	return s.logins, s.loginsErr
 }
 
 func (s *fakeSource) ExtensionTablesWithRows([]string) ([]string, error) {

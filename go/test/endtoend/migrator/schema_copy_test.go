@@ -159,6 +159,21 @@ func TestImportCopiesWholeSchemas(t *testing.T) {
 		require.Equal(t, "app_owner has SUPERUSER in the default tablegroup and not on the source.", diag.Detail)
 	})
 
+	t.Run("a login role with another verifier on the target is refused", func(t *testing.T) {
+		_, err := src.Query(ctx, "CREATE ROLE app_login LOGIN PASSWORD 'on-the-source'")
+		require.NoError(t, err)
+		exec(admin, "CREATE ROLE app_login LOGIN PASSWORD 'on-the-target'")
+		defer func() {
+			_, err := src.Query(ctx, "DROP ROLE app_login")
+			require.NoError(t, err)
+			exec(admin, "DROP ROLE app_login")
+		}()
+		_, err = create()
+		diag := refused(err)
+		require.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+		require.Equal(t, "A different SCRAM verifier in the default tablegroup: app_login.", diag.Detail)
+	})
+
 	t.Run("a reference outside the schemas needs the object on the target", func(t *testing.T) {
 		for _, stmt := range []string{
 			"CREATE SCHEMA auth",

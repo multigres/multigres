@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -41,7 +42,10 @@ import (
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 )
 
-const sourcePassword = "srcpass"
+// sourcePassword is the standalone source's postgres password. It is the
+// default tablegroup's, so the two can store the same SCRAM verifier for
+// postgres (see matchLoginVerifiers).
+const sourcePassword = shardsetup.TestPostgresPassword
 
 // idRef and nameRef build a MigrationRef addressed by id or name, for the
 // Start/Activate/Deactivate/Drop/GetMigration requests across this suite.
@@ -259,6 +263,7 @@ func createTestSource(t *testing.T, ctx context.Context, setup *shardsetup.Shard
 	t.Helper()
 	connection := createTestConnection(t, ctx, mt, dsn)
 	admin := setup.ConnectPrimaryAdmin(t)
+	matchLoginVerifiers(t, ctx, admin, dsn)
 	var exists bool
 	require.NoError(t, admin.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM multigres.tablegroup WHERE name = $1)`, testSourceTableGroup).Scan(&exists))
@@ -274,6 +279,49 @@ func createTestSource(t *testing.T, ctx context.Context, setup *shardsetup.Shard
 		require.NoError(t, err, "register the source's tables")
 	}
 	return testSourceTableGroup
+}
+
+// matchLoginVerifiers gives every login role on the source at dsn the same
+// SCRAM verifier in the default tablegroup, which admin is connected to, as
+// the platform does before CREATE MIGRATION. A role the default tablegroup
+// lacks is created there with the source's verifier. postgres runs the
+// cluster, so its default-tablegroup verifier is copied to the source
+// instead; both are for sourcePassword.
+func matchLoginVerifiers(t *testing.T, ctx context.Context, admin *pgx.Conn, dsn string) {
+	t.Helper()
+	src, err := pgx.Connect(ctx, dsn)
+	require.NoError(t, err)
+	defer func() { _ = src.Close(ctx) }()
+	readVerifiers := func(conn *pgx.Conn) map[string]string {
+		rows, err := conn.Query(ctx, `SELECT rolname::text, COALESCE(rolpassword, '') FROM pg_catalog.pg_authid WHERE rolcanlogin`)
+		require.NoError(t, err)
+		out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) ([2]string, error) {
+			var r [2]string
+			return r, row.Scan(&r[0], &r[1])
+		})
+		require.NoError(t, err)
+		m := make(map[string]string, len(out))
+		for _, r := range out {
+			m[r[0]] = r[1]
+		}
+		return m
+	}
+	setPassword := func(conn *pgx.Conn, verb, role, verifier string) {
+		_, err := conn.Exec(ctx, fmt.Sprintf("%s ROLE %s LOGIN PASSWORD '%s'", verb,
+			pgx.Identifier{role}.Sanitize(), strings.ReplaceAll(verifier, "'", "''")))
+		require.NoError(t, err, "%s ROLE %s", verb, role)
+	}
+	onTarget := readVerifiers(admin)
+	for role, verifier := range readVerifiers(src) {
+		switch existing, ok := onTarget[role]; {
+		case role == constants.DefaultPostgresUser:
+			setPassword(src, "ALTER", role, existing)
+		case !ok:
+			setPassword(admin, "CREATE", role, verifier)
+		case existing != verifier:
+			setPassword(admin, "ALTER", role, verifier)
+		}
+	}
 }
 
 // importTarget is the target of every migration: an import is into the default

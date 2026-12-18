@@ -578,6 +578,9 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if err := c.checkRolesAndExtensions(ctx, src, importSchemas(selection)); err != nil {
 		return nil, err
 	}
+	if err := c.checkLoginVerifiers(ctx, src); err != nil {
+		return nil, err
+	}
 	if err := c.checkOutsideReferences(ctx, src, importSchemas(selection)); err != nil {
 		return nil, err
 	}
@@ -708,9 +711,9 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 		c.logger.WarnContext(ctx, "migration source validation warning", "migration", m.ID, "warning", w)
 	}
 	// Check again what CREATE MIGRATION checked of the schemas, their
-	// privileges, roles, extensions and references, and pg_dump, before the
-	// drain, so a failing check never drains the shard. create are the
-	// schemas the copy creates.
+	// privileges, roles, extensions and references, the login roles'
+	// verifiers, and pg_dump, before the drain, so a failing check never
+	// drains the shard. create are the schemas the copy creates.
 	if err := checkSourceVersion(info.ServerVersionNum); err != nil {
 		return err
 	}
@@ -721,6 +724,9 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 		return err
 	}
 	if err := c.checkRolesAndExtensions(ctx, src, importSchemas(m.Tables)); err != nil {
+		return err
+	}
+	if err := c.checkLoginVerifiers(ctx, src); err != nil {
 		return err
 	}
 	if err := c.checkOutsideReferences(ctx, src, importSchemas(m.Tables)); err != nil {
