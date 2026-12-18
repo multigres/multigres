@@ -156,14 +156,12 @@ const fenceCleanupTimeout = 10 * time.Second
 //     its tablegroup's creation completes, and the creation completes only
 //     once every one of its shards has a serving primary (tablegroup_loop.go),
 //     so a preparing shard can have a serving primary whose gate read no
-//     fence and opened. A rule may also route to it (planRoutingRuleChange).
-//     A preparing shard whose primary is not up yet holds the fence back
-//     until it is, or until the deadline.
-//   - retired: no. A shard is never retired back into service, only active
-//     shards partition a tablegroup's keyspace, and no rule may route to a
-//     retired shard (planRoutingRuleChange), so the catalog sends it no work,
-//     and its poolers may be gone: waiting for one would fail every later
-//     fence of its tablegroup.
+//     fence and opened. A preparing shard whose primary is not up yet holds
+//     the fence back until it is, or until the deadline.
+//   - retired: no. A shard is never retired back into service, and only
+//     active shards partition a tablegroup's keyspace, so the catalog sends
+//     it no work, and its poolers may be gone: waiting for one would fail
+//     every later fence of its tablegroup.
 //
 // Any other state needs an ack, so a state this binary does not know waits
 // rather than skips.

@@ -1,34 +1,38 @@
 -- The sharding catalog (tablegroups, shards, tables, shard indexes and keys,
--- operations, named connections, routing rules, admission fences and their
--- acks), declared as plain DDL. It lives in the multigres schema on the
--- catalog shard only. Every full ensure (ensureCatalogSchema in
--- pg_catalog_schema.go) converges that schema to this script with
--- schemadiff.Converge: it runs the script, requalified, into a scratch schema,
--- diffs the live catalog against what it declares there, and applies the
--- diff. The diff keeps what the schema has beyond the catalog, such as the
--- migrator's tables.
+-- operations, named connections, admission fences and their acks), declared
+-- as plain DDL. It lives in the multigres schema on the catalog shard only.
+-- Every full ensure (ensureCatalogSchema in pg_catalog_schema.go) converges
+-- that schema to this script with schemadiff.Converge: it runs the script,
+-- requalified, into a scratch schema, diffs the live catalog against what it
+-- declares there, and applies the diff. The diff keeps what the schema has
+-- beyond the catalog, such as the migrator's tables.
 --
 -- How to change the catalog (the full picture, including what is upgrade and
 -- downgrade safe and which tests check it, is in
 -- docs/sharding/catalog-schema.md):
 --
---   1. A change of shape (add, drop or change a table, column, constraint,
---      index, view or function) is an edit of this file, and nothing else.
+--   1. A change of shape (add or change a table, view or function; add, drop
+--      or change a column, constraint or index) is an edit of this file, and
+--      nothing else.
 --      A new column on a table that can hold rows must be nullable or have a
 --      default, and a new key must be an identity column, never serial,
 --      whose sequence schemadiff does not create.
 --   2. A row every catalog starts with is an insert appended to catalogSeed
 --      (pg_catalog_schema.go). Never edit an existing one: deployed catalogs
 --      have already run it.
---   3. A change the diff would make by losing data also needs a migration,
---      appended to catalogMigrations (pg_catalog_schema.go), in the same
---      change as the edit of this file. Appending it bumps the catalog's
---      format, which also makes older binaries leave the catalog alone.
+--   3. A change the diff would make by losing data, or would not make at
+--      all, also needs a migration, appended to catalogMigrations
+--      (pg_catalog_schema.go), in the same change as the edit of this file.
+--      Appending it bumps the catalog's format, which also makes older
+--      binaries leave the catalog alone.
 --        - A rename, which the diff would make as a drop and an add: the
 --          ALTER ... RENAME goes in its statements, which run before the
 --          convergence, so the diff then finds the new name in place. On a
 --          fresh shard they run before any table exists, so they must be
 --          no-ops there (IF EXISTS).
+--        - A table, view or function to drop, which the diff keeps because
+--          it keeps what the schema has beyond the catalog: the DROP ... IF
+--          EXISTS goes in its statements, as for a rename.
 --        - Rows to backfill, convert or delete: the SQL goes in its
 --          postStatements, which run after the convergence and catalogSeed,
 --          against the current tables. On a fresh shard they must find
@@ -38,9 +42,8 @@
 --
 -- Statements come in dependency order, so they run, in order, into an empty
 -- schema. The order also fixes the names PostgreSQL gives unnamed
--- constraints, such as routing_rule_check and routing_rule_check1, which
--- deployed catalogs already have: keep the existing order, and name the
--- constraints of new tables.
+-- constraints, which deployed catalogs already have: keep the existing order,
+-- and name the constraints of new tables.
 
 -- The catalog's format (catalogMigrations), the versions of the routing
 -- snapshot (routing_snapshot.go), and definition_hash: the
@@ -180,26 +183,6 @@ CREATE TABLE multigres.connections (
 			ELSE false
 		END
 	)
-);
-
--- A routing rule says that traffic the catalog would send to a tablegroup
--- (scope 'tablegroup': the target shard's range of it) or to a table (scope
--- 'table') is served elsewhere while its operation runs. The rules are
--- validated in Go (routing_rules.go) under the catalog_state row lock rather
--- than by constraints here.
-CREATE TABLE multigres.routing_rule (
-	rule_id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-	operation_id       uuid   NOT NULL REFERENCES multigres.operation (operation_id),
-	scope              text   NOT NULL CHECK (scope IN ('tablegroup', 'table')),
-	from_tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	from_table_id      bigint REFERENCES multigres.tablegroup_table (table_id),
-	to_tablegroup_id   bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
-	to_shard_id        bigint REFERENCES multigres.shard (shard_id),
-	to_shard_key_id    bigint REFERENCES multigres.shard_key (shard_key_id),
-	created_at         timestamptz NOT NULL DEFAULT now(),
-	created_version    bigint NOT NULL,
-	CHECK ((scope = 'table') = (from_table_id IS NOT NULL)),
-	CHECK ((scope = 'tablegroup') = (to_shard_id IS NOT NULL))
 );
 
 -- An admission fence closes a scope to application work while its operation

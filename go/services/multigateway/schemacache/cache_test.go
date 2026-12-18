@@ -203,8 +203,9 @@ func newHarnessWithoutSharding(t *testing.T) *harness {
 	t.Cleanup(cancel)
 	h := &harness{primaries: &fakePrimaries{poolerID: "p1", token: "t1"}}
 	h.cache = New(ctx, Options{
-		Logger: slog.New(slog.DiscardHandler),
-		Fetch:  h.primaries.fetch,
+		Logger:        slog.New(slog.DiscardHandler),
+		Fetch:         h.primaries.fetch,
+		ShardingFetch: noShardingFetch,
 	})
 	return h
 }

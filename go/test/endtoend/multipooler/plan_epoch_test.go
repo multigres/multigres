@@ -69,9 +69,9 @@ func executeWithPlanEpoch(t *testing.T, grpcPort int, mode querypb.Mode, planEpo
 }
 
 // TestPlanEpoch drives the plan_epoch check end to end. A plan_epoch change
-// is written straight into multigres.catalog_state, as no production writer
-// but a routing-rule write advances it yet, and the pooler is refreshed so it
-// reads it. The catalog primary publishes such a direct write only at its
+// is written straight into multigres.catalog_state, since no catalog write
+// advances it at runtime (only a catalog migration that invalidates plans
+// does, once, at upgrade), and the pooler is refreshed so it reads it. The catalog primary publishes such a direct write only at its
 // next periodic catalog_state reread, and the gateway's own poll is off, so
 // the gateway keeps planning under the old plan_epoch: its pooler refuses its
 // next statement with MTF03, and the gateway fetches the newer snapshot,

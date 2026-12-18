@@ -46,8 +46,6 @@ type shardingCatalogTableGroup struct {
 	Name   string                 `json:"name"`
 	State  string                 `json:"state"`
 	Shards []shardingCatalogShard `json:"shards"`
-	// ShardRules is the number of shard rules routing the tablegroup.
-	ShardRules int `json:"shard_rules"`
 }
 
 type shardingCatalogShard struct {
@@ -70,7 +68,7 @@ func shardingCatalogStatusOf(c *shardingcatalogcache.Cache) shardingCatalogStatu
 			db.PlanEpoch = snap.PlanEpoch()
 			for _, g := range snap.TableGroups() {
 				tg := shardingCatalogTableGroup{
-					ID: g.ID(), Name: g.Name(), State: g.State().String(), Shards: []shardingCatalogShard{}, ShardRules: len(g.ShardRules()),
+					ID: g.ID(), Name: g.Name(), State: g.State().String(), Shards: []shardingCatalogShard{},
 				}
 				for _, sh := range g.Shards() {
 					tg.Shards = append(tg.Shards, shardingCatalogShard{ID: sh.ID(), Name: sh.Name(), State: sh.State().String()})
@@ -86,7 +84,7 @@ func shardingCatalogStatusOf(c *shardingcatalogcache.Cache) shardingCatalogStatu
 // handleShardingCatalog serves /debug/sharding-catalog as JSON.
 func (mg *Multigateway) handleShardingCatalog(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(shardingCatalogStatusOf(mg.shardingCatalog)); err != nil {
+	if err := json.NewEncoder(w).Encode(shardingCatalogStatusOf(mg.schemaCatalog.Sharding())); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }

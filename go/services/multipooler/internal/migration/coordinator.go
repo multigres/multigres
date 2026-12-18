@@ -69,6 +69,10 @@ type Coordinator struct {
 	// mu serializes state transitions so concurrent operator calls on the same
 	// migration cannot interleave phase writes.
 	mu sync.Mutex
+
+	// reverseSubOwnerChecked holds the migrations whose reverse subscription
+	// owner checkReverseSubscriptionOwner has already read. Guarded by mu.
+	reverseSubOwnerChecked map[int64]struct{}
 }
 
 // NewCoordinator builds a Coordinator over the given admin query service.
@@ -442,6 +446,12 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if !info.CanCreateSubscription {
 		c.logger.WarnContext(ctx, "source cannot create subscriptions; EXPORT (fail-back) will be unavailable for this migration",
 			"server_version_num", info.ServerVersionNum)
+	} else if err := checkFailbackTableOwner(src, info, resolvedTables); err != nil {
+		// The switch to EXPORT refuses these tables, which can be long after
+		// the IMPORT finished; say so now. The owners can still change before
+		// then, so the switch checks again.
+		c.logger.WarnContext(ctx, "EXPORT (fail-back) will be refused for these tables unless this is fixed first",
+			"server_version_num", info.ServerVersionNum, "error", err)
 	}
 
 	c.mu.Lock()
@@ -1304,13 +1314,15 @@ func (c *Coordinator) waitForCutoverReadiness(ctx context.Context, m *Migration,
 }
 
 // checkExportPreconditions fails fast, before any destructive drain/switch or
-// readiness wait, on the two EXPORT-direction preconditions: a target conninfo
-// must be configured for the reverse subscription, and the source must be able
-// to create a subscription (PG<16 without superuser cannot). Both are cheap,
-// local checks, so this always runs before the potentially long readiness-gate
-// wait in SetMigrationDirection — otherwise a misconfigured switch would only
-// surface after wasting opts.WaitTimeout polling live lag, or worse, mid-switch
-// after the current link has already been torn down.
+// readiness wait, on the EXPORT-direction preconditions: a target conninfo
+// must be configured for the reverse subscription, the source must be able
+// to create a subscription (PG<16 without superuser cannot), and before
+// PostgreSQL 16 the fail-back apply role must be able to apply to the tables
+// (see checkFailbackTableOwner). All are cheap, local checks, so this always
+// runs before the potentially long readiness-gate wait in SetMigrationDirection
+// — otherwise a misconfigured switch would only surface after wasting
+// opts.WaitTimeout polling live lag, or worse, mid-switch after the current
+// link has already been torn down.
 func (c *Coordinator) checkExportPreconditions(ctx context.Context, m *Migration) error {
 	if c.targetConnInfo == nil {
 		return errors.New("EXPORT direction is not configured (no target conninfo for the reverse subscription)")
@@ -1325,15 +1337,30 @@ func (c *Coordinator) checkExportPreconditions(ctx context.Context, m *Migration
 	if err != nil {
 		return err
 	}
+	defer src.close()
 	info, err := src.Info()
-	src.close()
 	if err != nil {
 		return err
 	}
 	if !info.CanCreateSubscription {
 		return fmt.Errorf("cannot switch to EXPORT: the source cannot create subscriptions (server_version_num %d) — needs superuser, or PostgreSQL 16+ with pg_create_subscription membership", info.ServerVersionNum)
 	}
+	if err := checkFailbackTableOwner(src, info, m.Tables); err != nil {
+		return fmt.Errorf("cannot switch to EXPORT: %w", err)
+	}
 	return nil
+}
+
+// checkFailbackTableOwner refuses, before PostgreSQL 16, tables the reverse
+// subscription cannot apply to (see FailbackTableOwner). Creating the reverse
+// subscription checks this again, but by then a switch has quiesced the
+// source and a reseed has dropped the old link, so callers check first.
+func checkFailbackTableOwner(src migrationSource, info *SourceInfo, tables []string) error {
+	if info.ServerVersionNum >= failbackApplyRoleBelowVersion {
+		return nil
+	}
+	_, _, err := src.FailbackTableOwner(tables)
+	return err
 }
 
 // checkReverseLinkCaughtUp blocks a switch back to IMPORT while the reverse
@@ -1708,7 +1735,7 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 		return err
 	}
 	defer src.close()
-	sub, pub := m.SubscriptionName(), m.PublicationName()
+	sub := m.SubscriptionName()
 
 	subExists, err := src.SubscriptionExists(sub)
 	if err != nil {
@@ -1720,6 +1747,7 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 	}
 
 	if subExists && slotReady {
+		c.checkReverseSubscriptionOwner(ctx, src, m, sub)
 		return c.refreshReverseLinkMarker(ctx, src, m, sub)
 	}
 
@@ -1743,7 +1771,84 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 	if err := unquiesceForReverseSubscription(src); err != nil {
 		return err
 	}
-	return src.CreateSubscription(sub, conninfo, pub, m.ReverseLinkError == reverseLinkReseedMarker, sub)
+	return createReverseSubscription(src, m, conninfo, m.ReverseLinkError == reverseLinkReseedMarker)
+}
+
+// failbackApplyRoleBelowVersion is the server_version_num from which the
+// reverse subscription no longer needs the fail-back apply role: PostgreSQL
+// 16 applies each change as the table's owner rather than the subscription's.
+const failbackApplyRoleBelowVersion = 160000
+
+// createReverseSubscription creates the EXPORT reverse subscription on the
+// source, attached to the pre-created slot of the same name. Before
+// PostgreSQL 16, apply runs every change as the subscription's owner, which
+// only a superuser can be when the subscription is created; so the
+// subscription is handed to the fail-back apply role, which is not one (see
+// EnsureFailbackApplyRole), unless superusers own all the tables. The DSN
+// role keeps it then, as it does on PostgreSQL 16+.
+func createReverseSubscription(src migrationSource, m *Migration, conninfo string, copyData bool) error {
+	info, err := src.Info()
+	if err != nil {
+		return err
+	}
+	applyRole := ""
+	if info.ServerVersionNum < failbackApplyRoleBelowVersion {
+		_, superuser, err := src.FailbackTableOwner(m.Tables)
+		if err != nil {
+			return err
+		}
+		if !superuser {
+			applyRole = m.FailbackApplyRoleName()
+			if err := src.EnsureFailbackApplyRole(applyRole, m.Tables); err != nil {
+				return err
+			}
+		}
+	}
+	sub := m.SubscriptionName()
+	return src.CreateSubscription(sub, conninfo, m.PublicationName(), copyData, sub, applyRole)
+}
+
+// checkReverseSubscriptionOwner warns when a reverse subscription on a source
+// older than PostgreSQL 16 applies changes as a superuser to tables that
+// superusers do not all own. A subscription created before the fail-back
+// apply role existed is owned by the superuser Multigres connects as; only a
+// new subscription is handed to the apply role. Switching to IMPORT and back
+// to EXPORT recreates it under the apply role without a copy, once the tables
+// pass FailbackTableOwner. Each migration is checked once while this
+// coordinator runs, and a failed read is left for the next tick. It never
+// fails the caller: the link itself works. Caller holds c.mu.
+func (c *Coordinator) checkReverseSubscriptionOwner(ctx context.Context, src migrationSource, m *Migration, sub string) {
+	if _, done := c.reverseSubOwnerChecked[m.ID]; done {
+		return
+	}
+	info, err := src.Info()
+	if err != nil {
+		return
+	}
+	if info.ServerVersionNum < failbackApplyRoleBelowVersion {
+		owner, super, err := src.SubscriptionOwner(sub)
+		if err != nil {
+			return
+		}
+		if super {
+			_, tablesSuper, err := src.FailbackTableOwner(m.Tables)
+			var refused *failbackTablesRefusedError
+			if err != nil && !errors.As(err, &refused) {
+				return
+			}
+			if !tablesSuper {
+				attrs := []any{"migration", m.ID, "subscription", sub, "owner", owner}
+				if refused != nil {
+					attrs = append(attrs, "tables_error", refused.Error())
+				}
+				c.logger.WarnContext(ctx, "reverse export subscription applies changes as a superuser; switch the migration to IMPORT and back to EXPORT to recreate it under the fail-back apply role", attrs...)
+			}
+		}
+	}
+	if c.reverseSubOwnerChecked == nil {
+		c.reverseSubOwnerChecked = make(map[int64]struct{})
+	}
+	c.reverseSubOwnerChecked[m.ID] = struct{}{}
 }
 
 // markReverseLinkDegraded records that the EXPORT reverse link is unusable and
@@ -1813,7 +1918,7 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 		return nil, err
 	}
 	defer src.close()
-	sub, pub := m.SubscriptionName(), m.PublicationName()
+	sub := m.SubscriptionName()
 
 	subExists, err := src.SubscriptionExists(sub)
 	if err != nil {
@@ -1826,6 +1931,16 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 
 	if subExists && slotReady {
 		return c.finalizeReverseLinkStatus(ctx, src, m, sub, false)
+	}
+
+	// Checked before anything is dropped: creating the new subscription would
+	// refuse these tables only once the old link is gone.
+	info, err := src.Info()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFailbackTableOwner(src, info, m.Tables); err != nil {
+		return nil, fmt.Errorf("cannot reseed the reverse export link: %w", err)
 	}
 
 	// Persist the marker before mutating anything: from here on a ready slot
@@ -1871,7 +1986,7 @@ func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projecti
 	if err := unquiesceForReverseSubscription(src); err != nil {
 		return nil, err
 	}
-	if err := src.CreateSubscription(sub, conninfo, pub, true, sub); err != nil {
+	if err := createReverseSubscription(src, m, conninfo, true); err != nil {
 		return nil, err
 	}
 	c.journal(ctx, m, JournalEventReseed, "operator-triggered reseed of the reverse export link")
@@ -2063,6 +2178,12 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 	if err := src.DropSubscription(sub); err != nil {
 		return "", err
 	}
+	// The fail-back apply role only existed to own that subscription. Failing
+	// to drop it must not hold up handing writes back to the source; teardown
+	// tries again.
+	if err := src.DropFailbackApplyRole(m.FailbackApplyRoleName()); err != nil {
+		c.logger.WarnContext(ctx, "drop fail-back apply role", "migration", m.ID, "error", err)
+	}
 	if err := c.target.DropPublication(ctx, pub); err != nil {
 		return "", err
 	}
@@ -2140,12 +2261,15 @@ func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction)
 			// ACTIVATE fully succeeds. The helper only restores a recorded quiesce.
 			c.restoreSourceConnect(ctx, m, src)
 			logErr("drop source publication", src.DropPublication(m.PublicationName()))
+			// Left behind if a switch back to IMPORT could not drop it.
+			logErr("drop fail-back apply role", src.DropFailbackApplyRole(m.FailbackApplyRoleName()))
 		}
 		return
 	}
 	// EXPORT: subscription (apply) on the source, publication (capture) on the target.
 	if src != nil {
 		logErr("drop source subscription", src.DropSubscription(m.SubscriptionName()))
+		logErr("drop fail-back apply role", src.DropFailbackApplyRole(m.FailbackApplyRoleName()))
 		// The ACTIVATE cutover revoked CONNECT from the app roles; the migration is
 		// being torn down, so restore their access to the now-standalone source.
 		c.restoreSourceConnect(ctx, m, src)

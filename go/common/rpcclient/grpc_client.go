@@ -295,7 +295,7 @@ func (c *Client) SetPostgresRestartsEnabled(ctx context.Context, pooler *cluster
 }
 
 //
-// Manager Service Methods - Routing Rules
+// Manager Service Methods - Sharding Catalog
 //
 
 // GetRoutingSnapshot reads the sharding catalog snapshot from the catalog primary pooler.
@@ -309,32 +309,6 @@ func (c *Client) GetRoutingSnapshot(ctx context.Context, pooler *clustermetadata
 	}()
 
 	return conn.managerClient.GetRoutingSnapshot(ctx, request)
-}
-
-// SetRoutingRules replaces every routing rule of an operation on the catalog primary pooler.
-func (c *Client) SetRoutingRules(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.SetRoutingRulesRequest) (*multipoolermanagerdatapb.SetRoutingRulesResponse, error) {
-	conn, closer, err := c.dialPersistent(ctx, pooler)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = closer()
-	}()
-
-	return conn.managerClient.SetRoutingRules(ctx, request)
-}
-
-// DeleteRoutingRules deletes every routing rule of an operation on the catalog primary pooler.
-func (c *Client) DeleteRoutingRules(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.DeleteRoutingRulesRequest) (*multipoolermanagerdatapb.DeleteRoutingRulesResponse, error) {
-	conn, closer, err := c.dialPersistent(ctx, pooler)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = closer()
-	}()
-
-	return conn.managerClient.DeleteRoutingRules(ctx, request)
 }
 
 // FenceScopes raises an operation's admission fences on a list of scopes on the catalog primary pooler.

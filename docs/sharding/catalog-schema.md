@@ -1,7 +1,7 @@
 # The sharding catalog schema
 
 The sharding catalog (tablegroups, shards, tables, shard indexes and keys,
-operations, named connections, routing rules, admission fences and their acks)
+operations, named connections, admission fences and their acks)
 lives in the `multigres` schema of the catalog shard, the `0-inf` shard of the
 `default` tablegroup (`constants.IsCatalogShard`). This page is for anyone who
 changes the catalog: how it is kept current, how to change it, what happens
@@ -57,14 +57,14 @@ a failed one.
 
 ## The parts and what each is for
 
-| Part                           | Holds                                                             | Changed by                               |
-| ------------------------------ | ----------------------------------------------------------------- | ---------------------------------------- |
-| `pg_catalog_declared.sql`      | The shape of every catalog table, view and function, as plain DDL | Editing it                               |
-| `catalogMigrations`            | Renames, and changes to rows (backfills, conversions, deletes)    | Appending a numbered entry               |
-| `catalogSeed`                  | The rows every catalog starts with                                | Appending an idempotent insert           |
-| `catalog_state.format_version` | How many migrations the catalog has applied                       | Appending a migration; never set by hand |
-| `catalogDefinitionHash`        | Whether a binary would apply exactly what was last applied        | Computed from the SQL above              |
-| `catalogEnsureRevision`        | The Go steps of the ensure, which no SQL text shows               | Bumping it when those steps change       |
+| Part                           | Holds                                                                                                      | Changed by                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `pg_catalog_declared.sql`      | The shape of every catalog table, view and function, as plain DDL                                          | Editing it                               |
+| `catalogMigrations`            | Renames, drops of whole tables, views and functions, and changes to rows (backfills, conversions, deletes) | Appending a numbered entry               |
+| `catalogSeed`                  | The rows every catalog starts with                                                                         | Appending an idempotent insert           |
+| `catalog_state.format_version` | How many migrations the catalog has applied                                                                | Appending a migration; never set by hand |
+| `catalogDefinitionHash`        | Whether a binary would apply exactly what was last applied                                                 | Computed from the SQL above              |
+| `catalogEnsureRevision`        | The Go steps of the ensure, which no SQL text shows                                                        | Bumping it when those steps change       |
 
 **The format** has three jobs: each migration runs once, in order; a binary
 leaves alone a catalog at a format newer than it knows; and the fast path
@@ -79,21 +79,23 @@ recorded the old hash never run the new code.
 
 ## How to change the catalog
 
-1. **A change of shape** (add, drop or change a table, column, constraint,
-   index, view or function) is an edit of `pg_catalog_declared.sql`, and
-   nothing else. Every catalog gets it at its next full ensure.
+1. **A change of shape** (add or change a table, view or function; add, drop
+   or change a column, constraint or index) is an edit of
+   `pg_catalog_declared.sql`, and nothing else. Every catalog gets it at its
+   next full ensure.
    - A new column on a table that can hold rows must be nullable or have a
      default.
    - A new key must be an identity column, never `serial`: schemadiff does not
      create sequences.
    - Keep the order of the existing statements: it fixes the names
-     PostgreSQL gave unnamed constraints, such as `routing_rule_check1`,
-     which deployed catalogs already have. Name the constraints of new tables.
+     PostgreSQL gave unnamed constraints, which deployed catalogs already
+     have. Name the constraints of new tables.
 2. **A row every catalog starts with** is an insert appended to `catalogSeed`.
    Never edit an existing entry: deployed catalogs have already run it, and
    its `WHERE NOT EXISTS` guard would skip the edit there, so only fresh
    catalogs would get it. `TestCatalogSchema_Golden` fails on such an edit.
-3. **A change the diff would make by losing data** also needs a migration,
+3. **A change the diff would make by losing data, or would not make at all,**
+   also needs a migration,
    appended to `catalogMigrations` in the same pull request as the edit of
    the declaration. Appending it bumps the format.
    - **A rename:** the diff would drop the old column and add an empty new
@@ -101,6 +103,9 @@ recorded the old hash never run the new code.
      before the convergence, so the diff finds the new name in place. They run
      before any table exists on a fresh shard, so they must be no-ops there
      (`IF EXISTS`).
+   - **A table, view or function to drop:** the diff keeps it, since it keeps
+     what the schema has beyond the catalog. Put the `DROP ... IF EXISTS` in
+     the migration's `statements`, as format 4 does for `routing_rule`.
    - **Rows to backfill, convert or delete:** put the SQL in the migration's
      `postStatements`, which run after the convergence and the seed. They must
      find nothing to do on a fresh shard.

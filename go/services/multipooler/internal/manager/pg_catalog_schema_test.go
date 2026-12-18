@@ -205,6 +205,22 @@ func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 	assert.Greater(t, slices.Index(queries, stmt), slices.Index(queries, convergeCatalogStubSQL))
 }
 
+// Format 4 drops routing_rule before the convergence, which would keep the
+// table, since the declaration no longer has it.
+func TestCatalogFormat4_DropsRoutingRules(t *testing.T) {
+	m := catalogMigrations[3]
+	require.Equal(t, 4, m.version)
+	assert.Equal(t, []string{"DROP TABLE IF EXISTS multigres.routing_rule"}, m.statements)
+	assert.Empty(t, m.postStatements)
+	assert.Equal(t, catalogRoutingChange, m.change, "older snapshots carried the rules")
+	assert.NotContains(t, catalogDeclaration, "routing_rule")
+
+	queries := recordCatalogEnsure(t, true, 3)
+	drop := slices.Index(queries, m.statements[0])
+	require.GreaterOrEqual(t, drop, 0)
+	assert.Less(t, drop, slices.Index(queries, convergeCatalogStubSQL))
+}
+
 func TestEnsureCatalogSchema_AtLatestConvergesAndSeeds(t *testing.T) {
 	queries := recordCatalogEnsure(t, true, latestCatalogFormat())
 
@@ -494,8 +510,10 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "a data migration fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, 1)
-				for _, m3 := range catalogMigrations[2].statements {
-					m.AddQueryPatternOnce(exactPattern(m3), mock.MakeQueryResult(nil, nil))
+				for _, mig := range catalogMigrations[2:] {
+					for _, stmt := range mig.statements {
+						m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
+					}
 				}
 				addCatalogConverge(m)
 				for _, stmt := range catalogSeed {

@@ -78,8 +78,6 @@ type FakeClient struct {
 	ReconcileFollowersResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.ReconcileFollowersResponse
 	SetPostgresRestartsEnabledResponses map[topoclient.ComponentID]*multipoolermanagerdatapb.SetPostgresRestartsEnabledResponse
 	GetRoutingSnapshotResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.GetRoutingSnapshotResponse
-	SetRoutingRulesResponses            map[topoclient.ComponentID]*multipoolermanagerdatapb.SetRoutingRulesResponse
-	DeleteRoutingRulesResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.DeleteRoutingRulesResponse
 	FenceScopesResponses                map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse
 	UnfenceScopesResponses              map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse
 	RefreshCatalogResponses             map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse
@@ -141,8 +139,6 @@ func NewFakeClient() *FakeClient {
 		ReconcileFollowersResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ReconcileFollowersResponse),
 		SetPostgresRestartsEnabledResponses: make(map[topoclient.ComponentID]*multipoolermanagerdatapb.SetPostgresRestartsEnabledResponse),
 		GetRoutingSnapshotResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.GetRoutingSnapshotResponse),
-		SetRoutingRulesResponses:            make(map[topoclient.ComponentID]*multipoolermanagerdatapb.SetRoutingRulesResponse),
-		DeleteRoutingRulesResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.DeleteRoutingRulesResponse),
 		FenceScopesResponses:                make(map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse),
 		UnfenceScopesResponses:              make(map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse),
 		RefreshCatalogResponses:             make(map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse),
@@ -585,7 +581,7 @@ func (f *FakeClient) SetPostgresRestartsEnabled(ctx context.Context, pooler *clu
 }
 
 //
-// Manager Service Methods - Routing Rules
+// Manager Service Methods - Sharding Catalog
 //
 
 func (f *FakeClient) GetRoutingSnapshot(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
@@ -602,38 +598,6 @@ func (f *FakeClient) GetRoutingSnapshot(ctx context.Context, pooler *clustermeta
 		return resp, nil
 	}
 	return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{}, nil
-}
-
-func (f *FakeClient) SetRoutingRules(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.SetRoutingRulesRequest) (*multipoolermanagerdatapb.SetRoutingRulesResponse, error) {
-	poolerID := f.getPoolerID(pooler)
-	f.logCall("SetRoutingRules", poolerID)
-
-	if err := f.checkError(poolerID); err != nil {
-		return nil, err
-	}
-
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if resp, ok := f.SetRoutingRulesResponses[poolerID]; ok {
-		return resp, nil
-	}
-	return &multipoolermanagerdatapb.SetRoutingRulesResponse{}, nil
-}
-
-func (f *FakeClient) DeleteRoutingRules(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.DeleteRoutingRulesRequest) (*multipoolermanagerdatapb.DeleteRoutingRulesResponse, error) {
-	poolerID := f.getPoolerID(pooler)
-	f.logCall("DeleteRoutingRules", poolerID)
-
-	if err := f.checkError(poolerID); err != nil {
-		return nil, err
-	}
-
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if resp, ok := f.DeleteRoutingRulesResponses[poolerID]; ok {
-		return resp, nil
-	}
-	return &multipoolermanagerdatapb.DeleteRoutingRulesResponse{}, nil
 }
 
 func (f *FakeClient) FenceScopes(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.FenceScopesRequest) (*multipoolermanagerdatapb.FenceScopesResponse, error) {

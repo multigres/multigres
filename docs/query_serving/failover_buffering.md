@@ -199,7 +199,7 @@ While an operation moves a target's data, its poolers can be fenced: they
 refuse new application work so that two placements of the same data never take
 writes at once. A primary pooler refuses fenced work with `MTF02` before
 running any of it, once it has read the fence from the catalog (see
-[how poolers enforce fences](../sharding/routing_rules.md#how-poolers-enforce-fences)).
+[how poolers enforce fences](../sharding/admission_fences.md#how-poolers-enforce-fences)).
 It stays `SERVING` while fenced, so nothing in the health stream changes and
 the failover buffer is not involved. A pooler also refuses with `MTF02` until
 it has read its fences, after it starts and each time it becomes primary, so a
@@ -207,10 +207,8 @@ failover's buffered statements can meet a new primary that has not read them
 yet; they are retried like any other fenced statement, below.
 
 A fenced shard never gets a new leader, so `MTF02` does not go through the
-failover buffer. Lifting a fence (a routing switch, a revert, an unfence) can
-change the statement's plan, not only its targets: table rules apply when a
-statement is planned. So the executor retries a fenced statement in every
-mode:
+failover buffer. Lifting a fence can change the statement's plan, not only
+its targets. So the executor retries a fenced statement in every mode:
 
 1. Wait until the sharding catalog cache's snapshot no longer has an admission
    fence on the target that refused it, on its shard or its whole tablegroup
@@ -298,13 +296,17 @@ which triggers a fetch at once, and returns at once when the installed
 snapshot is already past it). A pooler refuses only a claim lower than its own
 `plan_epoch`, so that is enough: a snapshot that catches up only part of the
 way is refused again, and the next wait is for one past it. The statement is then planned again, under the new
-`plan_epoch`. When the cache installs a snapshot whose `plan_epoch` is not
-the database's last one, it invalidates the whole plan cache before it wakes
-the waiting statements (`Executor.ObservePlanEpoch`), so the retry finds no
-plan of the older `plan_epoch`. A plan built while the snapshot was installed
-never enters the cache after the invalidation: the executor reads the plan
-cache's epoch and then the `plan_epoch` before planning, and the cache drops a
-plan read under an older cache epoch.
+`plan_epoch`. The executor reads the sharding catalog through the schema
+catalog cache (`schemacache.Cache`), which owns the sharding catalog cache:
+a plan records the `plan_epoch` of the database's `DatabaseSchema`, the
+snapshot the plan was built from. When a snapshot with another `plan_epoch`
+becomes the database's `DatabaseSchema`, the schema catalog cache invalidates
+the whole plan cache (`OnPlanEpochChange`, `Executor.InvalidatePlanCache`)
+before the waiting statements return, so the retry finds no plan of the older
+`plan_epoch`. A plan built while the snapshot was installed never enters the
+cache after the invalidation: the executor reads the plan cache's epoch and
+then the `plan_epoch` before planning, and the cache drops a plan read under
+an older cache epoch.
 
 ## Configuration
 

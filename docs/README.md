@@ -40,7 +40,7 @@ Browse the design and reference docs by area:
 - **[High availability](./ha/)** — consensus, failover, and the state model,
   plus the HA decision log.
 - **[Sharding](./sharding/)** — the sharding design, tablegroup operations
-  and DDL, routing rules, and [shard indexes](./sharding/shard-indexes.md).
+  and DDL, admission fences, and [shard indexes](./sharding/shard-indexes.md).
   [The catalog schema](./sharding/catalog-schema.md) covers how the sharding
   catalog is kept current, how to change it, and what is upgrade and
   downgrade safe.

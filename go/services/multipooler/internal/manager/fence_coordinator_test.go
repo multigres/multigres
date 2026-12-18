@@ -38,12 +38,12 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 )
 
-// fakeFenceStore is an in-memory fenceStore over a routingCatalog. Its
+// fakeFenceStore is an in-memory fenceStore over a shardingCatalog. Its
 // writes run the same planning as the catalog's (planFenceChange,
 // planFenceCommit, planFenceAbandon), each at the next routing version.
 type fakeFenceStore struct {
 	mu   sync.Mutex
-	cat  *routingCatalog
+	cat  *shardingCatalog
 	acks map[fenceAckKey]bool
 	// ackRules are the rules acks were sent under; an ack with none is sent
 	// under no rule. primaries are the shards' registered primaries.
@@ -162,7 +162,7 @@ func (s *fakeFenceStore) abandonFences(_ context.Context, operationID string, aw
 }
 
 // catFence returns the fence row of cat with id, or nil.
-func catFence(cat *routingCatalog, id int64) *catalogFence {
+func catFence(cat *shardingCatalog, id int64) *catalogFence {
 	for i := range cat.fences {
 		if cat.fences[i].fenceID == id {
 			return &cat.fences[i]
@@ -173,7 +173,7 @@ func catFence(cat *routingCatalog, id int64) *catalogFence {
 
 // snapshotOf returns cat as a validated snapshot, as loadCatalogSnapshot
 // reads it from the catalog tables.
-func snapshotOf(cat *routingCatalog) *shardingcatalog.Snapshot {
+func snapshotOf(cat *shardingCatalog) *shardingcatalog.Snapshot {
 	p := &shardingcatalogpb.Snapshot{}
 	for _, tg := range cat.tablegroups {
 		p.Tablegroups = append(p.Tablegroups, &shardingcatalogpb.TableGroup{
@@ -365,7 +365,7 @@ func (c *nudgeClient) requests() []*multipoolermanagerdatapb.RefreshCatalogReque
 }
 
 // coordinatorEnv is the catalog primary (default/0-inf) with a fake fence
-// store over testRoutingCatalog's layout, a routing primary in the topology
+// store over testShardingCatalog's layout, a routing primary in the topology
 // for every shard but its own, and a client whose refreshes ack, by default,
 // the refreshed shard at once.
 type coordinatorEnv struct {
@@ -462,7 +462,7 @@ func (env *coordinatorEnv) awaitReads(t *testing.T, from, n int) {
 	require.Eventually(t, func() bool { return env.store.readCount() >= from+n }, 5*time.Second, time.Millisecond)
 }
 
-// The orders tablegroup of testRoutingCatalog has three shards: 0-inf
+// The orders tablegroup of testShardingCatalog has three shards: 0-inf
 // active, and 0-80 and 80-inf preparing.
 var ordersShards = []int64{shardOrders, shardO0080, shardO80Inf}
 
@@ -1037,9 +1037,7 @@ func TestFenceScopes_ReshardScopesAtOneVersionEach(t *testing.T) {
 		if i >= len(sources) {
 			state = shardStatePreparing
 		}
-		kr, err := keyrange.ParseShardName(name)
-		require.NoError(t, err)
-		sh := &catalogShard{id: int64(60 + i), tablegroupID: tgEvents, name: name, state: state, keyRange: kr}
+		sh := &catalogShard{id: int64(60 + i), tablegroupID: tgEvents, name: name, state: state}
 		env.store.cat.shards[sh.id] = sh
 		env.addPrimary(t, sh, clustermetadatapb.PoolerServingStatus_SERVING)
 		scopes = append(scopes, fenceSpec("events", name))

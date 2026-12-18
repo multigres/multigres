@@ -1,70 +1,26 @@
-# Routing rules
+# Admission fences
 
-A routing rule overrides where a database's catalog sends traffic while an
-operation moves data: _traffic the catalog would send to X is served by Y_.
-Rules live in the database's catalog, on the primary of its `default`
-tablegroup, in `multigres.routing_rule`, and every rule belongs to the
-operation (`multigres.operation`) that created it. When no operation runs,
-there are no rules.
+An admission fence closes a scope of a database (a whole tablegroup, or one
+shard of it) to application work while the operation that owns it changes
+where the scope's traffic goes, so that no two placements of the same data
+accept writes at once. Fences live in the database's catalog, on the primary
+of its `default` tablegroup, and every fence belongs to the operation
+(`multigres.operation`) that raised it.
 
-This page describes what is implemented today: the rule table, how a rule
-change is validated, the admission fences a rule change requires, how rules
-and fences reach gateways in the catalog snapshot, and the RPCs that set and
-read them, and how primary poolers enforce fences. Gateways don't apply rules
-yet; that comes later.
-
-No code creates an operation that moves data yet: the only operations the
-catalog primary records are tablegroup creations, so the `import` and reshard
-operations this page refers to exist only as rows a caller of these RPCs would
-have to provide.
-
-## Rules
-
-A **shard rule** says that the routing identifiers of tablegroup `G` that fall
-in shard `S`'s range are served by `S`, a shard of tablegroup `G'`. It covers
-exactly its target shard's range. Rules apply at execute time, as a single hop:
-a rule's target is never routed again, and the planner keeps planning against
-the catalog.
-
-The `default` tablegroup holds the catalog and is never a rule's source, with
-one exception: an **import** may route `default` while no table is registered
-in it (`multigres.tablegroup_table` has no `default` rows). Until the gateway
-resolves objects, every statement goes to `default`, so this is how all of a
-database's traffic (tables, functions, sequences, `SELECT 1`, LISTEN/NOTIFY)
-reaches the import's source.
-
-Table rules (a table planned as a member of another tablegroup) are modeled in
-the catalog but not accepted yet.
-
-Every change replaces the whole rule set of one operation, in one catalog
-transaction that goes through `writeCatalog`, like every other catalog write.
-`writeCatalog` locks `multigres.catalog_state` before anything else; the rule
-write then checks the caller's expected routing version, validates the rule set
-the change leaves behind, and writes it; `writeCatalog` then checks the
-snapshot the write would commit, rules included, as gateways do, and advances
-`routing_version` (and `plan_epoch`, when the change can alter how a query is
-planned). A change that is already in effect writes nothing and returns the
-current version, so a retry is safe.
-
-Rules are part of the catalog snapshot that `GetRoutingSnapshot` serves, read
-in the same transaction as every other catalog entity, so two snapshots at the
-same `routing_version` carry the same rules. Gateways cache them with the rest
-of the snapshot.
+This page describes what is implemented today: the fence table, how fences
+are raised and lifted, how they reach gateways in the catalog snapshot, how
+primary poolers enforce them, and the RPCs that change them.
 
 Operations record the tablegroup they act on by catalog id
 (`request->>'tablegroup_id'`) and finish in state `done` or `failed`, as
 [tablegroup operations](tablegroup-operations.md) do; a cancelled operation
-ends `failed`. A finished operation may not change routing. While another
-operation has not finished on a tablegroup, such as its creation, no rule may
-route from or to it.
+ends `failed`. A finished operation may not raise fences.
 
-## Admission fences
+## Fences
 
-A rule must only change while both of its sides are **fenced**: closed to
-application work, so that no two placements of the same data accept writes at
-once. An admission fence belongs to an operation, like a rule, and lives in
-`multigres.admission_fence`. Its scope is a whole tablegroup or one shard of
-it. A scope has at most one fence, in one of two states:
+An admission fence lives in `multigres.admission_fence`. Its scope is a whole
+tablegroup or one shard of it. A scope has at most one fence, in one of two
+states:
 
 - `FENCING`: the fence is raised and closes its scope, but not every shard in
   it has acknowledged it yet.
@@ -170,7 +126,7 @@ for another.
 Scopes the operation holds no fence on are skipped by `UnfenceScopes`, and an
 unfence with nothing to lift returns the current version whatever version it
 passed. `FenceScopes` checks its expected version against the catalog's
-routing version, as rule changes do, but only when it has a fence to insert.
+routing version, but only when it has a fence to insert.
 `UnfenceScopes` checks it only against the fences it lifts: it fails if any of
 them was set after that version, so a delayed unfence cannot lift a fence
 raised again since, but unrelated catalog writes do not force a retry. Lifting
@@ -189,19 +145,9 @@ operation holds a fence on a scope that overlaps one in the list: a
 whole-tablegroup fence overlaps every shard fence of the tablegroup. A
 dropping tablegroup is deleted only once no fence is left on it.
 
-`SetRoutingRules` and `DeleteRoutingRules` require `FENCED` fences of the same
-operation on both sides of every rule the change inserts or removes (a delete
-changes where traffic goes as much as an insert):
-
-- the source tablegroup, by a fence on the whole tablegroup or on every active
-  shard of it that overlaps the rule's target shard;
-- the target, by a fence on the whole target tablegroup or on the target shard.
-
-A missing fence answers `FAILED_PRECONDITION` naming the scope that isn't
-fenced. A change that is already in effect needs no fences, so a retry after
-the operation unfenced still succeeds.
-
-Fences are part of the catalog snapshot, next to the rules.
+Fences are part of the catalog snapshot that `GetRoutingSnapshot` serves,
+read in the same transaction as every other catalog entity, so two snapshots
+at the same `routing_version` carry the same fences.
 
 ### How poolers enforce fences
 
@@ -327,17 +273,7 @@ The drain metrics (`mg.pooler.drain.*`) carry `reason=fence`, or
 `reason=failover` for the not-serving drain. A fence drain's outcome is
 `graceful`, `force_close` (it ended the work left), `failed` or `cancelled`.
 
-A fence closes only the poolers of its own scope. A rule `A → B` sends
-traffic planned for `A` to `B`'s poolers, so while it is in effect a fence on
-`A` alone stops none of that traffic. An operation that needs to stop traffic
-that a rule routes must fence the rule's target too, as a rule change already
-must (see `SetRoutingRules` above).
-
-`FenceScopes` still writes `FENCED` directly and refreshes no pooler, so until
-the caller has refreshed every pooler of every scope, the fence is not
-enforced everywhere. A later change makes `FenceScopes` write the whole list as
-`FENCING`, refresh and drain every pooler of every scope in parallel, and only
-then write the list as `FENCED`.
+A fence closes only the poolers of its own scope.
 
 When a statement is refused with `MTF02`, the gateway
 (`go/services/multigateway/executor/fence.go`) waits until its cached catalog
@@ -468,18 +404,18 @@ Rows with `acked = false` are the shards still missing an ack.
 The catalog primary serves the RPCs on its manager service; multiadmin
 forwards them to it.
 
-| Multiadmin RPC       | Multiadmin REST                                                                                        | Pooler RPC           |
-| -------------------- | ------------------------------------------------------------------------------------------------------ | -------------------- |
-| `GetRoutingRules`    | `GET /api/v1/databases/{database}/routing`                                                             | `GetRoutingSnapshot` |
-| `SetRoutingRules`    | `PUT /api/v1/databases/{database}/routing/operations/{operation_id}/rules`                             | `SetRoutingRules`    |
-| `DeleteRoutingRules` | `DELETE /api/v1/databases/{database}/routing/operations/{operation_id}/rules?expectedRoutingVersion=N` | `DeleteRoutingRules` |
-| `FenceScopes`        | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/fence`                            | `FenceScopes`        |
-| `UnfenceScopes`      | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/unfence`                          | `UnfenceScopes`      |
+| Multiadmin RPC       | Multiadmin REST                                                               | Pooler RPC           |
+| -------------------- | ----------------------------------------------------------------------------- | -------------------- |
+| `GetShardingCatalog` | `GET /api/v1/databases/{database}/sharding-catalog`                           | `GetRoutingSnapshot` |
+| `FenceScopes`        | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/fence`   | `FenceScopes`        |
+| `UnfenceScopes`      | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/unfence` | `UnfenceScopes`      |
 
-`GetRoutingRules` reads the catalog snapshot and returns its rules by name,
-with the `routing_version` a rule change is based on. Every catalog write
-advances that version, a new tablegroup as well as a rule change, so a change
-based on an older read fails and the caller reads again.
+`GetShardingCatalog` returns the catalog primary's whole snapshot: every
+tablegroup, shard, table, shard index, shard key and fence, by catalog id,
+with the catalog's `routingVersion` and `planEpoch`. A raise passes that
+`routingVersion` as its expected version; an unfence passes a version at
+which it read the fences it lifts. Every catalog write advances the routing
+version, so a raise based on an older read fails and the caller reads again.
 
 The fence RPCs name their scopes in the request body; an empty `shard` fences
 the whole tablegroup:
@@ -501,8 +437,8 @@ nor the catalog primary adds a deadline of its own, so a caller should set
 its own above that.
 
 Errors: a pooler that is not the catalog primary answers `UNAVAILABLE` to a
-rule or fence change (find the primary and retry); a stale expected version, a
-missing fence, a fence lifted while `FenceScopes` waited, or a change the
+fence change (find the primary and retry); a stale expected version, a fence
+lifted while `FenceScopes` waited, or a change the
 catalog does not allow answers `FAILED_PRECONDITION`; a malformed request
 answers `INVALID_ARGUMENT`; a `FenceScopes` whose shards did not all
 acknowledge in time answers `DEADLINE_EXCEEDED`.

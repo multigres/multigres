@@ -15,7 +15,10 @@
 package multipooler
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,8 +66,8 @@ func (c routingClients) fences(t *testing.T) (int64, []fenceState) {
 }
 
 // TestAdmissionFences_RPCs drives FenceScopes and UnfenceScopes against a
-// real catalog: an import fences both sides, sets its rule, deletes it and
-// unfences, with the snapshot showing the fences at each step; retries,
+// real catalog: an import fences both sides and unfences them, with the
+// snapshot showing the fences at each step; retries,
 // malformed lists, all-or-nothing refusals and overlapping fences of another
 // operation are checked on the way.
 //
@@ -97,7 +100,6 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 	base, fences := pc.fences(t)
 	require.Empty(t, fences)
 	version := base
-	importRule := []*mdpb.ShardRoutingRuleSpec{shardSpec("default", "srctg", "0-inf")}
 
 	t.Run("fence the source", func(t *testing.T) {
 		// FENCING at base+1, then FENCED at base+2 once default's primary
@@ -112,14 +114,6 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		assert.Equal(t, []fenceState{
 			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 2},
 		}, fences)
-
-		// The target is not fenced yet.
-		_, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: version,
-		})
-		require.Error(t, err)
-		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Contains(t, err.Error(), `shard "0-inf" of tablegroup "srctg" is not fenced by operation `+routingImportOp)
 	})
 
 	t.Run("refused fences", func(t *testing.T) {
@@ -154,17 +148,10 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		assert.Len(t, fences, 1)
 	})
 
-	t.Run("fence the target and set the rule", func(t *testing.T) {
+	t.Run("fence the target", func(t *testing.T) {
 		version = pc.fence(t, routingImportOp, version, fenceSpec("srctg", "0-inf"))
-		resp, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: version,
-		})
-		require.NoError(t, err)
-		version = resp.GetRoutingVersion()
-		assert.Equal(t, base+5, version)
+		assert.Equal(t, base+4, version)
 
-		snap := pc.snapshot(t)
-		require.Len(t, snap.GetRules(), 1)
 		_, fences := pc.fences(t)
 		assert.Equal(t, []fenceState{
 			{tablegroup: "default", operationID: routingImportOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: base + 2},
@@ -172,25 +159,11 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		}, fences)
 	})
 
-	t.Run("unfencing a side refuses deleting the rule until it is fenced again", func(t *testing.T) {
+	t.Run("unfence a side and fence it again", func(t *testing.T) {
 		version = pc.unfence(t, routingImportOp, version, fenceSpec("srctg", "0-inf"))
 		_, fences := pc.fences(t)
 		require.Len(t, fences, 1, "lifting a fence deletes its row")
 		assert.Equal(t, "default", fences[0].tablegroup)
-
-		_, err := pc.manager.DeleteRoutingRules(ctx, &mdpb.DeleteRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, ExpectedRoutingVersion: version,
-		})
-		require.Error(t, err)
-		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Contains(t, err.Error(), `shard "0-inf" of tablegroup "srctg" is not fenced`)
-
-		// A retry of the rule change that committed still succeeds.
-		resp, err := pc.manager.SetRoutingRules(ctx, &mdpb.SetRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, Rules: importRule, ExpectedRoutingVersion: base + 2,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, version, resp.GetRoutingVersion(), "a no-op needs no fences")
 
 		// Fencing again writes a new row at a new version.
 		version = pc.fence(t, routingImportOp, version, fenceSpec("srctg", "0-inf"))
@@ -202,7 +175,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 
 		// A delayed unfence, based on a version from before the fence was
 		// raised again, does not lift it.
-		_, err = pc.manager.UnfenceScopes(ctx, &mdpb.UnfenceScopesRequest{
+		_, err := pc.manager.UnfenceScopes(ctx, &mdpb.UnfenceScopesRequest{
 			Database: routingE2EDatabase, OperationId: routingImportOp, ExpectedRoutingVersion: version - 1,
 			Scopes: []*mdpb.FenceScopeSpec{fenceSpec("srctg", "0-inf")},
 		})
@@ -211,22 +184,12 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		assert.Contains(t, err.Error(), `the fence on shard "0-inf" of tablegroup "srctg" was set at routing version`)
 	})
 
-	t.Run("delete the rule and unfence", func(t *testing.T) {
+	t.Run("unfence both sides", func(t *testing.T) {
+		// Both sides are lifted in one call, at one version.
 		fenced := version
-		resp, err := pc.manager.DeleteRoutingRules(ctx, &mdpb.DeleteRoutingRulesRequest{
-			Database: routingE2EDatabase, OperationId: routingImportOp, ExpectedRoutingVersion: version,
-		})
-		require.NoError(t, err)
-		version = resp.GetRoutingVersion()
-		assert.Empty(t, pc.snapshot(t).GetRules())
-
-		// Both sides are lifted in one call, at one version. The lift is
-		// based on the version the fences were read at: the rule delete
-		// since does not force a retry.
-		deleted := version
 		both := []*mdpb.FenceScopeSpec{fenceSpec("default", ""), fenceSpec("srctg", "0-inf")}
 		version = pc.unfence(t, routingImportOp, fenced, both...)
-		assert.Equal(t, deleted+1, version)
+		assert.Equal(t, fenced+1, version)
 		// Unfencing again, or a scope never fenced, is a no-op.
 		assert.Equal(t, version, pc.unfence(t, routingImportOp, 0, both...))
 		assert.Equal(t, version, pc.unfence(t, routingImportOp, 0, fenceSpec("srctg", "")))
@@ -248,7 +211,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 		// srctg has no poolers and no provisioner claim, so once it is
 		// dropping the tablegroup loop deletes it, unless a fence still
 		// holds it.
-		fencedAt := pc.fence(t, routingFenceOtherOp, pc.snapshot(t).GetRoutingVersion(), fenceSpec("srctg", "0-inf"))
+		fencedAt := pc.fence(t, routingFenceOtherOp, pc.routingVersion(t), fenceSpec("srctg", "0-inf"))
 		_, err := db.ExecContext(ctx, `UPDATE multigres.tablegroup SET state = 'dropping' WHERE name = 'srctg'`)
 		require.NoError(t, err)
 		tablegroupGone := func() bool {
@@ -270,4 +233,105 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 			{tablegroup: "default", shard: "0-inf", operationID: routingFenceOtherOp, state: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, version: version},
 		}, fences, "the fence on default is untouched")
 	})
+}
+
+// TestAdmissionFences_WritersSerialize races two catalog writers on the
+// routing version against a real catalog: two operations raise fences on
+// disjoint scopes, both based on the same routing version. writeCatalog
+// takes the catalog_state row lock first, so they run one after the other:
+// exactly one commits, and the other then finds the version it advanced and
+// fails, writing nothing.
+//
+// Uses an isolated shard: it writes catalog rows.
+func TestAdmissionFences_WritersSerialize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping end-to-end tests in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("skipping: PostgreSQL binaries not found")
+	}
+
+	setup, cleanup := shardsetup.NewIsolated(t, shardsetup.WithMultipoolerCount(2))
+	defer cleanup()
+
+	primary := setup.GetPrimary(t)
+	pc := newRoutingClients(t, primary.Multipooler.GrpcPort)
+	db := connectToPostgresViaSocket(t, getPostgresSocketPath(primary.Pgctld.PoolerDir), primary.Pgctld.PgPort)
+	defer db.Close()
+	ctx := t.Context()
+
+	// Two operations, each with a tablegroup of one shard to fence. Neither
+	// tablegroup has poolers, so standInAcks acknowledges for them.
+	writers := []struct{ op, tg string }{
+		{"aaaaaaaa-0000-0000-0000-0000000000a1", "race_a"},
+		{"aaaaaaaa-0000-0000-0000-0000000000a2", "race_b"},
+	}
+	for _, w := range writers {
+		for _, stmt := range []string{
+			`INSERT INTO multigres.operation (operation_id, kind, state) VALUES ('` + w.op + `', 'reshard', 'preparing')`,
+			`INSERT INTO multigres.tablegroup (name, state) VALUES ('` + w.tg + `', 'active')`,
+			`INSERT INTO multigres.shard (tablegroup_id, shard_name, state)
+SELECT tablegroup_id, '0-inf', 'active' FROM multigres.tablegroup WHERE name = '` + w.tg + `'`,
+		} {
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+	}
+	base := pc.routingVersion(t)
+
+	// Hold the catalog_state lock so both writers block on it, then let them
+	// go: the first to get it commits its FENCING fence at base+1, and the
+	// second then reads base+1 and must fail its expected version of base.
+	lockTx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = lockTx.Rollback() }()
+	_, err = lockTx.ExecContext(ctx, `SELECT 1 FROM multigres.catalog_state FOR UPDATE`)
+	require.NoError(t, err)
+
+	ackCtx, stopAcks := context.WithCancel(ctx)
+	defer stopAcks()
+	var wg sync.WaitGroup
+	errs := make([]error, len(writers))
+	for i, w := range writers {
+		go pc.standInAcks(ackCtx, w.op)
+		wg.Go(func() {
+			_, errs[i] = pc.manager.FenceScopes(ctx, &mdpb.FenceScopesRequest{
+				Database: routingE2EDatabase, OperationId: w.op, ExpectedRoutingVersion: base,
+				Scopes: []*mdpb.FenceScopeSpec{fenceSpec(w.tg, "")},
+			})
+		})
+	}
+	waitForCatalogStateWaiters(t, db, 2)
+	require.NoError(t, lockTx.Rollback())
+	wg.Wait()
+
+	var winner string
+	for i, err := range errs {
+		if err == nil {
+			require.Empty(t, winner, "exactly one writer commits: %v", errs)
+			winner = writers[i].tg
+			continue
+		}
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err), "error: %v", err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("routing version is %d, expected %d", base+1, base))
+	}
+	require.NotEmpty(t, winner, "exactly one writer commits: %v", errs)
+
+	v, fences := pc.fences(t)
+	assert.Equal(t, base+2, v, "the winner's FENCING and FENCED writes; the loser wrote nothing")
+	require.Len(t, fences, 1)
+	assert.Equal(t, winner, fences[0].tablegroup)
+	assert.Equal(t, shardingcatalogpb.FenceState_FENCE_STATE_FENCED, fences[0].state)
+}
+
+// waitForCatalogStateWaiters waits until n sessions are blocked taking the
+// catalog_state row lock of a catalog write.
+func waitForCatalogStateWaiters(t *testing.T, db *sql.DB, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := db.QueryRow(`SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%FROM multigres.catalog_state FOR UPDATE%'`).Scan(&waiting)
+		return err == nil && waiting >= n
+	}, 10*time.Second, 50*time.Millisecond, "both writers should wait for the catalog_state lock")
 }

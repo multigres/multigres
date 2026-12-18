@@ -214,7 +214,7 @@ func TestFenceNudgeTarget(t *testing.T) {
 }
 
 func TestReadFenceAcksAndShardPrimaries(t *testing.T) {
-	tx := newFakeRoutingTx()
+	tx := newFakeCatalogTx()
 	tx.results[selectFenceAcksSQL] = mock.MakeQueryResult([]string{"fence_id", "shard_id", "coordinator_term", "leader_subterm"},
 		[][]any{{7, 41, 2, 3}, {7, 42, nil, nil}})
 	tx.results[selectShardPrimariesSQL] = mock.MakeQueryResult([]string{"shard_id", "coordinator_term", "leader_subterm", "pooler_id"},

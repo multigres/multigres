@@ -228,13 +228,8 @@ or without it.
 managed one, as PostgreSQL's `DROP TABLE` refuses a foreign table: `INVALID_ARGUMENT`, with a `wrong_object_type` (`42809`) diagnostic
 that names the statement to use, which the gateway returns as it is.
 
-Both also refuse the default tablegroup, any tablegroup that
-contains tables, and any tablegroup a routing rule names as its source or
-target, with `FAILED_PRECONDITION`. A rule means an operation still sends
-traffic from or to the tablegroup, and its foreign keys would keep the rows
-from being deleted; the rule's owner removes it first (`DeleteRoutingRules`).
-Rule writes take the same `catalog_state` lock and refuse a dropping
-tablegroup, so no rule can appear after the drop is recorded.
+Both also refuse the default tablegroup and any tablegroup that contains
+tables, with `FAILED_PRECONDITION`.
 
 The default tablegroup is seeded `active` at catalog creation, so creating it
 is `ALREADY_EXISTS` like any other active tablegroup.

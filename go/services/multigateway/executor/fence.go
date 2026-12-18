@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
+	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 )
 
 // A pooler whose target an operation has fenced refuses new application work
@@ -56,33 +57,44 @@ import (
 // a pooler refuses only a claim lower than its own. A snapshot that catches up
 // only part of the way is refused again, and the next wait is for one past it.
 
-// RoutingSnapshots is the routing snapshots a refused statement waits on, and
-// whose plan_epoch a plan records: the gateway's sharding catalog cache.
-type RoutingSnapshots interface {
+// Catalog is what the executor reads of the sharding catalog: each
+// database's current DatabaseSchema, whose snapshot a plan records the
+// plan_epoch of, the waits of a refused statement, and when a plan_epoch
+// changes. It is the gateway's schema catalog cache (schemacache.Cache).
+type Catalog interface {
+	// Database returns the database's current schema and sharding catalog
+	// snapshot. It fetches nothing, and fails while the database's snapshot
+	// is not loaded yet.
+	Database(name string) (*schemacache.DatabaseSchema, error)
+
 	// WaitForUnfenced fetches the database's snapshot and returns once the
 	// installed one has no admission fence on shard of tableGroup, or with
 	// ctx's error when ctx ends first.
 	WaitForUnfenced(ctx context.Context, database, tableGroup, shard string) error
 
 	// WaitForPlanEpoch fetches the database's snapshot and returns once the
-	// installed one's plan_epoch is planEpoch or higher, or with ctx's error
-	// when ctx ends first.
+	// installed one's plan_epoch is planEpoch or higher and the plan cache has
+	// been invalidated for it, or with ctx's error when ctx ends first.
 	WaitForPlanEpoch(ctx context.Context, database string, planEpoch int64) error
 
-	// PlanEpoch returns the plan_epoch of the database's installed snapshot,
-	// and false when none is installed. It fetches nothing.
-	PlanEpoch(database string) (int64, bool)
+	// OnPlanEpochChange registers f, called each time a database's
+	// DatabaseSchema becomes one with another plan_epoch, or its first, once
+	// it is current and before WaitForPlanEpoch's waiters for it return.
+	OnPlanEpochChange(f func())
 }
 
 // currentPlanEpoch is the plan_epoch a plan of a statement on database built
-// now records: the installed snapshot's, 0 (no claim) when there is none or
-// the executor has no routing snapshots (minigres).
+// now records: that of the database's current DatabaseSchema, 0 (no claim)
+// when it is not loaded yet or the executor has no catalog (minigres).
 func (e *Executor) currentPlanEpoch(database string) int64 {
-	if e.routingSnapshots == nil {
+	if e.catalog == nil {
 		return 0
 	}
-	epoch, _ := e.routingSnapshots.PlanEpoch(database)
-	return epoch
+	schema, err := e.catalog.Database(database)
+	if err != nil {
+		return 0
+	}
+	return schema.Version().PlanEpoch
 }
 
 // refusedBeforeRunning reports whether err is a pooler's refusal of a call
@@ -102,19 +114,6 @@ var (
 	fenceRetryBaseDelay = 10 * time.Millisecond
 	fenceRetryMaxDelay  = 250 * time.Millisecond
 )
-
-// SetFenceRetry sets the routing snapshots a refused statement waits on and
-// plans record the plan_epoch of, and window, which bounds the total wait of
-// one statement. A window that is not positive means a refused statement is
-// retried once, and only when the installed snapshot already shows its fence
-// lifted, or its plan_epoch caught up. Must be called before connections are
-// accepted. Without it statements run once and plans record plan_epoch 0: a
-// gateway with a single pooler (minigres) has nothing an operation could
-// fence or move.
-func (e *Executor) SetFenceRetry(snapshots RoutingSnapshots, window time.Duration) {
-	e.routingSnapshots = snapshots
-	e.fenceWaitWindow = window
-}
 
 // Fence retry outcomes, the outcome attribute of mg.executor.fence.wait.duration,
 // which records MTF02 and MTF03 retries alike.
@@ -151,8 +150,8 @@ const (
 // retry; one that does not can still meet a pooler that has not caught up
 // with it, which the backoff waits out. The waits share one fence window,
 // which is the only bound. When the window runs out the last refusal (MTF02
-// or MTF03) is returned, which tells the client to retry. Without routing snapshots (see
-// SetFenceRetry) the statement runs once.
+// or MTF03) is returned, which tells the client to retry. Without a catalog
+// (see SetCatalog) the statement runs once.
 func (e *Executor) runFenced(
 	ctx context.Context,
 	conn *server.Conn,
@@ -160,8 +159,8 @@ func (e *Executor) runFenced(
 	callback func(context.Context, *sqltypes.Result) error,
 	attempt func(exec engine.IExecute, callback func(context.Context, *sqltypes.Result) error) error,
 ) error {
-	snapshots := e.routingSnapshots
-	if snapshots == nil {
+	catalog := e.catalog
+	if catalog == nil {
 		return attempt(e.exec, callback)
 	}
 	database := conn.Database()
@@ -208,11 +207,11 @@ func (e *Executor) runFenced(
 		if mterrors.IsErrorCode(err, mterrors.MTF03.ID) {
 			e.logger.DebugContext(ctx, "statement was planned under an older catalog; waiting for a newer plan_epoch",
 				"database", database, "tablegroup", guard.refusedTableGroup, "shard", guard.refusedShard, "plan_epoch", guard.refusedPlanEpoch)
-			werr = snapshots.WaitForPlanEpoch(waitCtx, database, guard.refusedPlanEpoch+1)
+			werr = catalog.WaitForPlanEpoch(waitCtx, database, guard.refusedPlanEpoch+1)
 		} else {
 			e.logger.DebugContext(ctx, "statement was fenced; waiting for the fence to lift",
 				"database", database, "tablegroup", guard.refusedTableGroup, "shard", guard.refusedShard)
-			werr = snapshots.WaitForUnfenced(waitCtx, database, guard.refusedTableGroup, guard.refusedShard)
+			werr = catalog.WaitForUnfenced(waitCtx, database, guard.refusedTableGroup, guard.refusedShard)
 		}
 		if werr != nil {
 			return waitEnded(werr)
