@@ -39,7 +39,7 @@ tags:
     name: migrations
   - description: Stored source connections for table migrations.
     name: connections
-  - description: Routing rules that send a database's traffic elsewhere while an operation moves its data.
+  - description: Admission fences that close tablegroups or shards to application work during an operation.
     name: routing
 paths:
   /api/v1/backups:
@@ -489,39 +489,6 @@ paths:
       summary: List database names
       tags:
         - databases
-  /api/v1/databases/{database}/routing:
-    get:
-      description: |-
-        GetRoutingRules returns a database's routing rules by name, with the
-         routing version a rule change is based on. It reads the catalog
-         primary's sharding catalog snapshot.
-      operationId: multiadmin.MultiadminService.GetRoutingRules
-      parameters:
-        - description: database is the database whose catalog holds the rules.
-          in: path
-          name: database
-          required: true
-          schema:
-            title: database
-            type: string
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/multiadmin.GetRoutingRulesResponse'
-          description: Success
-        "400":
-          $ref: '#/components/responses/RPCError'
-        "401":
-          $ref: '#/components/responses/RPCError'
-        "404":
-          $ref: '#/components/responses/RPCError'
-        default:
-          $ref: '#/components/responses/RPCError'
-      summary: Get a database's routing rules
-      tags:
-        - routing
   /api/v1/databases/{database}/routing/operations/{operation_id}/fence:
     post:
       description: |-
@@ -610,121 +577,6 @@ paths:
       summary: Fence scopes for an operation
       tags:
         - routing
-  /api/v1/databases/{database}/routing/operations/{operation_id}/rules:
-    delete:
-      description: DeleteRoutingRules deletes every routing rule of an operation.
-      operationId: multiadmin.MultiadminService.DeleteRoutingRules
-      parameters:
-        - description: database must be the database the pooler serves.
-          in: path
-          name: database
-          required: true
-          schema:
-            title: database
-            type: string
-        - description: operation_id is the operation that owns the rules (a UUID).
-          in: path
-          name: operation_id
-          required: true
-          schema:
-            title: operation_id
-            type: string
-        - description: |-
-            expected_routing_version is the routing version the change is based on.
-             Deleting the rules of an operation that has none succeeds whatever its
-             value.
-          in: query
-          name: expectedRoutingVersion
-          schema:
-            pattern: ^-?[0-9]+$
-            title: expected_routing_version
-            type: string
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/multipoolermanagerdata.DeleteRoutingRulesResponse'
-          description: Success
-        "400":
-          $ref: '#/components/responses/RPCError'
-        "401":
-          $ref: '#/components/responses/RPCError'
-        "404":
-          $ref: '#/components/responses/RPCError'
-        default:
-          $ref: '#/components/responses/RPCError'
-      summary: Delete an operation's routing rules
-      tags:
-        - routing
-    put:
-      description: |-
-        SetRoutingRules replaces every routing rule of an operation. A change
-         already in effect succeeds without changing the routing version.
-      operationId: multiadmin.MultiadminService.SetRoutingRules
-      parameters:
-        - description: database must be the database the pooler serves.
-          in: path
-          name: database
-          required: true
-          schema:
-            title: database
-            type: string
-        - description: |-
-            operation_id is the operation that owns the rules (a UUID). It must exist
-             and not have finished: its state is neither done nor failed (see
-             OperationState).
-          in: path
-          name: operation_id
-          required: true
-          schema:
-            title: operation_id
-            type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              additionalProperties: false
-              description: SetRoutingRulesRequest replaces every routing rule of an operation.
-              properties:
-                expectedRoutingVersion:
-                  description: |-
-                    expected_routing_version is the routing version the change is based on,
-                     as GetRoutingSnapshot returned it. Every catalog write advances the
-                     version, so a change fails if anything changed since it was read. A
-                     change already in effect succeeds whatever its value.
-                  pattern: ^-?[0-9]+$
-                  title: expected_routing_version
-                  type: string
-                rules:
-                  description: |-
-                    rules are the operation's new rules. Shard rules only for now. No other
-                     unfinished operation may act on a tablegroup they route from or to.
-                  items:
-                    $ref: '#/components/schemas/multipoolermanagerdata.ShardRoutingRuleSpec'
-                  title: rules
-                  type: array
-              title: SetRoutingRulesRequest
-              type: object
-        required: true
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/multipoolermanagerdata.SetRoutingRulesResponse'
-          description: Success
-        "400":
-          $ref: '#/components/responses/RPCError'
-        "401":
-          $ref: '#/components/responses/RPCError'
-        "404":
-          $ref: '#/components/responses/RPCError'
-        default:
-          $ref: '#/components/responses/RPCError'
-      summary: Set an operation's routing rules
-      tags:
-        - routing
   /api/v1/databases/{database}/routing/operations/{operation_id}/unfence:
     post:
       description: |-
@@ -795,6 +647,42 @@ paths:
         default:
           $ref: '#/components/responses/RPCError'
       summary: Lift an operation's fences on scopes
+      tags:
+        - routing
+  /api/v1/databases/{database}/sharding-catalog:
+    get:
+      description: |-
+        GetShardingCatalog returns a database's whole sharding catalog, read in
+         one transaction on its catalog primary: every tablegroup, shard, table,
+         shard index, shard key and admission fence, with the catalog's
+         routing_version and plan_epoch. A fence change is based on the
+         routing_version it returns (FenceScopesRequest.expected_routing_version),
+         and an unfence on the versions of the fences it lifts.
+      operationId: multiadmin.MultiadminService.GetShardingCatalog
+      parameters:
+        - description: database is the database whose catalog to read.
+          in: path
+          name: database
+          required: true
+          schema:
+            title: database
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/shardingcatalog.Snapshot'
+          description: Success
+        "400":
+          $ref: '#/components/responses/RPCError'
+        "401":
+          $ref: '#/components/responses/RPCError'
+        "404":
+          $ref: '#/components/responses/RPCError'
+        default:
+          $ref: '#/components/responses/RPCError'
+      summary: Get a database's sharding catalog
       tags:
         - routing
   /api/v1/databases/{database}/tablegroups:
@@ -3974,33 +3862,6 @@ components:
           type: array
       title: GetPoolersResponse
       type: object
-    multiadmin.GetRoutingRulesResponse:
-      additionalProperties: false
-      description: |-
-        GetRoutingRulesResponse is a database's routing rules, read from one
-         snapshot of its catalog.
-      properties:
-        planEpoch:
-          description: plan_epoch advances when the inputs of query plans change.
-          pattern: ^-?[0-9]+$
-          title: plan_epoch
-          type: string
-        routingVersion:
-          description: |-
-            routing_version is the catalog's routing version. It advances with every
-             change to the catalog's contents, rule or not, so a rule change based on
-             it fails if anything changed since it was read.
-          pattern: ^-?[0-9]+$
-          title: routing_version
-          type: string
-        rules:
-          description: rules are the routing rules, in rule_id order.
-          items:
-            $ref: '#/components/schemas/multiadmin.RoutingRule'
-          title: rules
-          type: array
-      title: GetRoutingRulesResponse
-      type: object
     multiadmin.JobStatus:
       description: JobStatus indicates the current state of an async job
       enum:
@@ -4029,72 +3890,6 @@ components:
           title: table_groups
           type: array
       title: ListDesiredTableGroupsResponse
-      type: object
-    multiadmin.RoutingRule:
-      additionalProperties: false
-      description: |-
-        RoutingRule is one routing rule, with the names a gateway routes by:
-         traffic the catalog would send to the source is served by the target while
-         the owning operation runs.
-      properties:
-        createdVersion:
-          description: created_version is the routing version that introduced the rule.
-          pattern: ^-?[0-9]+$
-          title: created_version
-          type: string
-        fromTable:
-          $ref: '#/components/schemas/multiadmin.RoutingTableName'
-          description: from_table is the overridden table. Set only for table rules.
-          title: from_table
-        fromTablegroup:
-          description: from_tablegroup is the tablegroup whose traffic the rule overrides.
-          title: from_tablegroup
-          type: string
-        operationId:
-          description: operation_id is the operation that owns the rule (a UUID).
-          title: operation_id
-          type: string
-        ruleId:
-          description: rule_id identifies the rule within its database's catalog.
-          pattern: ^-?[0-9]+$
-          title: rule_id
-          type: string
-        scope:
-          $ref: '#/components/schemas/shardingcatalog.RoutingRuleScope'
-          title: scope
-        toKeyRange:
-          $ref: '#/components/schemas/clustermetadata.KeyRange'
-          description: to_key_range is to_shard's key range. An unset start or end is unbounded.
-          title: to_key_range
-        toShard:
-          description: |-
-            to_shard is the shard that serves the traffic. Set only for shard rules;
-             the rule covers exactly this shard's range.
-          title: to_shard
-          type: string
-        toShardKey:
-          description: |-
-            to_shard_key is the name of the table's shard key in the target
-             tablegroup. Set only for table rules that change the key.
-          title: to_shard_key
-          type: string
-        toTablegroup:
-          description: to_tablegroup is the tablegroup that serves the traffic.
-          title: to_tablegroup
-          type: string
-      title: RoutingRule
-      type: object
-    multiadmin.RoutingTableName:
-      additionalProperties: false
-      description: RoutingTableName names a table by schema and name.
-      properties:
-        name:
-          title: name
-          type: string
-        schema:
-          title: schema
-          type: string
-      title: RoutingTableName
       type: object
     multiadmin.SetPostgresRestartsEnabledResponse:
       additionalProperties: false
@@ -4351,21 +4146,11 @@ components:
           type: array
       title: QueryStatSnapshot
       type: object
-    multipoolermanagerdata.DeleteRoutingRulesResponse:
-      additionalProperties: false
-      description: DeleteRoutingRulesResponse returns the routing version after the change.
-      properties:
-        routingVersion:
-          pattern: ^-?[0-9]+$
-          title: routing_version
-          type: string
-      title: DeleteRoutingRulesResponse
-      type: object
     multipoolermanagerdata.FenceScopeSpec:
       additionalProperties: false
       description: |-
-        FenceScopeSpec names the scope of an admission fence by name, as
-         ShardRoutingRuleSpec names a rule: a whole tablegroup, or one shard of it.
+        FenceScopeSpec names the scope of an admission fence by name: a whole
+         tablegroup, or one shard of it.
       properties:
         shard:
           description: |-
@@ -4502,34 +4287,6 @@ components:
           description: Synchronous replication configuration (parsed from synchronous_standby_names and synchronous_commit)
           title: sync_replication_config
       title: PrimaryStatus
-      type: object
-    multipoolermanagerdata.SetRoutingRulesResponse:
-      additionalProperties: false
-      description: SetRoutingRulesResponse returns the routing version after the change.
-      properties:
-        routingVersion:
-          pattern: ^-?[0-9]+$
-          title: routing_version
-          type: string
-      title: SetRoutingRulesResponse
-      type: object
-    multipoolermanagerdata.ShardRoutingRuleSpec:
-      additionalProperties: false
-      description: |-
-        ShardRoutingRuleSpec requests a shard rule by name: the routing identifiers
-         of from_tablegroup in to_shard's range are served by to_shard of
-         to_tablegroup.
-      properties:
-        fromTablegroup:
-          title: from_tablegroup
-          type: string
-        toShard:
-          title: to_shard
-          type: string
-        toTablegroup:
-          title: to_tablegroup
-          type: string
-      title: ShardRoutingRuleSpec
       type: object
     multipoolermanagerdata.StandbyReplicationStatus:
       additionalProperties: false
@@ -4803,14 +4560,273 @@ components:
           type: string
       title: UnfenceScopesResponse
       type: object
-    shardingcatalog.RoutingRuleScope:
-      description: RoutingRuleScope says what a routing rule moves.
+    shardingcatalog.Fence:
+      additionalProperties: false
+      description: |-
+        Fence is an admission fence: a scope of a tablegroup that the operation
+         owning the fence closes to application work while it changes where the
+         scope's traffic goes. A scope holds at most one fence, and a lifted fence
+         is removed from the catalog.
+      properties:
+        fenceId:
+          pattern: ^-?[0-9]+$
+          title: fence_id
+          type: string
+        operationId:
+          description: operation_id is the uuid of the operation that owns the fence.
+          title: operation_id
+          type: string
+        shardId:
+          description: |-
+            shard_id is the fenced shard of tablegroup_id; unset fences the whole
+             tablegroup.
+          pattern: ^-?[0-9]+$
+          title: shard_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.FenceState'
+          title: state
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+        version:
+          description: version is the routing_version the fence was set at.
+          pattern: ^-?[0-9]+$
+          title: version
+          type: string
+      title: Fence
+      type: object
+    shardingcatalog.FenceState:
+      description: |-
+        FenceState is the state of an admission fence. A reader treats a state it
+         does not know, including UNSPECIFIED, as an invalid snapshot.
       enum:
-        - ROUTING_RULE_SCOPE_UNSPECIFIED
-        - ROUTING_RULE_SCOPE_TABLEGROUP
-        - ROUTING_RULE_SCOPE_TABLE
-      title: RoutingRuleScope
+        - FENCE_STATE_UNSPECIFIED
+        - FENCE_STATE_FENCING
+        - FENCE_STATE_FENCED
+      title: FenceState
       type: string
+    shardingcatalog.Shard:
+      additionalProperties: false
+      description: Shard is one key range of a tablegroup.
+      properties:
+        keyRange:
+          $ref: '#/components/schemas/clustermetadata.KeyRange'
+          description: |-
+            key_range is the range of routing identifiers the shard owns. An empty
+             start is the start of the keyspace; an empty end is the end (exclusive).
+          title: key_range
+        name:
+          description: name is the canonical name of key_range, e.g. "0-80" or "80-inf".
+          title: name
+          type: string
+        shardId:
+          pattern: ^-?[0-9]+$
+          title: shard_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.ShardState'
+          title: state
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+      title: Shard
+      type: object
+    shardingcatalog.ShardIndex:
+      additionalProperties: false
+      description: |-
+        ShardIndex is a database-wide, named way to compute a routing identifier
+         from column values.
+      properties:
+        name:
+          title: name
+          type: string
+        params:
+          description: |-
+            params is the type's settings as a JSON object, exactly as the catalog
+             stores it. It is text rather than a google.protobuf.Struct because Struct
+             carries every number as a double, which would lose precision in integer
+             settings, and because only the code for the given type knows its shape.
+          title: params
+          type: string
+        shardIndexId:
+          pattern: ^-?[0-9]+$
+          title: shard_index_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.ShardIndexState'
+          title: state
+        type:
+          description: |-
+            type is the shard index type, e.g. "hash" or "lookup". Users can define
+             their own types, so it is free text.
+          title: type
+          type: string
+      title: ShardIndex
+      type: object
+    shardingcatalog.ShardIndexState:
+      description: ShardIndexState is the lifecycle state of a shard index.
+      enum:
+        - SHARD_INDEX_STATE_UNSPECIFIED
+        - SHARD_INDEX_STATE_PREPARING
+        - SHARD_INDEX_STATE_ACTIVE
+        - SHARD_INDEX_STATE_RETIRED
+      title: ShardIndexState
+      type: string
+    shardingcatalog.ShardKey:
+      additionalProperties: false
+      description: ShardKey binds a table's columns to a shard index.
+      properties:
+        columns:
+          description: columns are the key's column names, in key order.
+          items:
+            type: string
+          title: columns
+          type: array
+        name:
+          title: name
+          type: string
+        role:
+          $ref: '#/components/schemas/shardingcatalog.ShardKeyRole'
+          title: role
+        shardIndexId:
+          pattern: ^-?[0-9]+$
+          title: shard_index_id
+          type: string
+        shardKeyId:
+          pattern: ^-?[0-9]+$
+          title: shard_key_id
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.ShardKeyState'
+          title: state
+        tableId:
+          pattern: ^-?[0-9]+$
+          title: table_id
+          type: string
+      title: ShardKey
+      type: object
+    shardingcatalog.ShardKeyRole:
+      description: ShardKeyRole says what a shard key is for.
+      enum:
+        - SHARD_KEY_ROLE_UNSPECIFIED
+        - SHARD_KEY_ROLE_PRIMARY
+        - SHARD_KEY_ROLE_SECONDARY
+      title: ShardKeyRole
+      type: string
+    shardingcatalog.ShardKeyState:
+      description: ShardKeyState is the lifecycle state of a shard key.
+      enum:
+        - SHARD_KEY_STATE_UNSPECIFIED
+        - SHARD_KEY_STATE_PREPARING
+        - SHARD_KEY_STATE_ACTIVE
+        - SHARD_KEY_STATE_RETIRED
+      title: ShardKeyState
+      type: string
+    shardingcatalog.ShardState:
+      description: ShardState is the lifecycle state of a shard.
+      enum:
+        - SHARD_STATE_UNSPECIFIED
+        - SHARD_STATE_PREPARING
+        - SHARD_STATE_ACTIVE
+        - SHARD_STATE_RETIRED
+      title: ShardState
+      type: string
+    shardingcatalog.Snapshot:
+      additionalProperties: false
+      description: |-
+        Snapshot is the whole sharding catalog of one database, read in a single
+         transaction. Entities in every state are included; a reader decides which
+         ones it uses. References between entities are by id.
+      properties:
+        fences:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Fence'
+          title: fences
+          type: array
+        planEpoch:
+          description: |-
+            plan_epoch advances with every catalog change that can change how an
+             existing query is planned, so a reader invalidates cached plans when it
+             moves. Every such change also advances routing_version.
+          pattern: ^-?[0-9]+$
+          title: plan_epoch
+          type: string
+        routingVersion:
+          description: |-
+            routing_version advances with every catalog change that alters a
+             snapshot. Two snapshots of the same database with the same
+             routing_version are identical.
+          pattern: ^-?[0-9]+$
+          title: routing_version
+          type: string
+        shardIndices:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.ShardIndex'
+          title: shard_indices
+          type: array
+        shardKeys:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.ShardKey'
+          title: shard_keys
+          type: array
+        shards:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Shard'
+          title: shards
+          type: array
+        tablegroups:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.TableGroup'
+          title: tablegroups
+          type: array
+        tables:
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Table'
+          title: tables
+          type: array
+      title: Snapshot
+      type: object
+    shardingcatalog.Table:
+      additionalProperties: false
+      description: Table is a table placed in a tablegroup.
+      properties:
+        schemaName:
+          title: schema_name
+          type: string
+        tableId:
+          pattern: ^-?[0-9]+$
+          title: table_id
+          type: string
+        tableName:
+          title: table_name
+          type: string
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+      title: Table
+      type: object
+    shardingcatalog.TableGroup:
+      additionalProperties: false
+      description: |-
+        TableGroup is a tablegroup: a set of tables sharded the same way. It is
+         sharded exactly when it has more than one active shard.
+      properties:
+        name:
+          title: name
+          type: string
+        state:
+          $ref: '#/components/schemas/shardingcatalog.TableGroupState'
+          title: state
+        tablegroupId:
+          pattern: ^-?[0-9]+$
+          title: tablegroup_id
+          type: string
+      title: TableGroup
+      type: object
     shardingcatalog.TableGroupState:
       description: |-
         TableGroupState is the lifecycle state of a tablegroup. A reader neither

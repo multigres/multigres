@@ -195,26 +195,6 @@ func (s *managerService) SetPostgresRestartsEnabled(ctx context.Context, req *mu
 	return s.manager.SetPostgresRestartsEnabled(ctx, req)
 }
 
-// SetRoutingRules replaces every routing rule of an operation. Only the
-// catalog primary serves it.
-func (s *managerService) SetRoutingRules(ctx context.Context, req *multipoolermanagerdatapb.SetRoutingRulesRequest) (*multipoolermanagerdatapb.SetRoutingRulesResponse, error) {
-	resp, err := s.manager.SetRoutingRules(ctx, req)
-	if err != nil {
-		return nil, mterrors.ToGRPC(err)
-	}
-	return resp, nil
-}
-
-// DeleteRoutingRules deletes every routing rule of an operation. Only the
-// catalog primary serves it.
-func (s *managerService) DeleteRoutingRules(ctx context.Context, req *multipoolermanagerdatapb.DeleteRoutingRulesRequest) (*multipoolermanagerdatapb.DeleteRoutingRulesResponse, error) {
-	resp, err := s.manager.DeleteRoutingRules(ctx, req)
-	if err != nil {
-		return nil, mterrors.ToGRPC(err)
-	}
-	return resp, nil
-}
-
 // FenceScopes raises an operation's admission fences on a list of scopes.
 // Only the catalog primary serves it.
 func (s *managerService) FenceScopes(ctx context.Context, req *multipoolermanagerdatapb.FenceScopesRequest) (*multipoolermanagerdatapb.FenceScopesResponse, error) {

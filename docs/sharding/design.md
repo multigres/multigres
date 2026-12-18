@@ -27,7 +27,7 @@ This document is the design. Only part of it is implemented:
   their shards in the `multigres` schema of each database's catalog shard,
   creating a tablegroup with a shard layout
   ([tablegroup-operations.md](tablegroup-operations.md)), and the bookkeeping
-  for routing rules and admission fences ([routing_rules.md](routing_rules.md)).
+  for admission fences ([admission_fences.md](admission_fences.md)).
 - **Not implemented:** placing a table in a tablegroup, sharding functions
   (hash, range, lookup, multicol, reference), resolving a query to a shard,
   scatter, and resharding. The catalog has tables for table membership, shard
@@ -121,7 +121,7 @@ regardless of how finely the range is split.
 The messages below are the design sketch. The committed schema is
 `proto/shardingcatalog.proto`, which differs in shape: a `Snapshot` holds flat
 lists of `TableGroup`, `Shard`, `Table`, `ShardIndex`, `ShardKey`,
-`RoutingRule` and `Fence` that refer to each other by catalog id, and entities
+and `Fence` that refer to each other by catalog id, and entities
 carry a lifecycle state. Instead of a `ShardingFunction` on each table, it
 models a database-wide named **shard index** (`type` is free text such as
 `hash` or `lookup`, with JSON `params`) and a **shard key** that binds a

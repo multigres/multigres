@@ -151,6 +151,18 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogInvalidatesPlans,
 	},
+	{
+		// Format 4 drops multigres.routing_rule: routing rules are gone, and
+		// nothing reads or writes the table. The convergence keeps a table
+		// the declaration does not have, so the drop is a migration. It runs
+		// before the convergence; on a fresh shard it is a no-op. Snapshots
+		// before format 4 carried the table's rows, so gateways refetch.
+		version: 4,
+		statements: []string{
+			`DROP TABLE IF EXISTS multigres.routing_rule`,
+		},
+		change: catalogRoutingChange,
+	},
 }
 
 // catalogScratchSchema is the schema the convergence runs catalogDeclaration
