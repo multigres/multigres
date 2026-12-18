@@ -44,7 +44,7 @@ type Relation struct {
 	// shards, from the sharding catalog.
 	TableGroup *shardingcatalog.TableGroup
 	// Sharding is the sharding catalog's entry for the relation, with its
-	// shard keys and routing rule. It is nil for a relation the sharding
+	// shard keys. It is nil for a relation the sharding
 	// catalog does not register, which is in the default tablegroup.
 	Sharding         *shardingcatalog.Table
 	Schema           string

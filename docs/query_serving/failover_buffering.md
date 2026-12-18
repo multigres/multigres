@@ -199,7 +199,7 @@ While an operation moves a target's data, its poolers can be fenced: they
 refuse new application work so that two placements of the same data never take
 writes at once. A primary pooler refuses fenced work with `MTF02` before
 running any of it, once it has read the fence from the catalog (see
-[how poolers enforce fences](../sharding/routing_rules.md#how-poolers-enforce-fences)).
+[how poolers enforce fences](../sharding/admission_fences.md#how-poolers-enforce-fences)).
 It stays `SERVING` while fenced, so nothing in the health stream changes and
 the failover buffer is not involved. A pooler also refuses with `MTF02` until
 it has read its fences, after it starts and each time it becomes primary, so a
@@ -207,10 +207,8 @@ failover's buffered statements can meet a new primary that has not read them
 yet; they are retried like any other fenced statement, below.
 
 A fenced shard never gets a new leader, so `MTF02` does not go through the
-failover buffer. Lifting a fence (a routing switch, a revert, an unfence) can
-change the statement's plan, not only its targets: table rules apply when a
-statement is planned. So the executor retries a fenced statement in every
-mode:
+failover buffer. Lifting a fence can change the statement's plan, not only
+its targets. So the executor retries a fenced statement in every mode:
 
 1. Wait until the sharding catalog cache's snapshot no longer has an admission
    fence on the target that refused it, on its shard or its whole tablegroup

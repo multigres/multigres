@@ -28,6 +28,7 @@ import (
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
 	multiadminconnect "github.com/multigres/multigres/go/pb/multiadmin/multiadminconnect"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 )
 
 // connectAdapter wraps MultiadminServer to implement the connect-go handler interface.
@@ -340,27 +341,9 @@ func (a *connectAdapter) DropConnection(ctx context.Context, req *connect.Reques
 	return connect.NewResponse(resp), nil
 }
 
-// GetRoutingRules reads the routing rules from the database's catalog primary.
-func (a *connectAdapter) GetRoutingRules(ctx context.Context, req *connect.Request[multiadminpb.GetRoutingRulesRequest]) (*connect.Response[multiadminpb.GetRoutingRulesResponse], error) {
-	resp, err := a.MultiadminServer.GetRoutingRules(ctx, req.Msg)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(resp), nil
-}
-
-// SetRoutingRules forwards to the database's catalog primary.
-func (a *connectAdapter) SetRoutingRules(ctx context.Context, req *connect.Request[multipoolermanagerdatapb.SetRoutingRulesRequest]) (*connect.Response[multipoolermanagerdatapb.SetRoutingRulesResponse], error) {
-	resp, err := a.MultiadminServer.SetRoutingRules(ctx, req.Msg)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(resp), nil
-}
-
-// DeleteRoutingRules forwards to the database's catalog primary.
-func (a *connectAdapter) DeleteRoutingRules(ctx context.Context, req *connect.Request[multipoolermanagerdatapb.DeleteRoutingRulesRequest]) (*connect.Response[multipoolermanagerdatapb.DeleteRoutingRulesResponse], error) {
-	resp, err := a.MultiadminServer.DeleteRoutingRules(ctx, req.Msg)
+// GetShardingCatalog reads the sharding catalog from the database's catalog primary.
+func (a *connectAdapter) GetShardingCatalog(ctx context.Context, req *connect.Request[multiadminpb.GetShardingCatalogRequest]) (*connect.Response[shardingcatalogpb.Snapshot], error) {
+	resp, err := a.MultiadminServer.GetShardingCatalog(ctx, req.Msg)
 	if err != nil {
 		return nil, err
 	}

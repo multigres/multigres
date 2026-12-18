@@ -4598,306 +4598,8 @@ func (x *GetSchemaCatalogResponse) GetConsensusRule() *clustermetadata.RuleNumbe
 	return nil
 }
 
-// ShardRoutingRuleSpec requests a shard rule by name: the routing identifiers
-// of from_tablegroup in to_shard's range are served by to_shard of
-// to_tablegroup.
-type ShardRoutingRuleSpec struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	FromTablegroup string                 `protobuf:"bytes,1,opt,name=from_tablegroup,json=fromTablegroup,proto3" json:"from_tablegroup,omitempty"`
-	ToTablegroup   string                 `protobuf:"bytes,2,opt,name=to_tablegroup,json=toTablegroup,proto3" json:"to_tablegroup,omitempty"`
-	ToShard        string                 `protobuf:"bytes,3,opt,name=to_shard,json=toShard,proto3" json:"to_shard,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *ShardRoutingRuleSpec) Reset() {
-	*x = ShardRoutingRuleSpec{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[59]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ShardRoutingRuleSpec) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ShardRoutingRuleSpec) ProtoMessage() {}
-
-func (x *ShardRoutingRuleSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[59]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ShardRoutingRuleSpec.ProtoReflect.Descriptor instead.
-func (*ShardRoutingRuleSpec) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{59}
-}
-
-func (x *ShardRoutingRuleSpec) GetFromTablegroup() string {
-	if x != nil {
-		return x.FromTablegroup
-	}
-	return ""
-}
-
-func (x *ShardRoutingRuleSpec) GetToTablegroup() string {
-	if x != nil {
-		return x.ToTablegroup
-	}
-	return ""
-}
-
-func (x *ShardRoutingRuleSpec) GetToShard() string {
-	if x != nil {
-		return x.ToShard
-	}
-	return ""
-}
-
-// SetRoutingRulesRequest replaces every routing rule of an operation.
-type SetRoutingRulesRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// database must be the database the pooler serves.
-	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
-	// operation_id is the operation that owns the rules (a UUID). It must exist
-	// and not have finished: its state is neither done nor failed (see
-	// OperationState).
-	OperationId string `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
-	// rules are the operation's new rules. Shard rules only for now. No other
-	// unfinished operation may act on a tablegroup they route from or to.
-	Rules []*ShardRoutingRuleSpec `protobuf:"bytes,3,rep,name=rules,proto3" json:"rules,omitempty"`
-	// expected_routing_version is the routing version the change is based on,
-	// as GetRoutingSnapshot returned it. Every catalog write advances the
-	// version, so a change fails if anything changed since it was read. A
-	// change already in effect succeeds whatever its value.
-	ExpectedRoutingVersion int64 `protobuf:"varint,4,opt,name=expected_routing_version,json=expectedRoutingVersion,proto3" json:"expected_routing_version,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
-}
-
-func (x *SetRoutingRulesRequest) Reset() {
-	*x = SetRoutingRulesRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[60]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *SetRoutingRulesRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*SetRoutingRulesRequest) ProtoMessage() {}
-
-func (x *SetRoutingRulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[60]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use SetRoutingRulesRequest.ProtoReflect.Descriptor instead.
-func (*SetRoutingRulesRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{60}
-}
-
-func (x *SetRoutingRulesRequest) GetDatabase() string {
-	if x != nil {
-		return x.Database
-	}
-	return ""
-}
-
-func (x *SetRoutingRulesRequest) GetOperationId() string {
-	if x != nil {
-		return x.OperationId
-	}
-	return ""
-}
-
-func (x *SetRoutingRulesRequest) GetRules() []*ShardRoutingRuleSpec {
-	if x != nil {
-		return x.Rules
-	}
-	return nil
-}
-
-func (x *SetRoutingRulesRequest) GetExpectedRoutingVersion() int64 {
-	if x != nil {
-		return x.ExpectedRoutingVersion
-	}
-	return 0
-}
-
-// SetRoutingRulesResponse returns the routing version after the change.
-type SetRoutingRulesResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoutingVersion int64                  `protobuf:"varint,1,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *SetRoutingRulesResponse) Reset() {
-	*x = SetRoutingRulesResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[61]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *SetRoutingRulesResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*SetRoutingRulesResponse) ProtoMessage() {}
-
-func (x *SetRoutingRulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[61]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use SetRoutingRulesResponse.ProtoReflect.Descriptor instead.
-func (*SetRoutingRulesResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{61}
-}
-
-func (x *SetRoutingRulesResponse) GetRoutingVersion() int64 {
-	if x != nil {
-		return x.RoutingVersion
-	}
-	return 0
-}
-
-// DeleteRoutingRulesRequest deletes every routing rule of an operation.
-type DeleteRoutingRulesRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// database must be the database the pooler serves.
-	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
-	// operation_id is the operation that owns the rules (a UUID).
-	OperationId string `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
-	// expected_routing_version is the routing version the change is based on.
-	// Deleting the rules of an operation that has none succeeds whatever its
-	// value.
-	ExpectedRoutingVersion int64 `protobuf:"varint,3,opt,name=expected_routing_version,json=expectedRoutingVersion,proto3" json:"expected_routing_version,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
-}
-
-func (x *DeleteRoutingRulesRequest) Reset() {
-	*x = DeleteRoutingRulesRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[62]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeleteRoutingRulesRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeleteRoutingRulesRequest) ProtoMessage() {}
-
-func (x *DeleteRoutingRulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[62]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeleteRoutingRulesRequest.ProtoReflect.Descriptor instead.
-func (*DeleteRoutingRulesRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{62}
-}
-
-func (x *DeleteRoutingRulesRequest) GetDatabase() string {
-	if x != nil {
-		return x.Database
-	}
-	return ""
-}
-
-func (x *DeleteRoutingRulesRequest) GetOperationId() string {
-	if x != nil {
-		return x.OperationId
-	}
-	return ""
-}
-
-func (x *DeleteRoutingRulesRequest) GetExpectedRoutingVersion() int64 {
-	if x != nil {
-		return x.ExpectedRoutingVersion
-	}
-	return 0
-}
-
-// DeleteRoutingRulesResponse returns the routing version after the change.
-type DeleteRoutingRulesResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoutingVersion int64                  `protobuf:"varint,1,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *DeleteRoutingRulesResponse) Reset() {
-	*x = DeleteRoutingRulesResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[63]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *DeleteRoutingRulesResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*DeleteRoutingRulesResponse) ProtoMessage() {}
-
-func (x *DeleteRoutingRulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[63]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use DeleteRoutingRulesResponse.ProtoReflect.Descriptor instead.
-func (*DeleteRoutingRulesResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{63}
-}
-
-func (x *DeleteRoutingRulesResponse) GetRoutingVersion() int64 {
-	if x != nil {
-		return x.RoutingVersion
-	}
-	return 0
-}
-
-// FenceScopeSpec names the scope of an admission fence by name, as
-// ShardRoutingRuleSpec names a rule: a whole tablegroup, or one shard of it.
+// FenceScopeSpec names the scope of an admission fence by name: a whole
+// tablegroup, or one shard of it.
 type FenceScopeSpec struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	Tablegroup string                 `protobuf:"bytes,1,opt,name=tablegroup,proto3" json:"tablegroup,omitempty"`
@@ -4910,7 +4612,7 @@ type FenceScopeSpec struct {
 
 func (x *FenceScopeSpec) Reset() {
 	*x = FenceScopeSpec{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[64]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4922,7 +4624,7 @@ func (x *FenceScopeSpec) String() string {
 func (*FenceScopeSpec) ProtoMessage() {}
 
 func (x *FenceScopeSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[64]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4935,7 +4637,7 @@ func (x *FenceScopeSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FenceScopeSpec.ProtoReflect.Descriptor instead.
 func (*FenceScopeSpec) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{64}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *FenceScopeSpec) GetTablegroup() string {
@@ -4982,7 +4684,7 @@ type FenceScopesRequest struct {
 
 func (x *FenceScopesRequest) Reset() {
 	*x = FenceScopesRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[65]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4994,7 +4696,7 @@ func (x *FenceScopesRequest) String() string {
 func (*FenceScopesRequest) ProtoMessage() {}
 
 func (x *FenceScopesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[65]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5007,7 +4709,7 @@ func (x *FenceScopesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FenceScopesRequest.ProtoReflect.Descriptor instead.
 func (*FenceScopesRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{65}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *FenceScopesRequest) GetDatabase() string {
@@ -5058,7 +4760,7 @@ type FenceScopesResponse struct {
 
 func (x *FenceScopesResponse) Reset() {
 	*x = FenceScopesResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[66]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5070,7 +4772,7 @@ func (x *FenceScopesResponse) String() string {
 func (*FenceScopesResponse) ProtoMessage() {}
 
 func (x *FenceScopesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[66]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5083,7 +4785,7 @@ func (x *FenceScopesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FenceScopesResponse.ProtoReflect.Descriptor instead.
 func (*FenceScopesResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{66}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *FenceScopesResponse) GetRoutingVersion() int64 {
@@ -5118,7 +4820,7 @@ type UnfenceScopesRequest struct {
 
 func (x *UnfenceScopesRequest) Reset() {
 	*x = UnfenceScopesRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[67]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5130,7 +4832,7 @@ func (x *UnfenceScopesRequest) String() string {
 func (*UnfenceScopesRequest) ProtoMessage() {}
 
 func (x *UnfenceScopesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[67]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5143,7 +4845,7 @@ func (x *UnfenceScopesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnfenceScopesRequest.ProtoReflect.Descriptor instead.
 func (*UnfenceScopesRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{67}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *UnfenceScopesRequest) GetDatabase() string {
@@ -5184,7 +4886,7 @@ type UnfenceScopesResponse struct {
 
 func (x *UnfenceScopesResponse) Reset() {
 	*x = UnfenceScopesResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[68]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5196,7 +4898,7 @@ func (x *UnfenceScopesResponse) String() string {
 func (*UnfenceScopesResponse) ProtoMessage() {}
 
 func (x *UnfenceScopesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[68]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5209,7 +4911,7 @@ func (x *UnfenceScopesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnfenceScopesResponse.ProtoReflect.Descriptor instead.
 func (*UnfenceScopesResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{68}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *UnfenceScopesResponse) GetRoutingVersion() int64 {
@@ -5236,7 +4938,7 @@ type RefreshCatalogRequest struct {
 
 func (x *RefreshCatalogRequest) Reset() {
 	*x = RefreshCatalogRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[69]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5248,7 +4950,7 @@ func (x *RefreshCatalogRequest) String() string {
 func (*RefreshCatalogRequest) ProtoMessage() {}
 
 func (x *RefreshCatalogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[69]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5261,7 +4963,7 @@ func (x *RefreshCatalogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RefreshCatalogRequest.ProtoReflect.Descriptor instead.
 func (*RefreshCatalogRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{69}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *RefreshCatalogRequest) GetMinRoutingVersion() int64 {
@@ -5290,7 +4992,7 @@ type RefreshCatalogResponse struct {
 
 func (x *RefreshCatalogResponse) Reset() {
 	*x = RefreshCatalogResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[70]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5302,7 +5004,7 @@ func (x *RefreshCatalogResponse) String() string {
 func (*RefreshCatalogResponse) ProtoMessage() {}
 
 func (x *RefreshCatalogResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[70]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5315,7 +5017,7 @@ func (x *RefreshCatalogResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RefreshCatalogResponse.ProtoReflect.Descriptor instead.
 func (*RefreshCatalogResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{70}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *RefreshCatalogResponse) GetRoutingVersion() int64 {
@@ -5343,7 +5045,7 @@ type FenceAck struct {
 	ShardId int64 `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	// pooler_id is the sender's component id, for observability only.
 	PoolerId string `protobuf:"bytes,3,opt,name=pooler_id,json=poolerId,proto3" json:"pooler_id,omitempty"`
-	// consensus_rule is the routing rule the sender was primary under; unset
+	// consensus_rule is the consensus rule the sender was primary under; unset
 	// for an unmanaged pooler, which has none. An ack never replaces one
 	// recorded under a newer rule.
 	ConsensusRule *clustermetadata.RuleNumber `protobuf:"bytes,4,opt,name=consensus_rule,json=consensusRule,proto3" json:"consensus_rule,omitempty"`
@@ -5353,7 +5055,7 @@ type FenceAck struct {
 
 func (x *FenceAck) Reset() {
 	*x = FenceAck{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[71]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5365,7 +5067,7 @@ func (x *FenceAck) String() string {
 func (*FenceAck) ProtoMessage() {}
 
 func (x *FenceAck) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[71]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5378,7 +5080,7 @@ func (x *FenceAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FenceAck.ProtoReflect.Descriptor instead.
 func (*FenceAck) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{71}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *FenceAck) GetFenceId() int64 {
@@ -5420,7 +5122,7 @@ type AckFencesRequest struct {
 
 func (x *AckFencesRequest) Reset() {
 	*x = AckFencesRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[72]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5432,7 +5134,7 @@ func (x *AckFencesRequest) String() string {
 func (*AckFencesRequest) ProtoMessage() {}
 
 func (x *AckFencesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[72]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5445,7 +5147,7 @@ func (x *AckFencesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckFencesRequest.ProtoReflect.Descriptor instead.
 func (*AckFencesRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{72}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *AckFencesRequest) GetAcks() []*FenceAck {
@@ -5465,7 +5167,7 @@ type AckFencesResponse struct {
 
 func (x *AckFencesResponse) Reset() {
 	*x = AckFencesResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[73]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5477,7 +5179,7 @@ func (x *AckFencesResponse) String() string {
 func (*AckFencesResponse) ProtoMessage() {}
 
 func (x *AckFencesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[73]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5490,7 +5192,7 @@ func (x *AckFencesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckFencesResponse.ProtoReflect.Descriptor instead.
 func (*AckFencesResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{73}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{68}
 }
 
 // RegisterShardPrimaryRequest registers the sender as its shard's primary in
@@ -5507,7 +5209,7 @@ type RegisterShardPrimaryRequest struct {
 	Tablegroup string `protobuf:"bytes,2,opt,name=tablegroup,proto3" json:"tablegroup,omitempty"`
 	// shard is the name of the pooler's shard, e.g. "0-80".
 	Shard string `protobuf:"bytes,3,opt,name=shard,proto3" json:"shard,omitempty"`
-	// consensus_rule is the routing rule the pooler is primary under.
+	// consensus_rule is the consensus rule the pooler is primary under.
 	ConsensusRule *clustermetadata.RuleNumber `protobuf:"bytes,4,opt,name=consensus_rule,json=consensusRule,proto3" json:"consensus_rule,omitempty"`
 	// pooler_id is the pooler's component id.
 	PoolerId      string `protobuf:"bytes,5,opt,name=pooler_id,json=poolerId,proto3" json:"pooler_id,omitempty"`
@@ -5517,7 +5219,7 @@ type RegisterShardPrimaryRequest struct {
 
 func (x *RegisterShardPrimaryRequest) Reset() {
 	*x = RegisterShardPrimaryRequest{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[74]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5529,7 +5231,7 @@ func (x *RegisterShardPrimaryRequest) String() string {
 func (*RegisterShardPrimaryRequest) ProtoMessage() {}
 
 func (x *RegisterShardPrimaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[74]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5542,7 +5244,7 @@ func (x *RegisterShardPrimaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterShardPrimaryRequest.ProtoReflect.Descriptor instead.
 func (*RegisterShardPrimaryRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{74}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *RegisterShardPrimaryRequest) GetTablegroupId() int64 {
@@ -5588,7 +5290,7 @@ type RegisterShardPrimaryResponse struct {
 
 func (x *RegisterShardPrimaryResponse) Reset() {
 	*x = RegisterShardPrimaryResponse{}
-	mi := &file_multipoolermanagerdata_proto_msgTypes[75]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5600,7 +5302,7 @@ func (x *RegisterShardPrimaryResponse) String() string {
 func (*RegisterShardPrimaryResponse) ProtoMessage() {}
 
 func (x *RegisterShardPrimaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolermanagerdata_proto_msgTypes[75]
+	mi := &file_multipoolermanagerdata_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5613,7 +5315,7 @@ func (x *RegisterShardPrimaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterShardPrimaryResponse.ProtoReflect.Descriptor instead.
 func (*RegisterShardPrimaryResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{75}
+	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{70}
 }
 
 var File_multipoolermanagerdata_proto protoreflect.FileDescriptor
@@ -5889,24 +5591,7 @@ const file_multipoolermanagerdata_proto_rawDesc = "" +
 	"\x18GetSchemaCatalogResponse\x12!\n" +
 	"\fschema_token\x18\x01 \x01(\tR\vschemaToken\x125\n" +
 	"\trelations\x18\x02 \x03(\v2\x17.schemacatalog.RelationR\trelations\x12B\n" +
-	"\x0econsensus_rule\x18\x03 \x01(\v2\x1b.clustermetadata.RuleNumberR\rconsensusRule\"\x7f\n" +
-	"\x14ShardRoutingRuleSpec\x12'\n" +
-	"\x0ffrom_tablegroup\x18\x01 \x01(\tR\x0efromTablegroup\x12#\n" +
-	"\rto_tablegroup\x18\x02 \x01(\tR\ftoTablegroup\x12\x19\n" +
-	"\bto_shard\x18\x03 \x01(\tR\atoShard\"\xd5\x01\n" +
-	"\x16SetRoutingRulesRequest\x12\x1a\n" +
-	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12!\n" +
-	"\foperation_id\x18\x02 \x01(\tR\voperationId\x12B\n" +
-	"\x05rules\x18\x03 \x03(\v2,.multipoolermanagerdata.ShardRoutingRuleSpecR\x05rules\x128\n" +
-	"\x18expected_routing_version\x18\x04 \x01(\x03R\x16expectedRoutingVersion\"B\n" +
-	"\x17SetRoutingRulesResponse\x12'\n" +
-	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\"\x94\x01\n" +
-	"\x19DeleteRoutingRulesRequest\x12\x1a\n" +
-	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12!\n" +
-	"\foperation_id\x18\x02 \x01(\tR\voperationId\x128\n" +
-	"\x18expected_routing_version\x18\x03 \x01(\x03R\x16expectedRoutingVersion\"E\n" +
-	"\x1aDeleteRoutingRulesResponse\x12'\n" +
-	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\"F\n" +
+	"\x0econsensus_rule\x18\x03 \x01(\v2\x1b.clustermetadata.RuleNumberR\rconsensusRule\"F\n" +
 	"\x0eFenceScopeSpec\x12\x1e\n" +
 	"\n" +
 	"tablegroup\x18\x01 \x01(\tR\n" +
@@ -6010,7 +5695,7 @@ func file_multipoolermanagerdata_proto_rawDescGZIP() []byte {
 }
 
 var file_multipoolermanagerdata_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_multipoolermanagerdata_proto_msgTypes = make([]protoimpl.MessageInfo, 79)
+var file_multipoolermanagerdata_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_multipoolermanagerdata_proto_goTypes = []any{
 	(PostgresStatus)(0),                         // 0: multipoolermanagerdata.PostgresStatus
 	(PostgresAction)(0),                         // 1: multipoolermanagerdata.PostgresAction
@@ -6081,120 +5766,114 @@ var file_multipoolermanagerdata_proto_goTypes = []any{
 	(*GetRoutingSnapshotResponse)(nil),          // 66: multipoolermanagerdata.GetRoutingSnapshotResponse
 	(*GetSchemaCatalogRequest)(nil),             // 67: multipoolermanagerdata.GetSchemaCatalogRequest
 	(*GetSchemaCatalogResponse)(nil),            // 68: multipoolermanagerdata.GetSchemaCatalogResponse
-	(*ShardRoutingRuleSpec)(nil),                // 69: multipoolermanagerdata.ShardRoutingRuleSpec
-	(*SetRoutingRulesRequest)(nil),              // 70: multipoolermanagerdata.SetRoutingRulesRequest
-	(*SetRoutingRulesResponse)(nil),             // 71: multipoolermanagerdata.SetRoutingRulesResponse
-	(*DeleteRoutingRulesRequest)(nil),           // 72: multipoolermanagerdata.DeleteRoutingRulesRequest
-	(*DeleteRoutingRulesResponse)(nil),          // 73: multipoolermanagerdata.DeleteRoutingRulesResponse
-	(*FenceScopeSpec)(nil),                      // 74: multipoolermanagerdata.FenceScopeSpec
-	(*FenceScopesRequest)(nil),                  // 75: multipoolermanagerdata.FenceScopesRequest
-	(*FenceScopesResponse)(nil),                 // 76: multipoolermanagerdata.FenceScopesResponse
-	(*UnfenceScopesRequest)(nil),                // 77: multipoolermanagerdata.UnfenceScopesRequest
-	(*UnfenceScopesResponse)(nil),               // 78: multipoolermanagerdata.UnfenceScopesResponse
-	(*RefreshCatalogRequest)(nil),               // 79: multipoolermanagerdata.RefreshCatalogRequest
-	(*RefreshCatalogResponse)(nil),              // 80: multipoolermanagerdata.RefreshCatalogResponse
-	(*FenceAck)(nil),                            // 81: multipoolermanagerdata.FenceAck
-	(*AckFencesRequest)(nil),                    // 82: multipoolermanagerdata.AckFencesRequest
-	(*AckFencesResponse)(nil),                   // 83: multipoolermanagerdata.AckFencesResponse
-	(*RegisterShardPrimaryRequest)(nil),         // 84: multipoolermanagerdata.RegisterShardPrimaryRequest
-	(*RegisterShardPrimaryResponse)(nil),        // 85: multipoolermanagerdata.RegisterShardPrimaryResponse
-	nil,                                         // 86: multipoolermanagerdata.BackupRequest.OverridesEntry
-	nil,                                         // 87: multipoolermanagerdata.ExpireBackupsRequest.OverridesEntry
-	nil,                                         // 88: multipoolermanagerdata.ReloadConfigRequest.ExpectedSettingsEntry
-	(*durationpb.Duration)(nil),                 // 89: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),               // 90: google.protobuf.Timestamp
-	(*clustermetadata.ID)(nil),                  // 91: clustermetadata.ID
-	(clustermetadata.PoolerType)(0),             // 92: clustermetadata.PoolerType
-	(*clustermetadata.AvailabilityStatus)(nil),  // 93: clustermetadata.AvailabilityStatus
-	(*clustermetadata.ConsensusStatus)(nil),     // 94: clustermetadata.ConsensusStatus
-	(*clustermetadata.RuleNumber)(nil),          // 95: clustermetadata.RuleNumber
-	(*clustermetadata.PoolerPosition)(nil),      // 96: clustermetadata.PoolerPosition
-	(clustermetadata.RoutingRole)(0),            // 97: clustermetadata.RoutingRole
-	(shardingcatalog.TableGroupState)(0),        // 98: shardingcatalog.TableGroupState
-	(*shardingcatalog.Snapshot)(nil),            // 99: shardingcatalog.Snapshot
-	(*schemacatalog.Relation)(nil),              // 100: schemacatalog.Relation
+	(*FenceScopeSpec)(nil),                      // 69: multipoolermanagerdata.FenceScopeSpec
+	(*FenceScopesRequest)(nil),                  // 70: multipoolermanagerdata.FenceScopesRequest
+	(*FenceScopesResponse)(nil),                 // 71: multipoolermanagerdata.FenceScopesResponse
+	(*UnfenceScopesRequest)(nil),                // 72: multipoolermanagerdata.UnfenceScopesRequest
+	(*UnfenceScopesResponse)(nil),               // 73: multipoolermanagerdata.UnfenceScopesResponse
+	(*RefreshCatalogRequest)(nil),               // 74: multipoolermanagerdata.RefreshCatalogRequest
+	(*RefreshCatalogResponse)(nil),              // 75: multipoolermanagerdata.RefreshCatalogResponse
+	(*FenceAck)(nil),                            // 76: multipoolermanagerdata.FenceAck
+	(*AckFencesRequest)(nil),                    // 77: multipoolermanagerdata.AckFencesRequest
+	(*AckFencesResponse)(nil),                   // 78: multipoolermanagerdata.AckFencesResponse
+	(*RegisterShardPrimaryRequest)(nil),         // 79: multipoolermanagerdata.RegisterShardPrimaryRequest
+	(*RegisterShardPrimaryResponse)(nil),        // 80: multipoolermanagerdata.RegisterShardPrimaryResponse
+	nil,                                         // 81: multipoolermanagerdata.BackupRequest.OverridesEntry
+	nil,                                         // 82: multipoolermanagerdata.ExpireBackupsRequest.OverridesEntry
+	nil,                                         // 83: multipoolermanagerdata.ReloadConfigRequest.ExpectedSettingsEntry
+	(*durationpb.Duration)(nil),                 // 84: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),               // 85: google.protobuf.Timestamp
+	(*clustermetadata.ID)(nil),                  // 86: clustermetadata.ID
+	(clustermetadata.PoolerType)(0),             // 87: clustermetadata.PoolerType
+	(*clustermetadata.AvailabilityStatus)(nil),  // 88: clustermetadata.AvailabilityStatus
+	(*clustermetadata.ConsensusStatus)(nil),     // 89: clustermetadata.ConsensusStatus
+	(*clustermetadata.RuleNumber)(nil),          // 90: clustermetadata.RuleNumber
+	(*clustermetadata.PoolerPosition)(nil),      // 91: clustermetadata.PoolerPosition
+	(clustermetadata.RoutingRole)(0),            // 92: clustermetadata.RoutingRole
+	(shardingcatalog.TableGroupState)(0),        // 93: shardingcatalog.TableGroupState
+	(*shardingcatalog.Snapshot)(nil),            // 94: shardingcatalog.Snapshot
+	(*schemacatalog.Relation)(nil),              // 95: schemacatalog.Relation
 }
 var file_multipoolermanagerdata_proto_depIdxs = []int32{
-	89,  // 0: multipoolermanagerdata.StandbyReplicationStatus.lag:type_name -> google.protobuf.Duration
-	10,  // 1: multipoolermanagerdata.StandbyReplicationStatus.primary_conn_info:type_name -> multipoolermanagerdata.PrimaryConnInfo
-	90,  // 2: multipoolermanagerdata.StandbyReplicationStatus.last_msg_receive_time:type_name -> google.protobuf.Timestamp
-	89,  // 3: multipoolermanagerdata.StandbyReplicationStatus.wal_receiver_status_interval:type_name -> google.protobuf.Duration
-	89,  // 4: multipoolermanagerdata.StandbyReplicationStatus.wal_receiver_timeout:type_name -> google.protobuf.Duration
-	90,  // 5: multipoolermanagerdata.StandbyReplicationStatus.last_receive_lsn_advance_time:type_name -> google.protobuf.Timestamp
-	90,  // 6: multipoolermanagerdata.StandbyReplicationStatus.quorum_commit_ts:type_name -> google.protobuf.Timestamp
-	89,  // 7: multipoolermanagerdata.WaitForLSNRequest.timeout:type_name -> google.protobuf.Duration
-	3,   // 8: multipoolermanagerdata.StopReplicationRequest.mode:type_name -> multipoolermanagerdata.ReplicationPauseMode
-	11,  // 9: multipoolermanagerdata.StopReplicationResponse.status:type_name -> multipoolermanagerdata.StandbyReplicationStatus
-	6,   // 10: multipoolermanagerdata.SynchronousReplicationConfiguration.synchronous_commit:type_name -> multipoolermanagerdata.SynchronousCommitLevel
-	4,   // 11: multipoolermanagerdata.SynchronousReplicationConfiguration.synchronous_method:type_name -> multipoolermanagerdata.SynchronousMethod
-	91,  // 12: multipoolermanagerdata.SynchronousReplicationConfiguration.standby_ids:type_name -> clustermetadata.ID
-	91,  // 13: multipoolermanagerdata.PrimaryStatus.connected_followers:type_name -> clustermetadata.ID
-	18,  // 14: multipoolermanagerdata.PrimaryStatus.sync_replication_config:type_name -> multipoolermanagerdata.SynchronousReplicationConfiguration
-	90,  // 15: multipoolermanagerdata.PrimaryStatus.quorum_commit_ts:type_name -> google.protobuf.Timestamp
-	92,  // 16: multipoolermanagerdata.Status.pooler_type:type_name -> clustermetadata.PoolerType
-	19,  // 17: multipoolermanagerdata.Status.primary_status:type_name -> multipoolermanagerdata.PrimaryStatus
-	11,  // 18: multipoolermanagerdata.Status.replication_status:type_name -> multipoolermanagerdata.StandbyReplicationStatus
-	0,   // 19: multipoolermanagerdata.Status.postgres_status:type_name -> multipoolermanagerdata.PostgresStatus
-	1,   // 20: multipoolermanagerdata.Status.postgres_action:type_name -> multipoolermanagerdata.PostgresAction
-	89,  // 21: multipoolermanagerdata.Status.postgres_action_duration:type_name -> google.protobuf.Duration
-	20,  // 22: multipoolermanagerdata.StatusResponse.status:type_name -> multipoolermanagerdata.Status
-	93,  // 23: multipoolermanagerdata.StatusResponse.availability_status:type_name -> clustermetadata.AvailabilityStatus
-	94,  // 24: multipoolermanagerdata.StatusResponse.consensus_status:type_name -> clustermetadata.ConsensusStatus
-	24,  // 25: multipoolermanagerdata.ManagerHealthStreamClientMessage.start:type_name -> multipoolermanagerdata.ManagerHealthStreamStartRequest
-	25,  // 26: multipoolermanagerdata.ManagerHealthStreamClientMessage.poll:type_name -> multipoolermanagerdata.ManagerHealthStreamPollRequest
-	89,  // 27: multipoolermanagerdata.ManagerHealthStreamStartRequest.snapshot_interval:type_name -> google.protobuf.Duration
-	89,  // 28: multipoolermanagerdata.ManagerHealthStreamStartRequest.staleness_timeout:type_name -> google.protobuf.Duration
-	89,  // 29: multipoolermanagerdata.ManagerHealthStreamStartResponse.snapshot_interval:type_name -> google.protobuf.Duration
-	89,  // 30: multipoolermanagerdata.ManagerHealthStreamStartResponse.staleness_timeout:type_name -> google.protobuf.Duration
-	26,  // 31: multipoolermanagerdata.ManagerHealthStreamResponse.start:type_name -> multipoolermanagerdata.ManagerHealthStreamStartResponse
-	28,  // 32: multipoolermanagerdata.ManagerHealthStreamResponse.snapshot:type_name -> multipoolermanagerdata.ManagerHealthSnapshot
-	22,  // 33: multipoolermanagerdata.ManagerHealthSnapshot.status:type_name -> multipoolermanagerdata.StatusResponse
-	89,  // 34: multipoolermanagerdata.ManagerHealthSnapshot.timeout:type_name -> google.protobuf.Duration
-	2,   // 35: multipoolermanagerdata.ManagerHealthSnapshot.trigger:type_name -> multipoolermanagerdata.SnapshotTrigger
-	90,  // 36: multipoolermanagerdata.ManagerHealthSnapshot.captured_at:type_name -> google.protobuf.Timestamp
-	5,   // 37: multipoolermanagerdata.UpdateConsensusRuleRequest.operation:type_name -> multipoolermanagerdata.RuleOperation
-	91,  // 38: multipoolermanagerdata.UpdateConsensusRuleRequest.standby_ids:type_name -> clustermetadata.ID
-	95,  // 39: multipoolermanagerdata.UpdateConsensusRuleRequest.expected_outgoing_rule:type_name -> clustermetadata.RuleNumber
-	91,  // 40: multipoolermanagerdata.UpdateConsensusRuleRequest.coordinator_id:type_name -> clustermetadata.ID
-	96,  // 41: multipoolermanagerdata.UpdateConsensusRuleResponse.current_position:type_name -> clustermetadata.PoolerPosition
-	86,  // 42: multipoolermanagerdata.BackupRequest.overrides:type_name -> multipoolermanagerdata.BackupRequest.OverridesEntry
-	41,  // 43: multipoolermanagerdata.GetBackupsResponse.backups:type_name -> multipoolermanagerdata.BackupMetadata
-	41,  // 44: multipoolermanagerdata.GetBackupByJobIdResponse.backup:type_name -> multipoolermanagerdata.BackupMetadata
-	87,  // 45: multipoolermanagerdata.ExpireBackupsRequest.overrides:type_name -> multipoolermanagerdata.ExpireBackupsRequest.OverridesEntry
-	89,  // 46: multipoolermanagerdata.VerifyBackupsResponse.duration:type_name -> google.protobuf.Duration
-	9,   // 47: multipoolermanagerdata.BackupMetadata.status:type_name -> multipoolermanagerdata.BackupMetadata.Status
-	97,  // 48: multipoolermanagerdata.BackupMetadata.routing_role:type_name -> clustermetadata.RoutingRole
-	90,  // 49: multipoolermanagerdata.BackupMetadata.start_timestamp:type_name -> google.protobuf.Timestamp
-	90,  // 50: multipoolermanagerdata.BackupMetadata.stop_timestamp:type_name -> google.protobuf.Timestamp
-	91,  // 51: multipoolermanagerdata.ReconcileFollowersRequest.followers:type_name -> clustermetadata.ID
-	88,  // 52: multipoolermanagerdata.ReloadConfigRequest.expected_settings:type_name -> multipoolermanagerdata.ReloadConfigRequest.ExpectedSettingsEntry
-	90,  // 53: multipoolermanagerdata.ReloadConfigResponse.config_load_time:type_name -> google.protobuf.Timestamp
-	50,  // 54: multipoolermanagerdata.ReloadConfigResponse.mismatches:type_name -> multipoolermanagerdata.SettingMismatch
-	57,  // 55: multipoolermanagerdata.GetOperationResponse.operation:type_name -> multipoolermanagerdata.Operation
-	7,   // 56: multipoolermanagerdata.Operation.kind:type_name -> multipoolermanagerdata.OperationKind
-	8,   // 57: multipoolermanagerdata.Operation.state:type_name -> multipoolermanagerdata.OperationState
-	90,  // 58: multipoolermanagerdata.Operation.created_at:type_name -> google.protobuf.Timestamp
-	90,  // 59: multipoolermanagerdata.Operation.updated_at:type_name -> google.protobuf.Timestamp
-	64,  // 60: multipoolermanagerdata.ListTableGroupsResponse.table_groups:type_name -> multipoolermanagerdata.TableGroup
-	98,  // 61: multipoolermanagerdata.TableGroup.state:type_name -> shardingcatalog.TableGroupState
-	95,  // 62: multipoolermanagerdata.GetRoutingSnapshotRequest.since_consensus_rule:type_name -> clustermetadata.RuleNumber
-	99,  // 63: multipoolermanagerdata.GetRoutingSnapshotResponse.snapshot:type_name -> shardingcatalog.Snapshot
-	95,  // 64: multipoolermanagerdata.GetRoutingSnapshotResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
-	100, // 65: multipoolermanagerdata.GetSchemaCatalogResponse.relations:type_name -> schemacatalog.Relation
-	95,  // 66: multipoolermanagerdata.GetSchemaCatalogResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
-	69,  // 67: multipoolermanagerdata.SetRoutingRulesRequest.rules:type_name -> multipoolermanagerdata.ShardRoutingRuleSpec
-	74,  // 68: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	89,  // 69: multipoolermanagerdata.FenceScopesRequest.drain_timeout:type_name -> google.protobuf.Duration
-	74,  // 70: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
-	89,  // 71: multipoolermanagerdata.RefreshCatalogRequest.drain_timeout:type_name -> google.protobuf.Duration
-	95,  // 72: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
-	81,  // 73: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
-	95,  // 74: multipoolermanagerdata.RegisterShardPrimaryRequest.consensus_rule:type_name -> clustermetadata.RuleNumber
-	75,  // [75:75] is the sub-list for method output_type
-	75,  // [75:75] is the sub-list for method input_type
-	75,  // [75:75] is the sub-list for extension type_name
-	75,  // [75:75] is the sub-list for extension extendee
-	0,   // [0:75] is the sub-list for field type_name
+	84, // 0: multipoolermanagerdata.StandbyReplicationStatus.lag:type_name -> google.protobuf.Duration
+	10, // 1: multipoolermanagerdata.StandbyReplicationStatus.primary_conn_info:type_name -> multipoolermanagerdata.PrimaryConnInfo
+	85, // 2: multipoolermanagerdata.StandbyReplicationStatus.last_msg_receive_time:type_name -> google.protobuf.Timestamp
+	84, // 3: multipoolermanagerdata.StandbyReplicationStatus.wal_receiver_status_interval:type_name -> google.protobuf.Duration
+	84, // 4: multipoolermanagerdata.StandbyReplicationStatus.wal_receiver_timeout:type_name -> google.protobuf.Duration
+	85, // 5: multipoolermanagerdata.StandbyReplicationStatus.last_receive_lsn_advance_time:type_name -> google.protobuf.Timestamp
+	85, // 6: multipoolermanagerdata.StandbyReplicationStatus.quorum_commit_ts:type_name -> google.protobuf.Timestamp
+	84, // 7: multipoolermanagerdata.WaitForLSNRequest.timeout:type_name -> google.protobuf.Duration
+	3,  // 8: multipoolermanagerdata.StopReplicationRequest.mode:type_name -> multipoolermanagerdata.ReplicationPauseMode
+	11, // 9: multipoolermanagerdata.StopReplicationResponse.status:type_name -> multipoolermanagerdata.StandbyReplicationStatus
+	6,  // 10: multipoolermanagerdata.SynchronousReplicationConfiguration.synchronous_commit:type_name -> multipoolermanagerdata.SynchronousCommitLevel
+	4,  // 11: multipoolermanagerdata.SynchronousReplicationConfiguration.synchronous_method:type_name -> multipoolermanagerdata.SynchronousMethod
+	86, // 12: multipoolermanagerdata.SynchronousReplicationConfiguration.standby_ids:type_name -> clustermetadata.ID
+	86, // 13: multipoolermanagerdata.PrimaryStatus.connected_followers:type_name -> clustermetadata.ID
+	18, // 14: multipoolermanagerdata.PrimaryStatus.sync_replication_config:type_name -> multipoolermanagerdata.SynchronousReplicationConfiguration
+	85, // 15: multipoolermanagerdata.PrimaryStatus.quorum_commit_ts:type_name -> google.protobuf.Timestamp
+	87, // 16: multipoolermanagerdata.Status.pooler_type:type_name -> clustermetadata.PoolerType
+	19, // 17: multipoolermanagerdata.Status.primary_status:type_name -> multipoolermanagerdata.PrimaryStatus
+	11, // 18: multipoolermanagerdata.Status.replication_status:type_name -> multipoolermanagerdata.StandbyReplicationStatus
+	0,  // 19: multipoolermanagerdata.Status.postgres_status:type_name -> multipoolermanagerdata.PostgresStatus
+	1,  // 20: multipoolermanagerdata.Status.postgres_action:type_name -> multipoolermanagerdata.PostgresAction
+	84, // 21: multipoolermanagerdata.Status.postgres_action_duration:type_name -> google.protobuf.Duration
+	20, // 22: multipoolermanagerdata.StatusResponse.status:type_name -> multipoolermanagerdata.Status
+	88, // 23: multipoolermanagerdata.StatusResponse.availability_status:type_name -> clustermetadata.AvailabilityStatus
+	89, // 24: multipoolermanagerdata.StatusResponse.consensus_status:type_name -> clustermetadata.ConsensusStatus
+	24, // 25: multipoolermanagerdata.ManagerHealthStreamClientMessage.start:type_name -> multipoolermanagerdata.ManagerHealthStreamStartRequest
+	25, // 26: multipoolermanagerdata.ManagerHealthStreamClientMessage.poll:type_name -> multipoolermanagerdata.ManagerHealthStreamPollRequest
+	84, // 27: multipoolermanagerdata.ManagerHealthStreamStartRequest.snapshot_interval:type_name -> google.protobuf.Duration
+	84, // 28: multipoolermanagerdata.ManagerHealthStreamStartRequest.staleness_timeout:type_name -> google.protobuf.Duration
+	84, // 29: multipoolermanagerdata.ManagerHealthStreamStartResponse.snapshot_interval:type_name -> google.protobuf.Duration
+	84, // 30: multipoolermanagerdata.ManagerHealthStreamStartResponse.staleness_timeout:type_name -> google.protobuf.Duration
+	26, // 31: multipoolermanagerdata.ManagerHealthStreamResponse.start:type_name -> multipoolermanagerdata.ManagerHealthStreamStartResponse
+	28, // 32: multipoolermanagerdata.ManagerHealthStreamResponse.snapshot:type_name -> multipoolermanagerdata.ManagerHealthSnapshot
+	22, // 33: multipoolermanagerdata.ManagerHealthSnapshot.status:type_name -> multipoolermanagerdata.StatusResponse
+	84, // 34: multipoolermanagerdata.ManagerHealthSnapshot.timeout:type_name -> google.protobuf.Duration
+	2,  // 35: multipoolermanagerdata.ManagerHealthSnapshot.trigger:type_name -> multipoolermanagerdata.SnapshotTrigger
+	85, // 36: multipoolermanagerdata.ManagerHealthSnapshot.captured_at:type_name -> google.protobuf.Timestamp
+	5,  // 37: multipoolermanagerdata.UpdateConsensusRuleRequest.operation:type_name -> multipoolermanagerdata.RuleOperation
+	86, // 38: multipoolermanagerdata.UpdateConsensusRuleRequest.standby_ids:type_name -> clustermetadata.ID
+	90, // 39: multipoolermanagerdata.UpdateConsensusRuleRequest.expected_outgoing_rule:type_name -> clustermetadata.RuleNumber
+	86, // 40: multipoolermanagerdata.UpdateConsensusRuleRequest.coordinator_id:type_name -> clustermetadata.ID
+	91, // 41: multipoolermanagerdata.UpdateConsensusRuleResponse.current_position:type_name -> clustermetadata.PoolerPosition
+	81, // 42: multipoolermanagerdata.BackupRequest.overrides:type_name -> multipoolermanagerdata.BackupRequest.OverridesEntry
+	41, // 43: multipoolermanagerdata.GetBackupsResponse.backups:type_name -> multipoolermanagerdata.BackupMetadata
+	41, // 44: multipoolermanagerdata.GetBackupByJobIdResponse.backup:type_name -> multipoolermanagerdata.BackupMetadata
+	82, // 45: multipoolermanagerdata.ExpireBackupsRequest.overrides:type_name -> multipoolermanagerdata.ExpireBackupsRequest.OverridesEntry
+	84, // 46: multipoolermanagerdata.VerifyBackupsResponse.duration:type_name -> google.protobuf.Duration
+	9,  // 47: multipoolermanagerdata.BackupMetadata.status:type_name -> multipoolermanagerdata.BackupMetadata.Status
+	92, // 48: multipoolermanagerdata.BackupMetadata.routing_role:type_name -> clustermetadata.RoutingRole
+	85, // 49: multipoolermanagerdata.BackupMetadata.start_timestamp:type_name -> google.protobuf.Timestamp
+	85, // 50: multipoolermanagerdata.BackupMetadata.stop_timestamp:type_name -> google.protobuf.Timestamp
+	86, // 51: multipoolermanagerdata.ReconcileFollowersRequest.followers:type_name -> clustermetadata.ID
+	83, // 52: multipoolermanagerdata.ReloadConfigRequest.expected_settings:type_name -> multipoolermanagerdata.ReloadConfigRequest.ExpectedSettingsEntry
+	85, // 53: multipoolermanagerdata.ReloadConfigResponse.config_load_time:type_name -> google.protobuf.Timestamp
+	50, // 54: multipoolermanagerdata.ReloadConfigResponse.mismatches:type_name -> multipoolermanagerdata.SettingMismatch
+	57, // 55: multipoolermanagerdata.GetOperationResponse.operation:type_name -> multipoolermanagerdata.Operation
+	7,  // 56: multipoolermanagerdata.Operation.kind:type_name -> multipoolermanagerdata.OperationKind
+	8,  // 57: multipoolermanagerdata.Operation.state:type_name -> multipoolermanagerdata.OperationState
+	85, // 58: multipoolermanagerdata.Operation.created_at:type_name -> google.protobuf.Timestamp
+	85, // 59: multipoolermanagerdata.Operation.updated_at:type_name -> google.protobuf.Timestamp
+	64, // 60: multipoolermanagerdata.ListTableGroupsResponse.table_groups:type_name -> multipoolermanagerdata.TableGroup
+	93, // 61: multipoolermanagerdata.TableGroup.state:type_name -> shardingcatalog.TableGroupState
+	90, // 62: multipoolermanagerdata.GetRoutingSnapshotRequest.since_consensus_rule:type_name -> clustermetadata.RuleNumber
+	94, // 63: multipoolermanagerdata.GetRoutingSnapshotResponse.snapshot:type_name -> shardingcatalog.Snapshot
+	90, // 64: multipoolermanagerdata.GetRoutingSnapshotResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
+	95, // 65: multipoolermanagerdata.GetSchemaCatalogResponse.relations:type_name -> schemacatalog.Relation
+	90, // 66: multipoolermanagerdata.GetSchemaCatalogResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
+	69, // 67: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
+	84, // 68: multipoolermanagerdata.FenceScopesRequest.drain_timeout:type_name -> google.protobuf.Duration
+	69, // 69: multipoolermanagerdata.UnfenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec
+	84, // 70: multipoolermanagerdata.RefreshCatalogRequest.drain_timeout:type_name -> google.protobuf.Duration
+	90, // 71: multipoolermanagerdata.FenceAck.consensus_rule:type_name -> clustermetadata.RuleNumber
+	76, // 72: multipoolermanagerdata.AckFencesRequest.acks:type_name -> multipoolermanagerdata.FenceAck
+	90, // 73: multipoolermanagerdata.RegisterShardPrimaryRequest.consensus_rule:type_name -> clustermetadata.RuleNumber
+	74, // [74:74] is the sub-list for method output_type
+	74, // [74:74] is the sub-list for method input_type
+	74, // [74:74] is the sub-list for extension type_name
+	74, // [74:74] is the sub-list for extension extendee
+	0,  // [0:74] is the sub-list for field type_name
 }
 
 func init() { file_multipoolermanagerdata_proto_init() }
@@ -6217,7 +5896,7 @@ func file_multipoolermanagerdata_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_multipoolermanagerdata_proto_rawDesc), len(file_multipoolermanagerdata_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   79,
+			NumMessages:   74,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

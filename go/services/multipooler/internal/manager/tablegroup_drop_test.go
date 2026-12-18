@@ -48,18 +48,17 @@ func (env *tableGroupTestEnv) dropLookupOn(connection string, rows ...[]any) {
 	env.expect(regexp.QuoteMeta(selectTableGroupConnectionSQL), []string{"name"}, served)
 }
 
-// expectDropCounts answers the two checks DropTableGroup makes of an active
-// tablegroup: how many tables it contains and how many routing rules name it.
-func (env *tableGroupTestEnv) expectDropCounts(tables, rules int64) {
+// expectTableCount answers the check DropTableGroup makes of an active
+// tablegroup: how many tables it contains.
+func (env *tableGroupTestEnv) expectTableCount(tables int64) {
 	env.expect("SELECT count\\(\\*\\) FROM multigres.tablegroup_table", []string{"count"}, [][]any{{tables}})
-	env.expect("SELECT count\\(\\*\\) FROM multigres.routing_rule", []string{"count"}, [][]any{{rules}})
 }
 
 func TestDropTableGroup_ActiveRecordsADrop(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectLock()
 	env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
-	env.expectDropCounts(0, 0)
+	env.expectTableCount(0)
 	env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
 	env.expect("INSERT INTO multigres.operation", nil, nil)
 	env.expectCatalogRows()
@@ -82,43 +81,30 @@ func TestDropTableGroup_ActiveRecordsADrop(t *testing.T) {
 		"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR UPDATE",
 		selectTableGroupConnectionSQL,
 		"SELECT count(*) FROM multigres.tablegroup_table WHERE tablegroup_id = $1",
-		"SELECT count(*) FROM multigres.routing_rule WHERE from_tablegroup_id = $1 OR to_tablegroup_id = $1",
 		"UPDATE multigres.tablegroup SET state = $2 WHERE tablegroup_id = $1 AND state = $3",
 		"INSERT INTO multigres.operation (operation_id, kind, state, request) VALUES ($1, $2, $3, $4::jsonb)",
 		snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery,
-		snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectRoutingRulesSQL, selectFencesSQL,
+		snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL,
 		"UPDATE multigres.catalog_state SET routing_version = routing_version + 1 RETURNING routing_version, plan_epoch",
 		"COMMIT",
 	}, env.queries)
 }
 
-func TestDropTableGroup_ActiveInUseIsRefused(t *testing.T) {
-	// A tablegroup holding tables, or one a routing rule still sends traffic
-	// from or to, stays active: dropping it would tear down shards in use, and
-	// the rows referencing it would keep the drop from ever finishing.
-	cases := []struct {
-		name          string
-		tables, rules int64
-		contains      string
-	}{
-		{"with tables", 3, 0, "contains 3 table(s)"},
-		{"named by routing rules", 0, 2, "is the source or target of 2 routing rule(s)"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			env := newCatalogTestEnv(t)
-			env.expectLock()
-			env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
-			env.expectDropCounts(c.tables, c.rules)
+func TestDropTableGroup_ActiveWithTablesIsRefused(t *testing.T) {
+	// A tablegroup holding tables stays active: dropping it would tear down
+	// shards in use, and the rows referencing it would keep the drop from
+	// ever finishing.
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
+	env.expectTableCount(3)
 
-			_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
-			require.Error(t, err)
-			assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
-			assert.Contains(t, err.Error(), c.contains)
-			assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
-			assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
-		})
-	}
+	_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+	assert.Contains(t, err.Error(), "contains 3 table(s)")
+	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
+	assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
 }
 
 func TestDropTableGroup_CreatingCancelsTheCreation(t *testing.T) {
@@ -307,7 +293,6 @@ func TestDropTableGroup_EveryStatementIsChecked(t *testing.T) {
 	}{
 		{"lookup", tableGroupStateActive, "FROM multigres.tablegroup WHERE name"},
 		{"table count", tableGroupStateActive, "FROM multigres.tablegroup_table"},
-		{"routing rule count", tableGroupStateActive, "FROM multigres.routing_rule"},
 		{"marking dropping", tableGroupStateActive, "UPDATE multigres.tablegroup SET state"},
 		{"recording the drop", tableGroupStateActive, "INSERT INTO multigres.operation"},
 		{"cancelling the creation", tableGroupStateCreating, "SET cancel_requested = true"},
@@ -319,7 +304,7 @@ func TestDropTableGroup_EveryStatementIsChecked(t *testing.T) {
 			env.expectLock()
 			env.qs.AddQueryPatternWithError(c.failing, errors.New("lock timeout"))
 			env.dropLookup([]any{testTableGroupID, c.state})
-			env.expectDropCounts(0, 0)
+			env.expectTableCount(0)
 			env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
 			env.expect("INSERT INTO multigres.operation", nil, nil)
 			_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
@@ -402,7 +387,7 @@ func TestDropForeignTableGroup(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectLock()
 	env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
-	env.expectDropCounts(0, 0)
+	env.expectTableCount(0)
 	env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
 	env.expect("INSERT INTO multigres.operation", nil, nil)
 	env.expectCatalogRows()

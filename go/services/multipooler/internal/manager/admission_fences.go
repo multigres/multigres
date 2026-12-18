@@ -15,12 +15,10 @@
 package manager
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
 
-	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -32,9 +30,7 @@ import (
 //
 // An admission fence closes a scope (a whole tablegroup, or one shard of it)
 // to application work while the operation that owns it changes where the
-// scope's traffic goes. A routing rule changes only while both its sides are
-// fenced by its operation (see checkRuleFences), so no two placements of the
-// same data accept writes at once.
+// scope's traffic goes.
 //
 // A scope has at most one fence row, which exists only while the scope is
 // fenced, and a row always belongs to the operation that inserted it: no
@@ -43,9 +39,9 @@ import (
 // fence. Raising a fence inserts a FENCING row, stamped with the
 // routing_version it commits at; FenceScopes moves it to FENCED once every
 // shard in its scope has acknowledged it (fence_coordinator.go); lifting it
-// deletes the row and its acks. Like rule writes, fence writes are
-// writeCatalog writers, validated here against a routingCatalog loaded under
-// the catalog_state row lock. One change fences or unfences a list of scopes,
+// deletes the row and its acks. Fence writes are writeCatalog writers,
+// validated here against a shardingCatalog loaded under the catalog_state row
+// lock (sharding_catalog.go). One change fences or unfences a list of scopes,
 // all or nothing, at one routing version.
 //
 // Only an unfinished operation holds fences: a fence can be raised only by an
@@ -72,8 +68,7 @@ import (
 // work with MTF02 once it has read the fence, which it does on RefreshCatalog,
 // on start and on promotion, and once drained it acknowledges the fence. A
 // fence in either state closes the gate; FENCED says, in addition, that every
-// shard of the scope has acknowledged it, which is what a rule change needs
-// (checkRuleFences).
+// shard of the scope has acknowledged it.
 // ============================================================================
 
 // Fence states, as stored in multigres.admission_fence.state.
@@ -200,7 +195,7 @@ func (pm *MultipoolerManager) changeFences(ctx context.Context, change fenceChan
 // their acks.
 func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64, change fenceChange) (catalogChange, fenceChangeResult, error) {
 	change.operationID = canonicalOperationID(change.operationID)
-	cat, err := loadRoutingCatalog(ctx, tx, current, change.operationID)
+	cat, err := loadShardingCatalog(ctx, tx, current, change.operationID)
 	if err != nil {
 		return catalogNoSnapshotChange, fenceChangeResult{}, err
 	}
@@ -267,7 +262,7 @@ func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catal
 //
 // A fence is checked against the catalog's routing version; a lift only
 // against the versions of the fences it lifts (see the comment at the lift).
-func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error) {
+func planFenceChange(cat *shardingCatalog, change fenceChange) (fencePlan, error) {
 	if err := checkFenceChangeRequest(change); err != nil {
 		return fencePlan{}, err
 	}
@@ -320,7 +315,7 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 	}
 
 	if change.lift {
-		// Lifting a fence, like deleting rules, must always be possible,
+		// Lifting a fence must always be possible,
 		// including by an operation that has finished, so its fences can be
 		// cleaned up. The only hazard is a delayed unfence lifting a fence
 		// raised again after the caller last read it, so the lift is checked
@@ -342,12 +337,12 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 			"routing version is %d, expected %d", cat.routingVersion, change.expectedRoutingVersion)
 	}
 
-	if cat.operation == nil {
+	if cat.operationState == nil {
 		return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "operation %s does not exist", change.operationID)
 	}
-	if slices.Contains(terminalOperationStates, cat.operation.state) {
+	if slices.Contains(terminalOperationStates, *cat.operationState) {
 		return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-			"operation %s is %s and may not change fences", change.operationID, cat.operation.state)
+			"operation %s is %s and may not change fences", change.operationID, *cat.operationState)
 	}
 
 	for _, r := range scopes {
@@ -367,7 +362,7 @@ func planFenceChange(cat *routingCatalog, change fenceChange) (fencePlan, error)
 
 // fencedByOther refuses to fence a scope that overlaps f, a fence of another
 // operation.
-func (cat *routingCatalog) fencedByOther(f catalogFence) error {
+func (cat *shardingCatalog) fencedByOther(f catalogFence) error {
 	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 		"%s is fenced by operation %s, which has not finished", cat.describeFenceScope(f.scope), f.operationID)
 }
@@ -377,7 +372,7 @@ func (cat *routingCatalog) fencedByOther(f catalogFence) error {
 // tablegroup, and no two scopes that overlap (the same scope twice, or a whole
 // tablegroup and one of its shards).
 func checkFenceChangeRequest(change fenceChange) error {
-	if err := checkRuleChangeRequest(routingRuleChange{operationID: change.operationID}); err != nil {
+	if err := checkOperationID(change.operationID); err != nil {
 		return err
 	}
 	if len(change.scopes) == 0 {
@@ -404,73 +399,8 @@ func (s fenceScopeSpec) String() string {
 	return fmt.Sprintf("shard %q of tablegroup %q", s.shard, s.tablegroup)
 }
 
-// checkRuleFences checks that every rule a change inserts or removes is
-// fenced on both sides by a FENCED fence of operationID:
-//
-//   - its source tablegroup, by a fence on the whole tablegroup or on every
-//     active shard of it that overlaps the rule's target shard;
-//   - its target, by a fence on the whole target tablegroup or on the target
-//     shard.
-//
-// A table rule needs whole-tablegroup fences on both sides.
-func (cat *routingCatalog) checkRuleFences(operationID string, rules ...[]routingRule) error {
-	for _, set := range rules {
-		for _, r := range set {
-			if err := cat.checkSourceFenced(operationID, r); err != nil {
-				return err
-			}
-			if cat.fenced(operationID, fenceScope{tablegroupID: r.toTablegroupID}) {
-				continue
-			}
-			target := fenceScope{tablegroupID: r.toTablegroupID, shardID: r.toShardID}
-			if r.scope != routingScopeTablegroup || !cat.fenced(operationID, target) {
-				return cat.notFenced(operationID, target)
-			}
-		}
-	}
-	return nil
-}
-
-// checkSourceFenced checks the source side of r for checkRuleFences.
-func (cat *routingCatalog) checkSourceFenced(operationID string, r routingRule) error {
-	whole := fenceScope{tablegroupID: r.fromTablegroupID}
-	if cat.fenced(operationID, whole) {
-		return nil
-	}
-	if r.scope != routingScopeTablegroup {
-		return cat.notFenced(operationID, whole)
-	}
-	target := cat.shards[r.toShardID]
-	var sources []*catalogShard
-	for _, s := range cat.shards {
-		if s.tablegroupID == r.fromTablegroupID && s.state == shardStateActive && keyrange.Overlaps(s.keyRange, target.keyRange) {
-			sources = append(sources, s)
-		}
-	}
-	slices.SortFunc(sources, func(a, b *catalogShard) int { return cmp.Compare(a.id, b.id) })
-	for _, s := range sources {
-		scope := fenceScope{tablegroupID: r.fromTablegroupID, shardID: s.id}
-		if !cat.fenced(operationID, scope) {
-			return cat.notFenced(operationID, scope)
-		}
-	}
-	return nil
-}
-
-// fenced reports whether operationID holds a FENCED fence on exactly scope.
-func (cat *routingCatalog) fenced(operationID string, scope fenceScope) bool {
-	f := cat.fenceAt(scope)
-	return f != nil && f.operationID == operationID && f.state == fenceStateFenced
-}
-
-func (cat *routingCatalog) notFenced(operationID string, scope fenceScope) error {
-	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-		"%s is not fenced by operation %s; fence it with FenceScopes before changing its routing rules",
-		cat.describeFenceScope(scope), operationID)
-}
-
 // fenceAt returns the fence row at exactly scope, or nil.
-func (cat *routingCatalog) fenceAt(scope fenceScope) *catalogFence {
+func (cat *shardingCatalog) fenceAt(scope fenceScope) *catalogFence {
 	for i := range cat.fences {
 		if cat.fences[i].scope == scope {
 			return &cat.fences[i]
@@ -480,7 +410,7 @@ func (cat *routingCatalog) fenceAt(scope fenceScope) *catalogFence {
 }
 
 // describeFenceScope names scope for error messages.
-func (cat *routingCatalog) describeFenceScope(scope fenceScope) string {
+func (cat *shardingCatalog) describeFenceScope(scope fenceScope) string {
 	desc := fmt.Sprintf("tablegroup %q", cat.tablegroups[scope.tablegroupID].name)
 	if s, ok := cat.shards[scope.shardID]; ok {
 		desc = fmt.Sprintf("shard %q of %s", s.name, desc)

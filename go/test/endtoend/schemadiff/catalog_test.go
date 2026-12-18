@@ -94,6 +94,12 @@ const catalogFormat1SQL = "DROP TABLE IF EXISTS multigres.shard, multigres.table
 // it, or has no catalog_state (legacy).
 const catalogFormat3SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1"
 
+// catalogFormat4SQL is the statement of catalog format 4, which a full ensure
+// runs before the convergence on every catalog older than format 4: it drops
+// routing_rule, which the declaration no longer has and the convergence would
+// keep.
+const catalogFormat4SQL = "DROP TABLE IF EXISTS multigres.routing_rule"
+
 // catalogSnapshot is one parsed snapshot.
 type catalogSnapshot struct {
 	name   string
@@ -496,8 +502,8 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 // nothing against the declaration, so that a second convergence has nothing
 // to do. Legacy first runs format 1, which a diff cannot do for it
 // (TestCatalogHistory_LegacyNeedsAMigration), and loses its seed rows with
-// the tables format 1 drops; every snapshot runs format 3, as the ensure does
-// before the convergence. pr1777 then, and pr1807, the last shape
+// the tables format 1 drops; every snapshot runs formats 3 and 4, as the
+// ensure does before the convergence. pr1777 then, and pr1807, the last shape
 // catalogTables created, and current already have everything, so switching
 // the ensure from catalogTables to the convergence changes nothing on an
 // up-to-date catalog.
@@ -513,7 +519,7 @@ func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 			if snap.name == "legacy" {
 				stmts = append(stmts, catalogFormat1SQL)
 			}
-			stmts = append(stmts, catalogFormat3SQL)
+			stmts = append(stmts, catalogFormat3SQL, catalogFormat4SQL)
 			c := s.createDB(t, ctx, "have", stmts...)
 			applied := convergeCatalog(t, ctx, c)
 			if snap.name == "pr1777" || snap.name == "pr1807" || snap.name == "current" {

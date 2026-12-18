@@ -256,7 +256,7 @@ Every drain of the pooler runs the same routine (`runDrain` in
 `poolerserver/drain.go`): the not-serving drain above, used by demotion,
 graceful shutdown, pause and the serving holds (migration IMPORT, suspected
 divergence), and the fence drain of a fenced primary (see
-[routing rules](../sharding/routing_rules.md#how-poolers-enforce-fences)).
+[admission fences](../sharding/admission_fences.md#how-poolers-enforce-fences)).
 They differ only in what bounds them, which phase they move, and which error
 they refuse work with.
 
@@ -406,7 +406,7 @@ was for ends, or a later drain succeeds.
   before touching the tables.
 - **Fence drain:** the gate stays draining, refusing all new work, and the
   next read that finds the fence drains again. See
-  [routing rules](../sharding/routing_rules.md#how-poolers-enforce-fences).
+  [admission fences](../sharding/admission_fences.md#how-poolers-enforce-fences).
 
 ### Several drains at once
 

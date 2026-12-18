@@ -17,10 +17,11 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { ApplyCertifiedRuleChangeRequest, ApplyCertifiedRuleChangeResponse, BackupRequest, BackupResponse, ExpireBackupsRequest, ExpireBackupsResponse, GetBackupJobStatusRequest, GetBackupJobStatusResponse, GetBackupsRequest, GetBackupsResponse, GetCellNamesRequest, GetCellNamesResponse, GetCellRequest, GetCellResponse, GetDatabaseNamesRequest, GetDatabaseNamesResponse, GetDatabaseRequest, GetDatabaseResponse, GetGatewayConsolidatorRequest, GetGatewayConsolidatorResponse, GetGatewayQueriesRequest, GetGatewayQueriesResponse, GetGatewaysRequest, GetGatewaysResponse, GetOrchsRequest, GetOrchsResponse, GetPoolersRequest, GetPoolersResponse, GetPoolerStatusRequest, GetPoolerStatusResponse, GetRoutingRulesRequest, GetRoutingRulesResponse, ListDesiredTableGroupsRequest, ListDesiredTableGroupsResponse, SetPostgresRestartsEnabledRequest, SetPostgresRestartsEnabledResponse, SwitchPrimaryRequest, SwitchPrimaryResponse, VerifyBackupsRequest, VerifyBackupsResponse } from "./multiadminservice_pb";
+import { ApplyCertifiedRuleChangeRequest, ApplyCertifiedRuleChangeResponse, BackupRequest, BackupResponse, ExpireBackupsRequest, ExpireBackupsResponse, GetBackupJobStatusRequest, GetBackupJobStatusResponse, GetBackupsRequest, GetBackupsResponse, GetCellNamesRequest, GetCellNamesResponse, GetCellRequest, GetCellResponse, GetDatabaseNamesRequest, GetDatabaseNamesResponse, GetDatabaseRequest, GetDatabaseResponse, GetGatewayConsolidatorRequest, GetGatewayConsolidatorResponse, GetGatewayQueriesRequest, GetGatewayQueriesResponse, GetGatewaysRequest, GetGatewaysResponse, GetOrchsRequest, GetOrchsResponse, GetPoolersRequest, GetPoolersResponse, GetPoolerStatusRequest, GetPoolerStatusResponse, GetShardingCatalogRequest, ListDesiredTableGroupsRequest, ListDesiredTableGroupsResponse, SetPostgresRestartsEnabledRequest, SetPostgresRestartsEnabledResponse, SwitchPrimaryRequest, SwitchPrimaryResponse, VerifyBackupsRequest, VerifyBackupsResponse } from "./multiadminservice_pb";
 import { MethodKind } from "@bufbuild/protobuf";
 import { CreateConnectionRequest, CreateConnectionResponse, CreateMigrationRequest, CreateMigrationResponse, DropConnectionRequest, DropConnectionResponse, DropMigrationRequest, DropMigrationResponse, GetConnectionRequest, GetConnectionResponse, GetMigrationJournalRequest, GetMigrationJournalResponse, GetMigrationRequest, GetMigrationResponse, ListConnectionsRequest, ListConnectionsResponse, ListMigrationsRequest, ListMigrationsResponse, ReseedReverseLinkRequest, ReseedReverseLinkResponse, SetMigrationDirectionRequest, SetMigrationDirectionResponse } from "./migratorservice_pb";
-import { DeleteRoutingRulesRequest, DeleteRoutingRulesResponse, FenceScopesRequest, FenceScopesResponse, SetRoutingRulesRequest, SetRoutingRulesResponse, UnfenceScopesRequest, UnfenceScopesResponse } from "./multipoolermanagerdata_pb";
+import { Snapshot } from "./shardingcatalog_pb";
+import { FenceScopesRequest, FenceScopesResponse, UnfenceScopesRequest, UnfenceScopesResponse } from "./multipoolermanagerdata_pb";
 
 /**
  * MultiadminService provides administrative APIs for cluster metadata, backups, and shard operations.
@@ -506,39 +507,19 @@ export const MultiadminService = {
       kind: MethodKind.Unary,
     },
     /**
-     * GetRoutingRules returns a database's routing rules by name, with the
-     * routing version a rule change is based on. It reads the catalog
-     * primary's sharding catalog snapshot.
+     * GetShardingCatalog returns a database's whole sharding catalog, read in
+     * one transaction on its catalog primary: every tablegroup, shard, table,
+     * shard index, shard key and admission fence, with the catalog's
+     * routing_version and plan_epoch. A fence change is based on the
+     * routing_version it returns (FenceScopesRequest.expected_routing_version),
+     * and an unfence on the versions of the fences it lifts.
      *
-     * @generated from rpc multiadmin.MultiadminService.GetRoutingRules
+     * @generated from rpc multiadmin.MultiadminService.GetShardingCatalog
      */
-    getRoutingRules: {
-      name: "GetRoutingRules",
-      I: GetRoutingRulesRequest,
-      O: GetRoutingRulesResponse,
-      kind: MethodKind.Unary,
-    },
-    /**
-     * SetRoutingRules replaces every routing rule of an operation. A change
-     * already in effect succeeds without changing the routing version.
-     *
-     * @generated from rpc multiadmin.MultiadminService.SetRoutingRules
-     */
-    setRoutingRules: {
-      name: "SetRoutingRules",
-      I: SetRoutingRulesRequest,
-      O: SetRoutingRulesResponse,
-      kind: MethodKind.Unary,
-    },
-    /**
-     * DeleteRoutingRules deletes every routing rule of an operation.
-     *
-     * @generated from rpc multiadmin.MultiadminService.DeleteRoutingRules
-     */
-    deleteRoutingRules: {
-      name: "DeleteRoutingRules",
-      I: DeleteRoutingRulesRequest,
-      O: DeleteRoutingRulesResponse,
+    getShardingCatalog: {
+      name: "GetShardingCatalog",
+      I: GetShardingCatalogRequest,
+      O: Snapshot,
       kind: MethodKind.Unary,
     },
     /**
