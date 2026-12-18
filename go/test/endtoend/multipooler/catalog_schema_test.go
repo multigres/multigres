@@ -113,9 +113,9 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 }
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
-// rows only, format 3 changed a column default and format 4 dropped
-// routing_rule, so the remaining tables keep the format 1 columns.
-const currentCatalogFormat = 4
+// rows only and format 3 changed a column default, so the tables keep the
+// format 1 columns.
+const currentCatalogFormat = 3
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column
@@ -136,7 +136,7 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 
 	var routingRule bool
 	require.NoError(t, db.QueryRow(`SELECT to_regclass('multigres.routing_rule') IS NOT NULL`).Scan(&routingRule))
-	assert.False(t, routingRule, "format 4 drops multigres.routing_rule")
+	assert.False(t, routingRule, "the declaration no longer creates multigres.routing_rule")
 
 	// multigres.migration references the connections table by a foreign key, which the
 	// migrator's schema ensure adds on this (the catalog) shard, right after the catalog.
@@ -497,11 +497,11 @@ SELECT '` + liveOp + `', tablegroup_id, NULL, 'FENCED', 1 FROM multigres.tablegr
 	assert.Equal(t, before+1, after, "the deletion is a routing change")
 }
 
-// TestCatalogSchema_Format4DropsRoutingRules verifies the format 4 migration
-// against real postgres: a catalog at format 3 that still has routing_rule,
-// with a rule in it, loses the table on the next open and advances
-// routing_version.
-func TestCatalogSchema_Format4DropsRoutingRules(t *testing.T) {
+// TestCatalogSchema_KeepsRoutingRule verifies against real postgres that a
+// full ensure keeps multigres.routing_rule, with its rows, on a catalog that
+// still has it: the declaration no longer has the table, and binaries from
+// before routing rules were removed read it.
+func TestCatalogSchema_KeepsRoutingRule(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping end-to-end tests in short mode")
 	}
@@ -519,7 +519,7 @@ func TestCatalogSchema_Format4DropsRoutingRules(t *testing.T) {
 	const op = "aaaaaaaa-0000-0000-0000-00000000c3d0"
 	// routing_rule as format 3 declared it, with one shard rule.
 	for _, stmt := range []string{
-		`CREATE TABLE multigres.routing_rule (
+		`CREATE TABLE IF NOT EXISTS multigres.routing_rule (
 	rule_id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 	operation_id       uuid   NOT NULL REFERENCES multigres.operation (operation_id),
 	scope              text   NOT NULL CHECK (scope IN ('tablegroup', 'table')),
@@ -536,21 +536,17 @@ func TestCatalogSchema_Format4DropsRoutingRules(t *testing.T) {
 		`INSERT INTO multigres.operation (operation_id, kind, state) VALUES ('` + op + `', 'import', 'preparing')`,
 		`INSERT INTO multigres.routing_rule (operation_id, scope, from_tablegroup_id, to_tablegroup_id, to_shard_id, created_version)
 SELECT '` + op + `', 'tablegroup', tablegroup_id, tablegroup_id, shard_id, 1 FROM multigres.shard`,
-		`UPDATE multigres.catalog_state SET format_version = 3`,
 	} {
 		_, err := db.ExecContext(ctx, stmt)
 		require.NoError(t, err, stmt)
 	}
-	var before int64
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT routing_version FROM multigres.catalog_state`).Scan(&before))
 
+	// Without the recorded hash, the reopened pooler runs the full ensure.
+	forgetCatalogDefinition(t, db)
 	restartMultipooler(t, primary)
-	waitForCatalogFormat(t, db, currentCatalogFormat, "the open should upgrade the catalog to the current format")
+	waitForCatalogDefinition(t, db, "the reopened pooler should run the full ensure")
 
-	var exists bool
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT to_regclass('multigres.routing_rule') IS NOT NULL`).Scan(&exists))
-	assert.False(t, exists, "format 4 drops routing_rule")
-	var after int64
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT routing_version FROM multigres.catalog_state`).Scan(&after))
-	assert.Equal(t, before+1, after, "the drop is a routing change")
+	var rules int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM multigres.routing_rule`).Scan(&rules))
+	assert.Positive(t, rules, "the full ensure keeps routing_rule and its rows")
 }

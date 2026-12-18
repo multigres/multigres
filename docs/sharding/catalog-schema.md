@@ -105,7 +105,9 @@ recorded the old hash never run the new code.
      (`IF EXISTS`).
    - **A table, view or function to drop:** the diff keeps it, since it keeps
      what the schema has beyond the catalog. Put the `DROP ... IF EXISTS` in
-     the migration's `statements`, as format 4 does for `routing_rule`.
+     the migration's `statements`. If an older binary still reads it, see
+     [Dropping or renaming what older binaries read](#dropping-or-renaming-what-older-binaries-read)
+     first.
    - **Rows to backfill, convert or delete:** put the SQL in the migration's
      `postStatements`, which run after the convergence and the seed. They must
      find nothing to do on a fresh shard.
@@ -135,12 +137,30 @@ within the same format is accepted. A change that leaves either binary unable
 to serve is not safe, since a rollback or a failover during a roll would take
 the catalog shard down.
 
-To make an unsafe change safe, pair it with a migration, so that the format
-bump makes older binaries leave the catalog alone. A migration must have at
-least one statement; its statements can be the change's own DDL, written to be
-a no-op on a fresh shard and where the change is already in place, as format 3
-does with `ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN
-plan_epoch SET DEFAULT 1`.
+To make an unsafe change of shape safe, pair it with a migration, so that the
+format bump makes older binaries leave the catalog's shape alone. A migration
+must have at least one statement; its statements can be the change's own DDL,
+written to be a no-op on a fresh shard and where the change is already in
+place, as format 3 does with `ALTER TABLE IF EXISTS multigres.catalog_state
+ALTER COLUMN plan_epoch SET DEFAULT 1`.
+
+### Dropping or renaming what older binaries read
+
+A format bump stops an older binary from changing the catalog's shape, not
+from reading it. An older binary that becomes the primary still loads the
+catalog with its own queries, and if a table or column it reads is gone, the
+load fails and it never serves. So dropping or renaming anything an older
+binary reads takes two releases:
+
+1. Stop reading it, and leave it in place. If the declaration no longer has
+   it, the convergence keeps a whole table, view or function; keep a column
+   in the declaration instead.
+2. Drop it in a later release, with a migration, once no binary that reads it
+   can become the primary.
+
+`multigres.routing_rule` is in step 1: routing rules are gone and the
+declaration no longer has the table, but no migration drops it, because
+binaries from before its removal read it to load the catalog.
 
 ## The tests that guard the catalog
 

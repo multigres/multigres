@@ -205,20 +205,16 @@ func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 	assert.Greater(t, slices.Index(queries, stmt), slices.Index(queries, convergeCatalogStubSQL))
 }
 
-// Format 4 drops routing_rule before the convergence, which would keep the
-// table, since the declaration no longer has it.
-func TestCatalogFormat4_DropsRoutingRules(t *testing.T) {
-	m := catalogMigrations[3]
-	require.Equal(t, 4, m.version)
-	assert.Equal(t, []string{"DROP TABLE IF EXISTS multigres.routing_rule"}, m.statements)
-	assert.Empty(t, m.postStatements)
-	assert.Equal(t, catalogRoutingChange, m.change, "older snapshots carried the rules")
+// No migration drops routing_rule: binaries from before routing rules were
+// removed read it, and the convergence keeps it, since the declaration no
+// longer has it.
+func TestCatalogMigrations_KeepRoutingRule(t *testing.T) {
 	assert.NotContains(t, catalogDeclaration, "routing_rule")
-
-	queries := recordCatalogEnsure(t, true, 3)
-	drop := slices.Index(queries, m.statements[0])
-	require.GreaterOrEqual(t, drop, 0)
-	assert.Less(t, drop, slices.Index(queries, convergeCatalogStubSQL))
+	for _, m := range catalogMigrations {
+		for _, stmt := range slices.Concat(m.statements, m.postStatements) {
+			assert.NotContains(t, stmt, "routing_rule", "format %d", m.version)
+		}
+	}
 }
 
 func TestEnsureCatalogSchema_AtLatestConvergesAndSeeds(t *testing.T) {
