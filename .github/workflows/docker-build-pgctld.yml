@@ -21,6 +21,7 @@ on:
       - main
     paths:
       - "Dockerfile.pgctld"
+      - "pgbackrest.version"
       - "go/**"
       - ".github/workflows/docker-build-pgctld.yml"
 

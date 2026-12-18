@@ -166,7 +166,7 @@ message S3Backup {
   string region = 2;
 
   // Optional: S3-compatible endpoint URL (e.g., for s3mock testing)
-  // If empty, uses standard AWS S3 endpoint
+  // If empty, uses standard AWS S3 endpoint. The sidecar requires HTTPS.
   string endpoint = 3;
 
   // Optional: Key prefix within bucket (e.g., "multigres-prod/")
@@ -180,6 +180,14 @@ message S3Backup {
   // If false, use automatic credential detection via repo1-s3-key-type=auto
   // (IRSA, EC2 metadata, etc.). This will only work when running on AWS.
   bool use_env_credentials = 5;
+
+  // Optional path to a PEM certificate bundle in the sidecar filesystem.
+  // When unset, the sidecar uses the system trust store.
+  string ca_file = 6;
+
+  // Explicitly disable certificate verification for this S3 endpoint.
+  // Defaults to false and cannot be combined with ca_file.
+  bool skip_tls_verify = 7;
 }
 
 // =============================================================================

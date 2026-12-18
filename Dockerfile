@@ -42,8 +42,10 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install pgBackRest from PostgreSQL APT repository and procps
+ARG PGBACKREST_VERSION
 # hadolint ignore=DL3008
-RUN apt-get update && \
+RUN --mount=type=bind,source=pgbackrest.version,target=/pgbackrest.version version="${PGBACKREST_VERSION:-$(cat /pgbackrest.version)}" && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -51,15 +53,16 @@ RUN apt-get update && \
     lsb-release && \
     curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-archive-keyring.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
+    echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt-archive.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg-archive main" >> /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
     apt-cache policy pgbackrest && \
     apt-get install -y --no-install-recommends \
-    pgbackrest \
+    "pgbackrest=${version}-1.pgdg12+1" \
     postgresql-client-17 \
     procps && \
-    pgbackrest version && \
+    test "$(pgbackrest version)" = "pgBackRest ${version}" && \
     pg_dump --version && \
-    apt-get remove -y ca-certificates curl gnupg lsb-release && \
+    apt-get remove -y curl gnupg lsb-release && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
 
@@ -76,6 +79,7 @@ COPY --from=builder /src/bin/multigateway /multigres/bin/
 COPY --from=builder /src/bin/multiorch /multigres/bin/
 COPY --from=builder /src/bin/multipooler /multigres/bin/
 COPY --from=builder /src/bin/minigres /multigres/bin/
+COPY --from=builder /src/bin/pgbackrestd /multigres/bin/
 
 # Since this container serves multiple binaries depending on the execution it's impossible to have a healthcheck that applies to all at this point.
 # The healthcheck below exists only to satisfy Super-linter CHECKOV and it's not a reliable healthcheck for production.

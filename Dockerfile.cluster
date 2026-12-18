@@ -113,8 +113,11 @@ ARG PROVISION_PG_PACKAGES=true
 # Redeclare the global POSTGRES_IMAGE inside this stage so the guardrail's error
 # message can name the offending base image (global ARGs aren't visible to RUN).
 ARG POSTGRES_IMAGE
+ARG PGBACKREST_VERSION
 # hadolint ignore=DL3008
-RUN if [ "${PROVISION_PG_PACKAGES}" = "true" ]; then \
+RUN --mount=type=bind,source=pgbackrest.version,target=/pgbackrest.version if [ "${PROVISION_PG_PACKAGES}" = "true" ]; then \
+    version="${PGBACKREST_VERSION:-$(cat /pgbackrest.version)}" && \
+    apt-get update && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -123,12 +126,13 @@ RUN if [ "${PROVISION_PG_PACKAGES}" = "true" ]; then \
     lsb-release && \
     curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-archive-keyring.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
+    echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt-archive.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg-archive main" >> /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-    pgbackrest \
+    "pgbackrest=${version}-1.pgdg13+1" \
     "postgresql-${PG_MAJOR}-pgvector" \
     procps && \
-    pgbackrest version && \
+    test "$(pgbackrest version)" = "pgBackRest ${version}" && \
     apt-get remove -y gnupg lsb-release && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/* ; \
@@ -151,6 +155,18 @@ RUN if [ "${PROVISION_PG_PACKAGES}" != "true" ]; then \
         exit 1; \
       fi; \
       echo "Guardrail OK: base image provides pgbackrest, pgrep, and pgvector."; \
+    fi
+
+# A prebuilt base ships its own pgBackRest, which this build cannot change, so a
+# version other than the pin is reported rather than refused. The cluster image
+# runs every component from one binary, so there is no peer to disagree with.
+RUN --mount=type=bind,source=pgbackrest.version,target=/pgbackrest.version \
+    if [ "${PROVISION_PG_PACKAGES}" != "true" ]; then \
+      version="${PGBACKREST_VERSION:-$(cat /pgbackrest.version)}"; \
+      actual="$(pgbackrest version)"; \
+      if [ "${actual}" != "pgBackRest ${version}" ]; then \
+        echo "WARNING: ${POSTGRES_IMAGE} provides ${actual}, but the pin is ${version}" >&2; \
+      fi; \
     fi
 
 # etcd client and server binaries.
