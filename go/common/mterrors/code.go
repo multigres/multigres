@@ -59,6 +59,15 @@ const (
 	PgSSSystemError                  = "58000" // system_error
 )
 
+// SQLSTATEs of sharded table DDL (CREATE TABLE ... PRIMARY SHARD KEY ...
+// TABLEGROUP and DROP TABLE of a sharded table) and of the tablegroup lock it
+// holds.
+const (
+	PgSSDuplicateTable         = "42P07" // duplicate_table
+	PgSSInvalidTableDefinition = "42P16" // invalid_table_definition
+	PgSSLockNotAvailable       = "55P03" // lock_not_available
+)
+
 // PostgreSQL data exceptions raised by scalar evaluation.
 const (
 	PgSSNumericValueOutOfRange          = "22003" // numeric_value_out_of_range

@@ -451,6 +451,15 @@ func (s *managerService) DropForeignTableGroup(ctx context.Context, req *multipo
 	return resp, nil
 }
 
+// ChangeShardedTables records and removes sharded tables in the catalog.
+func (s *managerService) ChangeShardedTables(ctx context.Context, req *multipoolermanagerdatapb.ChangeShardedTablesRequest) (*multipoolermanagerdatapb.ChangeShardedTablesResponse, error) {
+	resp, err := s.manager.ChangeShardedTables(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // DropTableGroup records the intent to drop a tablegroup.
 func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	resp, err := s.manager.DropTableGroup(ctx, req)

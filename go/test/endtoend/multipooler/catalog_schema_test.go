@@ -113,9 +113,9 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 }
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
-// rows only and format 3 changed a column default, so the tables keep the
-// format 1 columns.
-const currentCatalogFormat = 3
+// rows only, format 3 changed a column default and format 4 inserted a row,
+// so the tables keep the format 1 columns.
+const currentCatalogFormat = 4
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column
@@ -195,7 +195,28 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 		  AND pg_get_constraintdef(oid) LIKE '%type%'`).Scan(&typeChecks))
 	assert.Zero(t, typeChecks, "shard_index.type must not be limited to a fixed list")
 
-	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "admission_fence", "foreign_tablegroup"} {
+	// The one shard index a catalog starts with is the built-in hash index,
+	// which a primary shard key uses unless it names another. A fresh catalog
+	// gets it from the seed, and so does an existing one, at format 4.
+	var indexes string
+	require.NoError(t, db.QueryRow(`SELECT coalesce(string_agg(concat_ws('/', name, type, params::text, state), ' ' ORDER BY name), '')
+		FROM multigres.shard_index`).Scan(&indexes))
+	assert.Equal(t, "hash/hash/{}/active", indexes)
+
+	// multigres.lock_tablegroup is how a client transaction holds a
+	// tablegroup: any role may call it, and it runs as its owner, since the
+	// catalog tables have no grants.
+	var securityDefiner, publicMayExecute bool
+	var config string
+	require.NoError(t, db.QueryRow(`SELECT p.prosecdef, coalesce(array_to_string(p.proconfig, ','), ''),
+			has_function_privilege('public', p.oid, 'EXECUTE')
+		FROM pg_proc p WHERE p.oid = 'multigres.lock_tablegroup(text)'::regprocedure`).
+		Scan(&securityDefiner, &config, &publicMayExecute))
+	assert.True(t, securityDefiner, "lock_tablegroup is SECURITY DEFINER")
+	assert.True(t, publicMayExecute, "any role may call lock_tablegroup")
+	assert.Contains(t, config, "search_path=", "lock_tablegroup pins its search_path")
+
+	for _, table := range []string{"tablegroup_table", "shard_key", "shard_key_column", "operation", "connections", "admission_fence", "foreign_tablegroup"} {
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM multigres.`+table).Scan(&n))
 		assert.Zero(t, n, "multigres.%s should start empty", table)
