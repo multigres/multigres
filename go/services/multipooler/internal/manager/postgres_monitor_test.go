@@ -2540,6 +2540,43 @@ func TestStartPostgres_MarksSuspectedDivergenceAfterCrashRecovery(t *testing.T) 
 	}
 }
 
+// TestBringingPostgresUpResetsStandbyStuckDebounce covers the invariant that
+// bringing postgres back up starts the diverged-standby debounce over.
+//
+// standbyStuckSince measures one continuous stretch of not streaming from the
+// recorded leader. A restore replaces the data directory and a start replaces
+// the instance, so neither can inherit that stretch: the node has to find the
+// leader again from scratch. Without the reset, a standby that had been
+// not-streaming for longer than the threshold before the restore is already
+// over budget when it comes back, and the very next monitor tick marks it
+// diverged — a node held DRAINING for a wait that finished before it existed.
+func TestBringingPostgresUpResetsStandbyStuckDebounce(t *testing.T) {
+	// Older than any threshold, so a surviving value trips divergence at once.
+	stale := time.Now().Add(-time.Hour).UnixNano()
+
+	t.Run("start", func(t *testing.T) {
+		pm := newTestManager(t)
+		pm.pgctldClient = &mockPgctldClient{startResponse: &pgctldpb.StartResponse{}}
+		pm.standbyStuckSince.Store(stale)
+
+		lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+		require.NoError(t, err)
+		defer pm.actionLock.Release(lockCtx)
+
+		require.NoError(t, pm.startPostgres(lockCtx))
+		assert.Zero(t, pm.standbyStuckSince.Load(), "a started instance must not inherit the old instance's stuck time")
+	})
+
+	t.Run("restore", func(t *testing.T) {
+		pm := newTestManager(t)
+		pm.pgctldClient = &mockPgctldClient{}
+		pm.standbyStuckSince.Store(stale)
+
+		require.NoError(t, pm.startPostgreSQLAfterRestore(t.Context(), "backup-1"))
+		assert.Zero(t, pm.standbyStuckSince.Load(), "a restored data directory must not inherit the old instance's stuck time")
+	})
+}
+
 // TestDiscoverPostgresState_SeedsConnectionBudget covers the Status →
 // SeedConnectionBudget translation: reported reserved GUCs (including a
 // legitimate zero) carry through, absent ones become -1 (unknown), an

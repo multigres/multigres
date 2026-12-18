@@ -1167,6 +1167,10 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 		return false, mterrors.Wrap(err, "restart postgres as standby")
 	}
 
+	// Fresh instance: do not let the pre-rewind stuck time re-mark divergence on
+	// the node the rewind just repaired.
+	pm.resetStandbyStuckDebounce()
+
 	// Resume the manager now that postgres is back up. The deferred resume()
 	// remains in place as a safety net for the path below.
 	resume(ctx)

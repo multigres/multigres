@@ -456,6 +456,11 @@ func (pm *MultipoolerManager) startPostgreSQLAfterRestore(ctx context.Context, b
 			fmt.Sprintf("failed to start PostgreSQL after restore: %v", err))
 	}
 
+	// The data directory and the postgres instance are both new, so any time
+	// already charged to the stuck-standby debounce belongs to the instance this
+	// restore replaced.
+	pm.resetStandbyStuckDebounce()
+
 	slog.InfoContext(ctx, "Postgres started successfully after restore") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 	return nil
 }
