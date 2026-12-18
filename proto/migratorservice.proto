@@ -273,6 +273,10 @@ message CreateMigrationRequest {
 message CreateMigrationResponse {
   MigrationRecord migration = 1;
   MigrationStatus status = 2;
+  // Notices are messages for the operator about the new migration that do
+  // not refuse it, such as the source's replication slots the migration does
+  // not own. The gateway sends each one as a NOTICE.
+  repeated string notices = 3;
 }
 
 // MigrationRef addresses one migration: by id, or by its unique name.

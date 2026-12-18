@@ -244,8 +244,17 @@ func TestImportCopiesWholeSchemas(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	// A slot the migration does not own is named in a notice, and left alone.
+	_, err = src.Query(ctx, "SELECT pg_create_physical_replication_slot('standby_slot')")
+	require.NoError(t, err)
+	defer func() {
+		_, err := src.Query(ctx, "SELECT pg_drop_replication_slot('standby_slot')")
+		require.NoError(t, err)
+	}()
 	resp, err := create()
 	require.NoError(t, err)
+	require.Len(t, resp.GetNotices(), 1)
+	require.Contains(t, resp.GetNotices()[0], "standby_slot (physical)")
 	id := resp.GetMigration().GetId()
 	start, err := mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{
 		Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT,

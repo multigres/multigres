@@ -100,7 +100,7 @@ func (s *migrationService) CreateMigration(ctx context.Context, req *migratorpb.
 	if err != nil {
 		return nil, toGRPC(err)
 	}
-	return &migratorpb.CreateMigrationResponse{Migration: migToProto(proj), Status: statusToProto(proj)}, nil
+	return &migratorpb.CreateMigrationResponse{Migration: migToProto(proj), Status: statusToProto(proj), Notices: proj.Notices}, nil
 }
 
 // foldTableSelection folds the structured selection into the flat pattern list

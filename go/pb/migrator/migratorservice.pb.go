@@ -1153,9 +1153,13 @@ func (x *CreateMigrationRequest) GetCallerRole() string {
 }
 
 type CreateMigrationResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Migration     *MigrationRecord       `protobuf:"bytes,1,opt,name=migration,proto3" json:"migration,omitempty"`
-	Status        *MigrationStatus       `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Migration *MigrationRecord       `protobuf:"bytes,1,opt,name=migration,proto3" json:"migration,omitempty"`
+	Status    *MigrationStatus       `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// Notices are messages for the operator about the new migration that do
+	// not refuse it, such as the source's replication slots the migration does
+	// not own. The gateway sends each one as a NOTICE.
+	Notices       []string `protobuf:"bytes,3,rep,name=notices,proto3" json:"notices,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1200,6 +1204,13 @@ func (x *CreateMigrationResponse) GetMigration() *MigrationRecord {
 func (x *CreateMigrationResponse) GetStatus() *MigrationStatus {
 	if x != nil {
 		return x.Status
+	}
+	return nil
+}
+
+func (x *CreateMigrationResponse) GetNotices() []string {
+	if x != nil {
+		return x.Notices
 	}
 	return nil
 }
@@ -2716,10 +2727,11 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\rquiesce_roles\x18\t \x03(\tR\fquiesceRoles\x12\x1f\n" +
 	"\vcaller_role\x18\n" +
 	" \x01(\tR\n" +
-	"callerRole\"\x85\x01\n" +
+	"callerRole\"\x9f\x01\n" +
 	"\x17CreateMigrationResponse\x127\n" +
 	"\tmigration\x18\x01 \x01(\v2\x19.migrator.MigrationRecordR\tmigration\x121\n" +
-	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"=\n" +
+	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\x12\x18\n" +
+	"\anotices\x18\x03 \x03(\tR\anotices\"=\n" +
 	"\fMigrationRef\x12\x10\n" +
 	"\x02id\x18\x01 \x01(\x03H\x00R\x02id\x12\x14\n" +
 	"\x04name\x18\x02 \x01(\tH\x00R\x04nameB\x05\n" +

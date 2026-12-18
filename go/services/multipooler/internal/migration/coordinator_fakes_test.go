@@ -532,6 +532,9 @@ type fakeSource struct {
 	// logins is what LoginRoleVerifiers reports.
 	logins    []RoleVerifier
 	loginsErr error
+	// slots is what OtherReplicationSlots reports.
+	slots    []ReplicationSlot
+	slotsErr error
 	// outside is what OutsideReferences reports.
 	outside    []OutsideReference
 	outsideErr error
@@ -682,6 +685,11 @@ func (s *fakeSource) SchemaDependencies([]string) ([]string, []string, error) {
 func (s *fakeSource) OwnerRights([]string) ([]RoleRights, error) {
 	s.record("OwnerRights")
 	return s.owners, s.ownersErr
+}
+
+func (s *fakeSource) OtherReplicationSlots() ([]ReplicationSlot, error) {
+	s.record("OtherReplicationSlots")
+	return s.slots, s.slotsErr
 }
 
 func (s *fakeSource) LoginRoleVerifiers() ([]RoleVerifier, error) {

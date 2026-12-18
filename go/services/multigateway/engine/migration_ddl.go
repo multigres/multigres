@@ -290,10 +290,15 @@ func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrati
 	if err := applyMigrationOptions(req, s.Options); err != nil {
 		return nil, err
 	}
-	if _, err := client.CreateMigration(ctx, req); err != nil {
+	resp, err := client.CreateMigration(ctx, req)
+	if err != nil {
 		return nil, err
 	}
-	return commandTag("CREATE MIGRATION"), nil
+	result := commandTag("CREATE MIGRATION")
+	for _, msg := range resp.GetNotices() {
+		result.Notices = append(result.Notices, mterrors.NewPgNotice("NOTICE", mterrors.PgSSSuccessfulCompletion, msg, ""))
+	}
+	return result, nil
 }
 
 // checkSupportedMigration refuses, with feature_not_supported, every CREATE

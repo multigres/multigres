@@ -593,6 +593,13 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if err := src.checkQuiesceRoles(p.QuiesceRoles); err != nil {
 		return nil, err
 	}
+	// The source's replication slots the migration does not own are only
+	// reported: they never refuse it, and neither does failing to read them.
+	otherSlots, err := src.OtherReplicationSlots()
+	if err != nil {
+		c.logger.WarnContext(ctx, "could not list the migration source's replication slots", "error", err)
+		otherSlots = nil
+	}
 	// EXPORT makes the source a subscriber; if it cannot create subscriptions
 	// (PG<16 without superuser), warn now so the operator knows fail-back is
 	// unavailable. IMPORT is unaffected.
@@ -664,7 +671,11 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		return nil, err
 	}
 	c.journal(ctx, m, JournalEventCreate, "")
-	return c.project(ctx, m, nil), nil
+	proj := c.project(ctx, m, nil)
+	if notice := otherSlotsNotice(otherSlots); notice != "" {
+		proj.Notices = append(proj.Notices, notice)
+	}
+	return proj, nil
 }
 
 // runSetup runs VALIDATING -> SCHEMA_COPY -> CREATE_PUBLICATION -> COPYING.
@@ -2909,6 +2920,9 @@ type Projection struct {
 	LagBytes   uint64
 	LagSeconds float64
 	LastError  string
+	// Notices are messages for the operator that do not refuse the call.
+	// Only CreateMigration sets them (see otherSlotsNotice).
+	Notices []string
 	// ReverseLinkError is non-empty when the EXPORT reverse link is degraded
 	// (see Migration.ReverseLinkError) — the migration is still EXPORTING and
 	// serving, but its rollback path needs Coordinator.ReseedReverseLink.

@@ -1002,6 +1002,15 @@ export class CreateMigrationResponse extends Message<CreateMigrationResponse> {
    */
   status?: MigrationStatus;
 
+  /**
+   * Notices are messages for the operator about the new migration that do
+   * not refuse it, such as the source's replication slots the migration does
+   * not own. The gateway sends each one as a NOTICE.
+   *
+   * @generated from field: repeated string notices = 3;
+   */
+  notices: string[] = [];
+
   constructor(data?: PartialMessage<CreateMigrationResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1012,6 +1021,7 @@ export class CreateMigrationResponse extends Message<CreateMigrationResponse> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "migration", kind: "message", T: MigrationRecord },
     { no: 2, name: "status", kind: "message", T: MigrationStatus },
+    { no: 3, name: "notices", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CreateMigrationResponse {

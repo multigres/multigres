@@ -61,14 +61,16 @@ func privilegedTestConnAs(user string) *server.Conn {
 // conns backs the Connection RPCs with a simple in-memory map, keyed by name,
 // standing in for multigres.migration_connection.
 type fakeMigrator struct {
-	create     *migratorpb.CreateMigrationRequest
-	direction  *migratorpb.SetMigrationDirectionRequest
-	drop       *migratorpb.DropMigrationRequest
-	reseed     *migratorpb.ReseedReverseLinkRequest
-	get        *migratorpb.GetMigrationRequest
-	list       *migratorpb.ListMigrationsRequest
-	getJournal *migratorpb.GetMigrationJournalRequest
-	migrations []*migratorpb.GetMigrationResponse
+	create *migratorpb.CreateMigrationRequest
+	// createNotices are the notices CreateMigration returns.
+	createNotices []string
+	direction     *migratorpb.SetMigrationDirectionRequest
+	drop          *migratorpb.DropMigrationRequest
+	reseed        *migratorpb.ReseedReverseLinkRequest
+	get           *migratorpb.GetMigrationRequest
+	list          *migratorpb.ListMigrationsRequest
+	getJournal    *migratorpb.GetMigrationJournalRequest
+	migrations    []*migratorpb.GetMigrationResponse
 
 	conns      map[string]*migratorpb.Connection
 	nextConnID int64
@@ -83,7 +85,7 @@ func (f *fakeMigrator) CreateMigration(_ context.Context, in *migratorpb.CreateM
 		return nil, status.Errorf(codes.NotFound, "tablegroup %q does not exist", missingSourceTableGroup)
 	}
 	f.create = in
-	return &migratorpb.CreateMigrationResponse{}, nil
+	return &migratorpb.CreateMigrationResponse{Notices: f.createNotices}, nil
 }
 
 func (f *fakeMigrator) GetMigration(_ context.Context, in *migratorpb.GetMigrationRequest, _ ...grpc.CallOption) (*migratorpb.GetMigrationResponse, error) {
@@ -412,6 +414,17 @@ func TestMigrationDDL_CreateMigration(t *testing.T) {
 	assert.True(t, fake.create.GetMigration().GetObjects().GetAll())
 	assert.True(t, fake.create.GetOptions().GetSkipCopyData())
 	assert.Equal(t, int64(5), fake.create.GetMigration().GetSequenceMargin())
+
+	// The migrator's notices reach the client, each as a NOTICE.
+	fake.createNotices = []string{"first", "second"}
+	res, err := runSQL(t, backend, "CREATE MIGRATION m3 FROM v2 INTO default")
+	require.NoError(t, err)
+	assert.Equal(t, "CREATE MIGRATION", res.CommandTag)
+	require.Len(t, res.Notices, 2)
+	assert.Equal(t, "NOTICE", res.Notices[0].Severity)
+	assert.Equal(t, mterrors.PgSSSuccessfulCompletion, res.Notices[0].Code)
+	assert.Equal(t, "first", res.Notices[0].Message)
+	assert.Equal(t, "second", res.Notices[1].Message)
 
 	// The migrator's refusal reaches the client.
 	_, err = runSQL(t, backend, "CREATE MIGRATION bad FROM "+missingSourceTableGroup+" INTO default")

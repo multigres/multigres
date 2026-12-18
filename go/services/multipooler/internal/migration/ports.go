@@ -96,6 +96,7 @@ type migrationSource interface {
 	SchemaDependencies(schemas []string) (roles, extensions []string, err error)
 	OwnerRights(schemas []string) ([]RoleRights, error)
 	LoginRoleVerifiers() ([]RoleVerifier, error)
+	OtherReplicationSlots() ([]ReplicationSlot, error)
 	ExtensionTablesWithRows(schemas []string) ([]string, error)
 	OutsideReferences(schemas []string) ([]OutsideReference, error)
 	CreatePublication(name string, tables []string) error
