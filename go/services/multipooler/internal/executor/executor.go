@@ -1610,7 +1610,7 @@ func (e *Executor) CopyReady(
 		// They are uncommon and harmless to drop here; the gateway's main
 		// regression-test concern is trigger NOTICE output during the data
 		// phase, which surfaces via ReadCopyDoneResponse in CopyFinalize.
-		format, columnFormats, _, err = reservedConn.Conn().InitiateCopyFromStdin(ctx, copyQuery)
+		format, columnFormats, _, err = initiateCopyFromStdin(ctx, reservedConn.Conn(), copyQuery)
 		if err != nil {
 			// InitiateCopyFromStdin distinguishes two failure modes:
 			//   - Connection-level error (broken socket): conn is dead, release it.
@@ -1622,6 +1622,8 @@ func (e *Executor) CopyReady(
 			//     subsequent statement to fail with "reserved connection not
 			//     found". Return the current state alongside the error so the
 			//     gateway can keep tracking the conn.
+			// A statement cancelled because ctx was cancelled is the second
+			// kind: PostgreSQL answers the cancel with an ErrorResponse.
 			// Surface PG errors un-wrapped so the gateway can re-emit a
 			// verbatim ErrorResponse — see ReadCopyDoneResponse error path
 			// in CopyFinalize for the same rationale.
@@ -1654,7 +1656,7 @@ func (e *Executor) CopyReady(
 				}
 			}
 			var initErr error
-			format, columnFormats, _, initErr = conn.InitiateCopyFromStdin(ctx, copyQuery)
+			format, columnFormats, _, initErr = initiateCopyFromStdin(ctx, conn, copyQuery)
 			// Surface PG errors un-wrapped — see comment above.
 			return initErr
 		}
@@ -1692,6 +1694,17 @@ func (e *Executor) CopyReady(
 	return format, columnFormats, e.buildReservedState(reservedConn), nil
 }
 
+// initiateCopyFromStdin sends a COPY ... FROM STDIN and reads PostgreSQL's
+// CopyInResponse, cancelling the statement if ctx is cancelled first.
+// PostgreSQL sends the CopyInResponse only once the COPY has its locks and its
+// BEFORE STATEMENT triggers have run, so without the watcher a cancelled
+// client would leave the backend waiting for them.
+func initiateCopyFromStdin(ctx context.Context, conn *regular.Conn, copyQuery string) (int16, []int16, []*mterrors.PgDiagnostic, error) {
+	stop := conn.WatchContextCancel(ctx)
+	defer stop()
+	return conn.InitiateCopyFromStdin(ctx, copyQuery)
+}
+
 // CopySendData sends a chunk of data for an active COPY operation.
 func (e *Executor) CopySendData(
 	ctx context.Context,
@@ -1701,6 +1714,14 @@ func (e *Executor) CopySendData(
 ) error {
 	if options == nil || options.ReservedConnectionId == 0 {
 		return errors.New("options.ReservedConnectionId is required for CopySendData")
+	}
+
+	// A request that is already cancelled must not feed its COPY any further:
+	// its caller aborts the COPY next. When the caller is in this process
+	// (Minigres) and not a pooler RPC that ends with its request, this is
+	// where a cancel that arrived between two chunks is first seen.
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
 
 	user := e.getUserFromOptions(options)
@@ -1719,13 +1740,26 @@ func (e *Executor) CopySendData(
 	// Get the pooled connection for COPY operations
 	conn := reservedConn.Conn()
 
-	// Write CopyData to PostgreSQL
-	if err := conn.WriteCopyData(data); err != nil {
+	// Write CopyData to PostgreSQL. The write blocks for as long as PostgreSQL
+	// is not reading (a row trigger waiting on a lock, say), so cancel the
+	// statement if ctx is cancelled meanwhile: PostgreSQL then ends the COPY
+	// and drops what it is sent, and the write returns.
+	stopWatch := conn.WatchContextCancel(ctx)
+	err := conn.WriteCopyData(data)
+	stopWatch()
+	if err != nil {
 		e.logger.ErrorContext(ctx, "failed to write COPY data",
 			"error", err,
 			"data_size", len(data))
 		_, rerr := e.reservedConnError(reservedConn, "failed to write COPY data", err)
 		return rerr
+	}
+	// A write that returned because the watcher cancelled the COPY wrote
+	// nothing PostgreSQL kept: report the cancellation. The connection is
+	// intact, and the caller's abort reads the ErrorResponse that ended the
+	// COPY.
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
 
 	e.logger.DebugContext(ctx, "COPY DATA sent successfully",
@@ -1762,39 +1796,27 @@ func (e *Executor) CopyFinalize(
 	// Get the pooled connection for COPY operations
 	conn := reservedConn.Conn()
 
-	// Send any remaining data first
-	if len(finalData) > 0 {
-		if err := conn.WriteCopyData(finalData); err != nil {
-			e.logger.ErrorContext(ctx, "failed to write final COPY data", "error", err)
-			// Connection is in bad state - close it instead of recycling
-			reservedConn.Release(reserved.ReleaseError, nil)
-			return nil, nil, fmt.Errorf("failed to write final COPY data: %w", err)
-		}
-		e.logger.DebugContext(ctx, "sent final COPY data", "size", len(finalData))
-	}
-
-	// Send CopyDone to signal completion
-	if err := conn.WriteCopyDone(); err != nil {
-		e.logger.ErrorContext(ctx, "failed to write CopyDone", "error", err)
+	// Send any remaining data and CopyDone, then read CommandComplete from
+	// PostgreSQL. Notices from triggers / progress reporting that fired during
+	// the data phase arrive between CopyDone and CommandComplete; capture them
+	// so the gateway can forward them to the client as NoticeResponse frames.
+	commandTag, rowsAffected, notices, writeErr, err := finishCopyFromStdin(ctx, conn, finalData)
+	if writeErr != nil {
+		e.logger.ErrorContext(ctx, "failed to finish COPY", "error", writeErr)
 		// Connection is in bad state - close it instead of recycling
 		reservedConn.Release(reserved.ReleaseError, nil)
-		return nil, nil, fmt.Errorf("failed to write CopyDone: %w", err)
+		return nil, nil, writeErr
 	}
-
-	// Read CommandComplete response from PostgreSQL. Notices from triggers /
-	// progress reporting that fired during the data phase arrive between
-	// CopyDone and CommandComplete; capture them so the gateway can forward
-	// them to the client as NoticeResponse frames.
-	commandTag, rowsAffected, notices, err := conn.ReadCopyDoneResponse(ctx)
 	if err != nil {
 		e.logger.ErrorContext(ctx, "COPY operation failed", "error", err)
 		// For a PG ErrorResponse (e.g., constraint violation, type mismatch,
 		// missing column), ReadCopyDoneResponse drains the trailing
-		// ReadyForQuery so the socket is back in a clean state. The reserved
-		// conn may still be holding other reasons (transaction, temp table),
-		// so we mirror CopyAbort here: remove the COPY reason and release
-		// only if no other reasons remain. A connection-level failure (broken
-		// socket) still falls through to Release(ReleaseError).
+		// ReadyForQuery so the socket is back in a clean state. A COPY that
+		// was cancelled because ctx was cancelled ends the same way. The
+		// reserved conn may still be holding other reasons (transaction, temp
+		// table), so we mirror CopyAbort here: remove the COPY reason and
+		// release only if no other reasons remain. A connection-level failure
+		// (broken socket) still falls through to Release(ReleaseError).
 		//
 		// We deliberately do NOT wrap the PG error with "COPY operation
 		// failed:". The gateway round-trips a structured PgDiagnostic over the
@@ -1844,6 +1866,31 @@ func (e *Executor) CopyFinalize(
 	return result, e.buildReservedState(reservedConn), nil
 }
 
+// finishCopyFromStdin ends the data of a COPY ... FROM STDIN: it sends
+// finalData, if any, and CopyDone, then reads PostgreSQL's answer. The work a
+// COPY does once its data is complete (constraint checks, AFTER triggers) can
+// run for a long time or wait on a lock, so the statement is cancelled if ctx
+// is cancelled before PostgreSQL has answered.
+//
+// writeErr is set when a write failed: PostgreSQL was not told that the COPY
+// is over, and the connection cannot be reused. err is what PostgreSQL
+// answered, or a failure to read it.
+func finishCopyFromStdin(ctx context.Context, conn *regular.Conn, finalData []byte) (commandTag string, rowsAffected uint64, notices []*mterrors.PgDiagnostic, writeErr, err error) {
+	stop := conn.WatchContextCancel(ctx)
+	defer stop()
+
+	if len(finalData) > 0 {
+		if err := conn.WriteCopyData(finalData); err != nil {
+			return "", 0, nil, fmt.Errorf("failed to write final COPY data: %w", err), nil
+		}
+	}
+	if err := conn.WriteCopyDone(); err != nil {
+		return "", 0, nil, fmt.Errorf("failed to write CopyDone: %w", err), nil
+	}
+	commandTag, rowsAffected, notices, err = conn.ReadCopyDoneResponse(ctx)
+	return commandTag, rowsAffected, notices, nil, err
+}
+
 // CopyAbort aborts a COPY operation.
 // Returns ReservedState with the authoritative reservation state from the multipooler.
 func (e *Executor) CopyAbort(
@@ -1887,6 +1934,15 @@ func (e *Executor) CopyAbort(
 	// Get the pooled connection for COPY operations
 	conn := reservedConn.Conn()
 
+	// Cancel the statement if ctx is cancelled before PostgreSQL has answered
+	// the CopyFail: a backend that is not reading (in a row trigger, waiting
+	// on a lock) does not see the CopyFail until it is done. Many aborts run
+	// because ctx was cancelled, and then the cancel goes out at once,
+	// alongside the CopyFail. Whichever PostgreSQL acts on first ends the COPY
+	// with one ErrorResponse, and it ignores the other. Stopped before the
+	// conn is released, so a cancel cannot reach the conn's next statement.
+	stopWatch := conn.WatchContextCancel(ctx)
+
 	// Send CopyFail to abort the operation
 	writeFailed := false
 	if err := conn.WriteCopyFail(errorMsg); err != nil {
@@ -1902,6 +1958,7 @@ func (e *Executor) CopyAbort(
 	// discarded here — the client has already initiated an abort, so the
 	// abort outcome is what matters, not pre-abort trigger output.
 	_, readErr := conn.ReadCopyFailResponse(ctx)
+	stopWatch()
 	if readErr != nil {
 		e.logger.ErrorContext(ctx, "failed to read response after CopyFail", "error", readErr)
 	}

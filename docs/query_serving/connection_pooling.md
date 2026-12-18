@@ -117,6 +117,12 @@ messages until `ReadyForQuery` to keep connections clean. Connection-level error
 (read failures, broken pipes) cause the connection to be closed rather than
 returned to the pool.
 
+A COPY is made of several blocking reads and writes, so its steps are covered by
+a watcher (`WatchContextCancel`) in place of the per-call cancellation: the rows
+of a `COPY ... TO STDOUT`, and the start, each chunk of data, the finish and the
+abort of a `COPY ... FROM STDIN`. The watcher is stopped before the connection
+is released, so its cancel cannot reach the connection's next statement.
+
 **Stale-Connection Recovery:**
 
 A pooled socket can be closed by PostgreSQL while it sits idle (idle session
