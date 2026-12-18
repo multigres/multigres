@@ -151,18 +151,12 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogInvalidatesPlans,
 	},
-	{
-		// Format 4 drops multigres.routing_rule: routing rules are gone, and
-		// nothing reads or writes the table. The convergence keeps a table
-		// the declaration does not have, so the drop is a migration. It runs
-		// before the convergence; on a fresh shard it is a no-op. Snapshots
-		// before format 4 carried the table's rows, so gateways refetch.
-		version: 4,
-		statements: []string{
-			`DROP TABLE IF EXISTS multigres.routing_rule`,
-		},
-		change: catalogRoutingChange,
-	},
+	// multigres.routing_rule is no longer declared, but no migration drops
+	// it: binaries from before routing rules were removed read it to load the
+	// catalog, so a catalog without it would leave them unable to serve as
+	// the primary after a rollback. The convergence keeps it where it exists,
+	// and such a binary, at the same format, creates it where it does not.
+	// Drop it in a later format, once no such binary can become the primary.
 }
 
 // catalogScratchSchema is the schema the convergence runs catalogDeclaration
@@ -463,6 +457,7 @@ func (pm *MultipoolerManager) ensureCatalogSchema(ctx context.Context, rule *clu
 	if err := tx.Commit(execCtx); err != nil {
 		return mterrors.Wrap(err, "failed to commit catalog schema")
 	}
+	pm.reportBreakingCatalogChanges(ctx, changes)
 	// During a serving transition the health streamer does not yet advertise
 	// this pooler as the primary under rule, so it drops this; the gateways
 	// refetch the snapshot of a new primary anyway, and the catalog version
@@ -552,4 +547,24 @@ func readCatalogFormat(ctx context.Context, tx executor.InternalTx) (int, bool, 
 		return 0, true, mterrors.Wrap(err, "failed to read catalog format version")
 	}
 	return version, true, nil
+}
+
+// reportBreakingCatalogChanges warns about, and counts, the statements a
+// committed convergence applied that drop or retype what the catalog had
+// (schemadiff.Change.Breaking). Within a format, that is what a binary does to
+// what a newer binary added, as after a rollback: a dropped column loses its
+// data.
+func (pm *MultipoolerManager) reportBreakingCatalogChanges(ctx context.Context, changes []schemadiff.Change) {
+	var breaking []string
+	for _, c := range changes {
+		if c.Breaking {
+			breaking = append(breaking, c.SQL)
+		}
+	}
+	if len(breaking) == 0 {
+		return
+	}
+	pm.logger.WarnContext(ctx, "the catalog ensure dropped or retyped what the catalog had, as a binary does to what a newer one added",
+		"statements", breaking)
+	pm.metrics.recordCatalogBreakingChanges(ctx, len(breaking))
 }

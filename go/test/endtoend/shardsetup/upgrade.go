@@ -133,53 +133,112 @@ func clearBaseline(p *clustersetup.ProcessInstance) {
 }
 
 // upgradePods restarts every Postgres pod (its multipooler and pgctld) from the
-// binaries under test, standbys first and the primary last. Within a pod the
-// multipooler stops first and pgctld last, and they start in the reverse order.
+// binaries under test, standbys first and the primary last.
 func (s *ShardSetup) upgradePods(t *testing.T) {
 	t.Helper()
 	order := s.GetStandbys()
 	order = append(order, s.GetPrimary(t))
 
 	for i, inst := range order {
-		t.Logf("upgrade mode: restarting pod %s on the binaries under test", inst.Name)
-		s.terminateInGracePeriod(t, inst.Name, inst.Multipooler)
-		s.terminateInGracePeriod(t, inst.Name, inst.Pgctld)
-		for _, p := range []*clustersetup.ProcessInstance{inst.Multipooler, inst.Pgctld} {
-			if p.IsRunningOrZombie() {
-				s.DumpServiceLogs()
-				t.Fatalf("upgrade mode: baseline %s of pod %s did not stop; cannot start its replacement", p.Binary, inst.Name)
-			}
-		}
-		clustersetup.WaitForPortFree(t, inst.Pgctld.PgPort, 60*time.Second)
-		clearBaseline(inst.Pgctld)
-		clearBaseline(inst.Multipooler)
-
-		if err := inst.Pgctld.Start(s.runningCtx, t); err != nil {
-			s.DumpServiceLogs()
-			t.Fatalf("upgrade mode: failed to start upgraded pgctld %s: %v", inst.Name, err)
-		}
-		if err := inst.Multipooler.Start(s.runningCtx, t); err != nil {
-			s.DumpServiceLogs()
-			t.Fatalf("upgrade mode: failed to start upgraded multipooler %s: %v", inst.Name, err)
-		}
-		start := time.Now()
-		WaitForManagerReady(t, inst.Multipooler)
-		t.Logf("upgrade mode: pod %s ready after %s", inst.Name, time.Since(start).Round(time.Millisecond))
+		s.restartPod(t, inst, false)
 
 		// Accepting connections does not mean a standby streams and counts in
 		// the durability cohort again. Wait for that before taking down the next
 		// pod, so a rollout never drops the shard below quorum. The last pod is
 		// covered by the settle wait in finishUpgrade.
 		if i < len(order)-1 {
-			if _, err := waitForShardBootstrap(s.runningCtx, t, s); err != nil {
-				s.DumpServiceLogs()
-				t.Fatalf("upgrade mode: shard did not settle after upgrading pod %s: %v", inst.Name, err)
-			}
+			s.waitForSettle(t, inst.Name)
 		}
 	}
 }
 
-// upgradeStopGracePeriod is how long a baseline pooler or pgctld gets to exit on
+// HasBaseline reports whether upgrade mode is on: BaselineBinDirEnv names the
+// binaries of an earlier build.
+func HasBaseline() bool {
+	return baselineBinDir() != ""
+}
+
+// DowngradePod restarts the Postgres pod name (its multipooler and pgctld) on
+// the baseline binaries, as a rollback of that pod would, reusing its data
+// directory, and waits for the shard to settle again, so that a standby
+// streams and counts in the durability cohort. It needs upgrade mode
+// (HasBaseline). A pooler that becomes the primary afterwards runs the
+// baseline's ensure.
+func (s *ShardSetup) DowngradePod(t *testing.T, name string) {
+	t.Helper()
+	s.restartPod(t, s.requirePod(t, name), true)
+	s.waitForSettle(t, name)
+}
+
+// UpgradePod restarts the Postgres pod name on the binaries under test, the
+// reverse of DowngradePod.
+func (s *ShardSetup) UpgradePod(t *testing.T, name string) {
+	t.Helper()
+	s.restartPod(t, s.requirePod(t, name), false)
+	s.waitForSettle(t, name)
+}
+
+// waitForSettle waits until multiorch reports the shard bootstrapped and
+// settled after pod name restarted.
+func (s *ShardSetup) waitForSettle(t *testing.T, name string) {
+	t.Helper()
+	if _, err := waitForShardBootstrap(s.runningCtx, t, s); err != nil {
+		s.DumpServiceLogs()
+		t.Fatalf("upgrade mode: shard did not settle after restarting pod %s: %v", name, err)
+	}
+}
+
+func (s *ShardSetup) requirePod(t *testing.T, name string) *MultipoolerInstance {
+	t.Helper()
+	inst := s.GetMultipoolerInstance(name)
+	if inst == nil {
+		t.Fatalf("no pod %s", name)
+	}
+	return inst
+}
+
+// restartPod stops inst's multipooler, then its pgctld (which stops Postgres),
+// each gracefully, and starts them in the reverse order on the baseline
+// binaries or, with baseline false, on the binaries under test. It waits for
+// the manager to be ready, which does not mean a standby streams again.
+func (s *ShardSetup) restartPod(t *testing.T, inst *MultipoolerInstance, baseline bool) {
+	t.Helper()
+	target := "the binaries under test"
+	if baseline {
+		target = "the baseline binaries"
+	}
+	t.Logf("upgrade mode: restarting pod %s on %s", inst.Name, target)
+	s.terminateInGracePeriod(t, inst.Name, inst.Multipooler)
+	s.terminateInGracePeriod(t, inst.Name, inst.Pgctld)
+	for _, p := range []*clustersetup.ProcessInstance{inst.Multipooler, inst.Pgctld} {
+		if p.IsRunningOrZombie() {
+			s.DumpServiceLogs()
+			t.Fatalf("upgrade mode: %s of pod %s did not stop; cannot start its replacement", p.Binary, inst.Name)
+		}
+	}
+	clustersetup.WaitForPortFree(t, inst.Pgctld.PgPort, 60*time.Second)
+	if baseline {
+		setBaseline(inst.Pgctld, baselineBinary(t, "pgctld"))
+		setBaseline(inst.Multipooler, baselineBinary(t, "multipooler"))
+	} else {
+		clearBaseline(inst.Pgctld)
+		clearBaseline(inst.Multipooler)
+	}
+
+	if err := inst.Pgctld.Start(s.runningCtx, t); err != nil {
+		s.DumpServiceLogs()
+		t.Fatalf("upgrade mode: failed to start pgctld %s on %s: %v", inst.Name, target, err)
+	}
+	if err := inst.Multipooler.Start(s.runningCtx, t); err != nil {
+		s.DumpServiceLogs()
+		t.Fatalf("upgrade mode: failed to start multipooler %s on %s: %v", inst.Name, target, err)
+	}
+	start := time.Now()
+	WaitForManagerReady(t, inst.Multipooler)
+	t.Logf("upgrade mode: pod %s ready on %s after %s", inst.Name, target, time.Since(start).Round(time.Millisecond))
+}
+
+// upgradeStopGracePeriod is how long a pod's pooler or pgctld gets to exit on
 // its own, including its Postgres fast stop, before the upgrade fails. Raise it
 // if a pod that is only slow to stop makes the upgrade fail.
 const upgradeStopGracePeriod = 60 * time.Second
@@ -193,7 +252,7 @@ func (s *ShardSetup) terminateInGracePeriod(t *testing.T, pod string, p *cluster
 	grace := utils.ScaleTimeout(upgradeStopGracePeriod)
 	if !p.TerminateGracefully(t.Logf, grace) {
 		s.DumpServiceLogs()
-		t.Fatalf("upgrade mode: baseline %s of pod %s did not exit within %s and was killed; "+
+		t.Fatalf("upgrade mode: %s of pod %s did not exit within %s and was killed; "+
 			"if it is only slow to stop, raise upgradeStopGracePeriod", p.Binary, pod, grace)
 	}
 }
