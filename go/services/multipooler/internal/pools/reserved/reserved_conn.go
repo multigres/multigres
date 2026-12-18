@@ -62,12 +62,21 @@ type Conn struct {
 	// releaseCleanups run before clean release recycles the backend.
 	releaseCleanups []ReleaseCleanup
 
-	// inactivityTimeout is the maximum duration the connection can be inactive
-	// (no client activity) before expiring. A value of 0 means no timeout.
+	// inactivityTimeout is the maximum duration the connection can stay idle
+	// (no operation running on it) before expiring. A value of 0 means no
+	// timeout.
 	inactivityTimeout time.Duration
 
 	// expiryNanos stores the expiry time as Unix nanoseconds for atomic access.
+	// It only matters while the connection is idle (inUse == 0).
 	expiryNanos atomic.Int64
+
+	// inUse counts the operations running on this connection: Pool.NewConn and
+	// Pool.Get each add one, and EndUse takes it away. The idle killer leaves
+	// the connection alone while the count is above zero, so the inactivity
+	// timeout measures the time between operations and never the length of
+	// one. It is a count and not a lock: see Pool.Get. Guarded by pool.mu.
+	inUse int
 
 	// released indicates whether this connection has been released.
 	released atomic.Bool
@@ -517,19 +526,47 @@ func (c *Conn) SetInactivityTimeout(timeout time.Duration) {
 }
 
 // ResetExpiryTime resets the expiry time based on the inactivity timeout.
-// Called when the connection is accessed to extend its lifetime.
+// Called when the connection becomes idle, to start its timeout afresh.
 func (c *Conn) ResetExpiryTime() {
 	if c.inactivityTimeout > 0 {
 		c.expiryNanos.Store(time.Now().Add(c.inactivityTimeout).UnixNano())
 	}
 }
 
-// IsTimedOut returns true if the connection has exceeded its inactivity timeout.
+// IsTimedOut returns true if the inactivity timeout has passed since the
+// expiry time was last reset. It looks at the clock alone: the pool also
+// requires that no operation is running before it treats the connection as
+// timed out (see Pool.Get and Pool.KillTimedOut).
 func (c *Conn) IsTimedOut() bool {
 	if c.inactivityTimeout <= 0 {
 		return false
 	}
 	return time.Now().UnixNano() > c.expiryNanos.Load()
+}
+
+// idleDuration returns how long the connection has been idle: the time since
+// its expiry was last reset. Meaningful only for a connection that has an
+// inactivity timeout and no operation running.
+func (c *Conn) idleDuration() time.Duration {
+	idleSince := time.Unix(0, c.expiryNanos.Load()).Add(-c.inactivityTimeout)
+	return time.Since(idleSince)
+}
+
+// EndUse marks the end of an operation on this connection. Every Pool.NewConn
+// and every successful Pool.Get must be paired with exactly one EndUse, called
+// when the operation they were made for has finished: until then the
+// connection counts as in use and the idle killer will not reap it. When the
+// last running operation ends, the inactivity timeout starts afresh.
+//
+// A caller that keeps the connection to itself for the whole reservation (it
+// holds the pointer and never has it looked up by ID) may skip EndUse and go
+// straight to Release: the connection then stays in use for its whole life.
+//
+// Safe to call after Release, where it does nothing useful.
+func (c *Conn) EndUse() {
+	if c.pool != nil {
+		c.pool.endUse(c)
+	}
 }
 
 // InactivityTimeout returns the inactivity timeout duration.

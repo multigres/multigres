@@ -175,6 +175,7 @@ func (e *Executor) ExecuteQuery(ctx context.Context, target *query.Target, sql s
 			// Connection destroyed — return zero state so gateway clears its tracking
 			return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
+		defer reservedConn.EndUse()
 
 		// No vpid tracking here: when tracking is enabled, the mapping row was
 		// written when this connection was reserved. The backend stays bound to
@@ -294,6 +295,7 @@ func (e *Executor) StreamExecute(
 			// Connection destroyed — return zero state so gateway clears its tracking
 			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
+		defer reservedConn.EndUse()
 
 		// No vpid tracking here — when tracking is enabled, the mapping row was
 		// written at reservation time and survives RESET ALL (see ExecuteQuery).
@@ -421,6 +423,7 @@ func (e *Executor) reserveAndStreamExecute(
 	if err != nil {
 		return nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection: %w", err))
 	}
+	defer reservedConn.EndUse()
 
 	if beginTx {
 		// validate ran BEGIN via the raw *regular.Conn, which bypassed
@@ -1039,6 +1042,7 @@ func (e *Executor) portalExecuteWithReserved(
 		if reservedConn == nil {
 			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
+		defer reservedConn.EndUse()
 	} else {
 		// Create a new reserved connection. Wire ensurePrepared as the
 		// validate hook so that the Parse — the first user-issued write
@@ -1061,6 +1065,7 @@ func (e *Executor) portalExecuteWithReserved(
 		if err != nil {
 			return nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection for user %s: %w", user, err))
 		}
+		defer reservedConn.EndUse()
 		newlyReserved = true
 	}
 
@@ -1452,6 +1457,7 @@ func (e *Executor) Describe(
 		if reservedConn == nil {
 			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
+		defer reservedConn.EndUse()
 
 		conn = reservedConn.Conn()
 	} else {
@@ -1591,6 +1597,7 @@ func (e *Executor) CopyReady(
 		if reservedConn == nil {
 			return 0, nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
+		defer reservedConn.EndUse()
 
 		// Existing reserved conns are actively held (never idle in the
 		// regular pool), so PostgreSQL's idle timeout cannot have closed
@@ -1657,6 +1664,7 @@ func (e *Executor) CopyReady(
 		if err != nil {
 			return 0, nil, nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection for COPY: %w", err))
 		}
+		defer reservedConn.EndUse()
 
 		// validate ran BEGIN via the raw *regular.Conn, which bypassed
 		// reserved.Conn.BeginWithQuery's bookkeeping. Mark the
@@ -1702,6 +1710,7 @@ func (e *Executor) CopySendData(
 	if !ok || reservedConn == nil {
 		return mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
+	defer reservedConn.EndUse()
 
 	e.logger.DebugContext(ctx, "sending COPY data",
 		"data_size", len(data),
@@ -1744,6 +1753,7 @@ func (e *Executor) CopyFinalize(
 	if !ok || reservedConn == nil {
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
+	defer reservedConn.EndUse()
 
 	e.logger.DebugContext(ctx, "finalizing COPY",
 		"final_data_size", len(finalData),
@@ -1857,6 +1867,7 @@ func (e *Executor) CopyAbort(
 			"conn_id", options.ReservedConnectionId)
 		return nil, nil
 	}
+	defer reservedConn.EndUse()
 
 	// If the conn is no longer in COPY mode (CopyReady never added the reason,
 	// or CopyFinalize already removed it), the backend is back at RFQ and a
@@ -1902,7 +1913,7 @@ func (e *Executor) CopyAbort(
 		// We intentionally return nil error: abort is best-effort cleanup and
 		// the caller needs a zero ReservedState to know the connection is gone.
 		reservedConn.Release(reserved.ReleaseError, nil)
-		return nil, nil //nolint:nilerr // intentional: abort is best-effort
+		return nil, nil
 	}
 
 	// Clean abort — remove the COPY reason. If other reasons remain
@@ -1956,6 +1967,7 @@ func (e *Executor) CopyOutReady(
 		if reservedConn == nil {
 			return 0, nil, nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
+		defer reservedConn.EndUse()
 		// When tracking is enabled, the vpid mapping row was written at reservation
 		// time; no re-tracking needed (and the conn may be mid-transaction).
 		format, columnFormats, notices, err = initiateCopyToStdout(ctx, reservedConn.Conn(), copyQuery)
@@ -1998,6 +2010,7 @@ func (e *Executor) CopyOutReady(
 		if err != nil {
 			return 0, nil, notices, nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection for COPY OUT: %w", err))
 		}
+		defer reservedConn.EndUse()
 
 		if requiresBegin {
 			reservedConn.AddReservationReason(protoutil.ReasonTransaction)
@@ -2058,6 +2071,7 @@ func (e *Executor) CopyOutStream(
 	if !ok || reservedConn == nil {
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
+	defer reservedConn.EndUse()
 
 	conn := reservedConn.Conn()
 
@@ -2246,6 +2260,7 @@ func (e *Executor) ConcludeTransaction(
 		// Connection destroyed — return zero state so gateway clears its tracking
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
+	defer reservedConn.EndUse()
 
 	// Execute COMMIT or ROLLBACK using the reserved connection's methods,
 	// which handle both the SQL execution and reason removal. Keep PostgreSQL's
@@ -2412,6 +2427,7 @@ func (e *Executor) DiscardTempTables(
 		// Connection destroyed — return zero state so gateway clears its tracking
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
+	defer reservedConn.EndUse()
 
 	// Send DISCARD TEMP to PostgreSQL to drop all temp tables on this backend.
 	if _, err := reservedConn.Query(ctx, "DISCARD TEMP"); err != nil {
@@ -2479,6 +2495,7 @@ func (e *Executor) ReleaseReservedConnection(
 		// Already cleaned up or timed out
 		return nil, nil
 	}
+	defer reservedConn.EndUse()
 
 	e.logger.DebugContext(ctx, "releasing reserved connection",
 		"user", user,
