@@ -93,7 +93,8 @@ type PoolManager interface {
 	// provided as a map and internally converted via the shared
 	// SettingsCache. Optional ReservedConnOption values configure
 	// validate-with-retry behavior. Key-consumption semantics match
-	// GetRegularConn.
+	// GetRegularConn. The connection is returned in use, as from
+	// GetReservedConn.
 	NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, error)
 
 	// NewLogicalReplicationConn opens a dedicated, session-pinned backend with
@@ -101,7 +102,10 @@ type PoolManager interface {
 	// slot management). SCRAM passthrough key semantics match NewReservedConn.
 	NewLogicalReplicationConn(ctx context.Context, user string, clientKey, serverKey []byte) (*reserved.Conn, error)
 
-	// GetReservedConn retrieves an existing reserved connection by ID for the specified user.
+	// GetReservedConn retrieves an existing reserved connection by ID for the
+	// specified user and marks it in use. The caller must call EndUse on it
+	// when its operation has finished: the inactivity timeout does not reap a
+	// connection that is in use.
 	GetReservedConn(connID int64, user string) (*reserved.Conn, bool)
 
 	// --- Drain ---

@@ -749,8 +749,9 @@ func (m *Manager) GetRegularConnWithSettings(ctx context.Context, settings map[s
 // shared SettingsCache for consistent bucket assignment. The connection is
 // assigned a unique ID for client-side tracking. Optional ReservedConnOption
 // values configure validate-with-retry behavior. Key-consumption semantics
-// match GetRegularConn. The caller must call Release() when done with the
-// connection.
+// match GetRegularConn. The connection is returned in use: the caller must
+// call EndUse() when the operation it was created for has finished, and
+// Release() when done with the connection.
 func (m *Manager) NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, error) {
 	s := m.settingsCache.GetOrCreate(settings)
 	return withReopenRetry(ctx, m, user, clientKey, serverKey, func(pool *UserPool) (*reserved.Conn, error) {
@@ -973,7 +974,9 @@ func (m *Manager) reopenWaitCh() <-chan struct{} {
 	return m.reopenDone
 }
 
-// GetReservedConn retrieves an existing reserved connection by ID for the specified user.
+// GetReservedConn retrieves an existing reserved connection by ID for the specified user
+// and marks it in use. The caller must call EndUse() on it when its operation has
+// finished; until then the inactivity timeout does not reap it.
 // Returns nil, false if the user pool doesn't exist, the connection is not found, or has timed out.
 func (m *Manager) GetReservedConn(connID int64, user string) (*reserved.Conn, bool) {
 	// Lock-free read via atomic snapshot

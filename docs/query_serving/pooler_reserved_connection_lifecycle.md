@@ -66,7 +66,8 @@ into the reserved pool's underlying pool in the matching settings bucket.
 | `ReleaseUnreserved`     | took the reserved path but ended with no reason; reset before reuse  | reused  |
 | `ReleaseStatementError` | statement failed with a clean PostgreSQL error and no reason remains | reused  |
 | `ReleaseError`          | connection-level or indeterminate failure, failed cleanup            | closed  |
-| `ReleaseKill`           | `KillConnection` (inactivity killer, drain force-close)              | closed  |
+| `ReleaseTimeout`        | inactivity killer reaped an idle reservation                         | closed  |
+| `ReleaseKill`           | `KillConnection`, drain force-close                                  | closed  |
 
 Releases are counted in `mg.pooler.txn.outcomes` /
 `mg.pooler.txn.duration` for transactions; a connection released while still
@@ -77,14 +78,36 @@ in a transaction is recorded as an abort.
 "Lost" means the pooler no longer holds the reservation although the gateway
 did not ask to end it.
 
-- **Inactivity timeout.** Each reserved connection has an expiry of
-  `--connpool-user-reserved-inactivity-timeout` (default 30s). The expiry is
-  reset when the reservation is created and each time an operation looks the
-  connection up by ID (`reserved.Pool.Get`). A background `idleKiller` scans at
-  1/10th of the timeout and kills expired connections with
-  `pg_terminate_backend()` through the admin pool. A lookup of an expired
-  connection that the killer has not reached yet also fails. Logical-replication
-  connections have no inactivity timeout.
+- **Inactivity timeout.** A reserved connection that stays idle for
+  `--connpool-user-reserved-inactivity-timeout` (default 30s) is killed. Idle
+  means that no operation is running on it. A connection is _in use_ from the
+  moment an operation creates it (`reserved.Pool.NewConn`) or looks it up by ID
+  (`reserved.Pool.Get`) until that operation returns (`Conn.EndUse`), and the
+  timeout starts afresh when the operation ends. The timeout therefore bounds
+  the gap between operations and never the length of one: a statement, a
+  `COMMIT` or a COPY stream that runs for longer than the timeout is not killed
+  by it. A background `idleKiller` scans at 1/10th of the timeout and kills idle
+  connections past their expiry with `pg_terminate_backend()` through the admin
+  pool. A lookup of such a connection that the killer has not reached yet also
+  fails. Logical-replication connections have no inactivity timeout.
+
+  A running operation is bounded by what bounded it before: the gateway's
+  statement timeout and a cancel request from the client, which both cancel the
+  request and with it the statement on the backend, and a drain. That holds for
+  every step of a `COPY ... FROM STDIN` too (start, each chunk of data, finish,
+  abort): PostgreSQL stops the COPY wherever it is and rolls it back. A client
+  that only disconnects is noticed when the gateway next reads from or writes
+  to it. Each chunk the client sends in a COPY is its own operation, so a
+  client that sends nothing for longer than the timeout in the middle of a COPY
+  is still reaped.
+
+  In use is a count, not a lock. A second operation that arrives while one is
+  running is let through, as it was before in-use tracking existed, and the
+  connection stays in use until both have returned. The gateway sends one
+  request at a time for a session, but its cleanup on client disconnect can
+  arrive while a cancelled statement is still unwinding on the pooler.
+  `mg.pooler.reserved.overlapping_operations` counts how often that happens.
+
 - **Graceful drain exceeded its grace period.** On a not-serving transition the
   pooler force-closes every reserved connection that outlives
   `--connpool-drain-grace-period` (see
@@ -163,7 +186,12 @@ A reservation that disappears **without** an error was released on purpose
 - Sessions that hold a reservation and then idle (a temp table, a session
   advisory lock, an open transaction) are terminated after the inactivity
   timeout. Raise `--connpool-user-reserved-inactivity-timeout` for workloads
-  that legitimately idle while pinned.
+  that legitimately idle while pinned. A long-running statement is not idle and
+  needs no such change. The flag has no value that turns the timeout off: zero
+  selects the default.
+- The pooler logs each reservation it reaps as
+  `reserved connection killed after inactivity timeout`, with how long the
+  connection had been idle and what it was reserved for.
 - `mg.pooler.reserved.active_by_reason` shows what is holding reserved
   connections; `mg.pooler.drain.force_closed` counts reservations lost to a
   drain timeout.
@@ -177,3 +205,8 @@ A reservation that disappears **without** an error was released on purpose
 - `go/test/endtoend/queryserving/reservation_loss_test.go`,
   `reserved_conn_error_recovery_test.go`, `temp_table_timeout_test.go` and
   `transaction_failover_test.go` cover the end-to-end behaviour.
+- `reserved_inuse_test.go` in `go/services/multipooler/internal/pools/reserved/`
+  and `executor_inuse_test.go` in `go/services/multipooler/internal/executor/`
+  cover in-use tracking;
+  `go/test/endtoend/queryserving/pgbouncertests/reserved_conn_test.go` covers
+  the inactivity timeout end to end, including operations that outlast it.
