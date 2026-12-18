@@ -30,20 +30,21 @@
 // are therefore unqualified too, and must run with the search_path set to the
 // schema being changed.
 //
-// The model covers ordinary tables: columns (type, collation, default, NOT
-// NULL, identity, stored or virtual generation), constraints (primary key,
-// unique, check, foreign key, exclusion) and the indexes that back no
-// constraint. It covers views (their query), functions and procedures (their
-// definition, and whether PUBLIC may execute them), and composite types (their
-// attributes), with what each uses in the schema, and the functions a table's
-// defaults, constraints, indexes and triggers call and the composite types its
-// columns have. It does not cover sequences, other types, table or view
-// options, ownership, other privileges, comments, row security, triggers, or
-// partitioning. Introspect fails on what it cannot model faithfully: a
-// partitioned table, a materialized view, a view with options, a view or
-// function that depends on a constraint, an aggregate or window function. What
-// a view or function has that dropping it would lose (grants, column grants,
-// rules, triggers, comments) Introspect records as Unmodeled.
+// The model covers ordinary tables: whether they are UNLOGGED, columns (type,
+// collation, default, NOT NULL, identity, stored or virtual generation),
+// constraints (primary key, unique, check, foreign key, exclusion) and the
+// indexes that back no constraint. It covers views (their query), functions
+// and procedures (their definition, and whether PUBLIC may execute them), and
+// composite types (their attributes), with what each uses in the schema, and
+// the functions a table's defaults, constraints, indexes and triggers call and
+// the composite types its columns have. It does not cover sequences, other
+// types, table or view options, ownership, other privileges, comments, row
+// security, triggers, or partitioning. Introspect fails on what it cannot
+// model faithfully: a partitioned table, a materialized view, a view with
+// options, a view or function that depends on a constraint, an aggregate or
+// window function. What a view or function has that dropping it would lose
+// (grants, column grants, rules, triggers, comments) Introspect records as
+// Unmodeled.
 //
 // Diff fails when it would drop an object with something Unmodeled to create
 // it again, and on an object of the target schema with something Unmodeled,
@@ -163,6 +164,8 @@ const (
 // Table is one ordinary table.
 type Table struct {
 	Name string
+	// Unlogged reports an UNLOGGED table (relpersistence 'u').
+	Unlogged bool
 	// Columns are in attribute-number order.
 	Columns []*Column
 	// Constraints are by name. NOT NULL is a column property, not a

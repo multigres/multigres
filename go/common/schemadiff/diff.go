@@ -33,8 +33,9 @@ type Change struct {
 	// SQL is the statement, with names unqualified (see the package comment).
 	SQL string
 	// Breaking reports a statement that drops a table, a column, or a view or
-	// function to does not have or defines otherwise, or changes a column's
-	// type: one that can lose data, or break a reader of the old shape.
+	// function to does not have or defines otherwise, changes a column's
+	// type, or changes whether a table is UNLOGGED: one that can lose data,
+	// break a reader of the old shape, or rewrite a table.
 	Breaking bool
 }
 
@@ -74,8 +75,8 @@ const (
 	phaseTypes
 	// phaseCreateTables creates the tables to adds, with their columns only.
 	phaseCreateTables
-	// phaseColumns drops, alters and adds the columns of the tables both
-	// have.
+	// phaseColumns changes whether the tables both have are UNLOGGED, and
+	// drops, alters and adds their columns.
 	phaseColumns
 	// phaseAddConstraints adds the new and changed constraints other than
 	// foreign keys, and creates the new and changed indexes.
@@ -103,7 +104,9 @@ const (
 // that index's columns, so when Diff drops a primary key, unique or exclusion
 // constraint, or an index, of a table, or changes the type of one of its
 // columns, it also drops and adds again every foreign key that references that
-// table.
+// table. It does the same when it changes whether a table is UNLOGGED, since
+// PostgreSQL refuses to make a table UNLOGGED while a permanent table
+// references it.
 // Column order is not compared, since PostgreSQL cannot reorder columns.
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
@@ -112,12 +115,12 @@ const (
 // create a serial column, whose sequence the model does not hold. It fails on
 // a change to a composite type other than creating it or adding attributes
 // after its last one (see diffTypes). With opts.KeepExtra it also fails when a
-// table only from has holds a foreign key referencing a table whose keys
-// change, or a view or function only from has uses something Diff drops or
-// retypes, since that foreign key, view or function would have to change and
-// Diff leaves it alone. Statements that PostgreSQL rejects for the data the
-// table holds (a NOT NULL over NULLs, a type the old values do not cast to)
-// fail when they run.
+// table only from has holds a foreign key referencing a table whose keys or
+// persistence change, or a view or function only from has uses something Diff
+// drops or retypes, since that foreign key, view or function would have to
+// change and Diff leaves it alone. Statements that PostgreSQL rejects for the
+// data the table holds (a NOT NULL over NULLs, a type the old values do not
+// cast to) fail when they run.
 func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	var phases [numPhases][]Change
 	add := func(p phase, object, sql string, breaking bool) {
@@ -157,7 +160,7 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 		}
 		for _, cname := range slices.Sorted(maps.Keys(have.Constraints)) {
 			if c := have.Constraints[cname]; c.Type == ast.CONSTR_FOREIGN && rekeyed[c.References] {
-				return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "foreign key %s of table %s, which the target schema does not have, references table %s, whose keys change",
+				return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "foreign key %s of table %s, which the target schema does not have, references table %s, whose keys or persistence change",
 					cname, name, c.References)
 			}
 		}
@@ -204,6 +207,10 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 			add(phaseDropConstraints, name, "DROP INDEX "+quote(iname), false)
 		}
 
+		if have.Unlogged != want.Unlogged {
+			// SET LOGGED and SET UNLOGGED rewrite the table.
+			add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s SET %s", quote(name), persistence(want)), true)
+		}
 		for _, col := range have.Columns {
 			if want.column(col.Name) == nil {
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", quote(name), quote(col.Name)), true)
@@ -247,11 +254,15 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 }
 
 // rekeyedTables returns the tables both schemas have of which Diff drops a
-// primary key, unique or exclusion constraint, or an index, or changes the
-// type of a column: the changes a foreign key referencing the table may not
-// survive. Postgres re-checks a foreign key when the type of a column it uses
-// changes, and refuses the ALTER when the two ends are left incompatible, as
-// they are between two ALTERs that each change one end.
+// primary key, unique or exclusion constraint, or an index, changes the type
+// of a column, or changes whether it is UNLOGGED: the changes a foreign key
+// referencing the table may not survive. Postgres re-checks a foreign key when
+// the type of a column it uses changes, and refuses the ALTER when the two
+// ends are left incompatible, as they are between two ALTERs that each change
+// one end. It refuses SET UNLOGGED on a table a permanent table references,
+// and SET LOGGED on a table that references an UNLOGGED one, which a pair of
+// tables changing persistence together passes through in one order or the
+// other.
 //
 // A foreign key out of a table needs no rebuild of its own: to's foreign keys
 // are valid for to's types, so when only the referencing column changes type
@@ -263,6 +274,9 @@ func rekeyedTables(from, to *Schema) map[string]bool {
 		have, ok := from.Tables[name]
 		if !ok {
 			continue
+		}
+		if have.Unlogged != want.Unlogged {
+			rekeyed[name] = true
 		}
 		for cname, old := range have.Constraints {
 			if old.Type == ast.CONSTR_CHECK || old.Type == ast.CONSTR_FOREIGN {
@@ -355,7 +369,19 @@ func createTableSQL(t *Table) string {
 	for i, c := range t.Columns {
 		cols[i] = "\t" + columnSQL(c)
 	}
-	return fmt.Sprintf("CREATE TABLE %s (\n%s\n)", quote(t.Name), strings.Join(cols, ",\n"))
+	create := "CREATE TABLE"
+	if t.Unlogged {
+		create = "CREATE UNLOGGED TABLE"
+	}
+	return fmt.Sprintf("%s %s (\n%s\n)", create, quote(t.Name), strings.Join(cols, ",\n"))
+}
+
+// persistence returns how ALTER TABLE ... SET names t's persistence.
+func persistence(t *Table) string {
+	if t.Unlogged {
+		return "UNLOGGED"
+	}
+	return "LOGGED"
 }
 
 // columnSQL returns the column definition of c, as CREATE TABLE and ADD

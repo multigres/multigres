@@ -49,7 +49,7 @@ type Querier interface {
 // definition; Introspect assumes no such DDL.
 // Each row is (kind, table, ordinal, name, v1..v6), all text:
 //
-//   - kind 0, a table: v1 is relkind.
+//   - kind 0, a table: v1 and v2 are relkind and relpersistence.
 //   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
 //     collation when not the type's default), NOT NULL, attidentity,
 //     attgenerated, the default expression, and whether the column owns a
@@ -89,7 +89,8 @@ type Querier interface {
 // columns of the same names, putting attnum 10 before attnum 2.
 const selectSchemaSQL = `SELECT kind::text, tbl, ord::text, name, v1, v2, v3, v4, v5, v6 FROM (
 SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text AS v1,
-	NULL::text AS v2, NULL::text AS v3, NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
+	c.relpersistence::text AS v2,
+	NULL::text AS v3, NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -316,7 +317,12 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 			if v[0] == "p" {
 				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[1])
 			}
-			s.Tables[r[1]] = &Table{Name: r[1], Constraints: map[string]*Constraint{}, Indexes: map[string]string{}}
+			s.Tables[r[1]] = &Table{
+				Name:        r[1],
+				Unlogged:    v[1] == "u",
+				Constraints: map[string]*Constraint{},
+				Indexes:     map[string]string{},
+			}
 			continue
 		}
 		// Tables sort first, and every row comes from the same snapshot, so

@@ -123,7 +123,7 @@ func TestIntrospect_RowsOutOfOrder(t *testing.T) {
 // composite type, its attributes, and its uses.
 func TestIntrospect_TypeRows(t *testing.T) {
 	s, err := Introspect(t.Context(), schemaRows([][]string{
-		catalogRow(rowTable, "t", "", "r"),
+		catalogRow(rowTable, "t", "", "r", "u"),
 		catalogRow(rowType, "pair", ""),
 		catalogRow(rowType, "r", ""),
 		catalogRow(rowAttribute, "pair", "a", "r"),
@@ -137,6 +137,7 @@ func TestIntrospect_TypeRows(t *testing.T) {
 		"pair": {Name: "pair", Attributes: []*Attribute{{Name: "a", Type: "r"}}, Uses: []Use{{Kind: UseType, Name: "r"}}},
 		"r":    {Name: "r", Attributes: []*Attribute{{Name: "x", Type: "text"}, {Name: "y", Type: `text COLLATE "C"`}}},
 	}, s.Types)
+	assert.True(t, s.Tables["t"].Unlogged)
 	assert.Equal(t, []Use{{Kind: UseType, Name: "pair"}}, s.Tables["t"].Uses)
 }
 

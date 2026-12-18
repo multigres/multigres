@@ -523,6 +523,50 @@ func TestDiff_RefusesACycleOfViews(t *testing.T) {
 	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
 }
 
+func TestDiff_Unlogged(t *testing.T) {
+	cols := []*Column{{Name: "id", Type: "integer"}}
+	logged := table("t", cols, nil, nil)
+	unlogged := table("t", cols, nil, nil)
+	unlogged.Unlogged = true
+
+	changes, err := Diff(schema(), schema(unlogged), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "CREATE UNLOGGED TABLE t (\n\tid integer\n)"}}, changes)
+
+	// The change rewrites the table.
+	changes, err = Diff(schema(logged), schema(unlogged), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t SET UNLOGGED", Breaking: true}}, changes)
+	changes, err = Diff(schema(unlogged), schema(logged), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t SET LOGGED", Breaking: true}}, changes)
+}
+
+func TestDiff_UnloggedRebuildsTheForeignKeysReferencingIt(t *testing.T) {
+	fk := &Constraint{Name: "c_p_fkey", Type: ast.CONSTR_FOREIGN, Definition: "FOREIGN KEY (p) REFERENCES p(id)", References: "p"}
+	pkey := &Constraint{Name: "p_pkey", Type: ast.CONSTR_PRIMARY, Definition: "PRIMARY KEY (id)"}
+	parent := func(unlogged bool) *Table {
+		p := table("p", []*Column{{Name: "id", Type: "bigint", NotNull: true}}, []*Constraint{pkey}, nil)
+		p.Unlogged = unlogged
+		return p
+	}
+	child := func(unlogged bool) *Table {
+		c := table("c", []*Column{{Name: "p", Type: "bigint"}}, []*Constraint{fk}, nil)
+		c.Unlogged = unlogged
+		return c
+	}
+	// PostgreSQL refuses to make p UNLOGGED while c, still permanent,
+	// references it, so the foreign key goes first and comes back last.
+	changes, err := Diff(schema(child(false), parent(false)), schema(child(true), parent(true)), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"ALTER TABLE c DROP CONSTRAINT c_p_fkey",
+		"ALTER TABLE c SET UNLOGGED",
+		"ALTER TABLE p SET UNLOGGED",
+		"ALTER TABLE c ADD CONSTRAINT c_p_fkey FOREIGN KEY (p) REFERENCES p(id)",
+	}, sqls(changes))
+}
+
 func compositeType(name string, attrs ...string) *Type {
 	t := &Type{Name: name}
 	for i := 0; i+1 < len(attrs); i += 2 {
