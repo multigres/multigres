@@ -31,10 +31,13 @@ import (
 
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/schemadiff"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/tools/telemetry"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // catalogStatePresentPattern matches readCatalogFormat's existence probe.
@@ -205,20 +208,16 @@ func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 	assert.Greater(t, slices.Index(queries, stmt), slices.Index(queries, convergeCatalogStubSQL))
 }
 
-// Format 4 drops routing_rule before the convergence, which would keep the
-// table, since the declaration no longer has it.
-func TestCatalogFormat4_DropsRoutingRules(t *testing.T) {
-	m := catalogMigrations[3]
-	require.Equal(t, 4, m.version)
-	assert.Equal(t, []string{"DROP TABLE IF EXISTS multigres.routing_rule"}, m.statements)
-	assert.Empty(t, m.postStatements)
-	assert.Equal(t, catalogRoutingChange, m.change, "older snapshots carried the rules")
+// No migration drops routing_rule: binaries from before routing rules were
+// removed read it, and the convergence keeps it, since the declaration no
+// longer has it.
+func TestCatalogMigrations_KeepRoutingRule(t *testing.T) {
 	assert.NotContains(t, catalogDeclaration, "routing_rule")
-
-	queries := recordCatalogEnsure(t, true, 3)
-	drop := slices.Index(queries, m.statements[0])
-	require.GreaterOrEqual(t, drop, 0)
-	assert.Less(t, drop, slices.Index(queries, convergeCatalogStubSQL))
+	for _, m := range catalogMigrations {
+		for _, stmt := range slices.Concat(m.statements, m.postStatements) {
+			assert.NotContains(t, stmt, "routing_rule", "format %d", m.version)
+		}
+	}
 }
 
 func TestEnsureCatalogSchema_AtLatestConvergesAndSeeds(t *testing.T) {
@@ -650,4 +649,65 @@ func TestLegacyConnInfoIsWhatCreateConnectionStores(t *testing.T) {
 	_, _, err = legacyConnInfo("host=h dbname=app user=alice")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "alice")
+}
+
+// A committed ensure warns about the statements its convergence applied that
+// drop or retype what the catalog had, and counts them; one that does not
+// commit does neither.
+func TestEnsureCatalogSchema_ReportsBreakingChanges(t *testing.T) {
+	const drop = "ALTER TABLE operation DROP COLUMN note"
+	withStubChanges(t, []schemadiff.Change{
+		{Object: "operation", SQL: drop, Breaking: true},
+		{Object: "t", SQL: "CREATE TABLE t ()"},
+	})
+
+	for _, tt := range []struct {
+		name      string
+		commitErr error
+		want      int64
+	}{
+		{name: "committed", want: 1},
+		{name: "not committed", commitErr: errors.New("commit failed")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setup := telemetry.SetupTestTelemetry(t)
+			require.NoError(t, setup.Telemetry.InitTelemetry(t.Context(), "test-multipooler"))
+			pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+			var logs bytes.Buffer
+			pm.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			metrics, err := newManagerMetrics()
+			require.NoError(t, err)
+			pm.metrics = metrics
+
+			m.AddQueryPatternWithCallback(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), nil)
+			m.AddQueryPatternWithCallback("^SELECT format_version FROM multigres.catalog_state FOR UPDATE$",
+				mock.MakeQueryResult([]string{"format_version"}, [][]any{{latestCatalogFormat()}}), nil)
+			if tt.commitErr != nil {
+				m.AddQueryPatternOnceWithError("^COMMIT$", tt.commitErr)
+			}
+			m.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), nil)
+
+			err = pm.ensureCatalogSchema(t.Context(), nil)
+			if tt.commitErr != nil {
+				require.Error(t, err)
+				assert.NotContains(t, logs.String(), drop)
+				var rm metricdata.ResourceMetrics
+				require.NoError(t, setup.MetricReader.Collect(t.Context(), &rm))
+				for _, sm := range rm.ScopeMetrics {
+					for _, mm := range sm.Metrics {
+						assert.NotEqual(t, "mg.pooler.catalog.breaking_changes", mm.Name, "nothing is counted without a commit")
+					}
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, logs.String(), `"level":"WARN"`)
+			assert.Contains(t, logs.String(), drop)
+			assert.NotContains(t, logs.String(), "CREATE TABLE t ()", "only the breaking statements are reported")
+			sum, ok := findMetric(t, setup.MetricReader, "mg.pooler.catalog.breaking_changes").Data.(metricdata.Sum[int64])
+			require.True(t, ok)
+			require.Len(t, sum.DataPoints, 1)
+			assert.Equal(t, tt.want, sum.DataPoints[0].Value)
+		})
+	}
 }
