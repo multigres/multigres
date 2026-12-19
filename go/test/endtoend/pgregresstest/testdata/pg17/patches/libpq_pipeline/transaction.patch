@@ -1,0 +1,31 @@
+# Known divergence: extended-query message sequencing on an error.
+#
+# The test pipelines `SELECT 0/0` inside a transaction and, after the Sync that
+# ends that pipeline, an INSERT in the transaction it aborted.
+#
+# - PostgreSQL folds 0/0 at plan time, during Bind, so it sends ParseComplete
+#   and then the division-by-zero error, never BindComplete. The multigateway
+#   plans and executes at Execute, so it sends BindComplete before the error.
+# - PostgreSQL refuses the INSERT at Parse, so 25P02 is its whole answer. The
+#   multigateway acknowledges Parse and Bind itself and relays 25P02 from
+#   Execute, so ParseComplete and BindComplete come first.
+#
+# The first of these is also recorded, with the reason it stays, in
+# queryserving/pgproto/testdata/patches/error_recovery.patch.
+#
+# Effect: the errors, their SQLSTATEs and the transaction state after each Sync
+# match PostgreSQL; only the acknowledgements before each error are added.
+--- a
++++ b
+@@ -40,8 +40,11 @@
+ B 4 NoData
+ B 10 CommandComplete "BEGIN"
+ B 4 ParseComplete
++B 4 BindComplete
+ B NN ErrorResponse S "ERROR" V "ERROR" C "22012" M "division by zero" \x00
+ B 5 ReadyForQuery E
++B 4 ParseComplete
++B 4 BindComplete
+ B NN ErrorResponse S "ERROR" V "ERROR" C "25P02" M "current transaction is aborted, commands ignored until end of transaction block" \x00
+ B 5 ReadyForQuery E
+ B 4 BindComplete
