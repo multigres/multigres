@@ -138,6 +138,7 @@ CREATE VIEW a.v AS SELECT id FROM a.t;
 func TestRequalify_RefusesWhatItDoesNotRewrite(t *testing.T) {
 	for _, stmt := range []string{
 		"CREATE TYPE a.e AS ENUM ('x')",
+		"CREATE TYPE a.rng AS RANGE (subtype = integer)",
 		"CREATE DOMAIN a.d AS integer CHECK (VALUE > 0)",
 		"CREATE TRIGGER tr BEFORE INSERT ON a.t FOR EACH ROW EXECUTE FUNCTION a.tf()",
 		"GRANT USAGE ON SCHEMA a TO PUBLIC",
@@ -148,4 +149,14 @@ func TestRequalify_RefusesWhatItDoesNotRewrite(t *testing.T) {
 		require.ErrorContains(t, err, "requalify does not support", stmt)
 		assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err), stmt)
 	}
+}
+
+func TestRequalify_CompositeType(t *testing.T) {
+	got, err := Requalify(`CREATE TYPE a.r AS (database text, nested a.other, n text COLLATE a.c, many a.other[]);
+CREATE TABLE a.t (target a.r)`, "a", "b")
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE TYPE b.r AS (database TEXT, nested b.other, n TEXT COLLATE b.c, many b.other[])",
+		"CREATE TABLE b.t (target b.r)",
+	}, got)
 }

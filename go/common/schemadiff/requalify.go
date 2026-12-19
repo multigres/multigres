@@ -39,10 +39,11 @@ import (
 // it. A BEGIN ATOMIC body is parsed, so its names are requalified.
 //
 // It takes only the statements whose every name it rewrites: CREATE TABLE,
-// CREATE INDEX, CREATE VIEW, CREATE FUNCTION or PROCEDURE, and GRANT or
-// REVOKE on tables, sequences, functions and procedures. Any other statement
-// fails, rather than keep a name in from that it does not know about, such as
-// that of a CREATE TYPE or the function a CREATE TRIGGER executes.
+// CREATE INDEX, CREATE VIEW, CREATE FUNCTION or PROCEDURE, CREATE TYPE ... AS
+// (...) of a composite type, and GRANT or REVOKE on tables, sequences,
+// functions and procedures. Any other statement fails, rather than keep a
+// name in from that it does not know about, such as that of another CREATE
+// TYPE or the function a CREATE TRIGGER executes.
 func Requalify(script, from, to string) ([]string, error) {
 	stmts, err := parser.ParseSQL(script)
 	if err != nil {
@@ -120,7 +121,7 @@ func Requalify(script, from, to string) ([]string, error) {
 // requalifies reports whether Requalify rewrites every name of stmt.
 func requalifies(stmt ast.Stmt) bool {
 	switch n := stmt.(type) {
-	case *ast.CreateStmt, *ast.IndexStmt, *ast.ViewStmt, *ast.CreateFunctionStmt:
+	case *ast.CreateStmt, *ast.IndexStmt, *ast.ViewStmt, *ast.CreateFunctionStmt, *ast.CompositeTypeStmt:
 		return true
 	case *ast.GrantStmt:
 		// Objects are RangeVars or ObjectWithArgs for these; for a schema, a

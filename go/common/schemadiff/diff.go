@@ -27,23 +27,24 @@ import (
 
 // Change is one DDL statement of a diff.
 type Change struct {
-	// Object is the table or view the statement changes or creates, by name,
-	// or the function, by Function.Key.
+	// Object is the table, view or composite type the statement changes or
+	// creates, by name, or the function, by Function.Key.
 	Object string
 	// SQL is the statement, with names unqualified (see the package comment).
 	SQL string
 	// Breaking reports a statement that drops a table, a column, or a view or
-	// function to does not have or defines otherwise, or changes a column's
-	// type: one that can lose data, or break a reader of the old shape.
+	// function to does not have or defines otherwise, changes a column's
+	// type, or changes whether a table is UNLOGGED: one that can lose data,
+	// break a reader of the old shape, or rewrite a table.
 	Breaking bool
 }
 
 // Options choose what Diff leaves alone. The zero value turns from into to
 // completely.
 type Options struct {
-	// KeepExtra leaves the tables, views and functions only from has in place:
-	// Diff drops none of them, and fails when it cannot leave one alone (see
-	// Diff).
+	// KeepExtra leaves the tables, views, functions and composite types only
+	// from has in place: Diff drops none of them, and fails when it cannot
+	// leave one alone (see Diff).
 	KeepExtra bool
 }
 
@@ -68,10 +69,16 @@ const (
 	// phaseDropConstraints drops the other constraints, and the indexes,
 	// that to removes or changes.
 	phaseDropConstraints
-	// phaseCreateTables creates the tables to adds, with their columns only.
+	// phaseTypes creates the composite types to adds, dependencies first, and
+	// adds the attributes to adds to the types both have (see diffTypes),
+	// before any table needs them.
+	phaseTypes
+	// phaseCreateTables creates the tables to adds, with their columns only,
+	// and grants PUBLIC's SELECT on them.
 	phaseCreateTables
-	// phaseColumns drops, alters and adds the columns of the tables both
-	// have.
+	// phaseColumns changes whether the tables both have are UNLOGGED, drops,
+	// alters and adds their columns, and grants or revokes PUBLIC's SELECT on
+	// them.
 	phaseColumns
 	// phaseAddConstraints adds the new and changed constraints other than
 	// foreign keys, and creates the new and changed indexes.
@@ -81,36 +88,42 @@ const (
 	phaseAddForeignKeys
 	// phaseCreateViewsAndFunctions creates the new, changed and rebuilt views
 	// and functions, dependencies first, once every table they use is in its
-	// final shape, and grants or revokes PUBLIC's EXECUTE on the functions
-	// that change only in that.
+	// final shape, and grants or revokes PUBLIC's SELECT on the views and
+	// PUBLIC's EXECUTE on the functions that change only in that.
 	phaseCreateViewsAndFunctions
 
 	numPhases
 )
 
-// Diff returns the statements that turn the tables, views and functions of
-// from into those of to, in an order in which they can run one after another:
-// the phases above, in order. Within a phase, tables come in name order, and the members of a
-// table in name order, except columns, which come in to's column order.
+// Diff returns the statements that turn the tables, views, functions and
+// composite types of from into those of to, in an order in which they can run
+// one after another: the phases above, in order. Within a phase, tables come
+// in name order, and the members of a table in name order, except columns,
+// which come in to's column order.
 //
 // A changed constraint or index is dropped and created again. A foreign key
 // depends on the unique index of the table it references, and on the types of
 // that index's columns, so when Diff drops a primary key, unique or exclusion
 // constraint, or an index, of a table, or changes the type of one of its
-// columns, it also drops and adds again every foreign key that references
-// that table.
+// columns, it also drops and adds again every foreign key that references that
+// table. It does the same when it changes whether a table is UNLOGGED, since
+// PostgreSQL refuses to make a table UNLOGGED while a permanent table
+// references it.
 // Column order is not compared, since PostgreSQL cannot reorder columns.
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
 // column that becomes or stops being an identity, generated or serial column,
-// changes its identity kind, or changes its generation expression. It fails
-// to create a serial column, whose sequence the model does not hold. With
-// opts.KeepExtra it also fails when a table only from has holds a foreign key
-// referencing a table whose keys change, or a view or function only from has
-// uses something Diff drops or retypes, since that foreign key, view or
-// function would have to change and Diff leaves it alone. Statements that
-// PostgreSQL rejects for the data the table holds (a NOT NULL over NULLs, a
-// type the old values do not cast to) fail when they run.
+// changes its identity kind, or changes its generation expression. It creates
+// a serial column only as PostgreSQL's serial types create one, and fails on
+// any other (see checkSerialCreatable). It fails on a change to a composite
+// type other than creating it or adding attributes after its last one (see
+// diffTypes). With opts.KeepExtra it also fails when a table only from has
+// holds a foreign key referencing a table whose keys or persistence change, or
+// a view or function only from has uses something Diff drops or retypes, since
+// that foreign key, view or function would have to change and Diff leaves it
+// alone. Statements that PostgreSQL rejects for the data the table holds (a
+// NOT NULL over NULLs, a type the old values do not cast to) fail when they
+// run.
 func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	var phases [numPhases][]Change
 	add := func(p phase, object, sql string, breaking bool) {
@@ -123,6 +136,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	}
 	phases[phaseDropViewsAndFunctions] = drops
 	phases[phaseCreateViewsAndFunctions] = creates
+	if phases[phaseTypes], err = diffTypes(from, to, opts); err != nil {
+		return nil, err
+	}
 
 	rekeyed := rekeyedTables(from, to)
 	for _, name := range slices.Sorted(maps.Keys(from.Tables)) {
@@ -147,7 +163,7 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 		}
 		for _, cname := range slices.Sorted(maps.Keys(have.Constraints)) {
 			if c := have.Constraints[cname]; c.Type == ast.CONSTR_FOREIGN && rekeyed[c.References] {
-				return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "foreign key %s of table %s, which the target schema does not have, references table %s, whose keys change",
+				return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "foreign key %s of table %s, which the target schema does not have, references table %s, whose keys or persistence change",
 					cname, name, c.References)
 			}
 		}
@@ -163,11 +179,14 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 		have, ok := from.Tables[name]
 		if !ok {
 			for _, col := range want.Columns {
-				if col.Serial {
-					return nil, serialError(name, col)
+				if err := checkSerialCreatable(name, col); err != nil {
+					return nil, err
 				}
 			}
 			add(phaseCreateTables, name, createTableSQL(want), false)
+			if want.PublicSelect {
+				add(phaseCreateTables, name, publicSelectSQL(name, true), false)
+			}
 			for _, cname := range slices.Sorted(maps.Keys(want.Constraints)) {
 				addConstraint(add, want, want.Constraints[cname])
 			}
@@ -194,6 +213,10 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 			add(phaseDropConstraints, name, "DROP INDEX "+quote(iname), false)
 		}
 
+		if have.Unlogged != want.Unlogged {
+			// SET LOGGED and SET UNLOGGED rewrite the table.
+			add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s SET %s", quote(name), persistence(want)), true)
+		}
 		for _, col := range have.Columns {
 			if want.column(col.Name) == nil {
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", quote(name), quote(col.Name)), true)
@@ -202,8 +225,8 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 		for _, col := range want.Columns {
 			old := have.column(col.Name)
 			if old == nil {
-				if col.Serial {
-					return nil, serialError(name, col)
+				if err := checkSerialCreatable(name, col); err != nil {
+					return nil, err
 				}
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", quote(name), columnSQL(col)), false)
 				continue
@@ -213,6 +236,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 				return nil, err
 			}
 			phases[phaseColumns] = append(phases[phaseColumns], changes...)
+		}
+		if have.PublicSelect != want.PublicSelect {
+			add(phaseColumns, name, publicSelectSQL(name, want.PublicSelect), false)
 		}
 
 		for _, cname := range slices.Sorted(maps.Keys(want.Constraints)) {
@@ -237,11 +263,15 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 }
 
 // rekeyedTables returns the tables both schemas have of which Diff drops a
-// primary key, unique or exclusion constraint, or an index, or changes the
-// type of a column: the changes a foreign key referencing the table may not
-// survive. Postgres re-checks a foreign key when the type of a column it uses
-// changes, and refuses the ALTER when the two ends are left incompatible, as
-// they are between two ALTERs that each change one end.
+// primary key, unique or exclusion constraint, or an index, changes the type
+// of a column, or changes whether it is UNLOGGED: the changes a foreign key
+// referencing the table may not survive. Postgres re-checks a foreign key when
+// the type of a column it uses changes, and refuses the ALTER when the two
+// ends are left incompatible, as they are between two ALTERs that each change
+// one end. It refuses SET UNLOGGED on a table a permanent table references,
+// and SET LOGGED on a table that references an UNLOGGED one, which a pair of
+// tables changing persistence together passes through in one order or the
+// other.
 //
 // A foreign key out of a table needs no rebuild of its own: to's foreign keys
 // are valid for to's types, so when only the referencing column changes type
@@ -253,6 +283,9 @@ func rekeyedTables(from, to *Schema) map[string]bool {
 		have, ok := from.Tables[name]
 		if !ok {
 			continue
+		}
+		if have.Unlogged != want.Unlogged {
+			rekeyed[name] = true
 		}
 		for cname, old := range have.Constraints {
 			if old.Type == ast.CONSTR_CHECK || old.Type == ast.CONSTR_FOREIGN {
@@ -286,9 +319,36 @@ func addConstraint(add func(p phase, table, sql string, breaking bool), t *Table
 	add(p, t.Name, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", quote(t.Name), quote(c.Name), c.Definition), false)
 }
 
-// serialError is the error for a serial column Diff would have to create.
-func serialError(table string, col *Column) error {
-	return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "column %s.%s is a serial column, whose sequence schemadiff cannot create; use an identity column", table, col.Name)
+// serialTypes maps the type of a serial column to the type that creates it.
+var serialTypes = map[string]string{"smallint": "smallserial", "integer": "serial", "bigint": "bigserial"}
+
+// checkSerialCreatable fails when col is a serial column Diff cannot create
+// in table. Diff creates a serial column as smallserial, serial or bigserial,
+// which makes PostgreSQL create the sequence <table>_<column>_seq, owned by
+// the column, with the default options. So col must have one of those types,
+// and its Default must call nextval on that sequence: a sequence of another
+// name, as an explicit CREATE SEQUENCE ... OWNED BY declares, or one whose
+// name PostgreSQL shortens past 63 bytes, would not be the one created.
+func checkSerialCreatable(table string, col *Column) error {
+	if !col.Serial {
+		return nil
+	}
+	if _, ok := serialTypes[col.Type]; !ok {
+		return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+			"column %s.%s is a serial column of type %s, which schemadiff can only create as smallint, integer or bigint", table, col.Name, col.Type)
+	}
+	if col.Default != serialDefault(table, col.Name) {
+		return mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+			"column %s.%s is a serial column whose default %s is not %s, which schemadiff cannot create", table, col.Name, col.Default, serialDefault(table, col.Name))
+	}
+	return nil
+}
+
+// serialDefault returns the default of a serial column created as a serial
+// type: a call of nextval on the sequence <table>_<column>_seq, as
+// pg_get_expr prints it with the sequence visible.
+func serialDefault(table, column string) string {
+	return "nextval('" + quote(table+"_"+column+"_seq") + "'::regclass)"
 }
 
 // dropConstraintSQL returns the statement that drops constraint cname of
@@ -345,12 +405,40 @@ func createTableSQL(t *Table) string {
 	for i, c := range t.Columns {
 		cols[i] = "\t" + columnSQL(c)
 	}
-	return fmt.Sprintf("CREATE TABLE %s (\n%s\n)", quote(t.Name), strings.Join(cols, ",\n"))
+	create := "CREATE TABLE"
+	if t.Unlogged {
+		create = "CREATE UNLOGGED TABLE"
+	}
+	return fmt.Sprintf("%s %s (\n%s\n)", create, quote(t.Name), strings.Join(cols, ",\n"))
+}
+
+// persistence returns how ALTER TABLE ... SET names t's persistence.
+func persistence(t *Table) string {
+	if t.Unlogged {
+		return "UNLOGGED"
+	}
+	return "LOGGED"
+}
+
+// publicSelectSQL returns the GRANT or REVOKE that gives PUBLIC the SELECT
+// privilege on the table or view relation when public, and takes it away
+// otherwise.
+func publicSelectSQL(relation string, public bool) string {
+	if public {
+		return "GRANT SELECT ON " + quote(relation) + " TO PUBLIC"
+	}
+	return "REVOKE SELECT ON " + quote(relation) + " FROM PUBLIC"
 }
 
 // columnSQL returns the column definition of c, as CREATE TABLE and ADD
 // COLUMN take it.
 func columnSQL(c *Column) string {
+	if c.Serial {
+		// The serial type creates the sequence and the default; Diff only
+		// creates a serial column whose Default is that one
+		// (checkSerialCreatable). A serial type is always NOT NULL.
+		return quote(c.Name) + " " + serialTypes[c.Type] + " NOT NULL"
+	}
 	sql := quote(c.Name) + " " + c.Type
 	switch c.Generated {
 	case ast.ATTRIBUTE_GENERATED_STORED:

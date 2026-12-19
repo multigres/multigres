@@ -49,7 +49,8 @@ type Querier interface {
 // definition; Introspect assumes no such DDL.
 // Each row is (kind, table, ordinal, name, v1..v6), all text:
 //
-//   - kind 0, a table: v1 is relkind.
+//   - kind 0, a table: v1..v3 are relkind, relpersistence, and whether
+//     PUBLIC may SELECT from it.
 //   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
 //     collation when not the type's default), NOT NULL, attidentity,
 //     attgenerated, the default expression, and whether the column owns a
@@ -57,26 +58,33 @@ type Querier interface {
 //   - kind 2, a constraint: v1..v3 are contype, the definition, and the
 //     referenced table when it is in the same schema.
 //   - kind 3, an index that backs no constraint: v1 is its definition.
-//   - kind 4, a view (table is its name): v1..v4 are relkind, its query, its
-//     options, and what a DROP VIEW would lose, such as "grants, rules"
-//     (empty for nothing): grants, when anyone but its owner holds a
-//     privilege on it, column grants, rules, triggers, comments.
+//   - kind 4, a view (table is its name): v1..v5 are relkind, its query, its
+//     options, what a DROP VIEW would lose, such as "grants, rules" (empty
+//     for nothing), and whether PUBLIC may SELECT from it. What a DROP VIEW
+//     would lose is: grants, when anyone but its owner holds a privilege on
+//     it other than PUBLIC's SELECT; column grants; rules; triggers;
+//     comments.
 //   - kind 5, a function or procedure (table is its name, name its identity
 //     arguments): v1..v5 are prokind, its definition (NULL for an aggregate
 //     or window function, which pg_get_functiondef refuses), its name
 //     qualified as the definition writes it, whether PUBLIC may execute it,
 //     and what a DROP FUNCTION would lose (empty for nothing): grants, when
 //     anyone but its owner and PUBLIC holds a privilege on it, comments.
-//   - kind 6, a use (table is the user, name what it uses, each as a useKey):
+//   - kind 6, a composite type (table is its name).
+//   - kind 7, an attribute of a composite type (table is the type's name):
+//     ordinal is attnum; v1 is the type, as for a column.
+//   - kind 8, a use (table is the user, name what it uses, each as a useKey):
 //     a view's query, or a function's signature or BEGIN ATOMIC body,
-//     depending on a table, view or function of the schema, or a table's
-//     default, constraint, index or trigger calling a function of it. v1 is
-//     the column of a table used, or empty for the table as a whole (its row
-//     type). A use of a constraint, as by a view whose GROUP BY relies on a
-//     primary key, has the "k:" prefix and v1 the constraint's table.
+//     depending on a table, view, function or composite type of the schema;
+//     a table's default, constraint, index or trigger calling a function of
+//     it; or a table's column or a composite type's attribute having a
+//     composite type of it, or an array of one. v1 is the column of a table
+//     used, or empty for the table as a whole (its row type) and for any
+//     other use. A use of a constraint, as by a view whose GROUP BY relies on
+//     a primary key, has the "k:" prefix and v1 the constraint's table.
 //
 // A NULL ACL stands for the default one (acldefault): for a function, PUBLIC
-// may execute it; for a view, only its owner holds privileges.
+// may execute it; for a table or view, only its owner holds privileges.
 //
 // Every rendering function runs in pretty mode, the only mode in which
 // pg_get_indexdef leaves the table name unqualified when it is visible. The
@@ -84,12 +92,15 @@ type Querier interface {
 // columns of the same names, putting attnum 10 before attnum 2.
 const selectSchemaSQL = `SELECT kind::text, tbl, ord::text, name, v1, v2, v3, v4, v5, v6 FROM (
 SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text AS v1,
-	NULL::text AS v2, NULL::text AS v3, NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
+	c.relpersistence::text AS v2,
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')::text AS v3,
+	NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
 UNION ALL
-SELECT 1, c.relname, a.attnum, a.attname,
+SELECT CASE WHEN c.relkind = 'c' THEN 7 ELSE 1 END, c.relname, a.attnum, a.attname,
 	pg_catalog.format_type(a.atttypid, a.atttypmod)
 		|| CASE WHEN a.attcollation <> t.typcollation THEN ' COLLATE ' || pg_catalog.quote_ident(co.collname) ELSE '' END,
 	a.attnotnull::text, a.attidentity::text, a.attgenerated::text,
@@ -107,7 +118,7 @@ JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
 LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-WHERE n.nspname = $1 AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+WHERE n.nspname = $1 AND c.relkind IN ('r', 'c') AND a.attnum > 0 AND NOT a.attisdropped
 UNION ALL
 SELECT 2, c.relname, 0, con.conname, con.contype::text, pg_catalog.pg_get_constraintdef(con.oid, true),
 	CASE WHEN r.relnamespace = c.relnamespace THEN r.relname::text ELSE '' END, NULL, NULL, NULL
@@ -131,7 +142,7 @@ SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, tr
 	coalesce(pg_catalog.array_to_string(c.reloptions, ', '), ''),
 	pg_catalog.concat_ws(', ',
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
-			WHERE a.grantee <> c.relowner) THEN 'grants' END,
+			WHERE a.grantee <> c.relowner AND NOT (a.grantee = 0 AND a.privilege_type = 'SELECT')) THEN 'grants' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute va
 			WHERE va.attrelid = c.oid AND va.attacl IS NOT NULL) THEN 'column grants' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite vr
@@ -139,7 +150,9 @@ SELECT 4, c.relname, 0, '', c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, tr
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_trigger vt WHERE vt.tgrelid = c.oid) THEN 'triggers' END,
 		CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_description vd
 			WHERE vd.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND vd.objoid = c.oid) THEN 'comments' END),
-	NULL, NULL
+	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')::text,
+	NULL
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
@@ -159,12 +172,18 @@ FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = $1
 UNION ALL
-SELECT DISTINCT 6,
+SELECT 6, c.relname, 0, '', NULL, NULL, NULL, NULL, NULL, NULL
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relkind = 'c'
+UNION ALL
+SELECT DISTINCT 8,
 	CASE WHEN vc.oid IS NOT NULL THEN 'v:' || vc.relname
 		WHEN dp.oid IS NOT NULL THEN 'f:' || dp.proname || '(' || pg_catalog.pg_get_function_identity_arguments(dp.oid) || ')'
+		WHEN dcl.relkind = 'c' THEN 'y:' || dcl.relname
 		ELSE 't:' || tc.relname END,
 	0,
-	CASE WHEN rc.oid IS NOT NULL THEN CASE WHEN rc.relkind IN ('v', 'm') THEN 'v:' ELSE 't:' END || rc.relname
+	CASE WHEN rc.oid IS NOT NULL THEN CASE rc.relkind WHEN 'c' THEN 'y:' WHEN 'v' THEN 'v:' WHEN 'm' THEN 'v:' ELSE 't:' END || rc.relname
 		WHEN rp.oid IS NOT NULL THEN 'f:' || rp.proname || '(' || pg_catalog.pg_get_function_identity_arguments(rp.oid) || ')'
 		ELSE 'k:' || rk.conname END,
 	CASE WHEN rc.relkind = 'r' AND d.refobjsubid > 0 THEN ra.attname::text
@@ -172,8 +191,9 @@ SELECT DISTINCT 6,
 	NULL, NULL, NULL, NULL, NULL
 FROM pg_catalog.pg_depend d
 JOIN pg_catalog.pg_namespace n ON n.nspname = $1
--- The user: a view (through its rule), a function, or the table of a
--- default, constraint, index or trigger.
+-- The user: a view (through its rule), a function, the table of a default,
+-- constraint, index or trigger, a table (through its columns), or a composite
+-- type (through its attributes).
 LEFT JOIN pg_catalog.pg_rewrite rw
 	ON d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass AND rw.oid = d.objid
 LEFT JOIN pg_catalog.pg_class vc ON vc.oid = rw.ev_class AND vc.relnamespace = n.oid AND vc.relkind = 'v'
@@ -187,15 +207,21 @@ LEFT JOIN pg_catalog.pg_index dix
 	ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dix.indexrelid = d.objid
 LEFT JOIN pg_catalog.pg_trigger dtg
 	ON d.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass AND dtg.oid = d.objid
+LEFT JOIN pg_catalog.pg_class dcl
+	ON d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dcl.oid = d.objid
+	AND dcl.relnamespace = n.oid AND dcl.relkind IN ('r', 'c')
 LEFT JOIN pg_catalog.pg_class tc
-	ON tc.oid = coalesce(dad.adrelid, dcon.conrelid, dix.indrelid, dtg.tgrelid)
+	ON tc.oid = coalesce(dad.adrelid, dcon.conrelid, dix.indrelid, dtg.tgrelid, CASE WHEN dcl.relkind = 'r' THEN dcl.oid END)
 	AND tc.relnamespace = n.oid AND tc.relkind = 'r'
--- What it uses: a table or view, or its row type; a function; a constraint.
+-- What it uses: a table, view or composite type, or its row type or an array
+-- of it; a function; a constraint.
 LEFT JOIN pg_catalog.pg_type rt
 	ON d.refclassid = 'pg_catalog.pg_type'::pg_catalog.regclass AND rt.oid = d.refobjid
+LEFT JOIN pg_catalog.pg_type rte ON rte.typarray = rt.oid
 LEFT JOIN pg_catalog.pg_class rc
-	ON rc.oid = CASE WHEN d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass THEN d.refobjid ELSE rt.typrelid END
-	AND rc.relnamespace = n.oid AND rc.relkind IN ('r', 'p', 'v', 'm')
+	ON rc.oid = CASE WHEN d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass THEN d.refobjid
+		ELSE coalesce(nullif(rt.typrelid, 0), rte.typrelid) END
+	AND rc.relnamespace = n.oid AND rc.relkind IN ('r', 'p', 'v', 'm', 'c')
 LEFT JOIN pg_catalog.pg_attribute ra
 	ON d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND ra.attrelid = d.refobjid AND ra.attnum = d.refobjsubid
 LEFT JOIN pg_catalog.pg_proc rp
@@ -204,11 +230,15 @@ LEFT JOIN pg_catalog.pg_constraint rk
 	ON d.refclassid = 'pg_catalog.pg_constraint'::pg_catalog.regclass AND rk.oid = d.refobjid
 LEFT JOIN pg_catalog.pg_class rkc ON rkc.oid = rk.conrelid AND rkc.relnamespace = n.oid
 WHERE d.deptype = 'n'
-	-- A table only counts as a user of a function.
-	AND (vc.oid IS NOT NULL OR dp.oid IS NOT NULL OR (tc.oid IS NOT NULL AND rp.oid IS NOT NULL))
+	-- A table only counts as a user of a function or a composite type, and a
+	-- composite type only as a user of a composite type.
+	AND (vc.oid IS NOT NULL OR dp.oid IS NOT NULL
+		OR (tc.oid IS NOT NULL AND (rp.oid IS NOT NULL OR rc.relkind = 'c'))
+		OR (dcl.relkind = 'c' AND rc.relkind = 'c'))
 	AND (rc.oid IS NOT NULL OR rp.oid IS NOT NULL OR rkc.oid IS NOT NULL)
 	AND (vc.oid IS NULL OR rc.oid IS DISTINCT FROM vc.oid)
 	AND (dp.oid IS NULL OR rp.oid IS DISTINCT FROM dp.oid)
+	AND (dcl.relkind IS DISTINCT FROM 'c' OR rc.oid IS DISTINCT FROM dcl.oid)
 ) rows
 ORDER BY rows.kind, rows.tbl, rows.ord, rows.name, rows.v1`
 
@@ -220,14 +250,17 @@ const (
 	rowIndex      = "3"
 	rowView       = "4"
 	rowFunction   = "5"
-	rowUse        = "6"
+	rowType       = "6"
+	rowAttribute  = "7"
+	rowUse        = "8"
 )
 
-// The prefixes of a useKey, which names a table, view or function in a kind
-// 6 row. Each is two bytes.
-var usePrefixes = map[string]UseKind{"t:": UseTable, "v:": UseView, "f:": UseFunction}
+// The prefixes of a useKey, which names a table, view, function or composite
+// type in a kind 8 row. Each is two bytes.
+var usePrefixes = map[string]UseKind{"t:": UseTable, "v:": UseView, "f:": UseFunction, "y:": UseType}
 
-// Introspect reads the tables, views and functions of schema. A schema that
+// Introspect reads the tables, views, functions and composite types of
+// schema. A schema that
 // does not exist reads as an empty one.
 //
 // q must run its queries in one open transaction, which the caller owns:
@@ -251,7 +284,7 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 	if err != nil {
 		return nil, mterrors.Wrapf(err, "failed to read schema %s", schema)
 	}
-	s := &Schema{Tables: map[string]*Table{}, Views: map[string]*View{}, Functions: map[string]*Function{}}
+	s := &Schema{Tables: map[string]*Table{}, Views: map[string]*View{}, Functions: map[string]*Function{}, Types: map[string]*Type{}}
 	for _, r := range rows {
 		kind, name, v := r[0], r[3], r[4:]
 		switch kind {
@@ -269,6 +302,18 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 			}
 			s.Functions[fn.Key()] = fn
 			continue
+		case rowType:
+			s.Types[r[1]] = &Type{Name: r[1]}
+			continue
+		case rowAttribute:
+			// Types sort before their attributes, and every row comes from
+			// the same snapshot, so the type is always there.
+			typ := s.Types[r[1]]
+			if typ == nil {
+				return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "schema %s: attribute %s of unknown type %s", schema, name, r[1])
+			}
+			typ.Attributes = append(typ.Attributes, &Attribute{Name: name, Type: v[0]})
+			continue
 		case rowUse:
 			if err := addUse(s, schema, r[1], name, v[0]); err != nil {
 				return nil, err
@@ -279,7 +324,13 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 			if v[0] == "p" {
 				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[1])
 			}
-			s.Tables[r[1]] = &Table{Name: r[1], Constraints: map[string]*Constraint{}, Indexes: map[string]string{}}
+			s.Tables[r[1]] = &Table{
+				Name:         r[1],
+				Unlogged:     v[1] == "u",
+				PublicSelect: v[2] == "true",
+				Constraints:  map[string]*Constraint{},
+				Indexes:      map[string]string{},
+			}
 			continue
 		}
 		// Tables sort first, and every row comes from the same snapshot, so
@@ -323,9 +374,10 @@ func readView(schema, name string, v []string) (*View, error) {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "view %s.%s has options (%s), which schemadiff does not support", schema, name, v[2])
 	}
 	return &View{
-		Name:      name,
-		Query:     strings.TrimSuffix(strings.TrimSpace(v[1]), ";"),
-		Unmodeled: v[3],
+		Name:         name,
+		Query:        strings.TrimSuffix(strings.TrimSpace(v[1]), ";"),
+		PublicSelect: v[4] == "true",
+		Unmodeled:    v[3],
 	}, nil
 }
 
@@ -346,7 +398,7 @@ func readFunction(schema, name, arguments string, v []string) (*Function, error)
 	return fn, nil
 }
 
-// addUse records that user, a view, function or table, uses used, each a
+// addUse records that user, a view, function, table or type, uses used, each a
 // useKey, and column of it. A use of a constraint (the "k:" prefix, column
 // its table) is refused: Diff can drop the constraint without dropping what
 // uses it first.
@@ -378,6 +430,11 @@ func addUse(s *Schema, schema, user, used, column string) error {
 	case UseTable:
 		if t := s.Tables[by.Name]; t != nil {
 			t.Uses = append(t.Uses, use)
+			return nil
+		}
+	case UseType:
+		if typ := s.Types[by.Name]; typ != nil {
+			typ.Uses = append(typ.Uses, use)
 			return nil
 		}
 	}
