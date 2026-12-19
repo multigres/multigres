@@ -1370,7 +1370,8 @@ func (pm *MultipoolerManager) shouldRewindForDivergence() bool {
 // (rewindSourceReady), this pooler is the rule-named leader and has not resigned
 // leadership, and the published ReplicationPrimary has not yet advertised it. The
 // last check makes the resulting action a false->true edge, so its broadcast
-// fires once per promotion rather than every tick.
+// fires once per promotion rather than every tick. It is never true for a static
+// leader (see ConsensusManager.RewindReadyPending).
 func (pm *MultipoolerManager) shouldMarkRewindReady(state postgresState, role commonconsensus.ConsensusRole) bool {
 	if !state.rewindSourceReady || role != commonconsensus.ConsensusRoleLeader {
 		return false
@@ -1378,7 +1379,7 @@ func (pm *MultipoolerManager) shouldMarkRewindReady(state postgresState, role co
 	if pm.consensusMgr.ResignedLeaderAtTerm() != 0 {
 		return false
 	}
-	return !pm.consensusMgr.GetReplicationPrimary().GetRewindReady()
+	return pm.consensusMgr.RewindReadyPending()
 }
 
 // determinePostgresNotRunningAction decides how to bring postgres up when it is
