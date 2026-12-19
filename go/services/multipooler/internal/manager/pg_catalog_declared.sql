@@ -277,3 +277,62 @@ LANGUAGE plpgsql AS $fn$
 		$fn$;
 
 REVOKE EXECUTE ON FUNCTION multigres.cancel_operation(uuid) FROM PUBLIC;
+
+-- Holds a tablegroup for the rest of the caller's transaction, and returns
+-- the names of its active shards in range order. The gateway calls it in the
+-- client's transaction, on the catalog shard, before a statement creates or
+-- drops a sharded table on those shards (docs/sharding/tablegroup-operations.md).
+-- The row lock it takes is shared, so any number of transactions hold a
+-- tablegroup at once, and it conflicts with the FOR UPDATE that DROP
+-- TABLEGROUP takes: a tablegroup is not dropped under a table that is being
+-- created in it, as PostgreSQL does not drop a schema under one. The lock
+-- ends with the transaction, so nothing has to release it.
+--
+-- It raises undefined_object for a tablegroup that does not exist,
+-- object_not_in_prerequisite_state for one that is not active, and
+-- wrong_object_type for a foreign one, which holds no sharded tables. The
+-- WHERE clause names the state so that a tablegroup that is being created or
+-- dropped is never locked, and so that a call that waited for a DROP
+-- TABLEGROUP to commit finds no row. The two reads are separate statements,
+-- so a creation can complete between them; the loop then locks the
+-- tablegroup after all.
+--
+-- SECURITY DEFINER, because the catalog tables have no grants. Any role may
+-- call it. A caller gets this one lock, and learns whether a tablegroup of
+-- that name exists, its state if it is not active, and its active shards'
+-- names; it reads nothing else. With the lock a role can keep a managed
+-- tablegroup from being dropped for as long as its transaction stays open,
+-- and no more: DROP TABLEGROUP is refused at once and nothing waits.
+-- search_path is pinned, and every name is qualified, so the body resolves
+-- nothing through the caller's schemas.
+--
+-- While a transaction holds a tablegroup it also holds a ROW SHARE lock on
+-- multigres.tablegroup, which only a change of that table's shape conflicts
+-- with.
+CREATE FUNCTION multigres.lock_tablegroup(tablegroup_name text) RETURNS text[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+	locked_id bigint;
+	found_state text;
+	shards text[];
+BEGIN
+	LOOP
+		SELECT t.tablegroup_id INTO locked_id FROM multigres.tablegroup t
+		WHERE t.name = tablegroup_name AND t.state = 'active' FOR SHARE;
+		EXIT WHEN FOUND;
+		SELECT t.state INTO found_state FROM multigres.tablegroup t WHERE t.name = tablegroup_name;
+		IF NOT FOUND THEN
+			RAISE EXCEPTION 'tablegroup "%" does not exist', tablegroup_name USING ERRCODE = 'undefined_object';
+		END IF;
+		CONTINUE WHEN found_state = 'active';
+		RAISE EXCEPTION 'tablegroup "%" is %, not active', tablegroup_name, found_state
+			USING ERRCODE = 'object_not_in_prerequisite_state';
+	END LOOP;
+	IF EXISTS (SELECT 1 FROM multigres.foreign_tablegroup f WHERE f.tablegroup_id = locked_id) THEN
+		RAISE EXCEPTION 'tablegroup "%" is a foreign tablegroup', tablegroup_name USING ERRCODE = 'wrong_object_type';
+	END IF;
+	SELECT coalesce(array_agg(s.shard_name ORDER BY s.range_start NULLS FIRST), '{}') INTO shards
+	FROM multigres.shard s WHERE s.tablegroup_id = locked_id AND s.state = 'active';
+	RETURN shards;
+END
+$fn$;

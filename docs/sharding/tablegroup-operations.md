@@ -229,10 +229,82 @@ managed one, as PostgreSQL's `DROP TABLE` refuses a foreign table: `INVALID_ARGU
 that names the statement to use, which the gateway returns as it is.
 
 Both also refuse the default tablegroup and any tablegroup that contains
-tables, with `FAILED_PRECONDITION`.
+tables, with `FAILED_PRECONDITION`, and an active tablegroup that an open
+transaction holds (see [Tablegroups held by a transaction](#tablegroups-held-by-a-transaction)).
 
 The default tablegroup is seeded `active` at catalog creation, so creating it
 is `ALREADY_EXISTS` like any other active tablegroup.
+
+## Tablegroups held by a transaction
+
+A sharded `CREATE TABLE` or `DROP TABLE` runs in the client's transaction,
+which holds the table on every shard of its tablegroup until it commits. Two
+things follow: the catalog must not show a table the client then rolls back,
+and the tablegroup must not be dropped while the transaction is open.
+
+**Nothing is written to the catalog before the commit.** The gateway keeps the
+tables a transaction created and dropped, and sends them to the catalog
+primary in one `ChangeShardedTables` call as it commits the transaction. The
+call is one catalog write, like every other: it takes the `catalog_state`
+lock, checks each change against the catalog, writes the rows, advances
+`routing_version` and `plan_epoch` once, and commits. A transaction that rolls
+back sends nothing.
+
+**The transaction holds the tablegroup with a row lock.** Before the
+statement runs on the shards, the gateway calls
+`multigres.lock_tablegroup(name)` in the client's transaction on the catalog
+shard. The function takes a shared row lock (`FOR SHARE`) on the tablegroup's
+row, which lasts until that transaction ends, and returns the tablegroup's
+active shards.
+
+- Any number of transactions hold a tablegroup at once, so sharded DDL in one
+  transaction never waits for another's.
+- `DropTableGroup` locks the row `FOR UPDATE NOWAIT`. While any transaction
+  holds the tablegroup it is refused at once with `FAILED_PRECONDITION` and
+  an `object_in_use` (`55006`) diagnostic, as PostgreSQL refuses to drop a
+  database that has sessions. It does not wait: it has the `catalog_state`
+  lock by then, and waiting would stop every other catalog write, the one the
+  holding transaction makes as it commits included.
+- The lock needs no release and no expiry. It ends with the transaction,
+  whether that commits, rolls back, or loses its connection, and with the
+  catalog primary if that fails over, which also ends the client's
+  transaction there. `ChangeShardedTables` cannot tell whether its caller
+  still holds the tablegroup, so the gateway commits the shards only while
+  its transaction on the catalog shard is still open, and fails the client's
+  commit otherwise.
+- The function raises `undefined_object` for a tablegroup that does not
+  exist, `object_not_in_prerequisite_state` for one that is not active, and
+  `wrong_object_type` for a foreign one, so a statement fails before it has
+  created anything.
+
+The function is `SECURITY DEFINER`, because the catalog tables have no
+grants, and any role may call it. A caller gets that one lock, and learns
+whether a tablegroup of that name exists, its state if it is not active, and
+the names of its active shards; it reads nothing else of the catalog. With
+the lock, a role can keep a managed tablegroup from being dropped for as long
+as it keeps a transaction open, whether or not it may create tables there.
+The function does not check a privilege because the catalog shard has none
+to check: the table, and the schema it is created in, are on the
+tablegroup's shards.
+
+Every catalog writer that locks a tablegroup's row while a transaction may
+hold it takes `FOR SHARE` (`ChangeShardedTables`, and `CreateTableGroup` on a
+name that exists), or `FOR UPDATE NOWAIT` if it has to change the row
+(`DropTableGroup`). A plain `FOR UPDATE` would wait for the client, with the
+`catalog_state` lock held.
+
+The catalog write is not atomic with the shards: the gateway commits the
+shards first and calls `ChangeShardedTables` after, so a failure between the
+two leaves tables on the shards that the catalog does not have. The call does
+not stop when its caller stops waiting, to keep that window to the catalog
+write itself, and a call whose answer was lost can be repeated: a removal
+names the table by its catalog id, and a registration the catalog already
+has, exactly, changes nothing. A repeated registration is wrong in one case,
+when another transaction dropped the table between the call and its repeat:
+the table is registered again. Closing these is left to two-phase commit.
+
+The gateway does not run sharded table DDL yet; the catalog side above is in
+place for it.
 
 ## Foreign tablegroups
 
@@ -399,5 +471,6 @@ What this looks like from each side:
 | Teardown never deletes the pooler records                    | The drop stays `dropping`, with `poolers_registered` showing what is left                                                                                                                                                                                                                                                                 |
 | The provisioner never releases its claim                     | The drop stays `dropping` until the claim is released or an operator removes it, like a leaked Kubernetes finalizer                                                                                                                                                                                                                       |
 | The list comes from a former primary that lags               | A change is delayed; nothing is removed, since absence is not a signal                                                                                                                                                                                                                                                                    |
+| `DropTableGroup` while a transaction holds the tablegroup    | Refused at once with `object_in_use`; the caller retries once the transaction has ended                                                                                                                                                                                                                                                   |
 | Duplicate `CreateTableGroup` or `DropTableGroup`             | The second caller gets the same operation                                                                                                                                                                                                                                                                                                 |
 | Drop then recreate with the same name                        | The new id excludes the old poolers                                                                                                                                                                                                                                                                                                       |

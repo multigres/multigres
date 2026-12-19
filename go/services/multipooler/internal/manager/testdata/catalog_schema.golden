@@ -2,7 +2,7 @@
 # TestCatalogSchema_Golden. Appending entries is fine; editing or removing one
 # needs a new numbered migration in catalogMigrations. Rewrite with
 # CATALOG_SCHEMA_REWRITE=1.
-format 3
+format 4
 == seed
 INSERT INTO multigres.catalog_state (format_version) VALUES (0) ON CONFLICT (singleton) DO NOTHING
 == seed
@@ -16,3 +16,8 @@ INSERT INTO multigres.shard (tablegroup_id, shard_name, state)
 	WHERE tg.name = 'default'
 	  AND NOT EXISTS (SELECT 1 FROM multigres.shard s WHERE s.tablegroup_id = tg.tablegroup_id AND s.shard_name = '0-inf')
 	ON CONFLICT (tablegroup_id, shard_name) DO NOTHING
+== seed
+INSERT INTO multigres.shard_index (name, type, state)
+	SELECT 'hash', 'hash', 'active'
+	WHERE NOT EXISTS (SELECT 1 FROM multigres.shard_index WHERE name = 'hash')
+	ON CONFLICT (name) DO NOTHING
