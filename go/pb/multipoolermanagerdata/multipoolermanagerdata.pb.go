@@ -4326,8 +4326,8 @@ func (x *TableGroup) GetConnection() string {
 	return ""
 }
 
-// GetRoutingSnapshotRequest asks the catalog primary for the sharding catalog.
-type GetRoutingSnapshotRequest struct {
+// GetShardingCatalogRequest asks the catalog primary for the sharding catalog.
+type GetShardingCatalogRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// since_version is the routing_version of the snapshot the caller holds.
 	// When the catalog is still at that version the response says so instead of
@@ -4342,20 +4342,20 @@ type GetRoutingSnapshotRequest struct {
 	sizeCache          protoimpl.SizeCache
 }
 
-func (x *GetRoutingSnapshotRequest) Reset() {
-	*x = GetRoutingSnapshotRequest{}
+func (x *GetShardingCatalogRequest) Reset() {
+	*x = GetShardingCatalogRequest{}
 	mi := &file_multipoolermanagerdata_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetRoutingSnapshotRequest) String() string {
+func (x *GetShardingCatalogRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetRoutingSnapshotRequest) ProtoMessage() {}
+func (*GetShardingCatalogRequest) ProtoMessage() {}
 
-func (x *GetRoutingSnapshotRequest) ProtoReflect() protoreflect.Message {
+func (x *GetShardingCatalogRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_multipoolermanagerdata_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -4367,26 +4367,26 @@ func (x *GetRoutingSnapshotRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetRoutingSnapshotRequest.ProtoReflect.Descriptor instead.
-func (*GetRoutingSnapshotRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetShardingCatalogRequest.ProtoReflect.Descriptor instead.
+func (*GetShardingCatalogRequest) Descriptor() ([]byte, []int) {
 	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{55}
 }
 
-func (x *GetRoutingSnapshotRequest) GetSinceVersion() int64 {
+func (x *GetShardingCatalogRequest) GetSinceVersion() int64 {
 	if x != nil && x.SinceVersion != nil {
 		return *x.SinceVersion
 	}
 	return 0
 }
 
-func (x *GetRoutingSnapshotRequest) GetSinceConsensusRule() *clustermetadata.RuleNumber {
+func (x *GetShardingCatalogRequest) GetSinceConsensusRule() *clustermetadata.RuleNumber {
 	if x != nil {
 		return x.SinceConsensusRule
 	}
 	return nil
 }
 
-// GetRoutingSnapshotResponse is the catalog's current snapshot, or a note that
+// GetShardingCatalogResponse is the catalog's current snapshot, or a note that
 // the caller's is still current.
 //
 // Snapshots are ordered by (consensus_rule, routing_version), not by version
@@ -4395,7 +4395,7 @@ func (x *GetRoutingSnapshotRequest) GetSinceConsensusRule() *clustermetadata.Rul
 // primary with different contents; the next primary always serves under a
 // higher rule, so a snapshot from a higher rule supersedes any from a lower
 // one, whatever their versions. Within one rule, versions only grow.
-type GetRoutingSnapshotResponse struct {
+type GetShardingCatalogResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// unchanged is set when the catalog's routing_version and this primary's
 	// consensus_rule equal the request's since_version and
@@ -4414,20 +4414,20 @@ type GetRoutingSnapshotResponse struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *GetRoutingSnapshotResponse) Reset() {
-	*x = GetRoutingSnapshotResponse{}
+func (x *GetShardingCatalogResponse) Reset() {
+	*x = GetShardingCatalogResponse{}
 	mi := &file_multipoolermanagerdata_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *GetRoutingSnapshotResponse) String() string {
+func (x *GetShardingCatalogResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*GetRoutingSnapshotResponse) ProtoMessage() {}
+func (*GetShardingCatalogResponse) ProtoMessage() {}
 
-func (x *GetRoutingSnapshotResponse) ProtoReflect() protoreflect.Message {
+func (x *GetShardingCatalogResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_multipoolermanagerdata_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -4439,40 +4439,40 @@ func (x *GetRoutingSnapshotResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use GetRoutingSnapshotResponse.ProtoReflect.Descriptor instead.
-func (*GetRoutingSnapshotResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use GetShardingCatalogResponse.ProtoReflect.Descriptor instead.
+func (*GetShardingCatalogResponse) Descriptor() ([]byte, []int) {
 	return file_multipoolermanagerdata_proto_rawDescGZIP(), []int{56}
 }
 
-func (x *GetRoutingSnapshotResponse) GetUnchanged() bool {
+func (x *GetShardingCatalogResponse) GetUnchanged() bool {
 	if x != nil {
 		return x.Unchanged
 	}
 	return false
 }
 
-func (x *GetRoutingSnapshotResponse) GetRoutingVersion() int64 {
+func (x *GetShardingCatalogResponse) GetRoutingVersion() int64 {
 	if x != nil {
 		return x.RoutingVersion
 	}
 	return 0
 }
 
-func (x *GetRoutingSnapshotResponse) GetPlanEpoch() int64 {
+func (x *GetShardingCatalogResponse) GetPlanEpoch() int64 {
 	if x != nil {
 		return x.PlanEpoch
 	}
 	return 0
 }
 
-func (x *GetRoutingSnapshotResponse) GetSnapshot() *shardingcatalog.Snapshot {
+func (x *GetShardingCatalogResponse) GetSnapshot() *shardingcatalog.Snapshot {
 	if x != nil {
 		return x.Snapshot
 	}
 	return nil
 }
 
-func (x *GetRoutingSnapshotResponse) GetConsensusRule() *clustermetadata.RuleNumber {
+func (x *GetShardingCatalogResponse) GetConsensusRule() *clustermetadata.RuleNumber {
 	if x != nil {
 		return x.ConsensusRule
 	}
@@ -4668,7 +4668,7 @@ type FenceScopesRequest struct {
 	// operation has already fenced are skipped.
 	Scopes []*FenceScopeSpec `protobuf:"bytes,3,rep,name=scopes,proto3" json:"scopes,omitempty"`
 	// expected_routing_version is the routing version the change is based on,
-	// as GetRoutingSnapshot returned it. It is checked only when the call has a
+	// as GetShardingCatalog returned it. It is checked only when the call has a
 	// fence to insert: a call whose every scope the operation already holds,
 	// FENCED or still FENCING, succeeds or resumes whatever its value.
 	ExpectedRoutingVersion int64 `protobuf:"varint,4,opt,name=expected_routing_version,json=expectedRoutingVersion,proto3" json:"expected_routing_version,omitempty"`
@@ -5576,11 +5576,11 @@ const file_multipoolermanagerdata_proto_rawDesc = "" +
 	"\n" +
 	"connection\x18\x05 \x01(\tR\n" +
 	"connection\"\xa6\x01\n" +
-	"\x19GetRoutingSnapshotRequest\x12(\n" +
+	"\x19GetShardingCatalogRequest\x12(\n" +
 	"\rsince_version\x18\x01 \x01(\x03H\x00R\fsinceVersion\x88\x01\x01\x12M\n" +
 	"\x14since_consensus_rule\x18\x02 \x01(\v2\x1b.clustermetadata.RuleNumberR\x12sinceConsensusRuleB\x10\n" +
 	"\x0e_since_version\"\xfd\x01\n" +
-	"\x1aGetRoutingSnapshotResponse\x12\x1c\n" +
+	"\x1aGetShardingCatalogResponse\x12\x1c\n" +
 	"\tunchanged\x18\x01 \x01(\bR\tunchanged\x12'\n" +
 	"\x0frouting_version\x18\x02 \x01(\x03R\x0eroutingVersion\x12\x1d\n" +
 	"\n" +
@@ -5762,8 +5762,8 @@ var file_multipoolermanagerdata_proto_goTypes = []any{
 	(*ListTableGroupsRequest)(nil),              // 62: multipoolermanagerdata.ListTableGroupsRequest
 	(*ListTableGroupsResponse)(nil),             // 63: multipoolermanagerdata.ListTableGroupsResponse
 	(*TableGroup)(nil),                          // 64: multipoolermanagerdata.TableGroup
-	(*GetRoutingSnapshotRequest)(nil),           // 65: multipoolermanagerdata.GetRoutingSnapshotRequest
-	(*GetRoutingSnapshotResponse)(nil),          // 66: multipoolermanagerdata.GetRoutingSnapshotResponse
+	(*GetShardingCatalogRequest)(nil),           // 65: multipoolermanagerdata.GetShardingCatalogRequest
+	(*GetShardingCatalogResponse)(nil),          // 66: multipoolermanagerdata.GetShardingCatalogResponse
 	(*GetSchemaCatalogRequest)(nil),             // 67: multipoolermanagerdata.GetSchemaCatalogRequest
 	(*GetSchemaCatalogResponse)(nil),            // 68: multipoolermanagerdata.GetSchemaCatalogResponse
 	(*FenceScopeSpec)(nil),                      // 69: multipoolermanagerdata.FenceScopeSpec
@@ -5857,9 +5857,9 @@ var file_multipoolermanagerdata_proto_depIdxs = []int32{
 	85, // 59: multipoolermanagerdata.Operation.updated_at:type_name -> google.protobuf.Timestamp
 	64, // 60: multipoolermanagerdata.ListTableGroupsResponse.table_groups:type_name -> multipoolermanagerdata.TableGroup
 	93, // 61: multipoolermanagerdata.TableGroup.state:type_name -> shardingcatalog.TableGroupState
-	90, // 62: multipoolermanagerdata.GetRoutingSnapshotRequest.since_consensus_rule:type_name -> clustermetadata.RuleNumber
-	94, // 63: multipoolermanagerdata.GetRoutingSnapshotResponse.snapshot:type_name -> shardingcatalog.Snapshot
-	90, // 64: multipoolermanagerdata.GetRoutingSnapshotResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
+	90, // 62: multipoolermanagerdata.GetShardingCatalogRequest.since_consensus_rule:type_name -> clustermetadata.RuleNumber
+	94, // 63: multipoolermanagerdata.GetShardingCatalogResponse.snapshot:type_name -> shardingcatalog.Snapshot
+	90, // 64: multipoolermanagerdata.GetShardingCatalogResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
 	95, // 65: multipoolermanagerdata.GetSchemaCatalogResponse.relations:type_name -> schemacatalog.Relation
 	90, // 66: multipoolermanagerdata.GetSchemaCatalogResponse.consensus_rule:type_name -> clustermetadata.RuleNumber
 	69, // 67: multipoolermanagerdata.FenceScopesRequest.scopes:type_name -> multipoolermanagerdata.FenceScopeSpec

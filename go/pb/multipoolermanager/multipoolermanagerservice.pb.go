@@ -67,7 +67,7 @@ const file_multipoolermanagerservice_proto_rawDesc = "" +
 	"\x0eDropTableGroup\x12-.multipoolermanagerdata.DropTableGroupRequest\x1a..multipoolermanagerdata.DropTableGroupResponse\x12\x84\x01\n" +
 	"\x15DropForeignTableGroup\x124.multipoolermanagerdata.DropForeignTableGroupRequest\x1a5.multipoolermanagerdata.DropForeignTableGroupResponse\x12r\n" +
 	"\x0fListTableGroups\x12..multipoolermanagerdata.ListTableGroupsRequest\x1a/.multipoolermanagerdata.ListTableGroupsResponse\x12{\n" +
-	"\x12GetRoutingSnapshot\x121.multipoolermanagerdata.GetRoutingSnapshotRequest\x1a2.multipoolermanagerdata.GetRoutingSnapshotResponse\x12u\n" +
+	"\x12GetShardingCatalog\x121.multipoolermanagerdata.GetShardingCatalogRequest\x1a2.multipoolermanagerdata.GetShardingCatalogResponse\x12u\n" +
 	"\x10GetSchemaCatalog\x12/.multipoolermanagerdata.GetSchemaCatalogRequest\x1a0.multipoolermanagerdata.GetSchemaCatalogResponse\x12\x88\x01\n" +
 	"\x13ManagerHealthStream\x128.multipoolermanagerdata.ManagerHealthStreamClientMessage\x1a3.multipoolermanagerdata.ManagerHealthStreamResponse(\x010\x01B9Z7github.com/multigres/multigres/go/pb/multipoolermanagerb\x06proto3"
 
@@ -96,7 +96,7 @@ var file_multipoolermanagerservice_proto_goTypes = []any{
 	(*multipoolermanagerdata.DropTableGroupRequest)(nil),              // 21: multipoolermanagerdata.DropTableGroupRequest
 	(*multipoolermanagerdata.DropForeignTableGroupRequest)(nil),       // 22: multipoolermanagerdata.DropForeignTableGroupRequest
 	(*multipoolermanagerdata.ListTableGroupsRequest)(nil),             // 23: multipoolermanagerdata.ListTableGroupsRequest
-	(*multipoolermanagerdata.GetRoutingSnapshotRequest)(nil),          // 24: multipoolermanagerdata.GetRoutingSnapshotRequest
+	(*multipoolermanagerdata.GetShardingCatalogRequest)(nil),          // 24: multipoolermanagerdata.GetShardingCatalogRequest
 	(*multipoolermanagerdata.GetSchemaCatalogRequest)(nil),            // 25: multipoolermanagerdata.GetSchemaCatalogRequest
 	(*multipoolermanagerdata.ManagerHealthStreamClientMessage)(nil),   // 26: multipoolermanagerdata.ManagerHealthStreamClientMessage
 	(*multipoolermanagerdata.WaitForLSNResponse)(nil),                 // 27: multipoolermanagerdata.WaitForLSNResponse
@@ -123,7 +123,7 @@ var file_multipoolermanagerservice_proto_goTypes = []any{
 	(*multipoolermanagerdata.DropTableGroupResponse)(nil),             // 48: multipoolermanagerdata.DropTableGroupResponse
 	(*multipoolermanagerdata.DropForeignTableGroupResponse)(nil),      // 49: multipoolermanagerdata.DropForeignTableGroupResponse
 	(*multipoolermanagerdata.ListTableGroupsResponse)(nil),            // 50: multipoolermanagerdata.ListTableGroupsResponse
-	(*multipoolermanagerdata.GetRoutingSnapshotResponse)(nil),         // 51: multipoolermanagerdata.GetRoutingSnapshotResponse
+	(*multipoolermanagerdata.GetShardingCatalogResponse)(nil),         // 51: multipoolermanagerdata.GetShardingCatalogResponse
 	(*multipoolermanagerdata.GetSchemaCatalogResponse)(nil),           // 52: multipoolermanagerdata.GetSchemaCatalogResponse
 	(*multipoolermanagerdata.ManagerHealthStreamResponse)(nil),        // 53: multipoolermanagerdata.ManagerHealthStreamResponse
 }
@@ -152,7 +152,7 @@ var file_multipoolermanagerservice_proto_depIdxs = []int32{
 	21, // 21: multipoolermanager.MultipoolerManager.DropTableGroup:input_type -> multipoolermanagerdata.DropTableGroupRequest
 	22, // 22: multipoolermanager.MultipoolerManager.DropForeignTableGroup:input_type -> multipoolermanagerdata.DropForeignTableGroupRequest
 	23, // 23: multipoolermanager.MultipoolerManager.ListTableGroups:input_type -> multipoolermanagerdata.ListTableGroupsRequest
-	24, // 24: multipoolermanager.MultipoolerManager.GetRoutingSnapshot:input_type -> multipoolermanagerdata.GetRoutingSnapshotRequest
+	24, // 24: multipoolermanager.MultipoolerManager.GetShardingCatalog:input_type -> multipoolermanagerdata.GetShardingCatalogRequest
 	25, // 25: multipoolermanager.MultipoolerManager.GetSchemaCatalog:input_type -> multipoolermanagerdata.GetSchemaCatalogRequest
 	26, // 26: multipoolermanager.MultipoolerManager.ManagerHealthStream:input_type -> multipoolermanagerdata.ManagerHealthStreamClientMessage
 	27, // 27: multipoolermanager.MultipoolerManager.WaitForLSN:output_type -> multipoolermanagerdata.WaitForLSNResponse
@@ -179,7 +179,7 @@ var file_multipoolermanagerservice_proto_depIdxs = []int32{
 	48, // 48: multipoolermanager.MultipoolerManager.DropTableGroup:output_type -> multipoolermanagerdata.DropTableGroupResponse
 	49, // 49: multipoolermanager.MultipoolerManager.DropForeignTableGroup:output_type -> multipoolermanagerdata.DropForeignTableGroupResponse
 	50, // 50: multipoolermanager.MultipoolerManager.ListTableGroups:output_type -> multipoolermanagerdata.ListTableGroupsResponse
-	51, // 51: multipoolermanager.MultipoolerManager.GetRoutingSnapshot:output_type -> multipoolermanagerdata.GetRoutingSnapshotResponse
+	51, // 51: multipoolermanager.MultipoolerManager.GetShardingCatalog:output_type -> multipoolermanagerdata.GetShardingCatalogResponse
 	52, // 52: multipoolermanager.MultipoolerManager.GetSchemaCatalog:output_type -> multipoolermanagerdata.GetSchemaCatalogResponse
 	53, // 53: multipoolermanager.MultipoolerManager.ManagerHealthStream:output_type -> multipoolermanagerdata.ManagerHealthStreamResponse
 	27, // [27:54] is the sub-list for method output_type

@@ -365,15 +365,15 @@ func (s *fenceAckSet) record(epoch uint64, fences []*shardingcatalog.Fence) {
 // other pooler finds the catalog primary in the topology and asks it. A
 // catalog primary on which the catalog was never created answers NOT_FOUND; a
 // catalog primary that cannot be found or reached fails with UNAVAILABLE.
-func (pm *MultipoolerManager) readCatalogSnapshot(ctx context.Context) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (pm *MultipoolerManager) readCatalogSnapshot(ctx context.Context) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	if pm.isCatalogPrimaryRole() {
-		return pm.GetRoutingSnapshot(ctx, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+		return pm.GetShardingCatalog(ctx, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	}
 	primary, err := pm.findCatalogPrimary(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := pm.config.ManagerClient.GetRoutingSnapshot(ctx, primary, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+	resp, err := pm.config.ManagerClient.GetShardingCatalog(ctx, primary, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	if err != nil {
 		err = mterrors.FromGRPC(err)
 		if mterrors.Code(err) == mtrpcpb.Code_NOT_FOUND {

@@ -105,16 +105,16 @@ func TestMultiadminGetShardingCatalog(t *testing.T) {
 		Tablegroups: []*shardingcatalogpb.TableGroup{{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE}},
 		Fences:      []*shardingcatalogpb.Fence{{FenceId: 3, OperationId: "op", TablegroupId: 1, State: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, Version: 6}},
 	}
-	fake.GetRoutingSnapshotResponses[leader] = &multipoolermanagerdatapb.GetRoutingSnapshotResponse{
+	fake.GetShardingCatalogResponses[leader] = &multipoolermanagerdatapb.GetShardingCatalogResponse{
 		RoutingVersion: 7, PlanEpoch: 2, Snapshot: snap,
 	}
 	got, err := s.GetShardingCatalog(ctx, &multiadminpb.GetShardingCatalogRequest{Database: "db1"})
 	require.NoError(t, err)
 	assert.True(t, proto.Equal(snap, got), "the catalog primary's snapshot, as it served it: %v", got)
-	assert.Equal(t, []string{"GetRoutingSnapshot(" + string(leader) + ")"}, fake.GetCallLog(), "read from the catalog primary")
+	assert.Equal(t, []string{"GetShardingCatalog(" + string(leader) + ")"}, fake.GetCallLog(), "read from the catalog primary")
 
 	t.Run("a primary that returns no snapshot", func(t *testing.T) {
-		fake.GetRoutingSnapshotResponses[leader] = &multipoolermanagerdatapb.GetRoutingSnapshotResponse{Unchanged: true}
+		fake.GetShardingCatalogResponses[leader] = &multipoolermanagerdatapb.GetShardingCatalogResponse{Unchanged: true}
 		_, err := s.GetShardingCatalog(ctx, &multiadminpb.GetShardingCatalogRequest{Database: "db1"})
 		assert.Equal(t, codes.Internal, status.Code(err), "error: %v", err)
 	})
