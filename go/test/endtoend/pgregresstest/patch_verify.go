@@ -149,9 +149,17 @@ var (
 	// without masking no committed patch containing such a line could ever
 	// verify.
 	runBuildDirRe = regexp.MustCompile(`builds/\d{8}-\d{6}\.\d+`)
+	// traceSourceLocationRe matches the source file, line and routine of an
+	// error or notice in a libpq regress-mode trace, which prints them masked.
+	// They name PostgreSQL's C source, and the gateway does not forward them,
+	// so the libpq_pipeline suite compares traces without them.
+	traceSourceLocationRe = regexp.MustCompile(` F "SSSS" L "SSSS" R "SSSS"`)
 )
 
 func normalizeTestOutput(name, patchDir string, input []byte) []byte {
+	if filepath.Base(patchDir) == libpqPipelinePatchSubdir {
+		return traceSourceLocationRe.ReplaceAll(input, nil)
+	}
 	if filepath.Base(patchDir) == "isolation" {
 		switch name {
 		case "stats":
