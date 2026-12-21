@@ -79,7 +79,8 @@ const (
 // manager with NewManager() when ready.
 //
 // With per-user connection pools, each user gets their own RegularPool and ReservedPool.
-// Connections authenticate directly as the user via trust/peer authentication.
+// Connections authenticate directly as the user with the SCRAM keys forwarded
+// from the client's session; the admin user authenticates with its password.
 type Config struct {
 	// --- PostgreSQL superuser credentials ---
 	// Used by the admin pool for kill operations and internal system queries

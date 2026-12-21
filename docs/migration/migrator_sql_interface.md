@@ -4,7 +4,7 @@
 
 The Multigres Migrator coordinates logical-replication table migrations and allow you to copy tables, schemas, or entire databases from an arbitrary source server to Multigres.
 
-Today it is driven only over RPC calls to Multipooler and the Multiadmin process re-exposes the migrator RPCs, which forward to the owning migrator on the target shard's primary multipooler. There is no way for an ordinary Postgres client to create, start, observe, cut over, or drop a migration, even though it in theory would be possible to put this functionality into an extension.
+The migrator runs inside the multipooler of the target shard's primary. It is driven over RPC calls to that multipooler, and the Multiadmin process re-exposes the migrator RPCs and forwards them there. The gateway also accepts the SQL statements this document describes and forwards them to the same RPCs, so an ordinary Postgres client can create, start, observe, cut over and drop a migration.
 
 The existing RPCs into the pooler are:
 
@@ -16,7 +16,7 @@ The existing RPCs into the pooler are:
 - `CreateConnection` to store a named source conninfo.
 - `GetConnection` to fetch one stored connection.
 - `ListConnections` to list every stored connection in full. A connection that cannot be read is listed with an empty `dsn`: it has to be dropped and created again.
-- `DropConnection` to remove a connection. Fails if a migration still references it.
+- `DropConnection` to remove a connection. Fails if a migration or a foreign tablegroup still references it.
 - `GetMigrationJournal` to fetch a migration's append-only audit journal. This is an internal audit interface and retains entries also to migrations that have already been dropped.
 
 This note describes a **new DDL interface** at the multigateway: first-class statements such as `CREATE MIGRATION`, `ALTER MIGRATION`, and `CREATE CONNECTION`. These verbs are syntax errors in stock Postgres, so the gateway recognizes and parses them and handles them in-gateway, translating each to the existing migrator RPCs. Because they are not valid Postgres, these statement cannot be implemented as an in-database extension.
@@ -25,7 +25,7 @@ We implement the **full grammar** up front, including forms the migration RPC do
 
 ## Connections
 
-A connection is a stored, named source endpoint reused across migrations. It serves two purposes: it avoids repeating credentals when defining migrations, but also allow the gateway to connect an active connection to a migration and ensure that migrations are synced if connections change state. Connections are persisted in Postgres, in a single shared `multigres.connections` table on the catalog shard only — not per-shard, not replicated alongside each migration row — so a named connection survives a gateway restart and is visible to every gateway replica, not just the one that created it. A migration on another shard references a connection by id across shards; querying connections against a non-catalog shard fails.
+A connection is a stored, named source endpoint reused across migrations. It serves two purposes: it avoids repeating credentals when defining migrations, but also allow the gateway to connect an active connection to a migration and ensure that migrations are synced if connections change state. Connections are persisted in Postgres, in a single shared `multigres.connections` table on the catalog shard only — not per-shard, not replicated alongside each migration row — so a named connection survives a gateway restart and is visible to every gateway replica, not just the one that created it. Migrations resolve their source from that table, so they run on the catalog shard too: querying connections against any other shard fails with `FAILED_PRECONDITION`.
 
 The grammar is specified in full below, taking inspiration from `CREATE SERVER` / `ALTER SERVER` / `DROP SERVER`.
 
@@ -49,7 +49,7 @@ SHOW CONNECTION connection_name
 - A connection is validated once, when it is created, with a strict libpq parser (`backingconn.ParseDSN`), so that what libpq reads is what was meant. A string is refused where libpq would read it differently from what was meant or a lenient parser would drop part of it: parameter names that are not exactly libpq's, a parameter given twice, a keyword without `=`, a keyword-form value that does not start directly after its `=` (libpq skips the white space there and reads the next word as the value, so `password= sslmode=require` is the password `sslmode=require`) or is empty without being written `''`, a `#`, a query parameter without `=`, or a raw `=` or white space in a query value of a URI (written `%3D` and `%20`), `%00`, a NUL, text that is not valid UTF-8, or an empty `sslmode` or `sslnegotiation`. A refusal is `INVALID_ARGUMENT`, and its message never carries any part of the connection string, which holds the password.
 - A connection carries only the parameters of a closed list (`backingconn/params.go`), each value checked as libpq checks it: `host` (a hostname or an IP address: a socket directory is refused, since `pg_dump` and `CREATE SUBSCRIPTION` would follow it to a postgres on the machine that dials, with the credentials of the connection), `hostaddr` (one address for each host), `port`, `dbname`, `user`, `password`, `sslmode` (`disable`, `prefer`, `require`, `verify-ca` or `verify-full`; `allow` is refused, since it retries in plaintext after TLS is declined, and `verify-ca` and `verify-full` need an `sslrootcert`), `sslrootcert`, `sslnegotiation`, `application_name`, `connect_timeout`, the `keepalives` settings, `gssencmode` (`disable` only: `prefer` would use our Kerberos credential cache toward the host the connection names), `channel_binding`, `target_session_attrs` and `load_balance_hosts`. Every other parameter is refused, including those that read a file or a service (below). A connection that libpq accepts and the list does not is refused when it is created, not found out when it is dialed.
 - A connection is self-contained: it names a host, a user and a password, and the migrator refuses one that leaves any of them out. A client given a string without one of them, or without a port, a database or an `sslmode`, fills it in from its own environment (`PGHOST`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PGPORT`, `PGSSLMODE`, a password file), so a connection checked as one thing would be dialed as another. The port, the database and the `sslmode` are decided when the connection is created and stored: the port is 5432 when none is given, and the `sslmode` is `verify-full` with `sslrootcert=system` and `require` otherwise (libpq's own default, `prefer`, falls back to plaintext when TLS is declined, so a connection that does not ask for it is given the stricter one); the database is `postgres` when none is given. These defaults are applied in one place, `backingconn.Conn.Complete`, so a connection gets the same ones whichever way it is created.
-- The connection is stored structured (the `conninfo` column of `multigres.connections`, JSON: `host` and `port` as lists, `dbname`, `user`, `password`, `sslmode`, `sslrootcert`, `sslnegotiation`, and `params` for every other libpq parameter). The `conninfo` is the source of truth: the migrator's client, `pg_dump`, `CREATE SUBSCRIPTION`, the pooler and what is shown are all read from it, and the string every client is dialed with is rendered from it. The `dsn` column beside it is the canonical `keyword=value` rendering of the same structure, for display.
+- The connection is stored structured (the `conninfo` column of `multigres.connections`, JSON: `host` and `port` as lists, `dbname`, `user`, `password`, `sslmode`, `sslrootcert`, `sslnegotiation`, and `params` for every other libpq parameter). The `conninfo` is the source of truth: the migrator's client, `pg_dump`, `CREATE SUBSCRIPTION`, the pooler and what is shown are all read from it, and the string every client is dialed with is rendered from it. The `dsn` column beside it is the canonical `keyword=value` rendering of the same structure. Nothing reads it to dial or to show a connection: it is kept so that a pooler from before the `conninfo` column can still read the row.
 - A connection stored before the `conninfo` column existed is converted when the catalog is set up: its `dsn` is parsed and validated as for a new connection and the result is stored as its `conninfo`. One that cannot be converted (no password, a socket host, a parameter a connection may not carry) is left without a `conninfo` and reported in the log by name. `GetConnection` and everything that uses the connection report it as `FAILED_PRECONDITION`, asking for it to be dropped and created again, and `DROP CONNECTION` works on it. `ListConnections` is not refused because of it: the connection is listed with its name, owner, id and creation time and an empty `dsn` (`SHOW CONNECTIONS` shows its name and NULL in every other column), and the other connections are listed as usual.
 - Whether a pooler can front a connection (no parameter beyond the ones a pooler carries, and one server) is not asked when it is created, since a connection for the migrator may legitimately carry `connect_timeout` and the like. It is asked where a connection is served to a pooler.
 - Parameters that make a client read a file or a service where the connection is dialed are not supported, and are refused when a connection is created: client certificates and their keys (`sslcert`, `sslkey`, `sslpassword`), certificate revocation lists (`sslcrl`, `sslcrldir`), password and service files (`passfile`, `service`, `servicefile`) and key logs (`sslkeylogfile`). The files are on the pod that dials, not where the connection was created, and a password file such as the one pgctld writes matches every host, so a connection that named it would have the postgres password sent to the host it names. The migrator dials a stored connection under the same rules, and it takes no password from its environment (`PGPASSWORD`, `PGPASSFILE`, `~/.pgpass`). A process with `PGSERVICE` set dials no source.
@@ -60,8 +60,7 @@ SHOW CONNECTION connection_name
 - `sslrootcert` is either a path, read where the connection is dialed (the pod that runs the migration or the pooler, and the PostgreSQL that runs `CREATE SUBSCRIPTION`), or the word `system` (libpq 16 and later), which means the operating system's trusted CAs: nothing is read from a file and no CA is stored in the catalog. As in libpq, `sslrootcert=system` makes `verify-full` the default `sslmode` and any weaker `sslmode` an error; the migrator applies that default when `sslmode` is omitted (the gateway applies none). `sslnegotiation=direct` likewise needs an `sslmode` of `require` or stronger, as in libpq.
 - The value for `password` is stored, in plain text like the rest of the connection, in a table readable only through the admin pool, but never shown by `SHOW`.
 - Connections are immutable once created and there is no `ALTER CONNECTION`. To change a connection you need to `DROP` and `CREATE` a replacement.
-- `DROP CONNECTION` is blocked if a migration is using the connection.
-- Dropping a connection still referenced by a migration fails with a foreign-key-violation error.
+- `DROP CONNECTION` fails with `FAILED_PRECONDITION` while a migration or a foreign tablegroup uses the connection.
 
 ### Examples
 
@@ -124,7 +123,7 @@ field OP constant
 - `ONLY` restricts it to just that table (no inheritance children) and a trailing `*` includes descendants (the default)
 - `column_name` is a column of that table
 - `expression` is a boolean row-filter over the table's columns
-- `schema_name` is a schema name, with `CURRENT_SCHEMA` selecting the session's current schema
+- `schema_name` is a schema name. `CURRENT_SCHEMA` is parsed but not supported yet: the gateway rejects it with `feature_not_supported`
 - `boolean` / `integer` / `string` Postgres literals (boolean, integer, or string).
 - `FOR ALL TABLES` migrates every table in the source database.
 - `FOR TABLES IN SCHEMA` migrates every table in the named schema(s).
@@ -176,7 +175,7 @@ The selection maps directly onto stock Postgres logical replication — the `CRE
 - **`ONLY` / `*`** are the inheritance markers from `CREATE PUBLICATION`. `TABLE ONLY t` includes `t` but not its descendants; `TABLE t` (or `t *`) includes descendants. This is meaningful for **legacy inheritance** (`INHERITS`), where the parent has its own rows. `TABLE t` / `TABLE t *` (the default, descendants included) works today for an ordinary or legacy-inherited table; `TABLE ONLY t` is rejected immediately by the gateway with a typed `feature_not_supported` error (SQLSTATE `0A000`) — `ONLY` is parsed but not yet wired.
 - **Declarative partitioning is not supported in any form today.** Migrating a declaratively-partitioned table is rejected unconditionally — regardless of `ONLY`, a column list, or a `WHERE` filter — by a typed `feature_not_supported` (SQLSTATE `0A000`) error raised when the source is validated (at `CREATE MIGRATION`, and again when `PHASE IMPORT` runs the initial setup pipeline): "table %q is a partitioned table; partitioned-table migration is not yet supported". (There is no table-selection-update action today — `PHASE` is the only `ALTER MIGRATION` action; re-validation only happens at these two points.) This check runs against every table the migration resolves, regardless of which `FOR` form named it — `FOR ALL TABLES` or `FOR TABLES IN SCHEMA` fails the same way if the matched set includes a declaratively-partitioned table.
 
-`FOR ALL TABLES`, `FOR TABLES IN SCHEMA`, and named/qualified tables are wired in the RPC (see "Backing in the migrator RPCs"); per-table column lists, `WHERE` filters, and `ONLY` are parsed but rejected immediately by the gateway, before any RPC call.
+`FOR ALL TABLES`, `FOR TABLES IN SCHEMA`, and named/qualified tables are wired in the RPC (see "Backing in the migrator RPCs"); per-table column lists, `WHERE` filters, `ONLY` and `TABLES IN SCHEMA CURRENT_SCHEMA` are parsed but rejected immediately by the gateway, before any RPC call.
 
 ## Status and inspection
 
@@ -194,19 +193,19 @@ As mentioned above, this form is bypassing the serving gate the same way `CREATE
 
 ### `multigres.stat_migration` columns
 
-| Column           | Type               | Description                                                                                                                                                         |
-| ---------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| migration_id     | bigint             | Generated internal id (a UnixNano timestamp captured at creation); the stable key, independent of migration_name                                                    |
-| migration_name   | text               | Optional human-friendly name, unique per target database; empty if none was given at create time                                                                    |
-| connection_name  | name               | Name of the connection the migration reads its source from (see `SHOW CONNECTION`)                                                                                  |
-| migration_target | ShardKey composite | The destination shard: `(database, table_group, shard)` — reuses `clustermetadata.ShardKey`, matching `Migration.target`                                            |
-| migration_phase  | text               | Lifecycle phase (CREATED, VALIDATING, SCHEMA_COPY, CREATE_PUBLICATION, COPYING, IMPORTING, EXPORTING, SWITCHING_TO_EXPORT, SWITCHING_TO_IMPORT, COMPLETING, FAILED) |
-| active_direction | text               | Which side is currently the publisher (IMPORT / EXPORT), derived from migration_phase                                                                               |
-| total_relations  | bigint             | Number of tables in the initial copy                                                                                                                                |
-| ready_relations  | bigint             | Number of tables that have finished the initial copy                                                                                                                |
-| lag_bytes        | bigint             | Replication lag, in bytes                                                                                                                                           |
-| lag_seconds      | double precision   | Replication lag, in seconds                                                                                                                                         |
-| last_error       | text               | Last error, if the migration is in the FAILED phase                                                                                                                 |
+| Column           | Type             | Description                                                                                                                                                         |
+| ---------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| migration_id     | bigint           | Generated internal id (a UnixNano timestamp captured at creation); the stable key, independent of migration_name                                                    |
+| migration_name   | text             | Optional human-friendly name, unique per target database; empty if none was given at create time                                                                    |
+| connection_name  | name             | Name of the connection the migration reads its source from (see `SHOW CONNECTION`)                                                                                  |
+| migration_target | shard_ref        | The destination shard: `(database, table_group, shard)`, typed `multigres.shard_ref`, matching `Migration.target` (`clustermetadata.ShardRef`)                      |
+| migration_phase  | text             | Lifecycle phase (CREATED, VALIDATING, SCHEMA_COPY, CREATE_PUBLICATION, COPYING, IMPORTING, EXPORTING, SWITCHING_TO_EXPORT, SWITCHING_TO_IMPORT, COMPLETING, FAILED) |
+| active_direction | text             | Which side is currently the publisher (IMPORT / EXPORT), read from the migration's stored direction                                                                 |
+| total_relations  | bigint           | Number of tables in the initial copy                                                                                                                                |
+| ready_relations  | bigint           | Number of tables that have finished the initial copy                                                                                                                |
+| lag_bytes        | bigint           | Replication lag, in bytes                                                                                                                                           |
+| lag_seconds      | double precision | Replication lag, in seconds                                                                                                                                         |
+| last_error       | text             | Last error, if the migration is in the FAILED phase                                                                                                                 |
 
 `migration_phase`/`active_direction` are plain `text`, not native Postgres `ENUM`s. This matches the conventions used by Postgres state/kind columns such as `pg_class.relkind` and `pg_stat_replication.state`. Using an ENUM is difficult to maintain because, for example, you can't remove values or reorder values without dropping and recreating, which would require the table to be dropped and recreated as well.
 
@@ -243,7 +242,7 @@ A connection that cannot be read (see above) is shown with its name and NULL in 
 
 ## Backing in the migrator RPCs
 
-The migrator RPCs now back most of the grammar (implemented on `shard-migration`, `proto/migratorservice.proto`; multiadmin forwards the same request types unchanged, so the gateway and the multiadmin/CLI paths share them). Forms the RPC does not yet honor are rejected before anything mutates, either by the gateway itself or, for one case, by the backend with a typed error (see below).
+The migrator RPCs now back most of the grammar (`proto/migratorservice.proto`; multiadmin forwards the same request types unchanged, so the gateway and the multiadmin/CLI paths share them). Forms the RPC does not yet honor are rejected before anything mutates, either by the gateway itself or, for one case, by the backend with a typed error (see below).
 
 Wired end-to-end:
 
@@ -255,6 +254,7 @@ Wired end-to-end:
 Parsed but rejected before any mutation happens:
 
 - Per-table **column lists**, **`WHERE`** row filters, and **`ONLY`**/descendants on `TABLE` entries are rejected immediately by the gateway with a typed `feature_not_supported` error (SQLSTATE `0A000`) — `TableSpec` has no wire representation for any of them, so there is nothing to forward to the RPC.
+- **`TABLES IN SCHEMA CURRENT_SCHEMA`** is rejected the same way by the gateway: the RPC takes schema names only.
 - Migrating a **declaratively-partitioned table**, in any `FOR` form, is rejected by the backend at source validation with a typed `feature_not_supported` error (SQLSTATE `0A000`, assertable with `mterrors.IsErrorCode(err, mterrors.PgSSFeatureNotSupported)`), surfaced to the client as an ordinary `ErrorResponse`.
 
 **Status.** `ListMigrations` (returns ids) plus `GetMigration` (by name or id, returns one migration) back the recognized `SELECT ... FROM multigres.stat_migration` shape, projecting the 11 columns listed above. The sidecar row and status machinery carry more than this — `publication_name`, `subscription_name`, `created_at`, and `streaming_since` all exist but aren't projected into the view today; a per-table copy-state or journal view would need further projection additions.
@@ -269,7 +269,7 @@ Parsed but rejected before any mutation happens:
 - Implement it by extending the goyacc grammar with new productions and AST nodes (not a standalone prefix recognizer), accepting the upstream-re-sync maintenance cost in exchange for first-class AST and planner integration.
 - **Identity:** a distinct, unique-per-database `name` field; the generated `int64` id (a UnixNano timestamp captured at creation) stays the stable internal key.
 - **Statement shape, resolved:** lifecycle operations are `ALTER MIGRATION migration_name PHASE { IMPORT | EXPORT } [ WHEN (…) ] [ WITH (…) ]` (mirroring `ALTER SUBSCRIPTION … ENABLE | DISABLE | REFRESH | SET`), not a standalone verb. `PHASE` is the one lifecycle action for every direction change — no separate `START`/`ACTIVATE`/`DEACTIVATE` — and maps 1:1 to the single `SetMigrationDirection` RPC (no serving-neutral `SWITCH`). This settles the alternative floated below (`SET DIRECTION TO IMPORT`): `PHASE` reads better alongside `WHEN`/`WITH`, and "setting the direction is a no-op when already there" replaces the "not idempotent" concern `SWITCH` raised. (A `CONNECTION conn` / `SET (…)` action re-pointing a migration's source or changing its configuration in place, mapped to an `UpdateMigration` RPC, existed at one point but was removed — a candidate for future reintroduction, see the migration-foundation RFC.)
-- **Connection durability:** persisted in Postgres (`multigres.connections`), in a single shared table on the catalog shard only, referenced cross-shard by id — not gateway-scoped, not topo-backed. A migration holds a live reference (`connection_id`) rather than a copy of the DSN, so a connection survives a gateway restart or replica swap. Connections are immutable once created, and a migration's `connection_id` is set once at create time and not currently changeable afterward.
+- **Connection durability:** persisted in Postgres (`multigres.connections`), in a single shared table on the catalog shard only, where migrations also run — not gateway-scoped, not topo-backed. A migration holds a live reference (`connection_id`) rather than a copy of the DSN, so a connection survives a gateway restart or replica swap. Connections are immutable once created, and a migration's `connection_id` is set once at create time and not currently changeable afterward.
 
 ## Appendix A — considered alternative: the CALL API (Postgres-native)
 
@@ -404,12 +404,12 @@ The drawback is that this must be implemented in the gateway, which would requir
 
 **Note:** the sketch below predates `multigres.stat_migration`, the real view this design actually shipped with (see "Status and inspection") — kept here unchanged as the record of the considered alternative, not as a still-open proposal. The shipped view differs in schema/name (`multigres.stat_migration`, not `migrator.migrations`) and column set (no derived `tables`, `publication_name`/`subscription_name`, or timestamps — see that section for exactly what is projected and why), but the core idea below (a real, password-redacted view over `multigres.migration` joined with the live replication catalogs) is what was built.
 
-On the current `shard-migration` branch the persisted migration state already lives in **real relations** — `multigres.migration` and the normalized `multigres.migration_tables` in the sidecar schema — but there is no `migrator.migrations` view yet, and the base table is superuser-only and holds the source DSN in clear text (see "The native read relation refines, but does not overturn, this" above). So a CALL-API read surface would layer views over that state rather than expose the table directly:
+The persisted migration state already lives in **real relations** — `multigres.migration` and the normalized `multigres.migration_tables` in the sidecar schema — but there is no `migrator.migrations` view yet, and the base table is superuser-only and holds the source DSN in clear text (see "The native read relation refines, but does not overturn, this" above). So a CALL-API read surface would layer views over that state rather than expose the table directly:
 
 - `migrator.migrations` — a view over `multigres.migration` joined with the live replication catalogs to add the derived status columns (`caught_up`, `ready_relations` / `total_relations`, publication/subscription names), with the source DSN redacted.
 - `migrator.connections` — a view over the stored connections, password redacted.
 
-This illustrative view returns more than today's `SHOW MIGRATION` columns — it also derives `tables`, `publication_name`/`subscription_name`, and the timestamps, none of which the live `SHOW MIGRATION` currently projects (see Status and inspection) — all reproducible: the stored fields come straight from `multigres.migration` (joined with `multigres.migration_connection` for the source DSN, since a migration holds only a live `connection_id` reference, not its own DSN), `tables` aggregates `multigres.migration_tables`, the publication/subscription names follow the migrator's `mt_pub_<id>` / `mt_sub_<id>` convention, and `total_relations` / `ready_relations` / `caught_up` are derived from `pg_subscription_rel` exactly as the RPC's `SubscriptionStatus` computes them (a relation is ready when `srsubstate = 'r'`; caught up when every relation is ready). Concretely:
+This illustrative view returns more than `multigres.stat_migration` projects — it also derives `tables`, `publication_name`/`subscription_name`, and the timestamps (see Status and inspection) — all reproducible: the stored fields come straight from `multigres.migration` (joined with `multigres.connections` for the source DSN, since a migration holds only a live `connection_id` reference, not its own DSN), `tables` aggregates `multigres.migration_tables`, the publication/subscription names follow the migrator's `mt_pub_<id>` / `mt_sub_<id>` convention, and `total_relations` / `ready_relations` / `caught_up` are derived from `pg_subscription_rel` exactly as the RPC's `SubscriptionStatus` computes them (a relation is ready when `srsubstate = 'r'`; caught up when every relation is ready). Concretely:
 
 ```sql
 CREATE VIEW migrator.migrations AS
@@ -433,7 +433,7 @@ SELECT
     m.created_at,
     nullif(m.last_error, '')                                   AS last_error
 FROM multigres.migration m
-JOIN multigres.migration_connection c ON c.connection_id = m.connection_id
+JOIN multigres.connections c ON c.connection_id = m.connection_id
 LEFT JOIN LATERAL (
     SELECT array_agg(t.schema_name || '.' || t.table_name
                      ORDER BY t.schema_name, t.table_name) AS tables

@@ -105,8 +105,8 @@ func TestDumpSchemaArgs_QuotesTableNamesAgainstPatternExpansion(t *testing.T) {
 // migration source-side operations against the target's own database
 // instead of a genuine external source, bypassing both network isolation and
 // the target's real authentication. The check must catch a Unix-socket host
-// given in either DSN form the registry and --source-dsn both accept, not
-// just keyword=value.
+// given in either DSN form a stored connection accepts, not just
+// keyword=value.
 func TestNewSource_RejectsUnixSocketHost(t *testing.T) {
 	for _, dsn := range []string{
 		"host=/data/pg_sockets user=postgres password=p dbname=postgres",

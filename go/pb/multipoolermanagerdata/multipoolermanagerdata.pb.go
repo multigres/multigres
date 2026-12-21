@@ -3722,7 +3722,7 @@ type Operation struct {
 	// done creation it equals shards_desired. Zero for a drop.
 	ShardsServing int32 `protobuf:"varint,7,opt,name=shards_serving,json=shardsServing,proto3" json:"shards_serving,omitempty"`
 	// last_error is the reason a failed operation failed, or the most recent
-	// transient error observed while creating. Empty otherwise.
+	// transient error observed while the operation runs. Empty otherwise.
 	LastError string `protobuf:"bytes,8,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
 	// cancel_requested is set once a cancel has been requested; the completion
 	// loop then fails a creation on its next pass. A drop cannot be cancelled.

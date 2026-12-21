@@ -862,7 +862,7 @@ func (p *localProvisioner) provisionMultipooler(ctx context.Context, req *provis
 		"--hostname", "localhost",
 		// No --pooler-dir or --pg-port: the multipooler adopts both from
 		// pgctld's Status RPC. No --socket-file either: it derives the
-		// postgres Unix socket path (for trust auth) from the adopted values.
+		// postgres Unix socket path from the adopted values.
 	}
 
 	// Add socket file if configured

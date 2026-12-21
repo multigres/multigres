@@ -33,7 +33,7 @@ import (
 
 // UserPool manages connection pools for a specific user.
 // Each user gets their own RegularPool and ReservedPool that connect
-// directly as that user (using trust/peer auth), eliminating the need
+// directly as that user (with SCRAM passthrough), eliminating the need
 // for SET ROLE.
 type UserPool struct {
 	username     string
@@ -120,7 +120,7 @@ type UserPoolConfig struct {
 }
 
 // NewUserPool creates a new UserPool for the given user.
-// The pool connects directly as the user using trust/peer authentication.
+// The pool connects directly as the user, with SCRAM passthrough.
 // Returns an error if demand tracker configuration is invalid.
 func NewUserPool(ctx context.Context, config *UserPoolConfig) (*UserPool, error) {
 	logger := config.Logger

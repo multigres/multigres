@@ -118,25 +118,27 @@ barrier, and never on saving and restoring slot state.
 
 ## Design decisions
 
-1. **Multigres Migrator is a shard-scoped service** — one instance per shard / storage cluster, deployed as its own
-   Deployment, **not** a per-pod sidecar. It is decoupled from any single Postgres process, so a primary failover inside
-   a shard does not strand a migration.
-2. **Multigres Migrator drives the target through the target shard's primary multipooler**, calling new migration RPCs
-   on it. Multigres Migrator resolves the current primary from topo (and watches for changes), so failover is handled by
-   re-targeting the new primary — reusing multipooler's connection management, replication-connection primitive, and
+1. **Multigres Migrator runs inside the multipooler**, not as its own service or Deployment (see _[Component
+   summary](#component-summary-implementation)_). The coordinator runs on the primary multipooler of the target shard.
+   Its state is persisted in the target's Postgres, so a primary failover inside the shard does not strand a migration:
+   the new primary's coordinator picks it up.
+2. **Multigres Migrator drives the target through that primary multipooler's migration RPCs.** Callers reach it through
+   multiadmin, which finds the shard's current leader pooler from topology (`findPoolerForMigration`), or through the
+   gateway's SQL statements. It reuses multipooler's connection management, replication-connection primitive, and
    leader-election signals rather than pinning to a backend.
 3. **The source is always reached by a DSN, stored in a separate, named Connection.** A `Connection`
    (`multigres.connections` on the catalog shard — created with `CREATE CONNECTION <name> ...` over gateway SQL, or
    `CreateConnectionRequest` over gRPC) holds the source DSN; a migration references one by name
    (`connection_name`/`--connection`) rather than supplying source details itself, so the same Connection is reusable
-   across migrations and can be replaced by pointing
-   a migration at a newly-created one. For a **multigres-shard source** the stored DSN targets that shard's **gateway**,
+   across migrations. Connections are immutable, and a migration's connection is fixed when it is created. For a
+   **multigres-shard source** the stored DSN targets that shard's **gateway**,
    which routes to the current source primary and re-pins across a source-primary failover; for an **on-prem/standalone
    Postgres** (no shard/pooler) the DSN connects directly (incl. TLS) — the "logical replication between non-multinode
    instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
    failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The connection records an `owner_role` (the gateway
-   SQL-authenticated role that created it); enforcing that ownership against the migrations that reference it is a
-   separate, still-landing piece of work, not yet wired up.
+   SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
+   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration, read it or drop it. The gRPC path carries no
+   SQL role and is not checked.
 4. **multiadmin is a thin user-facing front door** that forwards operator operations to the owning (target-shard)
    Multigres Migrator; it holds no workflow state and runs no phase engine.
 5. **Scope = stream + observe + a symmetric direction switch that gates serving**: quiesce → drain-to-lag-zero → journal
@@ -147,8 +149,9 @@ barrier, and never on saving and restoring slot state.
    failure-resume are deferred (Roadmap).
 6. **`copy_data` is optional** at subscription setup — create a subscription without the initial copy so data can be
    seeded by other means. Shipped with documentation on how to use it.
-7. **The source connection supports the full range of Postgres connection options, including TLS/encryption** (`sslmode`
-   up to `verify-full`, client certs, etc.).
+7. **The source connection supports TLS/encryption** (`sslmode` up to `verify-full`, `sslrootcert`, `sslnegotiation`).
+   Parameters that make the dialing side read a local file are refused, client certificates and keys included (see
+   `backingconn/params.go`).
 8. **Publication creation is unconditional today**: Multigres Migrator always creates the source publication itself;
    there is no option yet to skip it for a pre-created one.
 9. **Migration validation checks replica identity** at create/start time: reject tables with no usable replica identity
@@ -185,7 +188,6 @@ stateDiagram-v2
     state "Migration: SWITCHING_TO_EXPORT<br/>Gateway: NOT_SERVING" as SwitchingToExport
     state "Migration: SWITCHING_TO_IMPORT<br/>Gateway: NOT_SERVING" as SwitchingToImport
     state "Migration: COMPLETING<br/>Gateway: NOT_SERVING" as Completing
-    state "Migration: DROPPED<br/>Gateway: SERVING (standalone)" as Dropped
     state "Migration: FAILED<br/>Gateway: NOT_SERVING" as Failed
 
     [*] --> Created: CreateMigration
@@ -200,16 +202,15 @@ stateDiagram-v2
     SwitchingToImport --> Importing: drain barrier complete
     Exporting --> Completing: DropMigration
     Importing --> Completing: DropMigration
-    Completing --> Dropped
-    Exporting --> Dropped: DropMigration force
-    Importing --> Dropped: DropMigration force
-    Created --> Dropped: DropMigration force
+    Completing --> [*]: row deleted
+    Exporting --> [*]: DropMigration force
+    Importing --> [*]: DropMigration force
+    Created --> [*]: DropMigration force
     Validating --> Failed: error
     SchemaCopy --> Failed: error
     CreatePublication --> Failed: error
     Copying --> Failed: error
-    Failed --> Dropped: DropMigration force
-    Dropped --> [*]
+    Failed --> [*]: DropMigration force
 
     note right of Importing
         active_direction = IMPORT
@@ -250,11 +251,12 @@ EXISTS … CASCADE`) so a pre-existing table (a re-run after a partial migration
   (`SWITCHING_TO_EXPORT`→`EXPORTING`) turns serving **on** only after the drain barrier (step 2) confirms the target
   has every event; switching to IMPORT (`EXPORTING`→`SWITCHING_TO_IMPORT`) turns serving **off** first, then drains
   back.
-- **`DROPPED` / `FAILED`** — `drop-migration` drops sub/pub/slot idempotently on both sides and deletes the migration
-  row; journal retained for audit. The default drop first passes through a transient `COMPLETING` phase, a
+- **Drop (from any phase, including `FAILED`)** — `drop-migration` drops sub/pub/slot idempotently on both sides and
+  deletes the migration row; there is no `DROPPED` phase. The journal is retained for audit. The default drop first
+  passes through a transient `COMPLETING` phase, a
   **quiesce+drain barrier** so no in-flight change is lost: it requires the migration to be caught up
   (`IMPORTING`/`EXPORTING`), sets the current source read-only, waits for the target to reach the source's LSN,
-  advances the new writer's sequences, and only then tears down to `DROPPED` — leaving the shard standalone and
+  advances the new writer's sequences, and only then tears down and deletes the row — leaving the shard standalone and
   write-safe. A crash mid-`COMPLETING` resumes the same teardown on restart rather than reverting. `--wait` first
   blocks until the migration catches up (bounding the read-only window), then runs the same barrier. `--force` skips
   the whole barrier (no quiesce, no drain, no sequence advance, no `COMPLETING`) and removes the migration from any
@@ -1164,7 +1166,7 @@ Each command forwards to the multiadmin RPC in parentheses; the trailing arrow i
 - **`drop-migration`** — drop sub/pub/slot both sides and delete the workflow (idempotent). Default performs a
   quiesce+drain barrier (requires caught-up; freezes the current source, drains to its LSN, advances sequences) leaving
   a standalone write-safe shard; `--wait` blocks until caught up first; `--force` skips the barrier and removes it from
-  any phase. (`DropMigration`) → `DROPPED`.
+  any phase. (`DropMigration`) → the migration row is deleted.
 
 Naming note: `set-migration-direction` is the one verb for every direction change — there is no separate
 start/cutover/rollback command, matching the single `SetMigrationDirection` RPC and the SQL surface's single
@@ -1180,8 +1182,8 @@ multiadmin is `ExpireBackups`/`expire-backups` — no `Delete`/`Drop`/`Remove` p
 ### RPCs
 
 `proto/multiadminservice.proto` (Connect plus Vanguard). Each is a thin forwarder: resolve the target shard's Multigres
-Migrator (`GetMigratorsByCell` plus shard filter, reusing `go/services/multiadmin/discovery.go` and the pattern in
-`server_connect.go`), forward, and return the same response message the Multigres Migrator RPC itself returns —
+Migrator (the shard's leader pooler, found by `findPoolerForMigration` in `go/services/multiadmin/backup.go`), forward,
+and return the same response message the Multigres Migrator RPC itself returns —
 multiadmin's forwarders mirror `migratorservice.proto` (`proto/migratorservice.proto`) one-to-one, they do not define
 their own request/response shapes:
 

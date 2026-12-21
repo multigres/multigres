@@ -761,7 +761,7 @@ service MultiadminService {
     };
   }
 
-  // CreateConnection stores a named source conninfo, shard-scoped.
+  // CreateConnection stores a named source conninfo on the catalog shard.
   rpc CreateConnection(migrator.CreateConnectionRequest) returns (migrator.CreateConnectionResponse) {
     option (openapi.v3.operation) = {
       summary: "Create a connection"
