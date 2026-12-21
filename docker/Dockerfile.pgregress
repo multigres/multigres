@@ -34,7 +34,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Build/test dependencies — same packages CI installs.
-#   build-essential bison flex libreadline-dev zlib1g-dev : build PostgreSQL 17.6 from source
+#   build-essential bison flex libreadline-dev zlib1g-dev : build PostgreSQL from source
 #   liblz4-dev : ./configure --with-lz4       (compression regression suite)
 #   uuid-dev   : ./configure --with-uuid       (uuid-ossp contrib)
 #   libssl-dev : ./configure --with-ssl=openssl (pgcrypto, PG16+; pgjwt depends on it)

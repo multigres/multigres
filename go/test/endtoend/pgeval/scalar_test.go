@@ -87,7 +87,7 @@ func TestScalarsAgainstPostgres(t *testing.T) {
 
 	var version string
 	require.NoError(t, conn.QueryRow(ctx, "SHOW server_version").Scan(&version))
-	require.Equal(t, "17.6", version)
+	require.Equal(t, pgbuilder.PgVersion(), version)
 
 	t.Run("Functions", func(t *testing.T) { compareFunctions(t, ctx, conn, version) })
 	t.Run("Expressions", func(t *testing.T) { compareExpressions(t, ctx, conn) })

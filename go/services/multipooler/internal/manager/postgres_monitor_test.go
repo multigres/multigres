@@ -1015,6 +1015,13 @@ func TestShouldMarkRewindReady(t *testing.T) {
 	t.Run("leader, checkpointed, not yet advertised", func(t *testing.T) {
 		assert.True(t, newMgr(0, nil).shouldMarkRewindReady(rewindReadyState, commonconsensus.ConsensusRoleLeader))
 	})
+	t.Run("static leader has no followers to advertise to", func(t *testing.T) {
+		// No coordinator records a ReplicationPrimary for a static leader, so
+		// MarkSelfRewindReady could never succeed; the monitor must not retry it
+		// (taking the action lock and rediscovering postgres) on every tick.
+		pm := newTestManager(t, withServiceID(selfID), withStaticLeader())
+		assert.False(t, pm.shouldMarkRewindReady(rewindReadyState, commonconsensus.ConsensusRoleLeader))
+	})
 }
 
 func TestTakeRemedialAction_PgctldUnavailable(t *testing.T) {
