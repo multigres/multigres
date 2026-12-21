@@ -179,6 +179,7 @@ func normalizeTestOutput(name, patchDir string, input []byte) []byte {
 	}
 	if name == "stats" {
 		input = normalizeDatabaseSessionsCheck(input)
+		input = normalizeIndexScanStatsCheck(input)
 	}
 	if name == "event_trigger_login" {
 		input = normalizeEventTriggerLoginCount(input)
@@ -211,6 +212,56 @@ func normalizeDatabaseSessionsCheck(input []byte) []byte {
 	return maskScalarResult(input,
 		"SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database());",
 		isPsqlBool, "<sessions_incremented>")
+}
+
+// normalizeIndexScanStatsCheck masks the idx_scan and idx_tup_fetch booleans
+// (columns 3 and 4) of the tenk2 scan-counter row in the stats test. The test
+// runs its index scan under `SET enable_bitmapscan TO off`, so the pooler puts
+// it on a different settings-bucket backend than the one that then runs
+// pg_stat_force_next_flush(), which only flushes the backend it runs on. The
+// index-scan backend flushes its own counters at statement end only if it has
+// not flushed in the last second (PGSTAT_MIN_INTERVAL); otherwise they stay
+// pending for up to ten. The test reads pg_stat_user_tables milliseconds
+// later, so whether the two counters have moved depends on which backend the
+// pool handed out and when it last flushed (observed as both t and f across
+// CI runs), and they are masked on both the expected and actual output before
+// comparison.
+//
+// Columns 1 and 2 (seq_scan, seq_tup_read) are left to be compared: the
+// sequential scan and the flush run under the same settings, so the pool's
+// LIFO stack gives both the same backend, and they have been t in every
+// recorded run.
+func normalizeIndexScanStatsCheck(input []byte) []byte {
+	const (
+		// The last select-list line of the query; no other query has it.
+		anchor = "st.idx_tup_fetch >= pr.idx_tup_fetch + 1"
+		// psql echoes the FROM and WHERE lines, then prints the header, the
+		// separator and the row.
+		separatorOffset = 4
+		rowOffset       = 5
+	)
+	lines := strings.Split(string(input), "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != anchor || i+rowOffset >= len(lines) {
+			continue
+		}
+		// An errored query prints no result table, so nothing is masked.
+		if !strings.HasPrefix(strings.TrimSpace(lines[i+separatorOffset]), "---") {
+			continue
+		}
+		fields := strings.Split(lines[i+rowOffset], "|")
+		if len(fields) != 4 {
+			continue
+		}
+		for j := range fields {
+			fields[j] = strings.TrimSpace(fields[j])
+		}
+		if !isPsqlBool(fields[0]) || !isPsqlBool(fields[1]) || !isPsqlBool(fields[2]) || !isPsqlBool(fields[3]) {
+			continue
+		}
+		lines[i+rowOffset] = fields[0] + " | " + fields[1] + " | <idx_scan_flushed> | <idx_tup_fetch_flushed>"
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // maskScalarResult replaces the single-column, single-row result of every

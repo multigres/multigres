@@ -16,6 +16,15 @@
 # correct because each transaction is pinned to a single backend. A future fix
 # is fanning pg_stat_force_next_flush() out to idle pooled backends.
 #
+# The tenk2 scan-counter row is not patched either: its idx_scan and
+# idx_tup_fetch booleans are masked by the verifier
+# (normalizeIndexScanStatsCheck). The index scan runs under
+# enable_bitmapscan=off, so on a different settings-bucket backend than the one
+# that runs pg_stat_force_next_flush(). Whether its counters are visible
+# moments later depends on whether that backend had flushed within the last
+# second, observed as both `t | t | t | t` and `t | t | f | f` across CI runs.
+# The seq_scan and seq_tup_read booleans in the same row are still compared.
+#
 # The `sessions > :db_stat_sessions` check is not patched but masked by the
 # verifier (normalizeDatabaseSessionsCheck): pg_stat_database.sessions counts
 # backend starts, and under pooling a psql \c starts no backend while

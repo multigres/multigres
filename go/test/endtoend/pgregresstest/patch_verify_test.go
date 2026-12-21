@@ -669,6 +669,62 @@ func TestNormalizeEventTriggerLoginCount(t *testing.T) {
 	}
 }
 
+func TestNormalizeIndexScanStatsCheck(t *testing.T) {
+	query := "SELECT st.seq_scan >= pr.seq_scan + 1,\n" +
+		"st.seq_tup_read >= pr.seq_tup_read + cl.reltuples,\n" +
+		"st.idx_scan >= pr.idx_scan + 1,\n" +
+		"st.idx_tup_fetch >= pr.idx_tup_fetch + 1\n" +
+		"FROM pg_stat_user_tables AS st, pg_class AS cl, prevstats AS pr\n" +
+		"WHERE st.relname='tenk2' AND cl.relname='tenk2';\n"
+	block := func(row string) string {
+		return query +
+			"?column? | ?column? | ?column? | ?column?\n" +
+			"----------+----------+----------+----------\n" +
+			row + "\n(1 row)\n"
+	}
+	normalize := func(s string) string {
+		return string(normalizeTestOutput("stats", "/patches", []byte(s)))
+	}
+
+	// The index-scan counters are masked whether or not they were flushed in
+	// time, so both outcomes compare equal.
+	flushed := normalize(block("t | t | t | t"))
+	pending := normalize(block("t | t | f | f"))
+	if flushed != pending {
+		t.Fatalf("flushed and pending index-scan counters not masked to the same form:\nflushed: %q\npending: %q", flushed, pending)
+	}
+	if !strings.Contains(flushed, "t | t | <idx_scan_flushed> | <idx_tup_fetch_flushed>\n") {
+		t.Fatalf("expected masked placeholders after the seq-scan columns, got: %q", flushed)
+	}
+
+	// The seq-scan counters are still compared: a row that loses them must
+	// not normalize to the same form.
+	if seqLost := normalize(block("f | f | f | f")); seqLost == flushed {
+		t.Fatalf("seq-scan columns were masked too: %q", seqLost)
+	}
+
+	// Nothing else is touched: the statio check that follows on the same
+	// table, an errored scan-counter query, and the isolation stats test,
+	// which has its own normalizer.
+	statio := "SELECT st.heap_blks_read + st.heap_blks_hit >= pr.heap_blks + cl.relpages,\n" +
+		"st.idx_blks_read + st.idx_blks_hit >= pr.idx_blks + 1\n" +
+		"FROM pg_statio_user_tables AS st, pg_class AS cl, prevstats AS pr\n" +
+		"WHERE st.relname='tenk2' AND cl.relname='tenk2';\n" +
+		"?column? | ?column?\n----------+----------\nt | t\n(1 row)\n"
+	errored := query + "ERROR:  boom\n" +
+		"SELECT true, true, true, true;\n" +
+		"bool | bool | bool | bool\n------+------+------+------\nt | t | t | t\n(1 row)\n"
+	for _, other := range []string{statio, errored} {
+		if got := normalize(other); got != other {
+			t.Fatalf("masked an unrelated result:\n in: %q\nout: %q", other, got)
+		}
+	}
+	in := block("t | t | f | f")
+	if got := string(normalizeTestOutput("stats", "/patches/isolation", []byte(in))); got != in {
+		t.Fatalf("isolation stats output changed: %q", got)
+	}
+}
+
 func TestNormalizeDatabaseSessionsCheck(t *testing.T) {
 	block := func(value string) string {
 		return "SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database());\n" +
