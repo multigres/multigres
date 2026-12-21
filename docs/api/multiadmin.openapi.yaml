@@ -3177,6 +3177,9 @@ components:
         - MIGRATION_EVENT_DEACTIVATE
         - MIGRATION_EVENT_DROP
         - MIGRATION_EVENT_FAILED
+        - MIGRATION_EVENT_RESEED
+        - MIGRATION_EVENT_REVERSE_LINK_DEGRADED
+        - MIGRATION_EVENT_QUIESCE_RESTORE_FAILED
       title: MigrationEvent
       type: string
     migrator.MigrationJournalEntry:

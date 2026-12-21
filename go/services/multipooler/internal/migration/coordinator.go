@@ -149,10 +149,10 @@ func (c *Coordinator) openSource(ctx context.Context, m *Migration) (migrationSo
 // cannot: Conn.ForPooler is applied where a foreign tablegroup is created on it and where it is served.
 func (c *Coordinator) CreateConnection(ctx context.Context, conn *Connection) error {
 	if conn.Name == "" {
-		return errors.New("connection name is required")
+		return fmt.Errorf("%w: connection name is required", ErrInvalidConnection)
 	}
 	if conn.DSN == "" {
-		return errors.New("connection dsn is required")
+		return fmt.Errorf("%w: connection dsn is required", ErrInvalidConnection)
 	}
 	conninfo, err := backingconn.FromDSN(conn.DSN)
 	if err != nil {
