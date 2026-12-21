@@ -25,10 +25,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
+	multipoolermanagerpb "github.com/multigres/multigres/go/pb/multipoolermanager"
 	mdpb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -141,14 +144,30 @@ func requireServingWithCurrentCatalog(t *testing.T, inst *shardsetup.Multipooler
 		"the new primary should recreate the catalog tables before serving")
 	waitForCatalogDefinition(t, db, "the new primary should record its definition hash")
 
-	rc := newRoutingClients(t, inst.Multipooler.GrpcPort)
-	require.Eventually(t, func() bool {
-		_, err := rc.manager.GetShardingCatalog(t.Context(), &mdpb.GetShardingCatalogRequest{})
-		return err == nil
-	}, utils.ScaleTimeout(30*time.Second), 200*time.Millisecond, "the new primary should serve its routing snapshot")
+	conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", inst.Multipooler.GrpcPort), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Eventually(t, func() bool { return readShardingCatalog(t.Context(), conn) == nil },
+		utils.ScaleTimeout(30*time.Second), 200*time.Millisecond, "the new primary should serve its sharding catalog")
 
 	require.Eventually(t, func() bool { return gatewayWrite(t.Context(), gw, 5*time.Second) == nil },
 		utils.ScaleTimeout(60*time.Second), 500*time.Millisecond, "the gateway should route writes to the new primary")
+}
+
+// getRoutingSnapshotMethod is the name GetShardingCatalog was served under
+// before it was renamed. A pooler on the baseline binaries of upgrade mode
+// may still serve only this name; its request and response are the same on
+// the wire.
+const getRoutingSnapshotMethod = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+
+// readShardingCatalog reads the sharding catalog from the pooler at conn,
+// under the RPC's old name when the pooler does not know the new one.
+func readShardingCatalog(ctx context.Context, conn *grpc.ClientConn) error {
+	_, err := multipoolermanagerpb.NewMultipoolerManagerClient(conn).GetShardingCatalog(ctx, &mdpb.GetShardingCatalogRequest{})
+	if status.Code(err) != codes.Unimplemented {
+		return err
+	}
+	return conn.Invoke(ctx, getRoutingSnapshotMethod, &mdpb.GetShardingCatalogRequest{}, &mdpb.GetShardingCatalogResponse{})
 }
 
 // TestServingPrimarySchema_UpgradeViaSwitchover is the rolling upgrade: the
