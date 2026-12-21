@@ -102,20 +102,10 @@ func TestFixReplication(t *testing.T) {
 	}, utils.ScaleTimeout(10*time.Second), 100*time.Millisecond, "table should be replicated to replica")
 	t.Log("Table verified on replica")
 
-	// Break replication using RPC (while multiorch is NOT running)
-	t.Logf("Breaking replication on %s via RPC...", replicaName)
-	breakReplication(t, replicaClient, replicaInst)
-
-	// Insert data on primary while replication is broken
-	t.Log("Inserting data on primary while replication is broken...")
-	_, err = primaryClient.Pooler.ExecuteQuery(context.Background(), "INSERT INTO fix_replication_test (data) VALUES ('inserted_while_broken')", 0)
-	require.NoError(t, err, "should be able to insert data on primary")
-
-	// Verify data is NOT visible on replica (replication is broken)
-	t.Log("Verifying data is NOT yet visible on replica...")
-	result, err := replicaClient.Pooler.ExecuteQuery(context.Background(), "SELECT COUNT(*) FROM fix_replication_test WHERE data = 'inserted_while_broken'", 1)
-	require.NoError(t, err, "should be able to query replica")
-	require.Equal(t, "0", string(result.Rows[0].Values[0]), "data should NOT be visible on replica while replication is broken")
+	// Break replication (while multiorch is NOT running) and write a row the
+	// replica does not have.
+	t.Logf("Breaking replication on %s...", replicaName)
+	brokenRow := breakReplicationAndWrite(t, primaryClient, replicaClient, "inserted_while_broken")
 
 	// NOW start multiorch - it should detect and fix the broken replication
 	t.Log("Starting multiorch to detect and fix replication...")
@@ -129,12 +119,11 @@ func TestFixReplication(t *testing.T) {
 	// Verify data IS now visible on replica after fix
 	t.Log("Verifying data IS now visible on replica after fix...")
 	require.Eventually(t, func() bool {
-		result, err := replicaClient.Pooler.ExecuteQuery(context.Background(), "SELECT COUNT(*) FROM fix_replication_test WHERE data = 'inserted_while_broken'", 1)
+		count, err := countRows(t, replicaClient, brokenRow)
 		if err != nil {
 			t.Logf("Error querying replica: %v", err)
 			return false
 		}
-		count := string(result.Rows[0].Values[0])
 		if count != "1" {
 			t.Logf("Waiting for data to replicate... count=%s %s", count, replicationDiagnostics(t, primaryClient, replicaClient))
 			return false
@@ -155,19 +144,8 @@ func TestFixReplication(t *testing.T) {
 	enableRecovery := setup.DisableRecovery(t, "multiorch")
 
 	// Break replication a second time to verify multiorch can fix it repeatedly
-	t.Logf("Breaking replication on %s via RPC (second time)...", replicaName)
-	breakReplication(t, replicaClient, replicaInst)
-
-	// Insert more data on primary while replication is broken again
-	t.Log("Inserting more data on primary while replication is broken (second time)...")
-	_, err = primaryClient.Pooler.ExecuteQuery(context.Background(), "INSERT INTO fix_replication_test (data) VALUES ('inserted_while_broken_2')", 0)
-	require.NoError(t, err, "should be able to insert data on primary")
-
-	// Verify new data is NOT visible on replica
-	t.Log("Verifying new data is NOT yet visible on replica...")
-	result, err = replicaClient.Pooler.ExecuteQuery(context.Background(), "SELECT COUNT(*) FROM fix_replication_test WHERE data = 'inserted_while_broken_2'", 1)
-	require.NoError(t, err, "should be able to query replica")
-	require.Equal(t, "0", string(result.Rows[0].Values[0]), "new data should NOT be visible on replica while replication is broken")
+	t.Logf("Breaking replication on %s (second time)...", replicaName)
+	brokenRow = breakReplicationAndWrite(t, primaryClient, replicaClient, "inserted_while_broken_2")
 
 	enableRecovery()
 
@@ -178,12 +156,11 @@ func TestFixReplication(t *testing.T) {
 	// Verify new data IS now visible on replica after second fix
 	t.Log("Verifying new data IS now visible on replica after second fix...")
 	require.Eventually(t, func() bool {
-		result, err := replicaClient.Pooler.ExecuteQuery(context.Background(), "SELECT COUNT(*) FROM fix_replication_test WHERE data = 'inserted_while_broken_2'", 1)
+		count, err := countRows(t, replicaClient, brokenRow)
 		if err != nil {
 			t.Logf("Error querying replica: %v", err)
 			return false
 		}
-		count := string(result.Rows[0].Values[0])
 		if count != "1" {
 			t.Logf("Waiting for data to replicate... count=%s %s", count, replicationDiagnostics(t, primaryClient, replicaClient))
 			return false
@@ -311,23 +288,68 @@ func verifyReplicationStreaming(t *testing.T, client *shardsetup.MultipoolerClie
 		repStatus.PrimaryConnInfo.Host, repStatus.LastReceiveLsn)
 }
 
-// breakReplication clears primary_conninfo on the standby and waits until
-// replication is confirmed broken before returning.
-func breakReplication(t *testing.T, client *shardsetup.MultipoolerClient, inst *shardsetup.MultipoolerInstance) {
+// breakReplicationAndWrite clears primary_conninfo on the standby, then inserts
+// a row on the primary that the standby does not get, and returns the row's
+// data value.
+//
+// The standby's own postgres monitor rewrites a cleared primary_conninfo from
+// the consensus rule on its next tick (every 5s), without multiorch. A tick can
+// land right after the reset, before the test sees replication broken, or
+// between the insert and the check that the standby lacks the row. When that
+// happens the arrangement is tried again, with a new row.
+func breakReplicationAndWrite(t *testing.T, primary, replica *shardsetup.MultipoolerClient, data string) string {
 	t.Helper()
+	const attempts = 5
+	for attempt := 1; attempt <= attempts; attempt++ {
+		row := fmt.Sprintf("%s_%d", data, attempt)
+		ctx := utils.WithTimeout(t, 10*time.Second)
 
-	ctx := utils.WithTimeout(t, 10*time.Second)
+		// Clear primary_conninfo directly. The pooler-side RPCs (SetPrimary,
+		// SetPrimaryConnInfo) all set the value rather than clearing it, and
+		// StopReplication marks the pooler as refusing SetPrimary, so the only way
+		// to break replication in a way multiorch repairs is to reset the GUC.
+		_, err := replica.Pooler.ExecuteQuery(ctx, "ALTER SYSTEM RESET primary_conninfo", 0)
+		require.NoError(t, err, "ALTER SYSTEM RESET primary_conninfo should succeed")
+		_, err = replica.Pooler.ExecuteQuery(ctx, "SELECT pg_reload_conf()", 1)
+		require.NoError(t, err, "pg_reload_conf should succeed")
 
-	// Clear primary_conninfo directly. The pooler-side RPCs (SetPrimary,
-	// SetPrimaryConnInfo) all set the value rather than clearing it, so the
-	// only way to break replication from a test is to reset the GUC.
-	_, err := client.Pooler.ExecuteQuery(ctx, "ALTER SYSTEM RESET primary_conninfo", 0)
-	require.NoError(t, err, "ALTER SYSTEM RESET primary_conninfo should succeed")
-	_, err = client.Pooler.ExecuteQuery(ctx, "SELECT pg_reload_conf()", 1)
-	require.NoError(t, err, "pg_reload_conf should succeed")
-	t.Log("Cleared primary_conninfo via SQL")
+		if host := primaryConnInfoHost(t, replica); host != "" {
+			t.Logf("attempt %d: primary_conninfo already restored (host %s); breaking again", attempt, host)
+			continue
+		}
+		_, err = primary.Pooler.ExecuteQuery(ctx, fmt.Sprintf("INSERT INTO fix_replication_test (data) VALUES ('%s')", row), 0)
+		require.NoError(t, err, "should be able to insert data on primary")
+		count, err := countRows(t, replica, row)
+		require.NoError(t, err, "should be able to query replica")
+		if count != "0" {
+			t.Logf("attempt %d: replication restored before the check (count=%s); breaking again", attempt, count)
+			continue
+		}
+		t.Logf("Replication broken; %q is on the primary only", row)
+		return row
+	}
+	require.FailNow(t, "replication was restored before every check", "%d attempts", attempts)
+	return ""
+}
 
-	waitForReplicationBroken(t, inst, 10*time.Second)
+// primaryConnInfoHost returns the host of the standby's primary_conninfo, or
+// "" when it is cleared.
+func primaryConnInfoHost(t *testing.T, client *shardsetup.MultipoolerClient) string {
+	t.Helper()
+	resp, err := client.Manager.Status(utils.WithShortDeadline(t), &multipoolermanagerdatapb.StatusRequest{})
+	require.NoError(t, err, "Status should succeed")
+	return resp.GetStatus().GetReplicationStatus().GetPrimaryConnInfo().GetHost()
+}
+
+// countRows counts the rows of fix_replication_test with the given data value.
+func countRows(t *testing.T, client *shardsetup.MultipoolerClient, data string) (string, error) {
+	t.Helper()
+	result, err := client.Pooler.ExecuteQuery(utils.WithShortDeadline(t),
+		fmt.Sprintf("SELECT COUNT(*) FROM fix_replication_test WHERE data = '%s'", data), 1)
+	if err != nil {
+		return "", err
+	}
+	return string(result.Rows[0].Values[0]), nil
 }
 
 // isReplicaInStandbyList checks if the replica is in the primary's synchronous standby list
