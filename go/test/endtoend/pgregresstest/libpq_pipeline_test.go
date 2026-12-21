@@ -25,7 +25,7 @@ import (
 )
 
 // upstreamProbes is the part of libpq_pipeline.c that rewriteLibpqPipelineProbes
-// changes, as REL_17_6 has it.
+// changes, as REL_17_12 has it.
 const upstreamProbes = "\t\tif (state != NULL)\n" +
 	"\t\t\tres = PQexecParams(monitorConn,\n" +
 	"\t\t\t\t\t\t\t   \"SELECT count(*) FROM pg_stat_activity WHERE \"\n" +

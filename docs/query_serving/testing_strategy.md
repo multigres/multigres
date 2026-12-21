@@ -14,7 +14,7 @@ test file, masks a column, or accepts a divergence, it is documented below.
 | -------------- | ------: | ----------------------------------------------------------------------------------------- |
 | Regression     | 222/222 | Every file in PostgreSQL 17's core `pg_regress` schedule.                                 |
 | Isolation      | 117/117 | Every `pg_isolation_regress` concurrency test.                                            |
-| libpq Pipeline |   11/12 | Every `libpq_pipeline` test; `prepared` is a [tracked gap](#5-tracked-gaps-not-accepted). |
+| libpq Pipeline |   12/13 | Every `libpq_pipeline` test; `prepared` is a [tracked gap](#5-tracked-gaps-not-accepted). |
 | Contrib        | 103/103 | Bundled contrib-extension suites (`hstore`, `citext`, `pgcrypto`, …).                     |
 | External       | 539/539 | Out-of-tree extensions run through their own suites (`postgis`, `pgtap`, …).              |
 
@@ -128,8 +128,8 @@ re-compares. Every result is therefore one of three buckets:
   patch describing a divergence we accept. Counted as a pass.
 - **`fail`** - output differs in a way no patch explains. A genuine residual.
 
-There are **127 committed patch files** today (66 core, 4 contrib, 48 external,
-6 isolation, 3 libpq pipeline); a meaningful share of every suite is
+There are **130 committed patch files** today (68 core, 4 contrib, 48 external,
+7 isolation, 3 libpq pipeline); a meaningful share of every suite is
 `pass`-with-patch. Those files _are_ the reviewable list of divergences -
 [Known divergences](#known-divergences-the-complete-list) is their inventory.
 
@@ -157,7 +157,7 @@ patch is reviewed like any other diff.
 - **Every safety/security divergence patch carries a `# Known divergence (by
 design)` preamble** _(review)_ naming the blocked capability and any
   deterministic fallout. Comment lines are stripped before the diff applies, so
-  the preamble never affects matching. All 127 patches currently carry a
+  the preamble never affects matching. All 130 patches currently carry a
   preamble.
 - **Pooling-caused differences must be stable across ≥3 consecutive runs**
   _(review)_ before acceptance - a flaky difference is a bug, not a divergence.
@@ -755,7 +755,7 @@ for the eager-parse wire contract.
 A full green across regression, isolation, libpq_pipeline, contrib, and external
 means every PostgreSQL test we run either matches upstream exactly or matches a
 difference we have deliberately reviewed and written down - and this document,
-together with the 127 patch files, is that written record in full. It is not a claim that
+together with the 130 patch files, is that written record in full. It is not a claim that
 multigres is indistinguishable from PostgreSQL. The blocked-by-design operations,
 the cosmetic and pooling divergences, and the tracked limitations above are the
 honest boundary of the product, and the patch pipeline exists precisely so that
