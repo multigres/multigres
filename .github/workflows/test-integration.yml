@@ -153,6 +153,10 @@ jobs:
           AWS_ACCESS_KEY_ID: test-access-key
           AWS_SECRET_ACCESS_KEY: test-secret-key
           MULTIGRES_E2E_TOPOLOGY: ${{ matrix.topology }}
+          # The local provisioner only accepts the supported major (17). On
+          # the jobs for newer majors, this test-only hook makes it require
+          # the major under test instead.
+          MULTIGRES_TEST_POSTGRES_MAJOR: ${{ matrix.postgres != '17' && matrix.postgres || '' }}
           TEST_PACKAGES: ${{ matrix.packages }}
           SKIP_PACKAGES: ${{ matrix.skip_packages }}
           SHARD: ${{ matrix.shard }}
