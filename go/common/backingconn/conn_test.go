@@ -267,7 +267,7 @@ func TestForPooler(t *testing.T) {
 		reason string
 	}{
 		"a parameter the pooler does not carry": {
-			func(c *Conn) { c.Params = map[string]string{"connect_timeout": "5"} }, "parameter connect_timeout is not supported; a backing connection carries only",
+			func(c *Conn) { c.Params = map[string]string{"connect_timeout": "5"} }, "parameter connect_timeout is not supported; a foreign tablegroup's connection carries only",
 		},
 		"two servers": {func(c *Conn) { c.Hosts, c.Ports = []string{"a", "b"}, []int{1, 2} }, "more than one server"},
 		"not valid":   {func(c *Conn) { c.Password = "" }, "password is required"},

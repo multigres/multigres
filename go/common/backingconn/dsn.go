@@ -46,8 +46,8 @@ import (
 //   - a value that is not valid UTF-8 without NUL, where libpq stops reading at a NUL;
 //   - an empty sslmode or sslnegotiation, which a lenient parser would drop.
 //
-// A libpq parameter that a backing connection does not carry (sslcert, options, hostaddr, ...) is
-// kept in Conn.Params, not dropped: dropping one could weaken the connection or send it to
+// A libpq parameter with no field of its own in Conn (sslcert, options, hostaddr, ...) is kept
+// in Conn.Params, not dropped: dropping one could weaken the connection or send it to
 // another server. Whether a connection that has any is usable is for the caller to decide
 // (Conn.ForPooler refuses it; the migrator passes it on to its own client).
 //

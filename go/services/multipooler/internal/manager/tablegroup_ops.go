@@ -332,7 +332,7 @@ func (pm *MultipoolerManager) createTableGroup(ctx context.Context, c *tableGrou
 		// Resolved under the catalog lock, so a refused connection writes nothing.
 		var connectionID int64
 		if c.foreign() {
-			id, err := pm.resolveBackingConnection(ctx, tx, c.connection, c.callerRole)
+			id, err := pm.resolveForeignConnection(ctx, tx, c.connection, c.callerRole)
 			if err != nil {
 				return catalogNoSnapshotChange, err
 			}
@@ -558,25 +558,25 @@ func checkConnectionUnused(ctx context.Context, tx executor.InternalTx, connecti
 		"connection %q already serves foreign tablegroup %q", connection, other)
 }
 
-// selectBackingConnectionSQL reads a connection by name ($1) for a foreign
+// selectForeignConnectionSQL reads a connection by name ($1) for a foreign
 // tablegroup, locked against deletion until the transaction ends.
-const selectBackingConnectionSQL = "SELECT connection_id, owner_role, coalesce(conninfo::text, '') " +
+const selectForeignConnectionSQL = "SELECT connection_id, owner_role, coalesce(conninfo::text, '') " +
 	"FROM multigres.connections WHERE name = $1 FOR KEY SHARE"
 
-// resolveBackingConnection returns the id of the named connection if the
+// resolveForeignConnection returns the id of the named connection if the
 // caller may use it, a pooler can front it (as GetBackingConnection serves
 // it) and it serves this cluster's database: the foreign tablegroup's pooler
 // would refuse to start on any of the last two. A connection the caller may
 // not use is reported as not existing, as the migrator's connection
 // operations report it, so its name cannot be probed; that check comes first,
 // so nothing about the connection is revealed to such a caller.
-func (pm *MultipoolerManager) resolveBackingConnection(ctx context.Context, tx executor.InternalTx, name, callerRole string) (int64, error) {
+func (pm *MultipoolerManager) resolveForeignConnection(ctx context.Context, tx executor.InternalTx, name, callerRole string) (int64, error) {
 	notFound := mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "connection %q does not exist", name)
 	// FOR KEY SHARE holds the row until the transaction ends: a DropConnection
 	// does not take the catalog_state lock, and without it could delete the
-	// row between this read and the insert of the shard that references it,
-	// which would then fail on the foreign key.
-	res, err := tx.QueryArgs(ctx, selectBackingConnectionSQL, name)
+	// row between this read and the insert of the multigres.foreign_tablegroup
+	// row that references it, which would then fail on the foreign key.
+	res, err := tx.QueryArgs(ctx, selectForeignConnectionSQL, name)
 	if err != nil {
 		return 0, mterrors.Wrap(err, "failed to look up connection")
 	}
@@ -597,7 +597,7 @@ func (pm *MultipoolerManager) resolveBackingConnection(ctx context.Context, tx e
 			return 0, notFound
 		}
 	}
-	conn, err := backingFromColumns(name, conninfo)
+	conn, err := connectionFromColumns(name, conninfo)
 	if err != nil {
 		return 0, err
 	}

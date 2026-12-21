@@ -128,13 +128,13 @@ func TestAnAnswerIsUsedOnlyIfTheSourceGaveAUsableOne(t *testing.T) {
 	incomplete := *good
 	incomplete.User = ""
 	_, managed, err = fetchConnection(t.Context(), &fakeSource{conn: &incomplete}, 7)
-	require.ErrorIs(t, err, errInvalidBackingConnection, "a connection with no user")
+	require.ErrorIs(t, err, errInvalidConnection, "a connection with no user")
 	require.False(t, managed)
 
 	withCredentials := *good
 	withCredentials.Hosts = []string{"alice@db.example.com"}
 	_, managed, err = fetchConnection(t.Context(), &fakeSource{conn: &withCredentials}, 7)
-	require.ErrorIs(t, err, errInvalidBackingConnection, "credentials in the host")
+	require.ErrorIs(t, err, errInvalidConnection, "credentials in the host")
 	require.False(t, managed)
 
 	_, managed, err = fetchConnection(t.Context(), &fakeSource{err: errors.New("unavailable")}, 7)
@@ -222,9 +222,9 @@ func TestResolveLeadership(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got.mode)
 			if tc.want == unmanaged {
-				require.Same(t, external, got.backing)
+				require.Same(t, external, got.conn)
 			} else {
-				require.Nil(t, got.backing)
+				require.Nil(t, got.conn)
 			}
 			if tc.wantAsked > 0 {
 				require.Equal(t, int64(5), tc.source.asked[0], "asked by the tablegroup id")
@@ -313,7 +313,7 @@ func TestAPoolerWaitsForTheCatalogAndNeverGuessesManaged(t *testing.T) {
 		for name, failure := range map[string]error{
 			"a tablegroup being dropped":       mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup 5 is being dropped"),
 			"a refused request":                status.Error(codes.InvalidArgument, "tablegroup id is required"),
-			"a connection no pooler can front": fmt.Errorf("%w: more than one server", errInvalidBackingConnection),
+			"a connection no pooler can front": fmt.Errorf("%w: more than one server", errInvalidConnection),
 		} {
 			t.Run(name, func(t *testing.T) {
 				source := &fakeSource{err: failure}
@@ -402,14 +402,14 @@ func registeredPoolers(t *testing.T, ts topoclient.Store) []*topoclient.Multipoo
 	return registered
 }
 
-// TestAPoolerRefusesABackingConnectionThatServesAnotherDatabase: the pooler advertises
+// TestAPoolerRefusesAConnectionThatServesAnotherDatabase: the pooler advertises
 // --database to the cluster and dials the connection's, so the two must agree, and a pooler
 // whose connection serves another database refuses to start, before it registers anywhere.
-func TestAPoolerRefusesABackingConnectionThatServesAnotherDatabase(t *testing.T) {
+func TestAPoolerRefusesAConnectionThatServesAnotherDatabase(t *testing.T) {
 	ts, _ := memorytopo.NewServerAndFactory(t.Context(), "zone1")
 	t.Cleanup(func() { _ = ts.Close() })
 	err := initWithCatalog(t, &fakeSource{conn: endpointConn("src", "db.example.com", 5432, "other", "u")}, ts)
-	require.EqualError(t, err, `backing connection "src" serves database "other", which does not match --database "db"`)
+	require.EqualError(t, err, `connection "src" serves database "other", which does not match --database "db"`)
 	require.Empty(t, registeredPoolers(t, ts), "nothing is registered")
 }
 
