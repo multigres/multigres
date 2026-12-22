@@ -120,9 +120,9 @@ const (
 	// MultipoolerManagerListTableGroupsProcedure is the fully-qualified name of the
 	// MultipoolerManager's ListTableGroups RPC.
 	MultipoolerManagerListTableGroupsProcedure = "/multipoolermanager.MultipoolerManager/ListTableGroups"
-	// MultipoolerManagerGetRoutingSnapshotProcedure is the fully-qualified name of the
-	// MultipoolerManager's GetRoutingSnapshot RPC.
-	MultipoolerManagerGetRoutingSnapshotProcedure = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+	// MultipoolerManagerGetShardingCatalogProcedure is the fully-qualified name of the
+	// MultipoolerManager's GetShardingCatalog RPC.
+	MultipoolerManagerGetShardingCatalogProcedure = "/multipoolermanager.MultipoolerManager/GetShardingCatalog"
 	// MultipoolerManagerGetSchemaCatalogProcedure is the fully-qualified name of the
 	// MultipoolerManager's GetSchemaCatalog RPC.
 	MultipoolerManagerGetSchemaCatalogProcedure = "/multipoolermanager.MultipoolerManager/GetSchemaCatalog"
@@ -253,7 +253,7 @@ type MultipoolerManagerClient interface {
 	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *connect.Request[multipoolermanagerdata.UnfenceScopesRequest]) (*connect.Response[multipoolermanagerdata.UnfenceScopesResponse], error)
 	// RefreshCatalog makes this pooler read its database's catalog snapshot
-	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+	// from the catalog primary (GetShardingCatalog; the catalog primary reads
 	// its own catalog) and apply what it holds for the pooler: the admission
 	// fences on its scope (its whole tablegroup, or its shard), and the
 	// plan_epoch, below which it refuses new requests with MTF03. A catalog
@@ -361,14 +361,14 @@ type MultipoolerManagerClient interface {
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
 	// missing tablegroup is never a removal signal.
 	ListTableGroups(context.Context, *connect.Request[multipoolermanagerdata.ListTableGroupsRequest]) (*connect.Response[multipoolermanagerdata.ListTableGroupsResponse], error)
-	// GetRoutingSnapshot returns the whole sharding catalog, every tablegroup
+	// GetShardingCatalog returns the whole sharding catalog, every tablegroup
 	// state included, read in one transaction, or a note that the caller's copy
 	// at since_version is still current. Gateways keep the result cached and
 	// call it again when the health stream reports a newer routing_version.
 	// A pooler of the catalog shard that is not its elected primary answers
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
-	GetRoutingSnapshot(context.Context, *connect.Request[multipoolermanagerdata.GetRoutingSnapshotRequest]) (*connect.Response[multipoolermanagerdata.GetRoutingSnapshotResponse], error)
+	GetShardingCatalog(context.Context, *connect.Request[multipoolermanagerdata.GetShardingCatalogRequest]) (*connect.Response[multipoolermanagerdata.GetShardingCatalogResponse], error)
 	// GetSchemaCatalog returns the user schema of this pooler's database: every
 	// relation the schema token covers, with its columns, indexes and
 	// constraints, together with the schema token of the same read. Gateways
@@ -558,10 +558,10 @@ func NewMultipoolerManagerClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerManagerMethods.ByName("ListTableGroups")),
 			connect.WithClientOptions(opts...),
 		),
-		getRoutingSnapshot: connect.NewClient[multipoolermanagerdata.GetRoutingSnapshotRequest, multipoolermanagerdata.GetRoutingSnapshotResponse](
+		getShardingCatalog: connect.NewClient[multipoolermanagerdata.GetShardingCatalogRequest, multipoolermanagerdata.GetShardingCatalogResponse](
 			httpClient,
-			baseURL+MultipoolerManagerGetRoutingSnapshotProcedure,
-			connect.WithSchema(multipoolerManagerMethods.ByName("GetRoutingSnapshot")),
+			baseURL+MultipoolerManagerGetShardingCatalogProcedure,
+			connect.WithSchema(multipoolerManagerMethods.ByName("GetShardingCatalog")),
 			connect.WithClientOptions(opts...),
 		),
 		getSchemaCatalog: connect.NewClient[multipoolermanagerdata.GetSchemaCatalogRequest, multipoolermanagerdata.GetSchemaCatalogResponse](
@@ -605,7 +605,7 @@ type multipoolerManagerClient struct {
 	dropTableGroup             *connect.Client[multipoolermanagerdata.DropTableGroupRequest, multipoolermanagerdata.DropTableGroupResponse]
 	dropForeignTableGroup      *connect.Client[multipoolermanagerdata.DropForeignTableGroupRequest, multipoolermanagerdata.DropForeignTableGroupResponse]
 	listTableGroups            *connect.Client[multipoolermanagerdata.ListTableGroupsRequest, multipoolermanagerdata.ListTableGroupsResponse]
-	getRoutingSnapshot         *connect.Client[multipoolermanagerdata.GetRoutingSnapshotRequest, multipoolermanagerdata.GetRoutingSnapshotResponse]
+	getShardingCatalog         *connect.Client[multipoolermanagerdata.GetShardingCatalogRequest, multipoolermanagerdata.GetShardingCatalogResponse]
 	getSchemaCatalog           *connect.Client[multipoolermanagerdata.GetSchemaCatalogRequest, multipoolermanagerdata.GetSchemaCatalogResponse]
 	managerHealthStream        *connect.Client[multipoolermanagerdata.ManagerHealthStreamClientMessage, multipoolermanagerdata.ManagerHealthStreamResponse]
 }
@@ -731,9 +731,9 @@ func (c *multipoolerManagerClient) ListTableGroups(ctx context.Context, req *con
 	return c.listTableGroups.CallUnary(ctx, req)
 }
 
-// GetRoutingSnapshot calls multipoolermanager.MultipoolerManager.GetRoutingSnapshot.
-func (c *multipoolerManagerClient) GetRoutingSnapshot(ctx context.Context, req *connect.Request[multipoolermanagerdata.GetRoutingSnapshotRequest]) (*connect.Response[multipoolermanagerdata.GetRoutingSnapshotResponse], error) {
-	return c.getRoutingSnapshot.CallUnary(ctx, req)
+// GetShardingCatalog calls multipoolermanager.MultipoolerManager.GetShardingCatalog.
+func (c *multipoolerManagerClient) GetShardingCatalog(ctx context.Context, req *connect.Request[multipoolermanagerdata.GetShardingCatalogRequest]) (*connect.Response[multipoolermanagerdata.GetShardingCatalogResponse], error) {
+	return c.getShardingCatalog.CallUnary(ctx, req)
 }
 
 // GetSchemaCatalog calls multipoolermanager.MultipoolerManager.GetSchemaCatalog.
@@ -869,7 +869,7 @@ type MultipoolerManagerHandler interface {
 	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *connect.Request[multipoolermanagerdata.UnfenceScopesRequest]) (*connect.Response[multipoolermanagerdata.UnfenceScopesResponse], error)
 	// RefreshCatalog makes this pooler read its database's catalog snapshot
-	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+	// from the catalog primary (GetShardingCatalog; the catalog primary reads
 	// its own catalog) and apply what it holds for the pooler: the admission
 	// fences on its scope (its whole tablegroup, or its shard), and the
 	// plan_epoch, below which it refuses new requests with MTF03. A catalog
@@ -977,14 +977,14 @@ type MultipoolerManagerHandler interface {
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
 	// missing tablegroup is never a removal signal.
 	ListTableGroups(context.Context, *connect.Request[multipoolermanagerdata.ListTableGroupsRequest]) (*connect.Response[multipoolermanagerdata.ListTableGroupsResponse], error)
-	// GetRoutingSnapshot returns the whole sharding catalog, every tablegroup
+	// GetShardingCatalog returns the whole sharding catalog, every tablegroup
 	// state included, read in one transaction, or a note that the caller's copy
 	// at since_version is still current. Gateways keep the result cached and
 	// call it again when the health stream reports a newer routing_version.
 	// A pooler of the catalog shard that is not its elected primary answers
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
-	GetRoutingSnapshot(context.Context, *connect.Request[multipoolermanagerdata.GetRoutingSnapshotRequest]) (*connect.Response[multipoolermanagerdata.GetRoutingSnapshotResponse], error)
+	GetShardingCatalog(context.Context, *connect.Request[multipoolermanagerdata.GetShardingCatalogRequest]) (*connect.Response[multipoolermanagerdata.GetShardingCatalogResponse], error)
 	// GetSchemaCatalog returns the user schema of this pooler's database: every
 	// relation the schema token covers, with its columns, indexes and
 	// constraints, together with the schema token of the same read. Gateways
@@ -1170,10 +1170,10 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 		connect.WithSchema(multipoolerManagerMethods.ByName("ListTableGroups")),
 		connect.WithHandlerOptions(opts...),
 	)
-	multipoolerManagerGetRoutingSnapshotHandler := connect.NewUnaryHandler(
-		MultipoolerManagerGetRoutingSnapshotProcedure,
-		svc.GetRoutingSnapshot,
-		connect.WithSchema(multipoolerManagerMethods.ByName("GetRoutingSnapshot")),
+	multipoolerManagerGetShardingCatalogHandler := connect.NewUnaryHandler(
+		MultipoolerManagerGetShardingCatalogProcedure,
+		svc.GetShardingCatalog,
+		connect.WithSchema(multipoolerManagerMethods.ByName("GetShardingCatalog")),
 		connect.WithHandlerOptions(opts...),
 	)
 	multipoolerManagerGetSchemaCatalogHandler := connect.NewUnaryHandler(
@@ -1238,8 +1238,8 @@ func NewMultipoolerManagerHandler(svc MultipoolerManagerHandler, opts ...connect
 			multipoolerManagerDropForeignTableGroupHandler.ServeHTTP(w, r)
 		case MultipoolerManagerListTableGroupsProcedure:
 			multipoolerManagerListTableGroupsHandler.ServeHTTP(w, r)
-		case MultipoolerManagerGetRoutingSnapshotProcedure:
-			multipoolerManagerGetRoutingSnapshotHandler.ServeHTTP(w, r)
+		case MultipoolerManagerGetShardingCatalogProcedure:
+			multipoolerManagerGetShardingCatalogHandler.ServeHTTP(w, r)
 		case MultipoolerManagerGetSchemaCatalogProcedure:
 			multipoolerManagerGetSchemaCatalogHandler.ServeHTTP(w, r)
 		case MultipoolerManagerManagerHealthStreamProcedure:
@@ -1349,8 +1349,8 @@ func (UnimplementedMultipoolerManagerHandler) ListTableGroups(context.Context, *
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.ListTableGroups is not implemented"))
 }
 
-func (UnimplementedMultipoolerManagerHandler) GetRoutingSnapshot(context.Context, *connect.Request[multipoolermanagerdata.GetRoutingSnapshotRequest]) (*connect.Response[multipoolermanagerdata.GetRoutingSnapshotResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.GetRoutingSnapshot is not implemented"))
+func (UnimplementedMultipoolerManagerHandler) GetShardingCatalog(context.Context, *connect.Request[multipoolermanagerdata.GetShardingCatalogRequest]) (*connect.Response[multipoolermanagerdata.GetShardingCatalogResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolermanager.MultipoolerManager.GetShardingCatalog is not implemented"))
 }
 
 func (UnimplementedMultipoolerManagerHandler) GetSchemaCatalog(context.Context, *connect.Request[multipoolermanagerdata.GetSchemaCatalogRequest]) (*connect.Response[multipoolermanagerdata.GetSchemaCatalogResponse], error) {

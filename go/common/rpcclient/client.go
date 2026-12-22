@@ -219,9 +219,9 @@ type MultipoolerClient interface {
 	// Manager Service Methods - Sharding Catalog
 	//
 
-	// GetRoutingSnapshot reads the sharding catalog snapshot from the catalog
+	// GetShardingCatalog reads the sharding catalog snapshot from the catalog
 	// primary pooler.
-	GetRoutingSnapshot(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error)
+	GetShardingCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error)
 
 	// FenceScopes raises an operation's admission fences on a list of scopes
 	// on the catalog primary pooler.

@@ -3709,11 +3709,11 @@ export class TableGroup extends Message<TableGroup> {
 }
 
 /**
- * GetRoutingSnapshotRequest asks the catalog primary for the sharding catalog.
+ * GetShardingCatalogRequest asks the catalog primary for the sharding catalog.
  *
- * @generated from message multipoolermanagerdata.GetRoutingSnapshotRequest
+ * @generated from message multipoolermanagerdata.GetShardingCatalogRequest
  */
-export class GetRoutingSnapshotRequest extends Message<GetRoutingSnapshotRequest> {
+export class GetShardingCatalogRequest extends Message<GetShardingCatalogRequest> {
   /**
    * since_version is the routing_version of the snapshot the caller holds.
    * When the catalog is still at that version the response says so instead of
@@ -3733,37 +3733,37 @@ export class GetRoutingSnapshotRequest extends Message<GetRoutingSnapshotRequest
    */
   sinceConsensusRule?: RuleNumber;
 
-  constructor(data?: PartialMessage<GetRoutingSnapshotRequest>) {
+  constructor(data?: PartialMessage<GetShardingCatalogRequest>) {
     super();
     proto3.util.initPartial(data, this);
   }
 
   static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "multipoolermanagerdata.GetRoutingSnapshotRequest";
+  static readonly typeName = "multipoolermanagerdata.GetShardingCatalogRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "since_version", kind: "scalar", T: 3 /* ScalarType.INT64 */, opt: true },
     { no: 2, name: "since_consensus_rule", kind: "message", T: RuleNumber },
   ]);
 
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetRoutingSnapshotRequest {
-    return new GetRoutingSnapshotRequest().fromBinary(bytes, options);
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetShardingCatalogRequest {
+    return new GetShardingCatalogRequest().fromBinary(bytes, options);
   }
 
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetRoutingSnapshotRequest {
-    return new GetRoutingSnapshotRequest().fromJson(jsonValue, options);
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetShardingCatalogRequest {
+    return new GetShardingCatalogRequest().fromJson(jsonValue, options);
   }
 
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetRoutingSnapshotRequest {
-    return new GetRoutingSnapshotRequest().fromJsonString(jsonString, options);
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetShardingCatalogRequest {
+    return new GetShardingCatalogRequest().fromJsonString(jsonString, options);
   }
 
-  static equals(a: GetRoutingSnapshotRequest | PlainMessage<GetRoutingSnapshotRequest> | undefined, b: GetRoutingSnapshotRequest | PlainMessage<GetRoutingSnapshotRequest> | undefined): boolean {
-    return proto3.util.equals(GetRoutingSnapshotRequest, a, b);
+  static equals(a: GetShardingCatalogRequest | PlainMessage<GetShardingCatalogRequest> | undefined, b: GetShardingCatalogRequest | PlainMessage<GetShardingCatalogRequest> | undefined): boolean {
+    return proto3.util.equals(GetShardingCatalogRequest, a, b);
   }
 }
 
 /**
- * GetRoutingSnapshotResponse is the catalog's current snapshot, or a note that
+ * GetShardingCatalogResponse is the catalog's current snapshot, or a note that
  * the caller's is still current.
  *
  * Snapshots are ordered by (consensus_rule, routing_version), not by version
@@ -3773,9 +3773,9 @@ export class GetRoutingSnapshotRequest extends Message<GetRoutingSnapshotRequest
  * higher rule, so a snapshot from a higher rule supersedes any from a lower
  * one, whatever their versions. Within one rule, versions only grow.
  *
- * @generated from message multipoolermanagerdata.GetRoutingSnapshotResponse
+ * @generated from message multipoolermanagerdata.GetShardingCatalogResponse
  */
-export class GetRoutingSnapshotResponse extends Message<GetRoutingSnapshotResponse> {
+export class GetShardingCatalogResponse extends Message<GetShardingCatalogResponse> {
   /**
    * unchanged is set when the catalog's routing_version and this primary's
    * consensus_rule equal the request's since_version and
@@ -3813,13 +3813,13 @@ export class GetRoutingSnapshotResponse extends Message<GetRoutingSnapshotRespon
    */
   consensusRule?: RuleNumber;
 
-  constructor(data?: PartialMessage<GetRoutingSnapshotResponse>) {
+  constructor(data?: PartialMessage<GetShardingCatalogResponse>) {
     super();
     proto3.util.initPartial(data, this);
   }
 
   static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "multipoolermanagerdata.GetRoutingSnapshotResponse";
+  static readonly typeName = "multipoolermanagerdata.GetShardingCatalogResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "unchanged", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 2, name: "routing_version", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
@@ -3828,20 +3828,20 @@ export class GetRoutingSnapshotResponse extends Message<GetRoutingSnapshotRespon
     { no: 5, name: "consensus_rule", kind: "message", T: RuleNumber },
   ]);
 
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetRoutingSnapshotResponse {
-    return new GetRoutingSnapshotResponse().fromBinary(bytes, options);
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetShardingCatalogResponse {
+    return new GetShardingCatalogResponse().fromBinary(bytes, options);
   }
 
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetRoutingSnapshotResponse {
-    return new GetRoutingSnapshotResponse().fromJson(jsonValue, options);
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetShardingCatalogResponse {
+    return new GetShardingCatalogResponse().fromJson(jsonValue, options);
   }
 
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetRoutingSnapshotResponse {
-    return new GetRoutingSnapshotResponse().fromJsonString(jsonString, options);
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetShardingCatalogResponse {
+    return new GetShardingCatalogResponse().fromJsonString(jsonString, options);
   }
 
-  static equals(a: GetRoutingSnapshotResponse | PlainMessage<GetRoutingSnapshotResponse> | undefined, b: GetRoutingSnapshotResponse | PlainMessage<GetRoutingSnapshotResponse> | undefined): boolean {
-    return proto3.util.equals(GetRoutingSnapshotResponse, a, b);
+  static equals(a: GetShardingCatalogResponse | PlainMessage<GetShardingCatalogResponse> | undefined, b: GetShardingCatalogResponse | PlainMessage<GetShardingCatalogResponse> | undefined): boolean {
+    return proto3.util.equals(GetShardingCatalogResponse, a, b);
   }
 }
 
@@ -4035,7 +4035,7 @@ export class FenceScopesRequest extends Message<FenceScopesRequest> {
 
   /**
    * expected_routing_version is the routing version the change is based on,
-   * as GetRoutingSnapshot returned it. It is checked only when the call has a
+   * as GetShardingCatalog returned it. It is checked only when the call has a
    * fence to insert: a call whose every scope the operation already holds,
    * FENCED or still FENCING, succeeds or resumes whatever its value.
    *

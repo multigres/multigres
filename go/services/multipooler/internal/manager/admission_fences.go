@@ -57,7 +57,7 @@ import (
 // The catalog is never fenced against itself. The fence gate guards only
 // application work, which reaches postgres through the query service's
 // StartRequest; every catalog read and write here (FenceScopes, UnfenceScopes,
-// GetRoutingSnapshot, the tablegroup loop, a pooler reading its own fences)
+// GetShardingCatalog, the tablegroup loop, a pooler reading its own fences)
 // goes through the internal query service, which never consults the gate. So
 // fencing the catalog shard closes it to applications without blocking the
 // writes that lift the fence; routing catalog access through the admitted

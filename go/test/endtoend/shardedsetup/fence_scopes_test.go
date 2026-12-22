@@ -99,7 +99,7 @@ func (env *fenceEnv) unfenceAll(t *testing.T) {
 
 func (env *fenceEnv) snapshot(ctx context.Context, t *testing.T) *shardingcatalog.Snapshot {
 	t.Helper()
-	resp, err := env.manager.GetRoutingSnapshot(ctx, &mdpb.GetRoutingSnapshotRequest{})
+	resp, err := env.manager.GetShardingCatalog(ctx, &mdpb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	snap, err := shardingcatalog.New(resp.GetSnapshot())
 	require.NoError(t, err)

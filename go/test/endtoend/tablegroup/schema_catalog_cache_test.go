@@ -310,12 +310,12 @@ func TestSchemaCatalogCacheDisabled(t *testing.T) {
 	require.Eventually(t, func() bool {
 		metrics = utils.ScrapeMetrics(t, setup.MetricsPorts[setup.PrimaryName])
 		_, _, ok := readGatewayCatalog(t, setup)
-		return ok && strings.Contains(metrics, "GetRoutingSnapshot")
-	}, catalogPickupTimeout, 200*time.Millisecond, "the pooler's metrics never showed the gateway's GetRoutingSnapshot")
+		return ok && strings.Contains(metrics, "GetShardingCatalog")
+	}, catalogPickupTimeout, 200*time.Millisecond, "the pooler's metrics never showed the gateway's GetShardingCatalog")
 
 	time.Sleep(10 * schemaCatalogTokenInterval)
 	metrics = utils.ScrapeMetrics(t, setup.MetricsPorts[setup.PrimaryName])
-	assert.Contains(t, metrics, "GetRoutingSnapshot")
+	assert.Contains(t, metrics, "GetShardingCatalog")
 	assert.NotContains(t, metrics, "GetSchemaCatalog", "the gateway called GetSchemaCatalog with the cache disabled")
 
 	resp, err := getSchemaCatalogEndpoint(t, setup)

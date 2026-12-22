@@ -107,9 +107,9 @@ func readGatewayCatalogAt(t *testing.T, setup *shardsetup.ShardSetup) (version i
 	return 0, "", nil, false
 }
 
-func getRoutingSnapshot(t *testing.T, manager multipoolermanagerpb.MultipoolerManagerClient, since *int64, sinceRule *clustermetadatapb.RuleNumber) *multipoolermanagerdatapb.GetRoutingSnapshotResponse {
+func getShardingCatalog(t *testing.T, manager multipoolermanagerpb.MultipoolerManagerClient, since *int64, sinceRule *clustermetadatapb.RuleNumber) *multipoolermanagerdatapb.GetShardingCatalogResponse {
 	t.Helper()
-	resp, err := manager.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{SinceVersion: since, SinceConsensusRule: sinceRule})
+	resp, err := manager.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{SinceVersion: since, SinceConsensusRule: sinceRule})
 	require.NoError(t, err)
 	return resp
 }
@@ -139,7 +139,7 @@ func TestRoutingSnapshot(t *testing.T) {
 	var freshVersion int64
 	var firstRule *clustermetadatapb.RuleNumber
 	t.Run("a fresh catalog is the default tablegroup", func(t *testing.T) {
-		resp := getRoutingSnapshot(t, primary.Manager, nil, nil)
+		resp := getShardingCatalog(t, primary.Manager, nil, nil)
 		require.False(t, resp.GetUnchanged())
 		firstRule = resp.GetConsensusRule()
 		require.NotNil(t, firstRule, "the snapshot is stamped with the primary's consensus rule")
@@ -156,13 +156,13 @@ func TestRoutingSnapshot(t *testing.T) {
 		_, err := shardingcatalog.New(snap)
 		require.NoError(t, err, "the served snapshot validates")
 
-		again := getRoutingSnapshot(t, primary.Manager, &freshVersion, firstRule)
+		again := getShardingCatalog(t, primary.Manager, &freshVersion, firstRule)
 		assert.True(t, again.GetUnchanged())
 		assert.Nil(t, again.GetSnapshot())
 
 		replica := setup.NewClient(t, replicaName(t, setup))
 		defer replica.Close()
-		_, err = replica.Manager.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+		_, err = replica.Manager.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 		requireCode(t, err, codes.Unavailable)
 
 		require.Eventually(t, func() bool {
@@ -244,10 +244,10 @@ func TestRoutingSnapshot(t *testing.T) {
 		client := setup.NewClient(t, newPrimaryName)
 		defer client.Close()
 
-		var resp *multipoolermanagerdatapb.GetRoutingSnapshotResponse
+		var resp *multipoolermanagerdatapb.GetShardingCatalogResponse
 		require.Eventually(t, func() bool {
 			var err error
-			resp, err = client.Manager.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+			resp, err = client.Manager.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 			return err == nil
 		}, utils.ScaleTimeout(60*time.Second), 500*time.Millisecond, "the new primary never served a snapshot")
 		assert.GreaterOrEqual(t, resp.GetRoutingVersion(), createdVersion)
