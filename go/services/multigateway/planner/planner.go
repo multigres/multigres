@@ -17,6 +17,7 @@
 package planner
 
 import (
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -131,8 +132,9 @@ func (p *Planner) admitsFailoverSlots() bool {
 // builders, which fold them into the plan they produce. Grouping them keeps
 // builder signatures stable as new signals are added; the zero value means "no
 // special routing". Planning does not depend on the query protocol: the plan
-// cache is shared across the simple and extended protocols (keyed only by
-// database + normalized SQL), and protocol differences live in a plan's
+// cache is shared across the simple and extended protocols (keyed by database,
+// normalized SQL and how the search path resolves names, see
+// Routing.CacheKey), and protocol differences live in a plan's
 // PortalStreamExecute vs StreamExecute, never in its content.
 type PlanOptions struct {
 	// PinForAdvisoryLock indicates the statement acquires a session-level
@@ -164,6 +166,20 @@ type PlanOptions struct {
 	// Derived by Plan from analysis.NeedsCurrentSettingRewrite so the routing
 	// builders can gate the rewrite without re-walking the tree.
 	RewriteCurrentSetting bool
+
+	// Routing is the catalog snapshot and search path the statement is routed
+	// against (see Routing). Unlike the fields above it is an input, set by the
+	// caller, and it is set on the cacheable path too: a cached plan is valid
+	// only for the plan_epoch of the snapshot it was built against, and the
+	// plan cache key carries how the search path resolves names
+	// (Routing.CacheKey). The zero value routes everything to the default
+	// tablegroup.
+	Routing Routing
+
+	// target is where the statement is sent. Plan resolves it from Routing
+	// before dispatch; the zero value is the fallback target (see
+	// Planner.target).
+	target routeTarget
 
 	// State is the connection's session state. It exists for planning
 	// functions whose plan shape depends on per-connection runtime state
@@ -244,7 +260,7 @@ func (p *Planner) Plan(
 	// forwards the rewritten SQL in place of the client's prepared statement.
 	// An EXECUTE argument that is itself a bound parameter ($N) is rejected,
 	// since arguments are substituted at plan time without the portal's values.
-	if unwrappedPlan, err := p.tryUnwrapWrappedExecute(sql, stmt, conn); err != nil {
+	if unwrappedPlan, err := p.tryUnwrapWrappedExecute(sql, stmt, conn, opts.Routing); err != nil {
 		return nil, err
 	} else if unwrappedPlan != nil {
 		// A wrapped CREATE UNLOGGED TABLE ... AS EXECUTE returns here before the
@@ -275,6 +291,12 @@ func (p *Planner) Plan(
 		}
 	}
 
+	// Resolve where the statement runs from the tables it names. Statements
+	// that keep a path of their own (see routesByTables) get the fallback.
+	if opts.target, err = p.targetFor(stmt, conn, opts.Routing); err != nil {
+		return nil, err
+	}
+
 	// Dispatch to appropriate planner function based on statement type
 	// This follows PostgreSQL's utility.c pattern with switch on node tag
 	var plan *engine.Plan
@@ -284,7 +306,7 @@ func (p *Planner) Plan(
 		plan, err = p.planVariableSetStmt(sql, stmt.(*ast.VariableSetStmt), conn, opts.State)
 
 	case ast.T_CopyStmt:
-		plan, err = p.planCopyStmt(sql, stmt.(*ast.CopyStmt))
+		plan, err = p.planCopyStmt(sql, stmt.(*ast.CopyStmt), opts)
 
 	case ast.T_TransactionStmt:
 		plan, err = p.planTransactionStmt(sql, stmt.(*ast.TransactionStmt))
@@ -298,10 +320,10 @@ func (p *Planner) Plan(
 		plan, err = p.planMigrationDDL(sql, stmt)
 
 	case ast.T_PrepareStmt:
-		plan, err = p.planPrepareStmt(sql, stmt.(*ast.PrepareStmt))
+		plan, err = p.planPrepareStmt(sql, stmt.(*ast.PrepareStmt), opts)
 
 	case ast.T_ExecuteStmt:
-		plan, err = p.planExecuteStmt(sql, stmt.(*ast.ExecuteStmt), conn, opts.State)
+		plan, err = p.planExecuteStmt(sql, stmt.(*ast.ExecuteStmt), conn, opts)
 
 	case ast.T_DeallocateStmt:
 		plan, err = p.planDeallocateStmt(sql, stmt.(*ast.DeallocateStmt))
@@ -323,7 +345,7 @@ func (p *Planner) Plan(
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
 			}
-			return p.planTempTableCreation(sql, conn)
+			return p.planTempTableCreation(sql, opts)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
@@ -332,7 +354,7 @@ func (p *Planner) Plan(
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
 			}
-			return p.planTempTableCreation(sql, conn)
+			return p.planTempTableCreation(sql, opts)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
@@ -343,7 +365,7 @@ func (p *Planner) Plan(
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
 			}
-			return p.planTempTableCreation(sql, conn)
+			return p.planTempTableCreation(sql, opts)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
@@ -353,7 +375,7 @@ func (p *Planner) Plan(
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
 			}
-			return p.planTempTableCreation(sql, conn)
+			return p.planTempTableCreation(sql, opts)
 		}
 		// multigres.stat_migration is a real Postgres view, so any query against it
 		// would also resolve correctly through ordinary routing; the bypass below is
@@ -376,7 +398,7 @@ func (p *Planner) Plan(
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
 			}
-			return p.planTempTableCreation(sql, conn)
+			return p.planTempTableCreation(sql, opts)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
@@ -386,7 +408,7 @@ func (p *Planner) Plan(
 			if err := p.noClusterView(sql, stmt); err != nil {
 				return nil, err
 			}
-			return p.planHoldCursorDeclare(sql, dcs)
+			return p.planHoldCursorDeclare(sql, dcs, opts)
 		}
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
@@ -420,10 +442,25 @@ func (p *Planner) Plan(
 
 	p.maybeWrapStatementWarning(sql, stmt, plan)
 
+	plan.ExecInfo.BoundTarget = boundToTarget(opts.target, plan.ExecInfo)
 	plan.TablesUsed = ast.ExtractTablesUsed(stmt)
 	plan.Type = planType(plan.Primitive, plan.ExecInfo)
 
 	return plan, nil
+}
+
+// boundToTarget reports whether a statement must run on the target its plan
+// names (see engine.PlanExecInfo.BoundTarget): it names tables, which are
+// there, or it creates or uses session state, which the gateway keeps on the
+// default tablegroup (a temporary table, a WITH HOLD cursor, a session
+// advisory lock, a replication slot, the random seed). NOTIFY is bound where
+// it is planned. Every other statement names nothing that
+// ties it to a shard, and inside a transaction it runs where the transaction
+// does.
+func boundToTarget(target routeTarget, info engine.PlanExecInfo) bool {
+	return target.namesTables ||
+		engine.StatementReservesBackend(info) ||
+		info.RecheckAdvisoryLocks
 }
 
 // maybeWrapStatementWarning prepends a WARNING notice to plan when stmt has
@@ -569,15 +606,37 @@ func checkTempSchemaQualifiedCreate(stmt ast.Stmt) error {
 // planTempTableCreation creates a plan that routes through a reserved
 // connection with ReasonTempTable. The reservation ensures the temp table
 // persists across queries on the same session.
-func (p *Planner) planTempTableCreation(sql string, conn *server.Conn) (*engine.Plan, error) {
+//
+// A temporary table lives on the default tablegroup: the catalog does not
+// place it, so every later statement that names it is sent there. A statement
+// that creates one from tables of another tablegroup is refused.
+func (p *Planner) planTempTableCreation(sql string, opts PlanOptions) (*engine.Plan, error) {
 	p.logger.Debug("planning temp table creation", "sql", sql)
-	plan := engine.NewPlan(sql, engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, nil))
+	target := p.target(opts)
+	if err := p.requireFallbackTableGroup(target, opts.Routing, "a temporary table cannot be created from tables"); err != nil {
+		return nil, err
+	}
+	plan := engine.NewPlan(sql, engine.NewRoute(target.tableGroup, target.shard, sql, nil))
 	// The temp-table reservation is a static property of the plan: it routes as
 	// a plain Route, but ExecInfo.TempTable tells the executor to reserve a
 	// connection with ReasonTempTable.
 	plan.ExecInfo.TempTable = true
+	plan.ExecInfo.BoundTarget = boundToTarget(target, plan.ExecInfo)
 	plan.Type = engine.PlanTypeTempTableRoute
 	return plan, nil
+}
+
+// requireFallbackTableGroup refuses, with 0A000, a statement whose tables are
+// outside the fallback tablegroup when the statement leaves session state
+// behind: later statements that use that state name no table of the
+// tablegroup, so they would be sent to the fallback one and not find it.
+func (p *Planner) requireFallbackTableGroup(target routeTarget, routing Routing, what string) error {
+	fallback, err := p.fallbackTarget(routing)
+	if err != nil || target.tableGroup == fallback.tableGroup {
+		return err
+	}
+	return mterrors.NewFeatureNotSupported(fmt.Sprintf(
+		"%s of tablegroup %q: it is kept on the %q tablegroup", what, target.tableGroup, fallback.tableGroup))
 }
 
 // planHoldCursorDeclare creates a plan for `DECLARE ... WITH HOLD` cursors.
@@ -585,14 +644,22 @@ func (p *Planner) planTempTableCreation(sql string, conn *server.Conn) (*engine.
 // COMMIT; the cursor name is pinned on the reserved backend connection via
 // ReasonPortal so the multipooler does not return the backend to the pool
 // when the surrounding transaction commits.
-func (p *Planner) planHoldCursorDeclare(sql string, stmt *ast.DeclareCursorStmt) (*engine.Plan, error) {
+//
+// The cursor outlives its transaction, and FETCH and CLOSE name no table, so
+// a WITH HOLD cursor over tables outside the default tablegroup is refused.
+func (p *Planner) planHoldCursorDeclare(sql string, stmt *ast.DeclareCursorStmt, opts PlanOptions) (*engine.Plan, error) {
 	p.logger.Debug("planning DECLARE WITH HOLD cursor",
 		"cursor", stmt.PortalName, "sql", sql)
-	route := engine.NewHoldCursorRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt.PortalName)
+	target := p.target(opts)
+	if err := p.requireFallbackTableGroup(target, opts.Routing, "a WITH HOLD cursor cannot read tables"); err != nil {
+		return nil, err
+	}
+	route := engine.NewHoldCursorRoute(target.tableGroup, target.shard, sql, stmt.PortalName)
 	plan := engine.NewPlan(sql, route)
 	// The cursor name to pin is known at plan time, so it rides on the cached
 	// plan's ExecInfo; HoldCursorRoute forwards it to the reservation.
 	plan.ExecInfo.PinPortals = []string{stmt.PortalName}
+	plan.ExecInfo.BoundTarget = boundToTarget(target, plan.ExecInfo)
 	plan.Type = engine.PlanTypeHoldCursorRoute
 	return plan, nil
 }
@@ -630,7 +697,7 @@ func (p *Planner) planDefault(sql string, stmt ast.Stmt, conn *server.Conn, opts
 
 	p.logger.Debug("created default route plan",
 		"plan", plan.String(),
-		"tablegroup", p.defaultTableGroup)
+		"tablegroup", p.target(opts).tableGroup)
 	return plan, nil
 }
 
@@ -674,10 +741,11 @@ func (p *Planner) routePrimitive(sql string, stmt ast.Stmt, opts PlanOptions) (e
 	if err != nil {
 		return nil, err
 	}
+	target := p.target(opts)
 	if !rewrote {
-		return engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt), nil
+		return engine.NewRoute(target.tableGroup, target.shard, sql, stmt), nil
 	}
-	route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, routeAST.SqlString(), routeAST)
+	route := engine.NewRoute(target.tableGroup, target.shard, routeAST.SqlString(), routeAST)
 	if len(reads) > 0 {
 		return engine.NewGatewayManagedValueRoute(route, nil, reads), nil
 	}
@@ -789,6 +857,11 @@ func (p *Planner) planUnlistenStmt(sql string, stmt *ast.UnlistenStmt) (*engine.
 }
 
 // planNotifyStmt routes NOTIFY to the default table group as a regular query.
+// The gateway listens for notifications on the default tablegroup only, so
+// NOTIFY is bound to it: in a transaction that runs on another tablegroup it
+// is refused rather than delivered where nobody listens.
 func (p *Planner) planNotifyStmt(sql string) (*engine.Plan, error) {
-	return engine.NewPlan(sql, engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, nil)), nil
+	plan := engine.NewPlan(sql, engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, nil))
+	plan.ExecInfo.BoundTarget = true
+	return plan, nil
 }

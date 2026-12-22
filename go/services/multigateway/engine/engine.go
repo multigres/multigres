@@ -52,6 +52,19 @@ type PlanExecInfo struct {
 	// PlanExecInfo of its own passes this on.
 	PlanEpoch int64
 
+	// BoundTarget is set when the statement must run on the tablegroup and
+	// shard the request names: it names tables, which are there, or session
+	// state the gateway keeps there. A request without it names nothing that
+	// ties it to a shard (SET LOCAL, SAVEPOINT, SELECT 1, a statement the
+	// gateway synthesizes), and the target it carries is only the fallback.
+	//
+	// It matters inside a transaction, which runs on one shard only, the one
+	// its first statement to reach a pooler opened it on. There a request for
+	// another shard is refused with 0A000 when it is bound to its target, and
+	// runs on the transaction's shard when it is not (see
+	// ScatterConn.transactionTarget).
+	BoundTarget bool
+
 	// TempTable requests a reserved connection with ReasonTempTable. Set by
 	// TempTableRoute for CREATE TEMP / SELECT INTO TEMP.
 	TempTable bool
