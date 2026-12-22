@@ -72,12 +72,19 @@ func TestTableGroupDrop(t *testing.T) {
 	}, provisionTimeout, time.Second, "the creation never completed")
 
 	t.Run("a tablegroup with tables cannot be dropped", func(t *testing.T) {
+		// A table's placement is a plan-time input of the gateway, so a write
+		// to multigres.tablegroup_table advances routing_version and
+		// plan_epoch in the same statement, as every catalog writer must.
+		const advance = "UPDATE multigres.catalog_state SET routing_version = routing_version + 1, plan_epoch = plan_epoch + 1"
 		_, err := primary.Pooler.ExecuteQuery(ctx, fmt.Sprintf(
-			"INSERT INTO multigres.tablegroup_table (schema_name, table_name, tablegroup_id) VALUES ('public', 'orders', %d)", tg.GetTablegroupId()), 1)
+			"WITH placed AS (INSERT INTO multigres.tablegroup_table (schema_name, table_name, tablegroup_id) VALUES ('public', 'orders', %d) RETURNING 1) %s",
+			tg.GetTablegroupId(), advance), 1)
 		require.NoError(t, err)
 		_, err = manager.DropTableGroup(ctx, &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
 		requireCode(t, err, codes.FailedPrecondition)
-		_, err = primary.Pooler.ExecuteQuery(ctx, fmt.Sprintf("DELETE FROM multigres.tablegroup_table WHERE tablegroup_id = %d", tg.GetTablegroupId()), 1)
+		_, err = primary.Pooler.ExecuteQuery(ctx, fmt.Sprintf(
+			"WITH removed AS (DELETE FROM multigres.tablegroup_table WHERE tablegroup_id = %d RETURNING 1) %s",
+			tg.GetTablegroupId(), advance), 1)
 		require.NoError(t, err)
 	})
 
