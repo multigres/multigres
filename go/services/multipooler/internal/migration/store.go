@@ -711,6 +711,35 @@ func (s *Store) GetConnectionByRef(ctx context.Context, ref Ref) (*Connection, e
 	return scanConnection(res.Rows[0])
 }
 
+// selectTableGroupShardsSQL lists the active shards of an active tablegroup,
+// named $1, from the sharding catalog.
+const selectTableGroupShardsSQL = `SELECT s.shard_name FROM multigres.shard s
+	JOIN multigres.tablegroup t ON t.tablegroup_id = s.tablegroup_id
+	WHERE t.name = $1 AND t.state = 'active' AND s.state = 'active'
+	ORDER BY s.shard_name`
+
+// TableGroupShards returns the names of the active shards of the active
+// tablegroup tableGroup, in name order. It returns none when there is no such
+// tablegroup. The sharding catalog is on the catalog shard, where the
+// coordinator runs.
+func (s *Store) TableGroupShards(ctx context.Context, tableGroup string) ([]string, error) {
+	res, err := s.qs.QueryAdminArgs(ctx, selectTableGroupShardsSQL, tableGroup)
+	if err != nil {
+		return nil, fmt.Errorf("read the shards of tablegroup %q: %w", tableGroup, err)
+	}
+	var shards []string
+	if res != nil {
+		for _, row := range res.Rows {
+			var name string
+			if err := executor.ScanRow(row, &name); err != nil {
+				return nil, fmt.Errorf("scan shard: %w", err)
+			}
+			shards = append(shards, name)
+		}
+	}
+	return shards, nil
+}
+
 // ListConnections returns every stored connection, unordered by id for a
 // deterministic listing.
 func (s *Store) ListConnections(ctx context.Context) ([]*Connection, error) {

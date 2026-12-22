@@ -17,10 +17,15 @@ package migration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/mterrors"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
 // These tests drive the coordinator's orchestration through the fakes in
@@ -141,6 +146,61 @@ func TestCreateMigration_Success(t *testing.T) {
 	require.Equal(t, []string{"public.orders"}, proj.Tables)
 	require.Len(t, tc.store.migs, 1)
 	require.Equal(t, 1, tc.src.closed, "the validation source connection must be closed")
+}
+
+// TestCreateMigration_TargetFromTableGroup: a migration names its target
+// tablegroup and no shard. Its shard comes from the tablegroup in the sharding
+// catalog and is recorded with it; only the default tablegroup, with a single
+// shard, is supported.
+func TestCreateMigration_TargetFromTableGroup(t *testing.T) {
+	create := func(tc *testCoord, tableGroup, shard string) (*Projection, error) {
+		tc.src.resolved = []string{"public.orders"}
+		return tc.c.CreateMigration(context.Background(), CreateParams{
+			ConnectionName: "src", TargetDatabase: "app", TargetTableGroup: tableGroup, TargetShard: shard,
+			Tables: []string{"public.orders"},
+		})
+	}
+	t.Run("the default tablegroup's shard is recorded", func(t *testing.T) {
+		for _, tableGroup := range []string{"", constants.DefaultTableGroup} {
+			tc := newTestCoord(t)
+			proj, err := create(tc, tableGroup, "")
+			require.NoError(t, err)
+			require.Equal(t, constants.DefaultTableGroup, proj.TargetTableGroup)
+			require.Equal(t, constants.DefaultShard, proj.TargetShard)
+		}
+	})
+	t.Run("a target shard is refused", func(t *testing.T) {
+		tc := newTestCoord(t)
+		_, err := create(tc, "", constants.DefaultShard)
+		require.Equal(t, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.Code(err), "%v", err)
+		require.ErrorContains(t, err, "names no shard")
+		require.Empty(t, tc.store.migs)
+	})
+	t.Run("another tablegroup is refused", func(t *testing.T) {
+		tc := newTestCoord(t)
+		tc.store.shards = map[string][]string{"orders": {constants.DefaultShard}}
+		_, err := create(tc, "orders", "")
+		require.Equal(t, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.Code(err), "%v", err)
+		require.ErrorContains(t, err, `tablegroup "orders" is not supported`)
+		require.Empty(t, tc.store.migs)
+	})
+	t.Run("a tablegroup without exactly one active shard is refused", func(t *testing.T) {
+		for _, shards := range [][]string{nil, {"-80", "80-"}} {
+			tc := newTestCoord(t)
+			tc.store.shards = map[string][]string{constants.DefaultTableGroup: shards}
+			_, err := create(tc, "", "")
+			require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
+			require.ErrorContains(t, err, fmt.Sprintf("has %d active shards", len(shards)))
+			require.Empty(t, tc.store.migs)
+		}
+	})
+	t.Run("a catalog read error is returned", func(t *testing.T) {
+		tc := newTestCoord(t)
+		tc.store.shardsErr = errors.New("catalog down")
+		_, err := create(tc, "", "")
+		require.ErrorContains(t, err, "catalog down")
+		require.Empty(t, tc.store.migs)
+	})
 }
 
 // TestCreateMigration_ConnectionOwnership is the regression test for the HIGH

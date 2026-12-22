@@ -42,15 +42,14 @@ import (
 // gRPC client, resolved lazily so it follows the shard primary.
 // CREATE/DROP/SHOW CONNECTION go through the same client, so connections
 // persist in the catalog shard's Postgres and are visible from any gateway
-// replica. TargetDatabase, TargetShard, and
-// TargetTableGroup are the target for new migrations.
+// replica. TargetDatabase and TargetTableGroup are the target for new
+// migrations; the migration takes its shard from the tablegroup.
 type MigrationBackend struct {
 	// Client returns a migrator client aimed at the current shard primary, or
 	// nil if none is reachable.
 	Client func() migratorpb.MigratorClient
 
 	TargetDatabase   string
-	TargetShard      string
 	TargetTableGroup string
 }
 
@@ -269,7 +268,6 @@ func (m *MigrationDDL) createMigration(ctx context.Context, s *ast.CreateMigrati
 			Target: &clustermetadatapb.ShardRef{
 				Database:   m.backend.TargetDatabase,
 				TableGroup: m.backend.TargetTableGroup,
-				Shard:      m.backend.TargetShard,
 			},
 		},
 		Options:    &migratorpb.MigrationOptions{},

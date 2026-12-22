@@ -95,12 +95,12 @@ message MigrationRecord {
   // reference, not a one-time copy: altering the named connection takes
   // effect on the migration's very next action, not just at create time.
   string connection_name = 3;
-  // target identifies the destination shard (database, table_group, shard).
-  // Reuses clustermetadata.ShardRef so the shard-identity vocabulary is the
-  // same across the topology and routing layers (see query.Target, which
-  // reuses it for the same reason) — a database can have multiple
-  // tablegroups, each with its own shard namespace, so database+shard alone
-  // do not uniquely identify a shard.
+  // target is where the migration imports into. A CreateMigrationRequest
+  // names the database and the tablegroup (empty means the default
+  // tablegroup, the only one supported) and leaves shard empty: the
+  // migration's shards come from the tablegroup, and a request that names a
+  // shard is refused with INVALID_ARGUMENT. The migration records the
+  // tablegroup and its shard, and reports them here.
   clustermetadata.ShardRef target = 4;
   SelectionObject objects = 6;
   // sequence_margin is added past each sequence's max at a direction switch.

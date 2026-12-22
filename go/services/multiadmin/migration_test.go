@@ -262,18 +262,16 @@ func TestCreateMigration_RoutesByTarget(t *testing.T) {
 		assert.Equal(t, codes.NotFound, status.Code(err))
 		assert.Contains(t, err.Error(), `database "no-such-db" does not exist`)
 	})
-	t.Run("a target off the catalog shard is refused", func(t *testing.T) {
-		for _, target := range []*clustermetadatapb.ShardRef{
-			{Database: "db1", TableGroup: "orders", Shard: "0-inf"},
-			{Database: "db1", TableGroup: "default", Shard: "0-80"},
-		} {
-			fake.create = nil
-			req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m3", Target: target}}
-			_, err := server.CreateMigration(ctx, req)
-			require.Error(t, err)
-			assert.Equal(t, codes.InvalidArgument, status.Code(err), "target %v", target)
-			assert.Nil(t, fake.create, "nothing reaches the Migrator for target %v", target)
-		}
+	t.Run("the rest of the target is the Migrator's to check", func(t *testing.T) {
+		// The catalog shard's Migrator refuses another tablegroup and any shard;
+		// multiadmin routes by the database alone and forwards the target as is.
+		target := &clustermetadatapb.ShardRef{Database: "db1", TableGroup: "orders", Shard: "0-80"}
+		fake.create = nil
+		req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m3", Target: target}}
+		_, err := server.CreateMigration(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, fake.create)
+		assert.Equal(t, "orders", fake.create.GetMigration().GetTarget().GetTableGroup())
 	})
 }
 

@@ -110,7 +110,6 @@ func AddCreateMigrationCommand() *cobra.Command {
 			f := cmd.Flags()
 			connection, _ := f.GetString("connection")
 			targetDB, _ := f.GetString("target-database")
-			targetShard, _ := f.GetString("target-shard")
 			targetTableGroup, _ := f.GetString("target-table-group")
 			name, _ := f.GetString("name")
 			tables, _ := f.GetStringSlice("tables")
@@ -132,7 +131,6 @@ func AddCreateMigrationCommand() *cobra.Command {
 					Target: &clustermetadatapb.ShardRef{
 						Database:   targetDB,
 						TableGroup: targetTableGroup,
-						Shard:      targetShard,
 					},
 					Name:           name,
 					ConnectionName: connection,
@@ -159,8 +157,7 @@ func AddCreateMigrationCommand() *cobra.Command {
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
 	cmd.Flags().String("connection", "", "name of a stored Connection to read the source from (create one first via gateway SQL CREATE CONNECTION)")
 	cmd.Flags().String("target-database", "", "target multigres database")
-	cmd.Flags().String("target-table-group", "", "target table group (optional)")
-	cmd.Flags().String("target-shard", "", "target shard (optional)")
+	cmd.Flags().String("target-table-group", "", "target table group (optional; only the default tablegroup is supported). The migration takes its shard from it")
 	cmd.Flags().String("name", "", "optional migration name, unique per target database (addresses the migration in place of its id)")
 	cmd.Flags().StringSlice("tables", nil, "tables to migrate (comma-separated); use '*' for all owned tables or 'schema.*' for all owned tables in a schema")
 	cmd.Flags().Bool("copy-data", true, "run the initial COPY at subscription setup (false subscribes without a copy; target seeded out-of-band)")
