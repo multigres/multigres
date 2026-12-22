@@ -31,6 +31,7 @@ import (
 	"github.com/multigres/multigres/go/common/topoclient/memorytopo"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/query"
+	"github.com/multigres/multigres/go/services/multipooler/internal/dtxstore"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
@@ -244,6 +245,17 @@ func addBackendVpidMissing(m *mock.QueryService) {
 	m.AddQueryPatternOnce(backendVpidCheckPattern, mock.MakeQueryResult([]string{"coalesce"}, nil))
 }
 
+// dtxTableCheckPattern matches ensureDtxCoordinatorTable's read before it
+// writes.
+var dtxTableCheckPattern = exactPattern(dtxstore.TableExistsSQL)
+
+// addDtxTableMissing registers ensureDtxCoordinatorTable's check finding no
+// table, once, and the DDL it then runs.
+func addDtxTableMissing(m *mock.QueryService) {
+	m.AddQueryPatternOnce(dtxTableCheckPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
+	m.AddQueryPatternOnce(exactPattern(dtxstore.CreateTableSQL), mock.MakeQueryResult(nil, nil))
+}
+
 // addSidecarsInPlace registers, without consuming them, the reads the
 // serving-primary hook's ensure makes on a catalog shard whose sidecar
 // schemas are all in place, so a transition to serving primary writes
@@ -254,6 +266,7 @@ func addSidecarsInPlace(m *mock.QueryService) {
 	m.AddQueryPattern(regexp.QuoteMeta(shardref.CheckTypeSQL),
 		mock.MakeQueryResult([]string{"typtype", "relkind"}, [][]any{{"c", "c"}}))
 	m.AddQueryPattern(backendVpidCheckPattern, mock.MakeQueryResult([]string{"coalesce"}, [][]any{{true}}))
+	m.AddQueryPattern(dtxTableCheckPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}))
 	m.AddQueryPattern(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 	m.AddQueryPattern(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 	m.AddQueryPattern(catalogDefinitionReadPattern,
@@ -294,6 +307,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				m.AddQueryPatternOnce("INSERT INTO multigres.current_rule", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.rule_history", mock.MakeQueryResult(nil, nil))
 				addBackendVpidMissing(m)
+				addDtxTableMissing(m)
 				addCatalogFullEnsure(m)
 				addFreshCatalogEnsure(m)
 				addShardRefEnsure(m, nil)
@@ -384,6 +398,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				addShardRefEnsure(m, nil)
 				addMigrationTableCreate(m)
 				addBackendVpidMissing(m)
+				addDtxTableMissing(m)
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
 				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
@@ -409,6 +424,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				m.AddQueryPatternOnce("INSERT INTO multigres.current_rule", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.rule_history", mock.MakeQueryResult(nil, nil))
 				addBackendVpidMissing(m)
+				addDtxTableMissing(m)
 				addCatalogDefinitionMissing(m)
 				addFreshCatalogEnsure(m)
 				addShardRefEnsure(m, nil)
@@ -432,6 +448,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 				m.AddQueryPatternOnce("INSERT INTO multigres.current_rule", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.rule_history", mock.MakeQueryResult(nil, nil))
 				addBackendVpidMissing(m)
+				addDtxTableMissing(m)
 				addShardRefEnsure(m, nil)
 				addMigrationTableCreate(m)
 			},
@@ -496,6 +513,8 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 			record := func(q string) { queries = append(queries, q) }
 			addShardRefEnsure(mockQueryService, record)
 			addCatalogDefinitionMissing(mockQueryService)
+			mockQueryService.AddQueryPatternWithCallback(dtxTableCheckPattern,
+				mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 			mockQueryService.AddQueryPatternWithCallback(catalogStatePresentPattern,
 				mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 			mockQueryService.AddQueryPatternWithCallback(connectionsProbePattern,
@@ -555,6 +574,7 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 func TestCreateBackendVpidTableDDL(t *testing.T) {
 	pm, mockQueryService := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
 	addBackendVpidMissing(mockQueryService)
+	addDtxTableMissing(mockQueryService)
 
 	seen := false
 	mockQueryService.AddQueryPatternWithCallback("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil), func(q string) {
@@ -590,6 +610,33 @@ func TestEnsureSidecarSchemas_HeartbeatUpgradeFailureBlocks(t *testing.T) {
 	assert.NoError(t, m.ExpectationsWereMet())
 }
 
+// A failure to create dtx_coordinator fails the ensure, so the pooler does not
+// serve as the primary of a shard that can't record cross-shard outcomes.
+func TestEnsureSidecarSchemas_DtxTableFailureBlocks(t *testing.T) {
+	pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+	m.AddQueryPatternOnce(dtxTableCheckPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
+	m.AddQueryPatternOnceWithError(exactPattern(dtxstore.CreateTableSQL), errors.New("connection reset"))
+	addSidecarsInPlace(m)
+
+	err := pm.ensureSidecarSchemas(t.Context(), nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to ensure the dtx_coordinator table")
+	assert.Contains(t, err.Error(), "connection reset")
+	assert.NoError(t, m.ExpectationsWereMet())
+}
+
+// Without a query service the dtx_coordinator ensure fails.
+func TestEnsureDtxCoordinatorTableWithoutQueryService(t *testing.T) {
+	pm, _ := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+	pm.qsc = nil
+
+	err := pm.ensureDtxCoordinatorTable(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "internal query service unavailable")
+}
+
 // Without a query service the heartbeat upgrade fails, which fails the ensure.
 func TestUpgradeHeartbeatTableWithoutQueryService(t *testing.T) {
 	pm, _ := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
@@ -611,6 +658,8 @@ func TestEnsureSidecarSchemas_ProbeGrantFailureDoesNotBlock(t *testing.T) {
 	addShardRefEnsure(mockQueryService, record)
 	addCatalogDefinitionMissing(mockQueryService)
 	mockQueryService.AddQueryPatternOnceWithError(probeGrantPattern, errors.New("grant failed"))
+	mockQueryService.AddQueryPatternWithCallback(dtxTableCheckPattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
 	mockQueryService.AddQueryPatternWithCallback(catalogStatePresentPattern,
 		mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 	mockQueryService.AddQueryPatternWithCallback(connectionsProbePattern,
