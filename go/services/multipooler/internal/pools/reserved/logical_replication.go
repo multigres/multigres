@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"time"
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
@@ -136,6 +137,7 @@ func (p *Pool) NewLogicalReplicationConn(ctx context.Context) (*Conn, error) {
 	// In use by the caller, as from NewConn. The caller streams on it until
 	// Release and never calls EndUse, so it stays in use for its whole life.
 	c.inUse = 1
+	c.inUseSince = time.Now()
 
 	// Deliberately leave inactivityTimeout = 0 so the reserved pool's idleKiller
 	// never evicts this connection. Idle teardown for replication-mode sessions

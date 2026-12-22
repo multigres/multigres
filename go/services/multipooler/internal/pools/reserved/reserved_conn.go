@@ -78,6 +78,16 @@ type Conn struct {
 	// one. It is a count and not a lock: see Pool.Get. Guarded by pool.mu.
 	inUse int
 
+	// inUseSince is when the connection last went from idle to in use: the
+	// start of the current stretch of use, which lasts until every operation
+	// on it has ended. Zero while idle. Guarded by pool.mu.
+	inUseSince time.Time
+
+	// longUseWarned records that the current stretch of use has already been
+	// reported as long (see Pool.WarnLongInUse), so that it is reported once.
+	// Cleared when the connection goes idle. Guarded by pool.mu.
+	longUseWarned bool
+
 	// released indicates whether this connection has been released.
 	released atomic.Bool
 
@@ -572,6 +582,15 @@ func (c *Conn) EndUse() {
 // InactivityTimeout returns the inactivity timeout duration.
 func (c *Conn) InactivityTimeout() time.Duration {
 	return c.inactivityTimeout
+}
+
+// heldForLife reports whether the connection has opted out of the inactivity
+// timeout. Such a connection is kept by one holder for as long as it exists
+// and is in use all that time by design: the pubsub LISTEN connection and
+// logical-replication tunnels. How long it has been in use says nothing about
+// whether something is stuck, so it is left out of the long-use accounting.
+func (c *Conn) heldForLife() bool {
+	return c.inactivityTimeout <= 0
 }
 
 // --- Lifecycle ---

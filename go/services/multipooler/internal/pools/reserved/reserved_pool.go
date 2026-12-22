@@ -31,6 +31,11 @@ import (
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
+// defaultLongUseWarnAfter is how long a reserved connection may stay in use
+// before the pool warns about it, unless PoolConfig.LongUseWarnAfter says
+// otherwise.
+const defaultLongUseWarnAfter = 10 * time.Minute
+
 // PoolConfig holds configuration for the reserved pool.
 type PoolConfig struct {
 	// InactivityTimeout is the maximum duration a reserved connection can stay
@@ -40,6 +45,13 @@ type PoolConfig struct {
 	// turns the timeout off (a single connection can opt out with
 	// Conn.SetInactivityTimeout(0)).
 	InactivityTimeout time.Duration
+
+	// LongUseWarnAfter is how long a reserved connection may stay in use
+	// before the pool logs a warning about it. Nothing is killed: an operation
+	// is bounded by its request's cancellation, and this only makes a stuck
+	// operation, or a caller that never ended its use, visible. Zero or
+	// negative selects the default of 10 minutes.
+	LongUseWarnAfter time.Duration
 
 	// Logger for pool operations.
 	Logger *slog.Logger
@@ -120,6 +132,9 @@ func NewPool(ctx context.Context, config *PoolConfig) *Pool {
 	if config.InactivityTimeout <= 0 {
 		config.InactivityTimeout = 30 * time.Second
 	}
+	if config.LongUseWarnAfter <= 0 {
+		config.LongUseWarnAfter = defaultLongUseWarnAfter
+	}
 	logger := config.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -156,7 +171,7 @@ func NewPool(ctx context.Context, config *PoolConfig) *Pool {
 }
 
 // idleKiller periodically scans for and kills idle connections that have
-// timed out.
+// timed out, and reports connections that have been in use for a long time.
 func (p *Pool) idleKiller(interval time.Duration) {
 	ctx := telemetry.WithTask(p.ctx, "reserved-idle-killer")
 	ticker := time.NewTicker(interval)
@@ -168,6 +183,7 @@ func (p *Pool) idleKiller(interval time.Duration) {
 			return
 		case <-ticker.C:
 			p.KillTimedOut(ctx)
+			p.WarnLongInUse(ctx)
 		}
 	}
 }
@@ -214,6 +230,7 @@ func (p *Pool) NewConn(ctx context.Context, settings *connstate.Settings, opts .
 	// reservation may run for longer than the inactivity timeout. Not yet
 	// shared, so no lock is needed.
 	rc.inUse = 1
+	rc.inUseSince = time.Now()
 
 	// Register in active map.
 	p.mu.Lock()
@@ -340,6 +357,9 @@ func (p *Pool) Get(connID int64) (*Conn, bool) {
 	}
 
 	overlap := rc.inUse > 0
+	if !overlap {
+		rc.inUseSince = time.Now()
+	}
 	rc.inUse++
 	p.mu.Unlock()
 
@@ -368,6 +388,8 @@ func (p *Pool) endUse(rc *Conn) {
 		rc.inUse--
 	}
 	if rc.inUse == 0 {
+		rc.inUseSince = time.Time{}
+		rc.longUseWarned = false
 		rc.ResetExpiryTime()
 	}
 }
@@ -545,7 +567,9 @@ func (p *Pool) Close() {
 func (p *Pool) Stats() PoolStats {
 	p.mu.Lock()
 	active := len(p.active)
-	var inUse int
+	now := time.Now()
+	var inUse, heldForLife int
+	var longestInUse time.Duration
 	var replActive int
 	// activeByReason is an overlapping breakdown: a connection holding several
 	// reasons at once (e.g. transaction+portal) increments each of its reasons,
@@ -555,6 +579,11 @@ func (p *Pool) Stats() PoolStats {
 	for _, rc := range p.active {
 		if rc.inUse > 0 {
 			inUse++
+			if rc.heldForLife() {
+				heldForLife++
+			} else if d := now.Sub(rc.inUseSince); d > longestInUse {
+				longestInUse = d
+			}
 		}
 		if rc.reservedProps == nil {
 			continue
@@ -573,6 +602,8 @@ func (p *Pool) Stats() PoolStats {
 	return PoolStats{
 		Active:                   active,
 		InUse:                    inUse,
+		HeldForLife:              heldForLife,
+		LongestInUse:             longestInUse,
 		LogicalReplicationActive: replActive,
 		ActiveByReason:           activeByReason,
 		ReserveCount:             p.reserveCount.Load(),
@@ -628,6 +659,18 @@ type PoolStats struct {
 	// running on them. Sub-count of Active; the rest are idle and subject to
 	// the inactivity timeout.
 	InUse int
+
+	// HeldForLife is the number of reserved conns that are in use for as long
+	// as they exist, by design: those that have opted out of the inactivity
+	// timeout (the pubsub LISTEN connection, logical-replication tunnels).
+	// Sub-count of InUse.
+	HeldForLife int
+
+	// LongestInUse is how long the reserved conn that has been in use the
+	// longest has been in use without going idle, leaving out the HeldForLife
+	// ones. Zero when none is in use. A value that only grows points at a
+	// stuck operation, or at a caller that never called Conn.EndUse.
+	LongestInUse time.Duration
 
 	// LogicalReplicationActive is the number of active reserved conns that
 	// have ReasonLogicalReplication set. Sub-count of Active.
@@ -739,6 +782,56 @@ func (p *Pool) KillAllForDrain(ctx context.Context, timeout time.Duration) (int,
 		p.logger.InfoContext(ctx, "connection killed for drain", "conn_id", ids[i])
 		return nil
 	})
+}
+
+// WarnLongInUse logs a warning for every connection that has been in use for
+// longer than PoolConfig.LongUseWarnAfter without going idle, and returns how
+// many it reported. Each stretch of use is reported once. Nothing is killed:
+// what bounds an operation is its request's cancellation, and a long one can
+// be legitimate. The warning is there so that an operation that is stuck, or a
+// caller that never called Conn.EndUse, does not hold a backend unnoticed.
+//
+// Connections held for life (see Conn.heldForLife) are not reported.
+// This should be called periodically by a background goroutine.
+func (p *Pool) WarnLongInUse(ctx context.Context) int {
+	type longUse struct {
+		connID    int64
+		processID uint32
+		inUseFor  time.Duration
+		reasons   uint32
+	}
+	var found []longUse
+
+	now := time.Now()
+	p.mu.Lock()
+	for id, rc := range p.active {
+		if rc.inUse == 0 || rc.longUseWarned || rc.heldForLife() {
+			continue
+		}
+		inUseFor := now.Sub(rc.inUseSince)
+		if inUseFor <= p.config.LongUseWarnAfter {
+			continue
+		}
+		rc.longUseWarned = true
+		found = append(found, longUse{
+			connID:    id,
+			processID: rc.ProcessID(),
+			inUseFor:  inUseFor,
+			reasons:   rc.RemainingReasons(),
+		})
+	}
+	p.mu.Unlock()
+
+	for _, u := range found {
+		p.logger.WarnContext(ctx, "reserved connection in use for a long time",
+			"conn_id", u.connID,
+			"process_id", u.processID,
+			"in_use_for", u.inUseFor,
+			"warn_after", p.config.LongUseWarnAfter,
+			"reservation_reasons", protoutil.ReasonsString(u.reasons))
+	}
+
+	return len(found)
 }
 
 // KillTimedOut kills every connection that is idle and has exceeded its

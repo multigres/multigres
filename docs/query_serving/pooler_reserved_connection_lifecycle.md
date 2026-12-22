@@ -195,6 +195,14 @@ A reservation that disappears **without** an error was released on purpose
 - `mg.pooler.reserved.active_by_reason` shows what is holding reserved
   connections; `mg.pooler.drain.force_closed` counts reservations lost to a
   drain timeout.
+- `mg.pooler.reserved.longest_in_use` is how long, in seconds, the reserved
+  connection in use the longest has been in use, and
+  `mg.pooler.reserved.in_use_connections` is how many are in use. A reservation
+  in use is never reaped for inactivity, so a `longest_in_use` that only grows
+  means an operation is stuck or its use was never ended. The pooler also logs
+  `reserved connection in use for a long time` once a connection has been in
+  use for 10 minutes. Neither counts the pubsub `LISTEN` connection or
+  logical-replication tunnels, which are in use for as long as they exist.
 - Client retry logic should handle `40001` by replaying the transaction and
   `57P01` by reconnecting.
 

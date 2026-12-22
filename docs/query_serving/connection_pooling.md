@@ -208,6 +208,22 @@ runs for longer than the timeout keeps its connection. In use is a count rather
 than a lock, so operations that overlap on one connection are both let through;
 `mg.pooler.reserved.overlapping_operations` counts them.
 
+Nothing in the pool ends a connection for being in use too long: an operation is
+bounded by its request's cancellation. Two gauges and a log line make a stuck
+operation, or a caller that never called `EndUse()`, visible:
+
+| Metric                                  | Type  | Meaning                                                              |
+| --------------------------------------- | ----- | -------------------------------------------------------------------- |
+| `mg.pooler.reserved.in_use_connections` | Gauge | Reserved connections with an operation running                       |
+| `mg.pooler.reserved.longest_in_use`     | Gauge | Seconds the connection in use the longest has been in use; 0 if none |
+
+A connection in use for more than 10 minutes without going idle is logged once
+as `reserved connection in use for a long time`, with what it is reserved for.
+A long statement can be legitimate, so this is a warning and nothing is killed.
+Connections that are in use for as long as they exist, by design, are left out
+of both gauges and of the warning: the pubsub `LISTEN` connection and
+logical-replication tunnels, which opt out of the inactivity timeout.
+
 **Stale-Connection Retry on Acquisition:**
 
 `reserved.Pool.NewConn` accepts variadic `ReservedConnOption` values. The
