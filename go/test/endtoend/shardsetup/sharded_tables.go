@@ -297,8 +297,8 @@ func (s *ShardSetup) CatalogSnapshot(ctx context.Context, t *testing.T) *shardin
 	client, err := NewMultipoolerClient(s.GetPrimary(t).Multipooler.GrpcPort)
 	require.NoError(t, err)
 	defer client.Close()
-	resp, err := client.Manager.GetRoutingSnapshot(ctx, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
-	require.NoError(t, err, "GetRoutingSnapshot on the catalog primary")
+	resp, err := client.Manager.GetShardingCatalog(ctx, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
+	require.NoError(t, err, "GetShardingCatalog on the catalog primary")
 	require.NotNil(t, resp.GetSnapshot())
 	return resp.GetSnapshot()
 }

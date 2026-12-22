@@ -59,7 +59,7 @@ func noSchemaFetch(context.Context, *clustermetadatapb.ShardRef) (Fetched, error
 // noShardingFetch is the sharding catalog fetch of a cache whose test gives
 // it snapshots itself (SetShardingSnapshot): its sharding catalog cache
 // starts no fetch loop until a database is observed or waited on.
-func noShardingFetch(context.Context, string, *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func noShardingFetch(context.Context, string, *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	return nil, errors.New("no sharding catalog")
 }
 
@@ -111,9 +111,9 @@ func TestCache_WaitForPlanEpochWaitsForTheHook(t *testing.T) {
 	catalog.Store(epochSnapshotPB(1, 1))
 	c := New(t.Context(), Options{
 		Fetch: noSchemaFetch,
-		ShardingFetch: func(context.Context, string, *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+		ShardingFetch: func(context.Context, string, *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 			snap := catalog.Load()
-			return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{RoutingVersion: snap.GetRoutingVersion(), Snapshot: snap}, nil
+			return &multipoolermanagerdatapb.GetShardingCatalogResponse{RoutingVersion: snap.GetRoutingVersion(), Snapshot: snap}, nil
 		},
 	})
 	release := make(chan struct{})

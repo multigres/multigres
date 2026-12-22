@@ -93,7 +93,7 @@ func (env *unmanagedFenceEnv) startPooler(t *testing.T) {
 
 func (env *unmanagedFenceEnv) snapshot(ctx context.Context, t *testing.T) *shardingcatalog.Snapshot {
 	t.Helper()
-	resp, err := env.catalog.Manager.GetRoutingSnapshot(ctx, &mdpb.GetRoutingSnapshotRequest{})
+	resp, err := env.catalog.Manager.GetShardingCatalog(ctx, &mdpb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	snap, err := shardingcatalog.New(resp.GetSnapshot())
 	require.NoError(t, err)
