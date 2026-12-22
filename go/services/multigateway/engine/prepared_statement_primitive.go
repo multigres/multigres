@@ -298,6 +298,7 @@ func (p *PreparedStatementPrimitive) prepareSetConfigTracking(
 			return nil, info, err
 		}
 		if !resolved.shouldTrack {
+			noteUntrackedLocalSetting(conn, state, resolved)
 			continue
 		}
 		if resolved.isReset {
@@ -349,7 +350,7 @@ func (p *PreparedStatementPrimitive) resolvePreparedSetConfig(sc SQLPreparedSetC
 	}
 
 	if isLocal && !handler.IsGatewayManagedVariable(sc.Name) {
-		return resolvedSetConfig{shouldTrack: false}, nil
+		return resolvedSetConfig{name: sc.Name, isLocal: true, shouldTrack: false}, nil
 	}
 
 	if valueIsNull {

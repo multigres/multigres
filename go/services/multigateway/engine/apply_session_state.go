@@ -267,6 +267,22 @@ type resolvedSetConfig struct {
 	isReset bool
 }
 
+// noteUntrackedLocalSetting records, for a set_config(..., true) the gateway
+// forwards without tracking its value, what the gateway can no longer know
+// until the transaction ends. Today that is search_path, which unqualified
+// table names are routed with (see
+// handler.MultigatewayConnectionState.MarkSearchPathSetLocally). Outside a
+// transaction a local setting lasts only for its own statement and nothing is
+// recorded.
+func noteUntrackedLocalSetting(conn *server.Conn, state *handler.MultigatewayConnectionState, resolved resolvedSetConfig) {
+	if !resolved.isLocal || state == nil || conn == nil || !conn.IsInTransaction() {
+		return
+	}
+	if strings.EqualFold(resolved.name, "search_path") {
+		state.MarkSearchPathSetLocally()
+	}
+}
+
 // resolveSetConfig owns the protocol-independent set_config bind flow: resolve
 // is_local first because it decides whether tracking happens at all, resolve
 // name next so the gateway-managed guard can run, and resolve the value only
@@ -361,7 +377,7 @@ func (s *ApplySessionState) resolveSetConfig(resolver setConfigParamResolver) (r
 	// variables fall through so the transaction-local override is applied to
 	// gateway state.
 	if isLocal && !handler.IsGatewayManagedVariable(name) {
-		return resolvedSetConfig{shouldTrack: false}, nil
+		return resolvedSetConfig{name: name, isLocal: true, shouldTrack: false}, nil
 	}
 
 	value := extractVariableValue(s.VariableStmt.Args)
@@ -406,6 +422,7 @@ func (s *ApplySessionState) executeSetWithResolvedParams(
 		return err
 	}
 	if !resolved.shouldTrack {
+		noteUntrackedLocalSetting(conn, state, resolved)
 		return nil
 	}
 	if resolved.isReset {
@@ -499,6 +516,7 @@ func (s *ApplySessionState) prepareSilentTrackingAction(
 			return silentTrackingAction{}, true, err
 		}
 		if !resolved.shouldTrack {
+			noteUntrackedLocalSetting(conn, state, resolved)
 			return silentTrackingAction{apply: func() {}}, true, nil
 		}
 		if resolved.isReset {
