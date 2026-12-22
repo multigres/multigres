@@ -198,6 +198,29 @@ func TestDiscoverPostgresState_StandbyOnlyAndRewindProbes(t *testing.T) {
 		assert.Equal(t, 0, rewind, "nothing left to advertise")
 		assert.True(t, state.rewindSourceReady, "unchanged from what was advertised, so the monitor sees no state change")
 	})
+	t.Run("a primary whose record names another, already-ready leader never advertises", func(t *testing.T) {
+		// For example a stale primary still out of recovery, or a failed record
+		// write before pg_promote: the record names a different leader already
+		// marked rewind-ready, so nothing is pending. Discovery reports ready
+		// without probing, and that must not make this pooler advertise.
+		otherID := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "test-cell", Name: "other-pooler"}
+		pm := newTestManager(t, withServiceID(selfID), withRuleStore(&fakeRuleStore{pos: makeRulePosition(1)}),
+			withReplicationPrimary(&clustermetadatapb.ReplicationPrimary{
+				Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
+					RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5},
+					LeaderId:   otherID,
+				}},
+				Primary:     &clustermetadatapb.PoolerAddress{Id: otherID, Host: "other-host", PostgresPort: 5432},
+				RewindReady: true,
+			}))
+		require.False(t, pm.consensusMgr.RewindReadyPending())
+		state, connInfo, rewind := discoveryQueryCounts(t, pm, false)
+		assert.Equal(t, 0, connInfo)
+		assert.Equal(t, 0, rewind)
+		assert.True(t, state.rewindSourceReady)
+		assert.False(t, pm.shouldMarkRewindReady(state, commonconsensus.ConsensusRoleLeader),
+			"even as leader, nothing is pending, so it must not advertise")
+	})
 	t.Run("a static leader issues neither and reports ready", func(t *testing.T) {
 		pm := newTestManager(t, withServiceID(selfID), withStaticLeader(), withRuleStore(&fakeRuleStore{pos: makeRulePosition(1)}))
 		require.False(t, pm.consensusMgr.RewindReadyPending())

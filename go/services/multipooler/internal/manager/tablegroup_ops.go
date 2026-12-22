@@ -159,8 +159,6 @@ type tableGroupOperationRequest struct {
 	Shards       []string `json:"shards,omitempty"`
 }
 
-// checkCatalogShard rejects callers on a pooler that does not serve the
-// catalog shard, where the tables do not exist.
 // checkTableGroupsSupported rejects tablegroup operations on a static leader
 // (Config.StaticLeader, Minigres). Its database has one shard and no
 // provisioner, so a creation or drop could never complete, and its gateway
@@ -174,6 +172,8 @@ func (pm *MultipoolerManager) checkTableGroupsSupported() error {
 	return nil
 }
 
+// checkCatalogShard rejects callers on a pooler that does not serve the
+// catalog shard, where the tables do not exist.
 func (pm *MultipoolerManager) checkCatalogShard() error {
 	if !pm.isCatalogShard() {
 		ref := pm.record.ShardRef()

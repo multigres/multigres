@@ -158,8 +158,9 @@ type postgresState struct {
 	restoreSentinelPresent bool
 	// rewindSourceReady is true when this pooler is a primary whose last completed
 	// checkpoint is on its current running timeline, so it is safe to pg_rewind
-	// from. False on standbys and on a freshly promoted primary that has not yet
-	// checkpointed onto its new timeline.
+	// from. False on standbys. Probed only while a rewind-ready advertisement is
+	// pending (RewindReadyPending); otherwise set true without probing, so it is
+	// meaningful only to shouldMarkRewindReady.
 	rewindSourceReady bool
 }
 
