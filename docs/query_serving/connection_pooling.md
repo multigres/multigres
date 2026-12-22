@@ -117,6 +117,12 @@ messages until `ReadyForQuery` to keep connections clean. Connection-level error
 (read failures, broken pipes) cause the connection to be closed rather than
 returned to the pool.
 
+A COPY is made of several blocking reads and writes, so its steps are covered by
+a watcher (`WatchContextCancel`) in place of the per-call cancellation: the rows
+of a `COPY ... TO STDOUT`, and the start, each chunk of data, the finish and the
+abort of a `COPY ... FROM STDIN`. The watcher is stopped before the connection
+is released, so its cancel cannot reach the connection's next statement.
+
 **Stale-Connection Recovery:**
 
 A pooled socket can be closed by PostgreSQL while it sits idle (idle session
@@ -151,7 +157,9 @@ the same rule.
 - Assigns unique connection IDs via atomic counter for client-side reference
 - Maintains an `active map[int64]*Conn` for ID-based lookup
 - Tracks reservation state via `reservedProps` (transaction or portal reservation)
-- Includes background `idleKiller` goroutine for timed-out connections
+- Tracks which connections have an operation running on them (_in use_)
+- Includes background `idleKiller` goroutine for idle connections that have
+  timed out
 
 **Use Cases:**
 
@@ -185,14 +193,36 @@ how connections are torn down.
 
 Reserved connections have two timeout configurations:
 
-| Timeout            | Default | Purpose                                                         |
-| ------------------ | ------- | --------------------------------------------------------------- |
-| Inactivity Timeout | 30s     | Kills reserved connections when client is inactive (aggressive) |
-| Idle Timeout       | 5min    | Reduces pool size when connections sit idle in pool             |
+| Timeout            | Default | Purpose                                                              |
+| ------------------ | ------- | -------------------------------------------------------------------- |
+| Inactivity Timeout | 30s     | Kills reserved connections left idle between operations (aggressive) |
+| Idle Timeout       | 5min    | Reduces pool size when connections sit idle in pool                  |
 
 A background goroutine runs at 1/10th of the inactivity timeout interval to scan
-and kill connections that have exceeded their timeout. Each time a connection is
-accessed via `Get()`, its expiry time is reset.
+for and kill connections that have been idle for longer than the timeout. A
+connection is _in use_, and never killed by this scan, from the moment an
+operation creates it (`NewConn()`) or looks it up (`Get()`) until the operation
+calls `EndUse()` on it. `EndUse()` resets the expiry time, so the timeout
+measures the gap between operations and not the length of one: a statement that
+runs for longer than the timeout keeps its connection. In use is a count rather
+than a lock, so operations that overlap on one connection are both let through;
+`mg.pooler.reserved.overlapping_operations` counts them.
+
+Nothing in the pool ends a connection for being in use too long: an operation is
+bounded by its request's cancellation. Two gauges and a log line make a stuck
+operation, or a caller that never called `EndUse()`, visible:
+
+| Metric                                  | Type  | Meaning                                                              |
+| --------------------------------------- | ----- | -------------------------------------------------------------------- |
+| `mg.pooler.reserved.in_use_connections` | Gauge | Reserved connections with an operation running                       |
+| `mg.pooler.reserved.longest_in_use`     | Gauge | Seconds the connection in use the longest has been in use; 0 if none |
+
+A connection in use for more than 10 minutes without going idle is logged once
+as `reserved connection in use for a long time`, with what it is reserved for.
+A long statement can be legitimate, so this is a warning and nothing is killed.
+Connections that are in use for as long as they exist, by design, are left out
+of both gauges and of the warning: the pubsub `LISTEN` connection and
+logical-replication tunnels, which opt out of the inactivity timeout.
 
 **Stale-Connection Retry on Acquisition:**
 
@@ -774,12 +804,14 @@ This design provides:
       ├─ Gets RegularConn from alice's reserved pool
       ├─ Runs the validate callback (BEGIN) on it, retrying on a stale socket
       ├─ Wraps in reserved.Conn with unique ConnID
-      └─ Registers in active map
+      └─ Registers in active map, in use
 3. Executor marks the transaction reason on the reserved conn
-4. Return ConnID to the gateway (in ReservedState)
+4. Return ConnID to the gateway (in ReservedState); the deferred EndUse marks
+   the conn idle and starts its inactivity timeout
    ... gateway sends the session's next queries with the same ConnID ...
-5. Manager.GetReservedConn(connID, "alice") → retrieves connection, resets expiry
+5. Manager.GetReservedConn(connID, "alice") → retrieves connection, in use
 6. reserved.Query(ctx, "INSERT ...")
+   └─ on return, the deferred EndUse marks the conn idle and restarts the timeout
    ... eventually ...
 7. reserved.Commit() → executes COMMIT
 8. reserved.Release(ReleaseCommit, gatewaySessionSettings) once no reservation
@@ -1008,7 +1040,7 @@ demand. These flags control timeout behavior only:
 | --------------------------------------------- | ------- | ----------------------------------------------- |
 | `--connpool-user-regular-idle-timeout`        | 5m      | Idle timeout before closing regular connections |
 | `--connpool-user-regular-max-lifetime`        | 1h      | Maximum lifetime before recycling               |
-| `--connpool-user-reserved-inactivity-timeout` | 30s     | Inactivity timeout for reserved connections     |
+| `--connpool-user-reserved-inactivity-timeout` | 30s     | How long a reserved connection may sit idle     |
 | `--connpool-user-reserved-idle-timeout`       | 5m      | Idle timeout for underlying pool                |
 | `--connpool-user-reserved-max-lifetime`       | 1h      | Maximum lifetime before recycling               |
 

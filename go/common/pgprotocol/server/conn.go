@@ -1194,6 +1194,18 @@ func (c *Conn) handleMessage(msgType byte) error {
 		}
 		return c.writeReadyForQuery()
 
+	case protocol.MsgCopyData, protocol.MsgCopyDone, protocol.MsgCopyFail:
+		// A COPY ... FROM STDIN that ended early (it failed to start, or was
+		// cancelled or failed part-way) leaves the frontend still sending its
+		// data: it learns that the COPY is over only when it reads the
+		// ErrorResponse. Accept and ignore these messages, as PostgreSQL does,
+		// rather than drop the connection. A COPY in progress reads its own
+		// messages and never comes through here.
+		if err := c.discardMessageBody(); err != nil {
+			return fmt.Errorf("failed to discard COPY message outside COPY: %w", err)
+		}
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported message type: %c (0x%02x)", msgType, msgType)
 	}
