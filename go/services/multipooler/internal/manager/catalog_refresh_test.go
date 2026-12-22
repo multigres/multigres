@@ -54,9 +54,9 @@ const (
 )
 
 // fenceTestSnapshot is a valid snapshot at version with the given fences.
-func fenceTestSnapshot(version int64, fences ...*shardingcatalogpb.Fence) *multipoolermanagerdatapb.GetRoutingSnapshotResponse {
+func fenceTestSnapshot(version int64, fences ...*shardingcatalogpb.Fence) *multipoolermanagerdatapb.GetShardingCatalogResponse {
 	active := shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE
-	return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{
+	return &multipoolermanagerdatapb.GetShardingCatalogResponse{
 		RoutingVersion: version,
 		Snapshot: &shardingcatalogpb.Snapshot{
 			RoutingVersion: version,
@@ -76,7 +76,7 @@ func fenceTestSnapshot(version int64, fences ...*shardingcatalogpb.Fence) *multi
 
 // servedUnder sets the consensus rule under which the catalog primary serves
 // resp.
-func servedUnder(term int64, resp *multipoolermanagerdatapb.GetRoutingSnapshotResponse) *multipoolermanagerdatapb.GetRoutingSnapshotResponse {
+func servedUnder(term int64, resp *multipoolermanagerdatapb.GetShardingCatalogResponse) *multipoolermanagerdatapb.GetShardingCatalogResponse {
 	resp.ConsensusRule = &clustermetadatapb.RuleNumber{CoordinatorTerm: term}
 	return resp
 }
@@ -130,8 +130,8 @@ func (env *fenceTestEnv) setRole(t *testing.T, role servingstate.RoutingRole) {
 }
 
 // serve makes the catalog primary answer with resp.
-func (env *fenceTestEnv) serve(resp *multipoolermanagerdatapb.GetRoutingSnapshotResponse) {
-	env.client.SetGetRoutingSnapshotResponse(env.catalog, resp)
+func (env *fenceTestEnv) serve(resp *multipoolermanagerdatapb.GetShardingCatalogResponse) {
+	env.client.SetGetShardingCatalogResponse(env.catalog, resp)
 }
 
 func (env *fenceTestEnv) refresh(t *testing.T, minVersion int64) (*multipoolermanagerdatapb.RefreshCatalogResponse, error) {
@@ -252,7 +252,7 @@ func TestRefreshCatalog_RefusesASnapshotOlderThanOneApplied(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.GetFenced())
 
-	for _, stale := range []*multipoolermanagerdatapb.GetRoutingSnapshotResponse{
+	for _, stale := range []*multipoolermanagerdatapb.GetShardingCatalogResponse{
 		servedUnder(1, fenceTestSnapshot(9)), // the deposed primary, at a higher version
 		servedUnder(2, fenceTestSnapshot(3)), // the same primary, at a lower version
 	} {
@@ -392,11 +392,11 @@ func TestRefreshCatalog_TheCatalogPrimaryReadsItsOwnCatalog(t *testing.T) {
 	})
 }
 
-// snapshotReads counts the GetRoutingSnapshot calls the pooler made.
+// snapshotReads counts the GetShardingCatalog calls the pooler made.
 func (env *fenceTestEnv) snapshotReads() int {
 	n := 0
 	for _, c := range env.client.GetCallLog() {
-		if strings.HasPrefix(c, "GetRoutingSnapshot(") {
+		if strings.HasPrefix(c, "GetShardingCatalog(") {
 			n++
 		}
 	}
@@ -719,7 +719,7 @@ type delayedFenceClient struct {
 	started, release chan struct{}
 }
 
-func (c *delayedFenceClient) GetRoutingSnapshot(ctx context.Context, p *clustermetadatapb.Multipooler, r *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (c *delayedFenceClient) GetShardingCatalog(ctx context.Context, p *clustermetadatapb.Multipooler, r *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	if c.first.CompareAndSwap(false, true) {
 		close(c.started)
 		select {
@@ -729,7 +729,7 @@ func (c *delayedFenceClient) GetRoutingSnapshot(ctx context.Context, p *clusterm
 			return nil, errors.New("delayed read failed")
 		}
 	}
-	return c.FakeClient.GetRoutingSnapshot(ctx, p, r)
+	return c.FakeClient.GetShardingCatalog(ctx, p, r)
 }
 
 func TestCatalogReads_ReportOnlyCurrentUnreadEpoch(t *testing.T) {

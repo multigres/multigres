@@ -112,7 +112,7 @@ type Config struct {
 	ExternalBackend *ExternalBackend
 
 	// ManagerClient calls other poolers' manager services: the catalog
-	// primary's GetRoutingSnapshot, from which a pooler reads its admission
+	// primary's GetShardingCatalog, from which a pooler reads its admission
 	// fences (see catalog_refresh.go). Nil for a static leader (Minigres), which
 	// has nothing to fence; a pooler without one cannot read fences from
 	// another pooler and fails closed.

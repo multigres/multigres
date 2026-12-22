@@ -994,8 +994,8 @@ message TableGroup {
   string connection = 5;
 }
 
-// GetRoutingSnapshotRequest asks the catalog primary for the sharding catalog.
-message GetRoutingSnapshotRequest {
+// GetShardingCatalogRequest asks the catalog primary for the sharding catalog.
+message GetShardingCatalogRequest {
   // since_version is the routing_version of the snapshot the caller holds.
   // When the catalog is still at that version the response says so instead of
   // carrying the snapshot again. A caller that holds no snapshot leaves it
@@ -1007,7 +1007,7 @@ message GetRoutingSnapshotRequest {
   clustermetadata.RuleNumber since_consensus_rule = 2;
 }
 
-// GetRoutingSnapshotResponse is the catalog's current snapshot, or a note that
+// GetShardingCatalogResponse is the catalog's current snapshot, or a note that
 // the caller's is still current.
 //
 // Snapshots are ordered by (consensus_rule, routing_version), not by version
@@ -1016,7 +1016,7 @@ message GetRoutingSnapshotRequest {
 // primary with different contents; the next primary always serves under a
 // higher rule, so a snapshot from a higher rule supersedes any from a lower
 // one, whatever their versions. Within one rule, versions only grow.
-message GetRoutingSnapshotResponse {
+message GetShardingCatalogResponse {
   // unchanged is set when the catalog's routing_version and this primary's
   // consensus_rule equal the request's since_version and
   // since_consensus_rule; snapshot is then unset.
@@ -1090,7 +1090,7 @@ message FenceScopesRequest {
   // operation has already fenced are skipped.
   repeated FenceScopeSpec scopes = 3;
   // expected_routing_version is the routing version the change is based on,
-  // as GetRoutingSnapshot returned it. It is checked only when the call has a
+  // as GetShardingCatalog returned it. It is checked only when the call has a
   // fence to insert: a call whose every scope the operation already holds,
   // FENCED or still FENCING, succeeds or resumes whatever its value.
   int64 expected_routing_version = 4;

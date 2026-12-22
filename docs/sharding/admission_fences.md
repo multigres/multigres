@@ -145,7 +145,7 @@ operation holds a fence on a scope that overlaps one in the list: a
 whole-tablegroup fence overlaps every shard fence of the tablegroup. A
 dropping tablegroup is deleted only once no fence is left on it.
 
-Fences are part of the catalog snapshot that `GetRoutingSnapshot` serves,
+Fences are part of the catalog snapshot that `GetShardingCatalog` serves,
 read in the same transaction as every other catalog entity, so two snapshots
 at the same `routing_version` carry the same fences.
 
@@ -164,7 +164,7 @@ fenced in this version. A pooler matches its tablegroup by catalog id
 tablegroup's poolers have no id, and its name is permanent.
 
 A pooler reads the fences from its database's catalog primary
-(`GetRoutingSnapshot`; the catalog primary reads its own catalog in process):
+(`GetShardingCatalog`; the catalog primary reads its own catalog in process):
 
 - on `RefreshCatalog(min_routing_version, drain_timeout)`, which
   `FenceScopes` and `UnfenceScopes` call on the routing primary of every
@@ -406,7 +406,7 @@ forwards them to it.
 
 | Multiadmin RPC       | Multiadmin REST                                                               | Pooler RPC           |
 | -------------------- | ----------------------------------------------------------------------------- | -------------------- |
-| `GetShardingCatalog` | `GET /api/v1/databases/{database}/sharding-catalog`                           | `GetRoutingSnapshot` |
+| `GetShardingCatalog` | `GET /api/v1/databases/{database}/sharding-catalog`                           | `GetShardingCatalog` |
 | `FenceScopes`        | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/fence`   | `FenceScopes`        |
 | `UnfenceScopes`      | `POST /api/v1/databases/{database}/routing/operations/{operation_id}/unfence` | `UnfenceScopes`      |
 

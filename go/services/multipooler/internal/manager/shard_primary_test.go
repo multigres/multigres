@@ -293,7 +293,7 @@ func TestRefreshCatalog_WaitsForTheShardPrimaryRegistration(t *testing.T) {
 		assert.Equal(t, int64(1), regs[0].GetConsensusRule().GetCoordinatorTerm(), "the rule it is primary under")
 		assert.NotEmpty(t, regs[0].GetPoolerId())
 		log := env.client.GetCallLog()
-		assert.Less(t, callIndex(log, "RegisterShardPrimary("), callIndex(log, "GetRoutingSnapshot("), "registered before the read")
+		assert.Less(t, callIndex(log, "RegisterShardPrimary("), callIndex(log, "GetShardingCatalog("), "registered before the read")
 		assert.Equal(t, 2, env.snapshotReads())
 	})
 	t.Run("a failing registration holds the read until it succeeds", func(t *testing.T) {

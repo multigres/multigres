@@ -541,7 +541,7 @@ paths:
                 expectedRoutingVersion:
                   description: |-
                     expected_routing_version is the routing version the change is based on,
-                     as GetRoutingSnapshot returned it. It is checked only when the call has a
+                     as GetShardingCatalog returned it. It is checked only when the call has a
                      fence to insert: a call whose every scope the operation already holds,
                      FENCED or still FENCING, succeeds or resumes whatever its value.
                   pattern: ^-?[0-9]+$

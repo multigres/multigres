@@ -577,17 +577,17 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 			Fetch: func(ctx context.Context, shard *clustermetadatapb.ShardRef) (schemacache.Fetched, error) {
 				return fetchSchemaCatalog(ctx, mg.poolerGateway, shard)
 			},
-			ShardingFetch: func(ctx context.Context, database string, since *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+			ShardingFetch: func(ctx context.Context, database string, since *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 				client, err := catalogPrimaryClient(mg.poolerGateway, database)
 				if err != nil {
 					return nil, err
 				}
-				req := &multipoolermanagerdatapb.GetRoutingSnapshotRequest{}
+				req := &multipoolermanagerdatapb.GetShardingCatalogRequest{}
 				if since != nil {
 					req.SinceVersion = &since.RoutingVersion
 					req.SinceConsensusRule = since.Rule
 				}
-				return client.GetRoutingSnapshot(ctx, req)
+				return client.GetShardingCatalog(ctx, req)
 			},
 			ShardingPollInterval: mg.shardingCatalogPollInterval.Get(),
 		})

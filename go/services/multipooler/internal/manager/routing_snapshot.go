@@ -59,7 +59,7 @@ import (
 // standbys was cancelled or whose backend was terminated while waiting:
 // PostgreSQL then makes it visible locally without the acknowledgement. Such a
 // version can be lost in a failover and reused by the next primary with
-// different contents. That is why GetRoutingSnapshot stamps every answer with
+// different contents. That is why GetShardingCatalog stamps every answer with
 // the consensus rule it was the primary under, and gateways order snapshots
 // by (rule, version): the next primary always serves under a higher rule, so
 // its snapshot replaces a lost version whatever their version numbers.
@@ -294,9 +294,9 @@ func advanceCatalogVersions(ctx context.Context, tx executor.InternalTx, invalid
 	return v, nil
 }
 
-// GetRoutingSnapshot returns the sharding catalog, or reports that the
+// GetShardingCatalog returns the sharding catalog, or reports that the
 // caller's copy at since_version is current. See the RPC's proto comment.
-func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	if err := pm.checkReady(); err != nil {
 		return nil, err
 	}
@@ -337,7 +337,7 @@ func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multi
 	if err := executor.ScanSingleRow(res, &v.routingVersion, &v.planEpoch); err != nil {
 		return nil, mterrors.Wrap(err, "failed to read catalog versions")
 	}
-	out := &multipoolermanagerdatapb.GetRoutingSnapshotResponse{RoutingVersion: v.routingVersion, PlanEpoch: v.planEpoch, ConsensusRule: rule}
+	out := &multipoolermanagerdatapb.GetShardingCatalogResponse{RoutingVersion: v.routingVersion, PlanEpoch: v.planEpoch, ConsensusRule: rule}
 	if req.SinceVersion != nil && req.GetSinceVersion() == v.routingVersion &&
 		commonconsensus.CompareRuleNumbers(req.GetSinceConsensusRule(), rule) == 0 {
 		out.Unchanged = true
