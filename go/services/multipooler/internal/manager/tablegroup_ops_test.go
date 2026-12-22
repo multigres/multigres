@@ -462,6 +462,40 @@ func TestCreateTableGroup_ExistingCreating(t *testing.T) {
 	})
 }
 
+func TestTableGroupWrites_RejectedOnAStaticLeader(t *testing.T) {
+	// A static leader (Minigres) has one shard and no provisioner, so every
+	// tablegroup write is refused before it reads anything.
+	calls := map[string]func(pm *MultipoolerManager) error{
+		"CreateTableGroup": func(pm *MultipoolerManager) error {
+			_, err := pm.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "commerce"})
+			return err
+		},
+		"CreateForeignTableGroup": func(pm *MultipoolerManager) error {
+			_, err := pm.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{Name: "commerce", Connection: "conn"})
+			return err
+		},
+		"DropTableGroup": func(pm *MultipoolerManager) error {
+			_, err := pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+			return err
+		},
+		"DropForeignTableGroup": func(pm *MultipoolerManager) error {
+			_, err := pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "commerce"})
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			env := newCatalogTestEnv(t)
+			env.pm.config.StaticLeader = true
+			env.expectPrimary()
+			err := call(env.pm)
+			require.Error(t, err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+			assert.Empty(t, env.queries)
+		})
+	}
+}
+
 func TestCreateTableGroup_Rejects(t *testing.T) {
 	t.Run("invalid name before any catalog access", func(t *testing.T) {
 		env := newCatalogTestEnv(t)

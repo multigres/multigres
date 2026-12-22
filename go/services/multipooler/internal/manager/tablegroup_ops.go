@@ -159,6 +159,19 @@ type tableGroupOperationRequest struct {
 	Shards       []string `json:"shards,omitempty"`
 }
 
+// checkTableGroupsSupported rejects tablegroup operations on a static leader
+// (Config.StaticLeader, Minigres). Its database has one shard and no
+// provisioner, so a creation or drop could never complete, and its gateway
+// rejects tablegroup DDL; the completion loop does not run there either
+// (StartTableGroupOperations).
+func (pm *MultipoolerManager) checkTableGroupsSupported() error {
+	if pm.config.StaticLeader {
+		return mterrors.New(mtrpcpb.Code_UNIMPLEMENTED,
+			"tablegroup operations are not supported on a static leader: its database has one shard and no provisioner")
+	}
+	return nil
+}
+
 // checkCatalogShard rejects callers on a pooler that does not serve the
 // catalog shard, where the tables do not exist.
 func (pm *MultipoolerManager) checkCatalogShard() error {
@@ -299,6 +312,9 @@ func (pm *MultipoolerManager) CreateForeignTableGroup(ctx context.Context, req *
 // checkTableGroupWriter refuses a tablegroup write anywhere but on a ready
 // catalog primary.
 func (pm *MultipoolerManager) checkTableGroupWriter(ctx context.Context) error {
+	if err := pm.checkTableGroupsSupported(); err != nil {
+		return err
+	}
 	if err := pm.checkReady(); err != nil {
 		return err
 	}
@@ -796,6 +812,9 @@ func (pm *MultipoolerManager) DropForeignTableGroup(ctx context.Context, req *mu
 // dropTableGroup is the drop of either kind of tablegroup: foreign says which
 // kind the caller drops, and a tablegroup of the other kind is refused.
 func (pm *MultipoolerManager) dropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest, foreign bool) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
+	if err := pm.checkTableGroupsSupported(); err != nil {
+		return nil, err
+	}
 	if err := pm.checkReady(); err != nil {
 		return nil, err
 	}

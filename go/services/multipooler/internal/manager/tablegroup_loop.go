@@ -65,9 +65,12 @@ const (
 // completion loop. Called by the service layer, like StartBackupHealth:
 // openLocked relaunches the loop on every re-open so it survives Pause/resume
 // cycles, and tests that never opt in run no background catalog queries. An
-// unmanaged pooler has no sidecar schema to run it against. Idempotent.
+// unmanaged pooler has no sidecar schema to run it against. A static leader
+// (Minigres) never has an operation to complete: its database has one shard
+// and no provisioner, and it rejects tablegroup operations
+// (checkTableGroupsSupported). Idempotent.
 func (pm *MultipoolerManager) StartTableGroupOperations() {
-	if pm.IsUnmanaged() {
+	if pm.IsUnmanaged() || pm.config.StaticLeader {
 		return
 	}
 	pm.mu.Lock()
