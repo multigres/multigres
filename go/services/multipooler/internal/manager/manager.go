@@ -281,6 +281,9 @@ type MultipoolerManager struct {
 	// fenceAcks is what this pooler has acknowledged in its current fence
 	// gate epoch (catalog_refresh.go).
 	fenceAcks fenceAckSet
+	// dtxShardIDCache is this shard's catalog shard_id once dtxShardID has
+	// read it; 0 until then.
+	dtxShardIDCache atomic.Int64
 	// shardPrimary is this pooler's registration as its shard's primary in
 	// the catalog, made whenever it is routing primary; its catalog reads wait
 	// for it (shard_primary.go).
@@ -495,6 +498,11 @@ func newMultipoolerManager(logger *slog.Logger, multipooler *clustermetadatapb.M
 	// work until it has read its fences (see catalog_refresh.go).
 	if pm.fenceGateEnabled {
 		pm.qsc.EnableFenceGate()
+	}
+	// A managed primary can coordinate distributed transactions. An unmanaged
+	// pooler's database has no multigres.dtx_coordinator table.
+	if !unmanaged {
+		pm.qsc.EnableDtx(pm.dtxDeps())
 	}
 
 	// ConsensusManager owns its own wiring (durable promise store + rule store +

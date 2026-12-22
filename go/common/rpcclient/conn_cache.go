@@ -38,6 +38,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	consensuspb "github.com/multigres/multigres/go/pb/consensus"
 	multipoolermanagerpb "github.com/multigres/multigres/go/pb/multipoolermanager"
+	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 	"github.com/multigres/multigres/go/tools/viperutil"
 )
 
@@ -154,10 +155,11 @@ func (fn closeFunc) Close() error {
 var _ io.Closer = (*closeFunc)(nil)
 
 // cachedConn holds a cached gRPC connection to a single multipooler along with
-// clients for both consensus and manager services.
+// clients for its consensus, manager and query services.
 type cachedConn struct {
 	consensusClient consensuspb.MultipoolerConsensusClient
 	managerClient   multipoolermanagerpb.MultipoolerManagerClient
+	queryClient     multipoolerpb.MultipoolerServiceClient
 	cc              *grpc.ClientConn
 
 	addr           string
@@ -414,6 +416,7 @@ func (cc *connCache) newDial(ctx context.Context, addr string, poolerID *cluster
 	conn := &cachedConn{
 		consensusClient: consensuspb.NewMultipoolerConsensusClient(grpcConn),
 		managerClient:   multipoolermanagerpb.NewMultipoolerManagerClient(grpcConn),
+		queryClient:     multipoolerpb.NewMultipoolerServiceClient(grpcConn),
 		cc:              grpcConn,
 		lastAccessTime:  time.Now(),
 		refs:            1,

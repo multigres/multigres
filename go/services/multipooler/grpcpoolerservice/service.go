@@ -748,6 +748,38 @@ func (s *poolerService) DiscardTempTables(ctx context.Context, req *multipoolerp
 	}, nil
 }
 
+// BeginDtx records a distributed transaction as PREPARING on this coordinator
+// shard. See poolerserver.QueryPoolerServer.BeginDtx.
+func (s *poolerService) BeginDtx(ctx context.Context, req *multipoolerpb.BeginDtxRequest) (*multipoolerpb.BeginDtxResponse, error) {
+	callerid.AnnotateSpan(ctx, req.GetCallerId())
+	if err := s.pooler.BeginDtx(ctx, req.GetTarget(), req.GetGid(), req.GetParticipants()); err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return &multipoolerpb.BeginDtxResponse{}, nil
+}
+
+// DecideDtx decides a distributed transaction on this coordinator shard. See
+// poolerserver.QueryPoolerServer.DecideDtx.
+func (s *poolerService) DecideDtx(ctx context.Context, req *multipoolerpb.DecideDtxRequest) (*multipoolerpb.DecideDtxResponse, error) {
+	callerid.AnnotateSpan(ctx, req.GetCallerId())
+	outcome, err := s.pooler.DecideDtx(ctx, req.GetTarget(), req.GetGid(), req.GetDecision())
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return &multipoolerpb.DecideDtxResponse{Outcome: outcome}, nil
+}
+
+// ResolveDtx tells a participant how a distributed transaction ended. See
+// poolerserver.QueryPoolerServer.ResolveDtx.
+func (s *poolerService) ResolveDtx(ctx context.Context, req *multipoolerpb.ResolveDtxRequest) (*multipoolerpb.ResolveDtxResponse, error) {
+	callerid.AnnotateSpan(ctx, req.GetCallerId())
+	resolution, err := s.pooler.ResolveDtx(ctx, req.GetTarget(), req.GetGid())
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return &multipoolerpb.ResolveDtxResponse{Resolution: resolution}, nil
+}
+
 // ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a distributed
 // transaction on this pooler's PostgreSQL. See
 // poolerserver.QueryPoolerServer.ConcludePrepared.

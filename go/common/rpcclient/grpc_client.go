@@ -23,6 +23,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	consensusdatapb "github.com/multigres/multigres/go/pb/consensusdata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 	"github.com/multigres/multigres/go/tools/netutil"
 )
 
@@ -309,6 +310,20 @@ func (c *Client) GetRoutingSnapshot(ctx context.Context, pooler *clustermetadata
 	}()
 
 	return conn.managerClient.GetRoutingSnapshot(ctx, request)
+}
+
+// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a distributed
+// transaction on a participant shard's primary pooler.
+func (c *Client) ConcludePrepared(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolerpb.ConcludePreparedRequest) (*multipoolerpb.ConcludePreparedResponse, error) {
+	conn, closer, err := c.dialPersistent(ctx, pooler)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = closer()
+	}()
+
+	return conn.queryClient.ConcludePrepared(ctx, request)
 }
 
 // FenceScopes raises an operation's admission fences on a list of scopes on the catalog primary pooler.

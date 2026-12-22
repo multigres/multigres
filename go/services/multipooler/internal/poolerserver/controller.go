@@ -77,6 +77,10 @@ type PoolerController interface {
 	// after each promotion. See fence_gate.go.
 	EnableFenceGate()
 
+	// EnableDtx makes the pooler serve the distributed transaction
+	// coordinator RPCs. See dtx_coordinator.go.
+	EnableDtx(deps DtxDeps)
+
 	// FenceEpoch returns the fence gate's epoch, which a catalog read takes
 	// before it reads the catalog and passes to ApplyCatalogRead.
 	FenceEpoch() uint64

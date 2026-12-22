@@ -64,6 +64,7 @@ func (m *mockPoolerController) StartRequest(*query.Target, poolerserver.RequestK
 }
 
 func (m *mockPoolerController) EnableFenceGate()                    {}
+func (m *mockPoolerController) EnableDtx(poolerserver.DtxDeps)      {}
 func (m *mockPoolerController) EnsureDrained(context.Context) error { return nil }
 func (m *mockPoolerController) FenceEpoch() uint64                  { return 0 }
 func (m *mockPoolerController) CatalogReadState() (time.Time, bool, uint64) {

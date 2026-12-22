@@ -116,6 +116,28 @@ service MultipoolerService {
   // authentication is the only authorization.
   rpc GetBackingConnection(GetBackingConnectionRequest) returns (GetBackingConnectionResponse);
 
+  // The following RPCs commit a distributed transaction, one that spans more
+  // than one shard, with two-phase commit. One participant shard, the
+  // coordinator, records the outcome in multigres.dtx_coordinator. The
+  // coordinator RPCs (BeginDtx, DecideDtx, ResolveDtx) are served only by the
+  // current primary of the coordinator shard named in the GID; any other pooler
+  // refuses with UNAVAILABLE, and the caller refreshes topology and retries.
+
+  // BeginDtx records a distributed transaction as PREPARING on the coordinator
+  // shard. The gateway calls it before any participant prepares. On any error
+  // the gateway rolls the transaction back; it never retries BeginDtx.
+  rpc BeginDtx(BeginDtxRequest) returns (BeginDtxResponse);
+
+  // DecideDtx decides a distributed transaction on the coordinator shard and
+  // then drives every participant to COMMIT PREPARED or ROLLBACK PREPARED. The
+  // gateway calls it once every participant has prepared (COMMIT) or once a
+  // PREPARE has failed (ABORT).
+  rpc DecideDtx(DecideDtxRequest) returns (DecideDtxResponse);
+
+  // ResolveDtx tells a participant's watchdog how a distributed transaction
+  // ended, for a prepared transaction it has held for too long.
+  rpc ResolveDtx(ResolveDtxRequest) returns (ResolveDtxResponse);
+
   // ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
   // distributed transaction on the target shard. The coordinator calls it on
   // every participant once the transaction is decided. Only the current primary
@@ -833,6 +855,99 @@ message CopyStreamInput {
     CopyBidiExecuteRequest request = 1;
     bool end = 2;
   }
+}
+
+// DtxDecision is the decision a gateway sends in DecideDtx.
+enum DtxDecision {
+  DTX_DECISION_UNSPECIFIED = 0;
+  // Commit: every participant has prepared.
+  DTX_DECISION_COMMIT = 1;
+  // Abort: a participant failed to prepare.
+  DTX_DECISION_ABORT = 2;
+}
+
+// DtxOutcome is how DecideDtx ended.
+enum DtxOutcome {
+  DTX_OUTCOME_UNSPECIFIED = 0;
+  // The transaction is committed on every participant.
+  DTX_OUTCOME_COMMITTED = 1;
+  // The transaction is rolled back, because the gateway decided ABORT or
+  // recovery aborted it first.
+  DTX_OUTCOME_ABORTED = 2;
+  // The coordinator can't confirm the outcome: the decision's write did not
+  // return, a participant didn't finish before the commit timeout, or the
+  // record was already gone. Recovery finishes the transaction.
+  DTX_OUTCOME_UNKNOWN = 3;
+}
+
+// DtxResolution is what ResolveDtx tells a participant to do.
+enum DtxResolution {
+  DTX_RESOLUTION_UNSPECIFIED = 0;
+  // Run COMMIT PREPARED.
+  DTX_RESOLUTION_COMMITTED = 1;
+  // Run ROLLBACK PREPARED. Also the answer when the coordinator has no record
+  // of the transaction.
+  DTX_RESOLUTION_ABORTED = 2;
+  // Not decided yet: ask again later.
+  DTX_RESOLUTION_PENDING = 3;
+}
+
+// BeginDtxRequest records a distributed transaction as PREPARING.
+message BeginDtxRequest {
+  // target is the coordinator shard, with mode WRITABLE.
+  query.Target target = 1;
+
+  // caller_id identifies the caller.
+  mtrpc.CallerID caller_id = 2;
+
+  // gid is the transaction's GID, "multigres:<coordinator shard_id>:<uuid>".
+  string gid = 3;
+
+  // participants are every shard that will prepare the transaction, the
+  // coordinator shard included.
+  repeated clustermetadata.ShardRef participants = 4;
+}
+
+// BeginDtxResponse is empty: success means the record is written.
+message BeginDtxResponse {
+}
+
+// DecideDtxRequest decides a distributed transaction.
+message DecideDtxRequest {
+  // target is the coordinator shard, with mode WRITABLE.
+  query.Target target = 1;
+
+  // caller_id identifies the caller.
+  mtrpc.CallerID caller_id = 2;
+
+  // gid is the transaction's GID.
+  string gid = 3;
+
+  // decision is COMMIT or ABORT.
+  DtxDecision decision = 4;
+}
+
+// DecideDtxResponse carries how the transaction ended. A DecideDtx(ABORT) that
+// finds the transaction committed is a FAILED_PRECONDITION error instead.
+message DecideDtxResponse {
+  DtxOutcome outcome = 1;
+}
+
+// ResolveDtxRequest asks how a distributed transaction ended.
+message ResolveDtxRequest {
+  // target is the coordinator shard, with mode WRITABLE.
+  query.Target target = 1;
+
+  // caller_id identifies the caller.
+  mtrpc.CallerID caller_id = 2;
+
+  // gid is the transaction's GID.
+  string gid = 3;
+}
+
+// ResolveDtxResponse tells the participant what to do.
+message ResolveDtxResponse {
+  DtxResolution resolution = 1;
 }
 
 // ConcludePreparedRequest concludes a prepared distributed transaction on one

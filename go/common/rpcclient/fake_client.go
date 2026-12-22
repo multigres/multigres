@@ -28,6 +28,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	consensusdatapb "github.com/multigres/multigres/go/pb/consensusdata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 )
 
 // ResponseWithDelay wraps a response with an optional delay for testing timeouts.
@@ -598,6 +599,17 @@ func (f *FakeClient) GetRoutingSnapshot(ctx context.Context, pooler *clustermeta
 		return resp, nil
 	}
 	return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{}, nil
+}
+
+// ConcludePrepared records the call and returns the pooler's error, if any.
+func (f *FakeClient) ConcludePrepared(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolerpb.ConcludePreparedRequest) (*multipoolerpb.ConcludePreparedResponse, error) {
+	poolerID := f.getPoolerID(pooler)
+	f.logCall("ConcludePrepared", poolerID)
+
+	if err := f.checkError(poolerID); err != nil {
+		return nil, err
+	}
+	return &multipoolerpb.ConcludePreparedResponse{}, nil
 }
 
 func (f *FakeClient) FenceScopes(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.FenceScopesRequest) (*multipoolermanagerdatapb.FenceScopesResponse, error) {

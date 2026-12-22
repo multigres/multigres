@@ -50,6 +50,9 @@ const (
 	MultipoolerService_StreamPoolerHealth_FullMethodName        = "/multipoolerservice.MultipoolerService/StreamPoolerHealth"
 	MultipoolerService_NotificationStream_FullMethodName        = "/multipoolerservice.MultipoolerService/NotificationStream"
 	MultipoolerService_GetBackingConnection_FullMethodName      = "/multipoolerservice.MultipoolerService/GetBackingConnection"
+	MultipoolerService_BeginDtx_FullMethodName                  = "/multipoolerservice.MultipoolerService/BeginDtx"
+	MultipoolerService_DecideDtx_FullMethodName                 = "/multipoolerservice.MultipoolerService/DecideDtx"
+	MultipoolerService_ResolveDtx_FullMethodName                = "/multipoolerservice.MultipoolerService/ResolveDtx"
 	MultipoolerService_ConcludePrepared_FullMethodName          = "/multipoolerservice.MultipoolerService/ConcludePrepared"
 )
 
@@ -131,6 +134,18 @@ type MultipoolerServiceClient interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(ctx context.Context, in *GetBackingConnectionRequest, opts ...grpc.CallOption) (*GetBackingConnectionResponse, error)
+	// BeginDtx records a distributed transaction as PREPARING on the coordinator
+	// shard. The gateway calls it before any participant prepares. On any error
+	// the gateway rolls the transaction back; it never retries BeginDtx.
+	BeginDtx(ctx context.Context, in *BeginDtxRequest, opts ...grpc.CallOption) (*BeginDtxResponse, error)
+	// DecideDtx decides a distributed transaction on the coordinator shard and
+	// then drives every participant to COMMIT PREPARED or ROLLBACK PREPARED. The
+	// gateway calls it once every participant has prepared (COMMIT) or once a
+	// PREPARE has failed (ABORT).
+	DecideDtx(ctx context.Context, in *DecideDtxRequest, opts ...grpc.CallOption) (*DecideDtxResponse, error)
+	// ResolveDtx tells a participant's watchdog how a distributed transaction
+	// ended, for a prepared transaction it has held for too long.
+	ResolveDtx(ctx context.Context, in *ResolveDtxRequest, opts ...grpc.CallOption) (*ResolveDtxResponse, error)
 	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
 	// distributed transaction on the target shard. The coordinator calls it on
 	// every participant once the transaction is decided. Only the current primary
@@ -329,6 +344,36 @@ func (c *multipoolerServiceClient) GetBackingConnection(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *multipoolerServiceClient) BeginDtx(ctx context.Context, in *BeginDtxRequest, opts ...grpc.CallOption) (*BeginDtxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginDtxResponse)
+	err := c.cc.Invoke(ctx, MultipoolerService_BeginDtx_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *multipoolerServiceClient) DecideDtx(ctx context.Context, in *DecideDtxRequest, opts ...grpc.CallOption) (*DecideDtxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DecideDtxResponse)
+	err := c.cc.Invoke(ctx, MultipoolerService_DecideDtx_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *multipoolerServiceClient) ResolveDtx(ctx context.Context, in *ResolveDtxRequest, opts ...grpc.CallOption) (*ResolveDtxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveDtxResponse)
+	err := c.cc.Invoke(ctx, MultipoolerService_ResolveDtx_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerServiceClient) ConcludePrepared(ctx context.Context, in *ConcludePreparedRequest, opts ...grpc.CallOption) (*ConcludePreparedResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ConcludePreparedResponse)
@@ -417,6 +462,18 @@ type MultipoolerServiceServer interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(context.Context, *GetBackingConnectionRequest) (*GetBackingConnectionResponse, error)
+	// BeginDtx records a distributed transaction as PREPARING on the coordinator
+	// shard. The gateway calls it before any participant prepares. On any error
+	// the gateway rolls the transaction back; it never retries BeginDtx.
+	BeginDtx(context.Context, *BeginDtxRequest) (*BeginDtxResponse, error)
+	// DecideDtx decides a distributed transaction on the coordinator shard and
+	// then drives every participant to COMMIT PREPARED or ROLLBACK PREPARED. The
+	// gateway calls it once every participant has prepared (COMMIT) or once a
+	// PREPARE has failed (ABORT).
+	DecideDtx(context.Context, *DecideDtxRequest) (*DecideDtxResponse, error)
+	// ResolveDtx tells a participant's watchdog how a distributed transaction
+	// ended, for a prepared transaction it has held for too long.
+	ResolveDtx(context.Context, *ResolveDtxRequest) (*ResolveDtxResponse, error)
 	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
 	// distributed transaction on the target shard. The coordinator calls it on
 	// every participant once the transaction is decided. Only the current primary
@@ -477,6 +534,15 @@ func (UnimplementedMultipoolerServiceServer) NotificationStream(grpc.BidiStreami
 }
 func (UnimplementedMultipoolerServiceServer) GetBackingConnection(context.Context, *GetBackingConnectionRequest) (*GetBackingConnectionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetBackingConnection not implemented")
+}
+func (UnimplementedMultipoolerServiceServer) BeginDtx(context.Context, *BeginDtxRequest) (*BeginDtxResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BeginDtx not implemented")
+}
+func (UnimplementedMultipoolerServiceServer) DecideDtx(context.Context, *DecideDtxRequest) (*DecideDtxResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DecideDtx not implemented")
+}
+func (UnimplementedMultipoolerServiceServer) ResolveDtx(context.Context, *ResolveDtxRequest) (*ResolveDtxResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ResolveDtx not implemented")
 }
 func (UnimplementedMultipoolerServiceServer) ConcludePrepared(context.Context, *ConcludePreparedRequest) (*ConcludePreparedResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ConcludePrepared not implemented")
@@ -689,6 +755,60 @@ func _MultipoolerService_GetBackingConnection_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerService_BeginDtx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginDtxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerServiceServer).BeginDtx(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerService_BeginDtx_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerServiceServer).BeginDtx(ctx, req.(*BeginDtxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MultipoolerService_DecideDtx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DecideDtxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerServiceServer).DecideDtx(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerService_DecideDtx_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerServiceServer).DecideDtx(ctx, req.(*DecideDtxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MultipoolerService_ResolveDtx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveDtxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerServiceServer).ResolveDtx(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerService_ResolveDtx_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerServiceServer).ResolveDtx(ctx, req.(*ResolveDtxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerService_ConcludePrepared_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ConcludePreparedRequest)
 	if err := dec(in); err != nil {
@@ -741,6 +861,18 @@ var MultipoolerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBackingConnection",
 			Handler:    _MultipoolerService_GetBackingConnection_Handler,
+		},
+		{
+			MethodName: "BeginDtx",
+			Handler:    _MultipoolerService_BeginDtx_Handler,
+		},
+		{
+			MethodName: "DecideDtx",
+			Handler:    _MultipoolerService_DecideDtx_Handler,
+		},
+		{
+			MethodName: "ResolveDtx",
+			Handler:    _MultipoolerService_ResolveDtx_Handler,
 		},
 		{
 			MethodName: "ConcludePrepared",
