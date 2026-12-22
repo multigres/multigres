@@ -137,8 +137,8 @@ barrier, and never on saving and restoring slot state.
    instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
    failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The connection records an `owner_role` (the gateway
    SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
-   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration, read it or drop it. The gRPC path carries no
-   SQL role and is not checked.
+   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration. `SHOW CONNECTION[S]`, `DROP CONNECTION` and
+   `multigres.stat_migration` do not check ownership yet. The gRPC path carries no SQL role and is not checked.
 4. **multiadmin is a thin user-facing front door** that forwards operator operations to the owning (target-shard)
    Multigres Migrator; it holds no workflow state and runs no phase engine.
 5. **Scope = stream + observe + a symmetric direction switch that gates serving**: quiesce → drain-to-lag-zero → journal
@@ -150,8 +150,8 @@ barrier, and never on saving and restoring slot state.
 6. **`copy_data` is optional** at subscription setup — create a subscription without the initial copy so data can be
    seeded by other means. Shipped with documentation on how to use it.
 7. **The source connection supports TLS/encryption** (`sslmode` up to `verify-full`, `sslrootcert`, `sslnegotiation`).
-   Parameters that make the dialing side read a local file are refused, client certificates and keys included (see
-   `backingconn/params.go`).
+   Other than `sslrootcert`, parameters that make the dialing side read a local file are refused, client certificates
+   and keys included (see `backingconn/params.go`).
 8. **Publication creation is unconditional today**: Multigres Migrator always creates the source publication itself;
    there is no option yet to skip it for a pre-created one.
 9. **Migration validation checks replica identity** at create/start time: reject tables with no usable replica identity
@@ -668,8 +668,8 @@ sequenceDiagram
     participant SRC as Source PG
     Note over POOL: pooler NOT-serving (active migration)
     OP->>MIG: DropMigration (via multiadmin)
-    alt default (graceful) requires STREAMING
-        MIG->>TGT: read status, require STREAMING (--wait blocks)
+    alt default (graceful) requires IMPORTING or EXPORTING
+        MIG->>TGT: read status, require caught up (--wait blocks)
         MIG->>TGT: UPDATE phase=COMPLETING
         MIG->>SRC: drain, quiesce publisher and wait lag-0
         MIG->>TGT: setval sequences (surviving writer)
@@ -685,7 +685,7 @@ sequenceDiagram
     Note over POOL: pooler SERVING (standalone)
 ```
 
-Graceful drop requires a caught-up `STREAMING` state (`--wait` blocks until then): it drains to lag-0 and advances the
+Graceful drop requires a caught-up state, `IMPORTING` or `EXPORTING` (`--wait` blocks until then): it drains to lag-0 and advances the
 surviving writer's sequences before teardown, leaving the standby consistent. `--force` skips the drain and tears down
 from any phase with `DROP … IF EXISTS` (source best-effort, as it may be unreachable during an abort) to abort a stuck
 migration. Either way, deleting the migration row clears the serving gate; on the next ~5s monitor tick the shard serves

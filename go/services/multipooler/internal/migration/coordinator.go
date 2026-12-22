@@ -760,8 +760,9 @@ type DropOptions struct {
 
 // DropMigration tears down a migration's replication link and removes the row.
 // Default: drain (quiesce publisher, wait slot-confirmed), advance the surviving
-// writer's sequences, then drop sub/pub/slot. Requires STREAMING unless Wait
-// (block until STREAMING) or Force (skip the drain).
+// writer's sequences, then drop sub/pub/slot. Requires a caught-up state
+// (IMPORTING or EXPORTING) unless Wait (block until caught up) or Force (skip
+// the drain).
 func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptions) (*Projection, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
