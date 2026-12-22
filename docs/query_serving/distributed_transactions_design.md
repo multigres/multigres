@@ -96,10 +96,14 @@ one shard, the gateway sends a normal `COMMIT`. With more than one shard:
 2. The gateway generates the GID, naming the coordinator shard.
 3. The gateway calls `BeginDtx(gid, participants)`. The coordinator pooler
    inserts a `PREPARING` record and replies once the insert commits. If this
-   fails, the gateway rolls back every participant and returns an error.
+   fails for any reason, including a refusal or an insert whose result is
+   unknown, the gateway does not retry. It rolls back every participant and
+   returns the rolled-back error (see [Client errors](#client-errors)). Nothing
+   is prepared yet, so rolling back is safe even when the insert's result is
+   unknown; a leftover record is aborted by the sweeper.
 4. The gateway sends `PREPARE TRANSACTION 'gid'` to every participant in
-   parallel, over the reserved connections it already holds. After a PREPARE,
-   successful or not, the backend goes back to the pool.
+   parallel, over the reserved connections it already holds. Once a PREPARE
+   has ended, successful or not, the backend goes back to the pool.
 5. If every PREPARE succeeded, the gateway calls `DecideDtx(gid, COMMIT)`:
    1. The coordinator moves the record from `PREPARING` to `COMMITTED` with a
       compare-and-set. This is the commit point.
@@ -109,9 +113,15 @@ one shard, the gateway sends a normal `COMMIT`. With more than one shard:
    4. The gateway returns `CommandComplete` to the client.
 6. If any PREPARE failed, the gateway calls `DecideDtx(gid, ABORT)`:
    1. The coordinator moves the record to `ABORTED` and replies at once.
-   2. The gateway returns an error to the client.
+   2. The gateway returns an error to the client (see
+      [Client errors](#client-errors)).
    3. The coordinator rolls back every participant in the background, then
       deletes the record.
+
+A multi-shard commit waits for a standby four times in a row before the client
+gets its reply: the record insert, the PREPAREs (in parallel), the decision and
+`COMMIT PREPARED` (in parallel). A single-shard commit waits once. Each step
+also adds a round trip.
 
 ### When the decision is already made
 
@@ -120,8 +130,8 @@ record and acts on what it finds:
 
 - `COMMITTED`: a repeated `DecideDtx(COMMIT)`. It continues the commit, or
   joins the one already running for that GID, and returns its result.
-- `ABORTED`: recovery aborted the transaction first. The client gets an error
-  saying the transaction was rolled back.
+- `ABORTED`: recovery aborted the transaction first. The client gets the
+  rolled-back error.
 - No record: the transaction finished and its record was deleted. The
   coordinator can't tell how, so it returns "outcome unknown".
 
@@ -133,7 +143,8 @@ happen if a gateway sent both decisions.
 `DecideDtx(COMMIT)` has three results for the gateway:
 
 - **Committed:** return `CommandComplete`.
-- **Aborted:** return the rolled-back error.
+- **Aborted:** return the rolled-back error (see
+  [Client errors](#client-errors)).
 - **Anything else:** an "outcome unknown" reply, an RPC error, an unreachable
   coordinator or the gateway's own timeout. The gateway returns the same error
   it returns today when a single-shard `COMMIT` loses its connection after the
@@ -145,6 +156,21 @@ isn't known, or when a participant hasn't committed by the commit timeout. A
 transaction past its commit point stays committed: the remaining participants
 are committed by recovery.
 
+### Client errors
+
+The client must be able to tell a transaction that was rolled back, which is
+safe to retry, from one whose outcome is unknown, which is not.
+
+| Case                                                                                   | Error                                                |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `BeginDtx` failed, a PREPARE timed out or lost its pooler, or the record was `ABORTED` | `40001`: the distributed transaction was rolled back |
+| A PREPARE failed with an error from PostgreSQL, such as a deferred constraint          | PostgreSQL's error, unchanged                        |
+| A session restriction applies                                                          | An error naming the restriction                      |
+| Outcome unknown                                                                        | The lost-connection error                            |
+
+`40001` (`serialization_failure`) is the code most drivers and frameworks
+already retry on, and retrying is safe: no participant committed.
+
 ### Timeouts and cancellation
 
 - **Record writes** are never cancelled. The coordinator waits up to 5 seconds
@@ -154,10 +180,13 @@ are committed by recovery.
   **commit timeout** bounds how long the coordinator drives participants after
   a decision. Participants still outstanding when it expires are left to the
   sweeper.
-- **PREPARE** is bounded by the gateway's PREPARE timeout and may be cancelled.
-  A PREPARE that times out counts as failed, and a failed PREPARE always leads
-  to an abort, so cancelling it is safe. PREPARE runs with
-  `SET LOCAL synchronous_commit = on`.
+- **PREPARE** is bounded by the gateway's PREPARE timeout. A PREPARE that
+  times out counts as failed, and a failed PREPARE always leads to an abort.
+  When the request ends, the participant pooler cancels the PREPARE as it does
+  any statement, and returns the backend to the pool only after the statement
+  has ended. A cancel that arrives after the PREPARE finished reaches an idle
+  backend, and PostgreSQL ignores it, so it can't reach the next statement.
+  PREPARE runs with `SET LOCAL synchronous_commit = on`.
 - While a multi-shard `COMMIT` is running, the gateway doesn't forward client
   cancel requests to the session's backends.
 
