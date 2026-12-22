@@ -472,12 +472,27 @@ func (l *Listener) Close() error {
 	return err
 }
 
-// Shutdown is Close bounded by ctx. If connections are still open when ctx
-// ends, it cuts them, as the process exiting would: their sockets are closed,
-// with no message to the client, and their running queries are cancelled. It
-// then returns without waiting for their handlers to finish cleaning up.
+// Shutdown closes the listener and ends the open sessions, telling each client
+// why with FATAL 57P01 (admin_shutdown), as PostgreSQL does when it shuts down.
+// A session that is idle outside a transaction ends at once. One that is
+// running a query or is in a transaction ends as soon as that is over.
+//
+// When ctx ends, Shutdown terminates the sessions still open: it cancels their
+// queries and sends them the same error. It waits up to ShutdownNoticeGrace for
+// them to end, then closes the sockets that are left and returns without
+// waiting for their handlers. Connections with no SQL session to end, which
+// are still in startup or carry a replication stream, are left alone until ctx
+// ends and then closed with no message.
 func (l *Listener) Shutdown(ctx context.Context) error {
 	err := l.CloseListener()
+
+	// No connection is added to open once the listener is closed.
+	l.connsMu.Lock()
+	for conn := range l.open {
+		conn.drainSession()
+	}
+	l.connsMu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		l.wg.Wait()
@@ -486,16 +501,43 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 	select {
 	case <-done:
 		l.logger.Debug("Postgres listener stopped") //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		return err
 	case <-ctx.Done():
-		l.connsMu.Lock()
-		cut := len(l.open)
-		for conn, netConn := range l.open {
-			conn.cancel()
-			_ = netConn.Close()
-		}
-		l.connsMu.Unlock()
-		l.logger.Info("Postgres listener stopped; cut connections still open", "connections", cut) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 	}
+
+	terminated, cut := 0, 0
+	l.connsMu.Lock()
+	for conn, netConn := range l.open {
+		if conn.terminateSession() {
+			terminated++
+			continue
+		}
+		cut++
+		conn.cancel()
+		_ = netConn.Close()
+	}
+	l.connsMu.Unlock()
+
+	if terminated > 0 {
+		grace := time.NewTimer(ShutdownNoticeGrace)
+		defer grace.Stop()
+		select {
+		case <-done:
+		case <-grace.C:
+			l.connsMu.Lock()
+			for conn, netConn := range l.open {
+				if conn.ctx.Err() != nil {
+					continue // cut above
+				}
+				terminated--
+				cut++
+				conn.cancel()
+				_ = netConn.Close()
+			}
+			l.connsMu.Unlock()
+		}
+	}
+	l.logger.Info("Postgres listener stopped with connections still open", "terminated", terminated, "cut", cut) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 	return err
 }
 

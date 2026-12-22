@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -910,8 +911,11 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 
 	if !mg.sequencedShutdown {
 		mg.senv.OnClose(func() {
-			// No deadline: servenv bounds the OnClose hooks.
-			mg.Shutdown(ctxutil.Detach(ctx))
+			// servenv stops waiting for this hook after --onclose-timeout and
+			// the process exits, so Shutdown has to be done by then.
+			closeCtx, cancel := context.WithTimeout(ctxutil.Detach(ctx), mg.senv.OnCloseTimeout())
+			defer cancel()
+			mg.Shutdown(closeCtx)
 		})
 	}
 	return nil
@@ -967,29 +971,53 @@ func (mg *Multigateway) CobraPreRunE(cmd *cobra.Command) error {
 	return nil
 }
 
+// shutdownReserve is the part of Shutdown's time kept for what comes after the
+// sessions' drain: server.ShutdownNoticeGrace, then closing the poolers'
+// connections.
+const shutdownReserve = server.ShutdownNoticeGrace + time.Second
+
+// drainContext returns the context that bounds the sessions' drain. It ends
+// shutdownReserve before ctx does, or halfway to ctx's deadline if that is
+// closer than twice the reserve.
+func drainContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-min(shutdownReserve, time.Until(deadline)/2)))
+}
+
 // Shutdown stops the multigateway. It stops accepting client connections and
-// waits for the open ones to end; when ctx ends first, it cuts them (see
-// server.Listener.Shutdown) and goes on.
+// ends the open sessions with admin_shutdown: idle ones at once, busy ones when
+// their query or transaction ends or, at the latest, shortly before ctx's
+// deadline (see server.Listener.Shutdown).
 func (mg *Multigateway) Shutdown(ctx context.Context) {
 	mg.senv.GetLogger().InfoContext(ctx, "multigateway shutting down")
 
-	// Stop PostgreSQL listener
+	// Stop both listeners at once, so that neither keeps accepting connections
+	// while the other drains.
+	drainCtx, cancel := drainContext(ctx)
+	defer cancel()
+	var listeners sync.WaitGroup
 	if mg.pgListener != nil {
-		if err := mg.pgListener.Shutdown(ctx); err != nil {
-			mg.senv.GetLogger().ErrorContext(ctx, "error closing Postgres listener", "error", err)
-		} else {
-			mg.senv.GetLogger().Info("Postgres listener stopped") //nolint:sloglint // message intentionally starts with an operation name or proper noun
-		}
+		listeners.Go(func() {
+			if err := mg.pgListener.Shutdown(drainCtx); err != nil {
+				mg.senv.GetLogger().ErrorContext(ctx, "error closing Postgres listener", "error", err)
+			} else {
+				mg.senv.GetLogger().InfoContext(ctx, "Postgres listener stopped") //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			}
+		})
 	}
-
-	// Stop replica PostgreSQL listener (if running)
 	if mg.pgReplicaListener != nil {
-		if err := mg.pgReplicaListener.Shutdown(ctx); err != nil {
-			mg.senv.GetLogger().ErrorContext(ctx, "error closing replica Postgres listener", "error", err)
-		} else {
-			mg.senv.GetLogger().InfoContext(ctx, "replica Postgres listener stopped")
-		}
+		listeners.Go(func() {
+			if err := mg.pgReplicaListener.Shutdown(drainCtx); err != nil {
+				mg.senv.GetLogger().ErrorContext(ctx, "error closing replica Postgres listener", "error", err)
+			} else {
+				mg.senv.GetLogger().InfoContext(ctx, "replica Postgres listener stopped")
+			}
+		})
 	}
+	listeners.Wait()
 
 	// Cancel the service-lifetime context so health stream goroutines stop
 	// promptly, before we close the underlying gRPC connections. Only once

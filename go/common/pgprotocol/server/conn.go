@@ -239,6 +239,12 @@ type Conn struct {
 	// queryCancelFunc cancels the current in-flight query context.
 	// Set by BeginQueryCancel, cleared by EndQueryCancel.
 	queryCancelFunc context.CancelCauseFunc
+	// queriesTerminated makes BeginQueryCancel return a canceled context. Set
+	// by terminateQuery, for a query that starts after it.
+	queriesTerminated bool
+
+	// drain is what Listener.Shutdown uses to end the session.
+	drain sessionDrain
 
 	// closed indicates whether the connection has been closed.
 	closed atomic.Bool
@@ -583,6 +589,9 @@ func (c *Conn) BeginQueryCancel() context.Context {
 
 	queryCtx, cancel := context.WithCancelCause(c.ctx)
 	c.queryCancelFunc = cancel
+	if c.queriesTerminated {
+		cancel(errAdminShutdown)
+	}
 	return queryCtx
 }
 
@@ -610,6 +619,18 @@ func (c *Conn) CancelQuery() bool {
 		return true
 	}
 	return false
+}
+
+// terminateQuery cancels the in-flight query, and any query that starts later,
+// because the session is being terminated.
+func (c *Conn) terminateQuery() {
+	c.queryCancelMu.Lock()
+	defer c.queryCancelMu.Unlock()
+
+	c.queriesTerminated = true
+	if c.queryCancelFunc != nil {
+		c.queryCancelFunc(errAdminShutdown)
+	}
 }
 
 // PipelineContinues reports whether, during a HandleExecute call, the next
@@ -654,6 +675,10 @@ func (c *Conn) SetBatchErroredForTest(v bool) {
 func queryContextError(queryCtx context.Context, err error) error {
 	if err == nil || fatalDiagnostic(err) != nil {
 		return err
+	}
+	// Shutdown sets errAdminShutdown as the cause when it terminates the session.
+	if errors.Is(context.Cause(queryCtx), errAdminShutdown) {
+		return errAdminShutdown
 	}
 	// CancelRequest sets errQueryCanceled as the cause on the query context.
 	if errors.Is(context.Cause(queryCtx), errQueryCanceled) {
@@ -913,6 +938,7 @@ func (c *Conn) serve() error {
 	// frontend message is the start of a new command cycle. For extended query
 	// protocol, only Sync completes that cycle and returns to ReadyForQuery;
 	// Parse/Bind/Execute/Flush/etc. remain within the same cycle.
+	c.enterCommandLoop()
 	waitingForCommand := true
 	for {
 		// Check if connection is closed.
@@ -925,17 +951,27 @@ func (c *Conn) serve() error {
 		// first client message of a new command cycle in an idle transaction state.
 		// Clear it as soon as a byte arrives so message-body reads and query
 		// execution are not accidentally governed by the idle-session clock.
-		idleDeadlineArmed, err := c.armIdleSessionTimeout(waitingForCommand)
+		//
+		// Listener.Shutdown ends the session here too, with admin_shutdown
+		// (see sessionDrain).
+		idleDeadlineArmed, end, err := c.beginMessageWait(waitingForCommand)
 		if err != nil {
 			c.logger.Error("failed to arm idle_session_timeout", "error", err)
 			return err
 		}
+		if end {
+			c.sendAdminShutdown()
+			return nil
+		}
 		msgType, err := c.ReadMessageType()
-		if err == nil && idleDeadlineArmed {
-			if clearErr := c.conn.SetReadDeadline(time.Time{}); clearErr != nil {
-				c.logger.Error("failed to clear idle_session_timeout read deadline", "error", clearErr)
-				return clearErr
-			}
+		end, clearErr := c.endMessageWait(idleDeadlineArmed, err)
+		if clearErr != nil {
+			c.logger.Error("failed to clear read deadline", "error", clearErr)
+			return clearErr
+		}
+		if end {
+			c.sendAdminShutdown()
+			return nil
 		}
 		if err != nil {
 			if idleDeadlineArmed && isNetTimeout(err) {
@@ -980,6 +1016,11 @@ func (c *Conn) serve() error {
 			if errors.Is(err, errFrontendMessageTooLarge) {
 				c.abortWriterBuffering()
 				return err
+			}
+			// Shutdown interrupted the read of the rest of this message.
+			if c.interruptedByShutdown(err) {
+				c.sendAdminShutdown()
+				return nil
 			}
 			c.logger.Error("error handling message", "type", string(msgType), "error", err)
 			// Send error response and continue (unless it's a fatal error).

@@ -20,10 +20,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/test/endtoend/clustersetup"
 	"github.com/multigres/multigres/go/test/utils"
 )
@@ -115,4 +118,84 @@ func TestMultigateway_ShutdownUnderLoad(t *testing.T) {
 	if len(refused) > 0 {
 		t.Errorf("%d queries were refused on an open connection during shutdown; first: %v", len(refused), refused[0])
 	}
+}
+
+// TestMultigateway_ShutdownTellsClients sends SIGTERM to the multigateway with
+// one session of each kind open, and checks what each client receives. The
+// idle one is told at once, a query and a transaction that end in time
+// complete, and a query that doesn't is told before the gateway exits.
+func TestMultigateway_ShutdownTellsClients(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multigateway shutdown test in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("PostgreSQL binaries not found, skipping")
+	}
+	setup, cleanup := NewIsolated(t, WithMultigateway())
+	defer cleanup()
+
+	ctx := utils.WithTimeout(t, 60*time.Second)
+	dsn := GetTestUserDSN("localhost", setup.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5")
+	connect := func() *pgx.Conn {
+		conn, err := pgx.Connect(ctx, dsn)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close(t.Context()) })
+		return conn
+	}
+	assertAdminShutdown := func(err error, session string) {
+		t.Helper()
+		var pgErr *pgconn.PgError
+		if assert.ErrorAs(t, err, &pgErr, session) {
+			assert.Equal(t, mterrors.PgSSAdminShutdown, pgErr.Code, session)
+			assert.Equal(t, "FATAL", pgErr.Severity, session)
+		}
+	}
+
+	idle, short, long, inTxn := connect(), connect(), connect(), connect()
+	_, err := idle.Exec(ctx, "CREATE TABLE shutdown_check (v int)")
+	require.NoError(t, err)
+	tx, err := inTxn.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, "INSERT INTO shutdown_check VALUES (1)")
+	require.NoError(t, err)
+
+	run := func(conn *pgx.Conn, query string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := conn.Exec(ctx, query)
+			done <- err
+		}()
+		return done
+	}
+	const shortQuery, longQuery = "SELECT pg_sleep(3)", "SELECT pg_sleep(25)"
+	shortDone, longDone := run(short, shortQuery), run(long, longQuery)
+	require.Eventually(t, func() bool {
+		var running int
+		err := idle.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query IN ($1, $2)", shortQuery, longQuery).Scan(&running)
+		return err == nil && running == 2
+	}, 10*time.Second, 50*time.Millisecond, "both queries must be running before SIGTERM")
+
+	exited := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(exited)
+		exitErr, stopped := setup.Multigateway.Process.Terminate(ctx)
+		assert.True(t, stopped, "multigateway must exit after SIGTERM")
+		assert.NoError(t, exitErr, "multigateway must exit cleanly")
+	}()
+
+	_, err = idle.WaitForNotification(ctx)
+	assertAdminShutdown(err, "idle session")
+	assert.Less(t, time.Since(start), 2*time.Second, "the idle session is told at once")
+
+	_, err = tx.Exec(ctx, "INSERT INTO shutdown_check VALUES (2)")
+	require.NoError(t, err, "an open transaction keeps working")
+	require.NoError(t, tx.Commit(ctx), "an open transaction can commit")
+	_, err = inTxn.WaitForNotification(ctx)
+	assertAdminShutdown(err, "session whose transaction ended")
+
+	assert.NoError(t, <-shortDone, "a query that ends in time completes")
+	assertAdminShutdown(<-longDone, "query still running at the deadline")
+	<-exited
+	assert.Less(t, time.Since(start), 10*time.Second, "the gateway exits within --onclose-timeout")
 }
