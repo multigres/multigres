@@ -319,13 +319,19 @@ func (c *Coordinator) concludeAll(ctx context.Context, gid dtx.GID, participants
 }
 
 // concludeOne concludes gid on one participant, retrying with backoff until it
-// succeeds or ctx ends.
+// succeeds or ctx ends. It stops early on an error that retrying won't fix
+// before ctx ends (see isPermanent), leaving the participant to recovery.
 func (c *Coordinator) concludeOne(ctx context.Context, gid dtx.GID, shard *clustermetadatapb.ShardRef, conclusion multipoolerpb.TransactionConclusion) bool {
 	backoff := retryInitial
 	for {
 		err := c.participants.Conclude(ctx, shard, gid.String(), conclusion)
 		if err == nil {
 			return true
+		}
+		if isPermanent(err) {
+			c.logger.ErrorContext(ctx, "cannot conclude a distributed transaction on a participant; leaving it to recovery",
+				"gid", gid.String(), "shard", shard.String(), "conclusion", conclusion, "error", err)
+			return false
 		}
 		timer := time.NewTimer(backoff)
 		select {
@@ -337,6 +343,20 @@ func (c *Coordinator) concludeOne(ctx context.Context, gid dtx.GID, shard *clust
 		case <-timer.C:
 		}
 		backoff = min(2*backoff, retryMax)
+	}
+}
+
+// isPermanent reports whether a participant's error will still be there when
+// the commit timeout ends. INVALID_ARGUMENT means the coordinator built a bad
+// request, and UNIMPLEMENTED a participant that runs a pooler too old to
+// serve ConcludePrepared, as during a rolling upgrade. Anything else, such as
+// UNAVAILABLE while a participant shard fails over, is retried.
+func isPermanent(err error) bool {
+	switch mterrors.Code(err) {
+	case mtrpcpb.Code_INVALID_ARGUMENT, mtrpcpb.Code_UNIMPLEMENTED:
+		return true
+	default:
+		return false
 	}
 }
 

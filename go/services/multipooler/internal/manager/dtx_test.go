@@ -45,6 +45,19 @@ func TestDtxShardID(t *testing.T) {
 		assert.Equal(t, fenceTestShard0080, id)
 	})
 
+	t.Run("filled by the fence read, without a read of its own", func(t *testing.T) {
+		env := newFenceTestEnv(t, fenceTestCommerceID)
+		env.serve(fenceTestSnapshot(3))
+		_, err := env.refresh(t, 0)
+		require.NoError(t, err)
+		reads := env.snapshotReads()
+
+		id, err := env.pm.dtxShardID(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, fenceTestShard0080, id)
+		assert.Equal(t, reads, env.snapshotReads(), "dtxShardID read the catalog again")
+	})
+
 	t.Run("an unreadable catalog is UNAVAILABLE", func(t *testing.T) {
 		env := newFenceTestEnv(t, fenceTestCommerceID)
 		env.client.SetError(env.catalog, status.Error(codes.Unavailable, "connection refused"))

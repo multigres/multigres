@@ -39,9 +39,12 @@ func (pm *MultipoolerManager) dtxDeps() poolerserver.DtxDeps {
 }
 
 // dtxShardID returns this shard's catalog shard_id, which a GID names its
-// coordinator by. It reads the catalog snapshot on first use and caches the
-// id for the pooler's lifetime: a shard's id never changes. It fails with
-// UNAVAILABLE while the catalog can't be read or doesn't hold this shard.
+// coordinator by. The id is cached for the pooler's lifetime: a shard's id
+// never changes. Every successful catalog read in refreshCatalog fills the
+// cache, and a primary does one before it admits any request, so this
+// normally reads nothing. Otherwise it reads the catalog snapshot itself. It
+// fails with UNAVAILABLE while the catalog can't be read or doesn't hold this
+// shard.
 func (pm *MultipoolerManager) dtxShardID(ctx context.Context) (int64, error) {
 	if id := pm.dtxShardIDCache.Load(); id > 0 {
 		return id, nil

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -136,11 +137,13 @@ func (s *fakeStore) Delete(_ context.Context, gid dtx.GID, expected dtxstore.Sta
 }
 
 // fakeConcluder records conclusions. fail makes a shard fail that many times
-// (-1: always); block, when set, holds every call until it is closed.
+// (-1: always), with the code in code for that shard (UNAVAILABLE if unset);
+// block, when set, holds every call until it is closed.
 type fakeConcluder struct {
 	mu    sync.Mutex
 	calls []string
 	fail  map[string]int
+	code  map[string]mtrpcpb.Code
 	block chan struct{}
 }
 
@@ -158,6 +161,9 @@ func (f *fakeConcluder) Conclude(ctx context.Context, shard *clustermetadatapb.S
 	if n := f.fail[shard.GetShard()]; n != 0 {
 		if n > 0 {
 			f.fail[shard.GetShard()] = n - 1
+		}
+		if code, ok := f.code[shard.GetShard()]; ok {
+			return mterrors.New(code, "participant failed")
 		}
 		return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "participant unavailable")
 	}
@@ -263,6 +269,33 @@ func TestDecideDtx_Commit(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, dtxstore.Committed, state)
 		require.Eventually(t, func() bool { return !c.isInflight(gid) }, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("a permanent error stops the retries early", func(t *testing.T) {
+		for _, code := range []mtrpcpb.Code{mtrpcpb.Code_INVALID_ARGUMENT, mtrpcpb.Code_UNIMPLEMENTED} {
+			t.Run(code.String(), func(t *testing.T) {
+				gid := newGID(t, ownShardID)
+				store := newFakeStore()
+				store.put(gid, dtxstore.Preparing, time.Now(), self, other)
+				parts := &fakeConcluder{fail: map[string]int{"80-inf": -1}, code: map[string]mtrpcpb.Code{"80-inf": code}}
+				c := New(Config{
+					Logger:        slog.New(slog.DiscardHandler),
+					Store:         store,
+					Participants:  parts,
+					Self:          self,
+					ShardID:       func(context.Context) (int64, error) { return ownShardID, nil },
+					CommitTimeout: time.Minute, // long enough that only stopping early can reply in time
+				})
+
+				outcome, err := c.DecideDtx(t.Context(), gid.String(), commit)
+				require.NoError(t, err)
+				assert.Equal(t, unknown, outcome)
+				assert.Equal(t, 1, strings.Count(strings.Join(parts.recorded(), ","), "80-inf:"), "the participant was retried")
+				state, ok := store.state(gid)
+				require.True(t, ok, "the record is kept for recovery")
+				assert.Equal(t, dtxstore.Committed, state)
+			})
+		}
 	})
 
 	t.Run("recovery aborted it first", func(t *testing.T) {
