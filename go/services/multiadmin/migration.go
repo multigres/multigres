@@ -16,6 +16,7 @@ package multiadmin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -25,6 +26,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/tools/netutil"
@@ -56,8 +58,10 @@ func (s *MultiadminServer) leaderMigrationClient(ctx context.Context, target *cl
 
 // catalogShardOf returns the catalog shard of database: the single shard of
 // its default tablegroup. An empty database means the cluster's only
-// database; with none or several, the caller must name one.
-func (s *MultiadminServer) catalogShardOf(ctx context.Context, database string) (*clustermetadatapb.ShardRef, error) {
+// database; with none or several, the caller must name one. field names the
+// request's database field in that error. A named database that does not
+// exist is NOT_FOUND, so a misspelled name is not retried as unavailable.
+func (s *MultiadminServer) catalogShardOf(ctx context.Context, database, field string) (*clustermetadatapb.ShardRef, error) {
 	if database == "" {
 		names, err := s.ts.GetDatabaseNames(ctx)
 		if err != nil {
@@ -69,8 +73,13 @@ func (s *MultiadminServer) catalogShardOf(ctx context.Context, database string) 
 		case 1:
 			database = names[0]
 		default:
-			return nil, status.Errorf(codes.InvalidArgument, "database is required: the cluster has %d databases", len(names))
+			return nil, status.Errorf(codes.InvalidArgument, "%s is required: the cluster has %d databases", field, len(names))
 		}
+	} else if _, err := s.ts.GetDatabase(ctx, database); err != nil {
+		if errors.Is(err, &topoclient.TopoError{Code: topoclient.NoNode}) {
+			return nil, status.Errorf(codes.NotFound, "database %q does not exist", database)
+		}
+		return nil, status.Errorf(codes.Unavailable, "get database %q: %v", database, err)
 	}
 	return &clustermetadatapb.ShardRef{
 		Database:   database,
@@ -88,11 +97,23 @@ func forwardMigration[Req, Resp any](
 	req Req,
 	database string,
 ) (Resp, error) {
-	var zero Resp
-	target, err := s.catalogShardOf(ctx, database)
+	target, err := s.catalogShardOf(ctx, database, "database")
 	if err != nil {
+		var zero Resp
 		return zero, err
 	}
+	return forwardMigrationTo(ctx, s, call, req, target)
+}
+
+// forwardMigrationTo forwards one RPC to the leader Migrator of target.
+func forwardMigrationTo[Req, Resp any](
+	ctx context.Context,
+	s *MultiadminServer,
+	call func(migratorpb.MigratorClient, context.Context, Req, ...grpc.CallOption) (Resp, error),
+	req Req,
+	target *clustermetadatapb.ShardRef,
+) (Resp, error) {
+	var zero Resp
 	c, closer, err := s.leaderMigrationClient(ctx, target)
 	if err != nil {
 		return zero, err
@@ -116,7 +137,11 @@ func (s *MultiadminServer) CreateMigration(ctx context.Context, req *migratorpb.
 		return nil, status.Errorf(codes.InvalidArgument,
 			"migration target shard %q is not supported: a migration's target is shard %s", shard, constants.DefaultShard)
 	}
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.CreateMigration, req, target.GetDatabase())
+	catalog, err := s.catalogShardOf(ctx, target.GetDatabase(), "target database")
+	if err != nil {
+		return nil, err
+	}
+	return forwardMigrationTo(ctx, s, migratorpb.MigratorClient.CreateMigration, req, catalog)
 }
 
 // SetMigrationDirection forwards to the leader multipooler.

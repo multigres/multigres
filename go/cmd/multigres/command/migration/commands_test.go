@@ -559,6 +559,8 @@ func TestCommandDatabaseFlag(t *testing.T) {
 	}{
 		{AddSetMigrationDirectionCommand, []string{"--id", "1", "--direction", "import"}},
 		{AddListMigrationsCommand, nil},
+		// After list-migrations, so get-migration's own call is the one recorded.
+		{AddGetMigrationCommand, []string{"--id", "1"}},
 		{AddDropMigrationCommand, []string{"--id", "1"}},
 		{AddReseedReverseLinkCommand, []string{"--id", "1"}},
 	}
@@ -572,7 +574,6 @@ func TestCommandDatabaseFlag(t *testing.T) {
 			_, err := runEOut(c.cmd(), args...)
 			require.NoError(t, err)
 		}
-		// list-migrations also calls GetMigration for each id it lists.
 		for _, name := range []string{"set-migration-direction", "list-migrations", "get-migration", "drop-migration", "reseed-reverse-link"} {
 			assert.Equal(t, database, got[name], name)
 		}

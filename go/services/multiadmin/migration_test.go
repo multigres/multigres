@@ -243,6 +243,7 @@ func TestCreateMigration_RoutesByTarget(t *testing.T) {
 		require.NotNil(t, fake.create)
 	})
 	t.Run("mismatched target finds no pooler", func(t *testing.T) {
+		registerDatabase(t, server, "other-db")
 		req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{
 			Name:   "m2",
 			Target: &clustermetadatapb.ShardRef{Database: "other-db", TableGroup: "default", Shard: "0-inf"},
@@ -250,6 +251,16 @@ func TestCreateMigration_RoutesByTarget(t *testing.T) {
 		_, err := server.CreateMigration(ctx, req)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no leader pooler")
+	})
+	t.Run("an unknown target database is not found", func(t *testing.T) {
+		req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{
+			Name:   "m2",
+			Target: &clustermetadatapb.ShardRef{Database: "no-such-db", TableGroup: "default", Shard: "0-inf"},
+		}}
+		_, err := server.CreateMigration(ctx, req)
+		require.Error(t, err)
+		assert.Equal(t, codes.NotFound, status.Code(err))
+		assert.Contains(t, err.Error(), `database "no-such-db" does not exist`)
 	})
 	t.Run("a target off the catalog shard is refused", func(t *testing.T) {
 		for _, target := range []*clustermetadatapb.ShardRef{
@@ -423,6 +434,15 @@ func TestMultiadminMigration_RoutesToCatalogShard(t *testing.T) {
 			assert.Equal(t, catalogAddr, addr)
 		}
 	})
+	t.Run("an unknown database is not found", func(t *testing.T) {
+		dialed = nil
+		for _, err := range callAllForwardersFor(ctx, server, "dbx") {
+			require.Error(t, err)
+			assert.Equal(t, codes.NotFound, status.Code(err))
+			assert.Contains(t, err.Error(), `database "dbx" does not exist`)
+		}
+		assert.Empty(t, dialed)
+	})
 	t.Run("the only database", func(t *testing.T) {
 		dialed = nil
 		for _, err := range callAllForwarders(ctx, server) {
@@ -442,6 +462,9 @@ func TestMultiadminMigration_RoutesToCatalogShard(t *testing.T) {
 			assert.Contains(t, err.Error(), "database is required: the cluster has 2 databases")
 		}
 		assert.Empty(t, dialed)
+		// CreateMigration names its own field, the target's database.
+		_, err := server.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m"}})
+		assert.Contains(t, err.Error(), "target database is required: the cluster has 2 databases")
 		for _, err := range callAllForwardersFor(ctx, server, "db1") {
 			require.NoError(t, err)
 		}
