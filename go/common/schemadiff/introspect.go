@@ -49,8 +49,9 @@ type Querier interface {
 // definition; Introspect assumes no such DDL.
 // Each row is (kind, table, ordinal, name, v1..v6), all text:
 //
-//   - kind 0, a table: v1..v3 are relkind, relpersistence, and whether
-//     PUBLIC may SELECT from it.
+//   - kind 0, a table: v1..v4 are relkind, relpersistence, whether PUBLIC
+//     may SELECT from it, and whether it is a typed table (CREATE TABLE ...
+//     OF a type).
 //   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
 //     collation when not the type's default), NOT NULL, attidentity,
 //     attgenerated, the default expression, and whether the column owns a
@@ -77,10 +78,11 @@ type Querier interface {
 //     a view's query, or a function's signature or BEGIN ATOMIC body,
 //     depending on a table, view, function or composite type of the schema;
 //     a table's default, constraint, index or trigger calling a function of
-//     it; or a table's column or a composite type's attribute having a
-//     composite type of it, or an array of one. v1 is the column of a table
-//     used, or empty for the table as a whole (its row type) and for any
-//     other use. A use of a constraint, as by a view whose GROUP BY relies on
+//     it; a table's column or a composite type's attribute having a
+//     composite type of it, or an array of one; or a composite type's
+//     attribute having a table's or view's row type. v1 is the column of a
+//     table used, or empty for the table as a whole (its row type) and for
+//     any other use. A use of a constraint, as by a view whose GROUP BY relies on
 //     a primary key, has the "k:" prefix and v1 the constraint's table.
 //
 // A NULL ACL stands for the default one (acldefault): for a function, PUBLIC
@@ -95,7 +97,7 @@ SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text 
 	c.relpersistence::text AS v2,
 	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
 		WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')::text AS v3,
-	NULL::text AS v4, NULL::text AS v5, NULL::text AS v6
+	(c.reloftype <> 0)::text AS v4, NULL::text AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -231,10 +233,11 @@ LEFT JOIN pg_catalog.pg_constraint rk
 LEFT JOIN pg_catalog.pg_class rkc ON rkc.oid = rk.conrelid AND rkc.relnamespace = n.oid
 WHERE d.deptype = 'n'
 	-- A table only counts as a user of a function or a composite type, and a
-	-- composite type only as a user of a composite type.
+	-- composite type only as a user of a composite type or of a table's or
+	-- view's row type.
 	AND (vc.oid IS NOT NULL OR dp.oid IS NOT NULL
 		OR (tc.oid IS NOT NULL AND (rp.oid IS NOT NULL OR rc.relkind = 'c'))
-		OR (dcl.relkind = 'c' AND rc.relkind = 'c'))
+		OR (dcl.relkind = 'c' AND rc.oid IS NOT NULL))
 	AND (rc.oid IS NOT NULL OR rp.oid IS NOT NULL OR rkc.oid IS NOT NULL)
 	AND (vc.oid IS NULL OR rc.oid IS DISTINCT FROM vc.oid)
 	AND (dp.oid IS NULL OR rp.oid IS DISTINCT FROM dp.oid)
@@ -323,6 +326,9 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 		if kind == rowTable {
 			if v[0] == "p" {
 				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is partitioned, which schemadiff does not support", schema, r[1])
+			}
+			if v[3] == "true" {
+				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is a typed table (OF a composite type), which schemadiff does not support", schema, r[1])
 			}
 			s.Tables[r[1]] = &Table{
 				Name:         r[1],

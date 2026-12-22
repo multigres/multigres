@@ -113,17 +113,19 @@ const (
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
 // column that becomes or stops being an identity, generated or serial column,
-// changes its identity kind, or changes its generation expression. It creates
-// a serial column only as PostgreSQL's serial types create one, and fails on
-// any other (see checkSerialCreatable). It fails on a change to a composite
-// type other than creating it or adding attributes after its last one (see
-// diffTypes). With opts.KeepExtra it also fails when a table only from has
-// holds a foreign key referencing a table whose keys or persistence change, or
-// a view or function only from has uses something Diff drops or retypes, since
-// that foreign key, view or function would have to change and Diff leaves it
-// alone. Statements that PostgreSQL rejects for the data the table holds (a
-// NOT NULL over NULLs, a type the old values do not cast to) fail when they
-// run.
+// changes its identity kind, or changes its generation expression, or a serial
+// column that changes its type or whose sequence has another name (see
+// alterColumn). It creates a serial column only as PostgreSQL's serial types
+// create one, and fails on any other (see checkSerialCreatable). It fails on a
+// change to a composite type other than creating it or adding attributes after
+// its last one (see diffTypes), and on a composite type with an attribute of a
+// table's or view's row type. With opts.KeepExtra it also fails when a table
+// only from has holds a foreign key referencing a table whose keys or
+// persistence change, or a view or function only from has uses something Diff
+// drops or retypes, since that foreign key, view or function would have to
+// change and Diff leaves it alone. Statements that PostgreSQL rejects for the
+// data the table holds (a NOT NULL over NULLs, a type the old values do not
+// cast to) fail when they run.
 func Diff(from, to *Schema, opts Options) ([]Change, error) {
 	var phases [numPhases][]Change
 	add := func(p phase, object, sql string, breaking bool) {
@@ -329,6 +331,14 @@ var serialTypes = map[string]string{"smallint": "smallserial", "integer": "seria
 // and its Default must call nextval on that sequence: a sequence of another
 // name, as an explicit CREATE SEQUENCE ... OWNED BY declares, or one whose
 // name PostgreSQL shortens past 63 bytes, would not be the one created.
+//
+// The model holds no sequences, so Diff cannot see one already named
+// <table>_<column>_seq that it leaves in place, such as one made by hand or
+// left OWNED BY NONE. PostgreSQL then names the new sequence
+// <table>_<column>_seq1, the column's Default does not match the declared
+// one, and Converge fails its check after applying the diff rather than
+// commit it. A sequence owned by a table or column the diff drops is no such
+// conflict: DROP TABLE and DROP COLUMN drop it before the column is created.
 func checkSerialCreatable(table string, col *Column) error {
 	if !col.Serial {
 		return nil
@@ -367,6 +377,22 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 	}
 	if old.Serial != col.Serial {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "column %s.%s becomes or stops being a serial column, which schemadiff does not support", table, col.Name)
+	}
+	if col.Serial {
+		// A serial column's sequence keeps the name and the type it was
+		// created with: renaming the table or column does not rename it, and
+		// ALTER COLUMN ... TYPE does not change its type, so a column widened
+		// to bigint would still fail past the integer maximum. Both are a
+		// migration's, which renames the sequence or changes it with ALTER
+		// SEQUENCE ... AS.
+		if old.Default != col.Default {
+			return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+				"serial column %s.%s calls %s where the target schema calls %s; rename its sequence in the migration that renamed the table or column", table, col.Name, old.Default, col.Default)
+		}
+		if old.Type != col.Type {
+			return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+				"serial column %s.%s changes its type from %s to %s, which would leave its sequence's type; change both in a migration", table, col.Name, old.Type, col.Type)
+		}
 	}
 
 	prefix := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s ", quote(table), quote(col.Name))

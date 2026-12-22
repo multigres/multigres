@@ -311,6 +311,45 @@ func TestDiff_RefusesASerialColumnItCannotCreate(t *testing.T) {
 	}
 }
 
+func TestDiff_RefusesSerialColumnChangesItsSequenceWouldNotFollow(t *testing.T) {
+	journal := func(col *Column) *Schema { return schema(table("journal", []*Column{col}, nil, nil)) }
+	declared := &Column{Name: "seq", Type: "integer", NotNull: true, Default: "nextval('journal_seq_seq'::regclass)", Serial: true}
+	for _, tt := range []struct {
+		name string
+		have *Column
+		want *Column
+		err  string
+	}{
+		{
+			// Created as j and renamed: the sequence keeps its first name.
+			"a renamed table",
+			&Column{Name: "seq", Type: "integer", NotNull: true, Default: "nextval('j_seq_seq'::regclass)", Serial: true},
+			declared,
+			"serial column journal.seq calls nextval('j_seq_seq'::regclass) where the target schema calls nextval('journal_seq_seq'::regclass)",
+		},
+		{
+			// ALTER COLUMN ... TYPE would leave the sequence an integer one.
+			"a type change",
+			declared,
+			&Column{Name: "seq", Type: "bigint", NotNull: true, Default: "nextval('journal_seq_seq'::regclass)", Serial: true},
+			"serial column journal.seq changes its type from integer to bigint",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Diff(journal(tt.have), journal(tt.want), Options{})
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+
+	// A serial column's other changes are made as for any column.
+	nullable := *declared
+	nullable.NotNull = false
+	changes, err := Diff(journal(declared), journal(&nullable), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE journal ALTER COLUMN seq DROP NOT NULL"}, sqls(changes))
+}
+
 func TestDiff_KeyColumnTypeChangeRebuildsTheForeignKeysReferencingIt(t *testing.T) {
 	fk := &Constraint{Name: "c_pid_fkey", Type: ast.CONSTR_FOREIGN, Definition: "FOREIGN KEY (pid) REFERENCES p(id)", References: "p"}
 	pkey := &Constraint{Name: "p_pkey", Type: ast.CONSTR_PRIMARY, Definition: "PRIMARY KEY (id)"}
@@ -745,4 +784,20 @@ func TestDiff_RefusesACycleOfTypes(t *testing.T) {
 	_, err := Diff(schema(), withTypes(schema(), a, b), Options{})
 	require.ErrorContains(t, err, "cycle")
 	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
+}
+
+func TestDiff_RefusesATypeOfARowType(t *testing.T) {
+	tbl := table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)
+	for _, used := range []Use{{Kind: UseTable, Name: "t"}, {Kind: UseView, Name: "v"}} {
+		holder := compositeType("holder", "row_of", used.Name)
+		holder.Uses = []Use{used}
+		want := withTypes(withObjects(schema(tbl), []*View{view("v", "SELECT t.a FROM t")}, nil), holder)
+		// Whether the type is created or already there, a declaration with it
+		// is refused.
+		for _, from := range []*Schema{schema(), withTypes(schema(), holder)} {
+			_, err := Diff(from, want, Options{KeepExtra: true})
+			require.ErrorContains(t, err, "type holder has an attribute of the row type of "+kindName(used.Kind)+" "+used.Name)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		}
+	}
 }

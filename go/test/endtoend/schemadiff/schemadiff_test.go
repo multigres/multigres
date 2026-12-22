@@ -518,6 +518,7 @@ func TestIntrospectRefusesWhatItCannotModel(t *testing.T) {
 		ddl, err string
 	}{
 		{"CREATE MATERIALIZED VIEW s.m AS SELECT 1 AS one", "s.m is a materialized view"},
+		{"CREATE TYPE s.r AS (a text); CREATE TABLE s.t OF s.r", "table s.t is a typed table"},
 		{"CREATE VIEW s.v WITH (security_barrier) AS SELECT 1 AS one", "view s.v has options (security_barrier=true)"},
 		{"CREATE AGGREGATE s.total(integer) (SFUNC = int4pl, STYPE = integer)", "s.total(integer) is an aggregate or window function"},
 		{
@@ -687,6 +688,33 @@ func TestConvergeSerialColumns(t *testing.T) {
 		assert.Equal(t, "1,2", read("SELECT string_agg(seq::text, ',' ORDER BY seq) FROM app.journal"))
 	})
 
+	// A serial column's sequence keeps the name and type it was created with.
+	for _, tt := range []struct {
+		name, have, want, err string
+	}{
+		{
+			"a renamed table is refused",
+			"CREATE TABLE app.j (seq serial); ALTER TABLE app.j RENAME TO journal",
+			"CREATE TABLE app.journal (seq serial);",
+			"serial column journal.seq calls nextval('j_seq_seq'::regclass) where the target schema calls nextval('journal_seq_seq'::regclass)",
+		},
+		{
+			"a type change is refused",
+			"CREATE TABLE app.journal (seq serial)",
+			"CREATE TABLE app.journal (seq bigserial);",
+			"serial column journal.seq changes its type from integer to bigint",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			run(t, ctx, c, "BEGIN")
+			defer run(t, ctx, c, "ROLLBACK")
+			run(t, ctx, c, "CREATE SCHEMA app; "+tt.have)
+			_, err := schemadiff.Converge(ctx, c, "app", tt.want, "scratch")
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+
 	t.Run("a sequence of another name is refused", func(t *testing.T) {
 		run(t, ctx, c, "BEGIN")
 		defer run(t, ctx, c, "ROLLBACK")
@@ -744,6 +772,33 @@ func TestIntrospectReadsCompositeTypes(t *testing.T) {
 	}, s.Tables["t"].Uses)
 	assert.Contains(t, s.Views["v"].Uses, schemadiff.Use{Kind: schemadiff.UseType, Name: "r"})
 	assert.Contains(t, s.Functions["f(r)"].Uses, schemadiff.Use{Kind: schemadiff.UseType, Name: "r"})
+}
+
+// TestDiffRefusesATypeOfARowType checks that a type with an attribute of a
+// table's or view's row type is introspected with those uses, and refused:
+// types are created before tables and views, so its CREATE TYPE would fail.
+func TestDiffRefusesATypeOfARowType(t *testing.T) {
+	ctx := t.Context()
+	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	run(t, ctx, c, "BEGIN")
+	defer run(t, ctx, c, "ROLLBACK")
+	run(t, ctx, c, `CREATE SCHEMA have; CREATE SCHEMA want; SET LOCAL search_path = want;
+		CREATE TABLE t (a integer);
+		CREATE VIEW v AS SELECT a FROM t;
+		CREATE TYPE holder AS (whole_row t, view_row v);
+		SET LOCAL search_path = public`)
+
+	want, err := schemadiff.Introspect(ctx, c, "want")
+	require.NoError(t, err)
+	assert.Equal(t, []schemadiff.Use{
+		{Kind: schemadiff.UseTable, Name: "t"},
+		{Kind: schemadiff.UseView, Name: "v"},
+	}, want.Types["holder"].Uses)
+	have, err := schemadiff.Introspect(ctx, c, "have")
+	require.NoError(t, err)
+	_, err = schemadiff.Diff(have, want, schemadiff.Options{})
+	require.ErrorContains(t, err, "type holder has an attribute of the row type of table t")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
 }
 
 // TestIntrospectReadsPersistenceAndPublicSelect checks Table.Unlogged and

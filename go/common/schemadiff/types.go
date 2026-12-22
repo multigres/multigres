@@ -35,8 +35,18 @@ import (
 // attributes in from are not the first attributes of to's, by name and type
 // in order: an attribute dropped, retyped, renamed or added before another.
 // Such a change is a numbered migration's, since it can break or rewrite
-// every table with a column of the type.
+// every table with a column of the type. It also fails on a type of to with
+// an attribute of a table's or view's row type: types are created before any
+// table or view, and PostgreSQL refuses to change such a table's columns.
 func diffTypes(from, to *Schema, opts Options) ([]Change, error) {
+	for _, name := range slices.Sorted(maps.Keys(to.Types)) {
+		for _, u := range to.Types[name].Uses {
+			if u.Kind == UseTable || u.Kind == UseView {
+				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED,
+					"type %s has an attribute of the row type of %s %s, which schemadiff does not support", name, kindName(u.Kind), u.Name)
+			}
+		}
+	}
 	if !opts.KeepExtra {
 		for _, name := range slices.Sorted(maps.Keys(from.Types)) {
 			if _, ok := to.Types[name]; !ok {

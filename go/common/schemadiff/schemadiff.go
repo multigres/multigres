@@ -42,19 +42,21 @@
 // the one a serial column's default calls), other types, table or view
 // options, ownership, other privileges, comments, row security, triggers, or
 // partitioning. Introspect fails on what it cannot model faithfully: a
-// partitioned table, a materialized view, a view with options, a view or
-// function that depends on a constraint, an aggregate or window function. What
-// a view or function has that dropping it would lose (grants other than
-// PUBLIC's, column grants, rules, triggers, comments) Introspect records as
-// Unmodeled.
+// partitioned table, a typed table, a materialized view, a view with options,
+// a view or function that depends on a constraint, an aggregate or window
+// function. What a view or function has that dropping it would lose (grants
+// other than PUBLIC's, column grants, rules, triggers, comments) Introspect
+// records as Unmodeled.
 //
 // Diff fails when it would drop an object with something Unmodeled to create
 // it again, and on an object of the target schema with something Unmodeled,
 // which it could not give it. It also fails on a serial column it would have
-// to create other than as PostgreSQL's serial types create one, on a function
-// it would have to drop or create while a table calls it, and on any change to
-// a composite type other than creating it or adding attributes after its last
-// one.
+// to create other than as PostgreSQL's serial types create one, on a serial
+// column that changes its type or whose sequence has another name, on a
+// function it would have to drop or create while a table calls it, on a
+// composite type with an attribute of a table's or view's row type, and on any
+// change to a composite type other than creating it or adding attributes after
+// its last one.
 package schemadiff
 
 import "github.com/multigres/multigres/go/common/parser/ast"
@@ -79,7 +81,8 @@ type Type struct {
 	// Attributes are in attribute-number order.
 	Attributes []*Attribute
 	// Uses are the composite types of the schema its attributes have, each a
-	// Use of kind UseType.
+	// Use of kind UseType, and the tables and views whose row type one has,
+	// each of kind UseTable or UseView.
 	Uses []Use
 }
 

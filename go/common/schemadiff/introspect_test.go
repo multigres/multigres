@@ -152,3 +152,27 @@ func TestIntrospect_TypeDependingOnAConstraint(t *testing.T) {
 	require.ErrorContains(t, err, "type s.r depends on constraint t_pkey of table t")
 	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
 }
+
+// TestIntrospect_RefusesTypedTables checks that Introspect refuses a table
+// created OF a composite type: appending an attribute to the type would take
+// ALTER TYPE ... CASCADE and change the table's columns with it.
+func TestIntrospect_RefusesTypedTables(t *testing.T) {
+	_, err := Introspect(t.Context(), schemaRows([][]string{
+		catalogRow(rowTable, "t", "", "r", "p", "false", "true"),
+	}), "s")
+	require.ErrorContains(t, err, "table s.t is a typed table")
+	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+}
+
+// TestIntrospect_TypeUsingARowType checks that a type's use of a table's or
+// view's row type is recorded, so that Diff can refuse it.
+func TestIntrospect_TypeUsingARowType(t *testing.T) {
+	s, err := Introspect(t.Context(), schemaRows([][]string{
+		catalogRow(rowTable, "t", "", "r", "p", "false", "false"),
+		catalogRow(rowType, "holder", ""),
+		catalogRow(rowUse, "y:holder", "t:t"),
+		catalogRow(rowUse, "y:holder", "v:v"),
+	}), "s")
+	require.NoError(t, err)
+	assert.Equal(t, []Use{{Kind: UseTable, Name: "t"}, {Kind: UseView, Name: "v"}}, s.Types["holder"].Uses)
+}
