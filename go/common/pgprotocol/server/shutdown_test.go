@@ -30,6 +30,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/sqltypes"
+	"github.com/multigres/multigres/go/pb/query"
 )
 
 // drainTestHandler gives the tests a few statements with a known lifecycle.
@@ -59,6 +60,8 @@ func (h *drainTestHandler) run(ctx context.Context, conn *Conn, q string, callba
 	case "stuck": // a query that ignores cancellation
 		h.started <- struct{}{}
 		<-h.release
+	case "pipeline": // leaves work for Sync to conclude
+		conn.SetConnectionState("pipeline")
 	case "copy": // reads from the client while the statement runs
 		h.started <- struct{}{}
 		if _, err := conn.ReadMessageType(); err != nil {
@@ -74,6 +77,19 @@ func newDrainTestListener(t *testing.T, tlsConfig *tls.Config, idle time.Duratio
 	h.queryFunc = h.run
 	h.executeFunc = func(ctx context.Context, conn *Conn, portal string, _ int32, callback func(context.Context, *sqltypes.Result) error) error {
 		return h.run(ctx, conn, portal, callback)
+	}
+	discard := func(context.Context, *sqltypes.Result) error { return nil }
+	h.parseFunc = func(ctx context.Context, conn *Conn, _, q string, _ []uint32) error {
+		return h.run(ctx, conn, q, discard)
+	}
+	h.describeFunc = func(ctx context.Context, conn *Conn, _ byte, name string) (*query.StatementDescription, error) {
+		return &query.StatementDescription{}, h.run(ctx, conn, name, discard)
+	}
+	h.syncFunc = func(ctx context.Context, conn *Conn) error {
+		if conn.GetConnectionState() == nil {
+			return nil
+		}
+		return h.run(ctx, conn, "wait", discard)
 	}
 	l, err := NewListener(ListenerConfig{
 		Address:           "127.0.0.1:0",
@@ -228,6 +244,27 @@ func TestListenerShutdown_TellsBusySessionsAtDeadline(t *testing.T) {
 			writeMessage(t, &batch, protocol.MsgSync, nil)
 			_, err := conn.Write(batch.Bytes())
 			require.NoError(t, err)
+			waitListenerSignal(t, h.started)
+		},
+		"parse waiting on the backend": func(t *testing.T, h *drainTestHandler, conn net.Conn) {
+			writeMessage(t, conn, protocol.MsgParse, []byte("\x00wait\x00\x00\x00"))
+			waitListenerSignal(t, h.started)
+		},
+		"statement describe waiting on the backend": func(t *testing.T, h *drainTestHandler, conn net.Conn) {
+			writeMessage(t, conn, protocol.MsgDescribe, []byte("Swait\x00"))
+			waitListenerSignal(t, h.started)
+		},
+		"portal describe waiting on the backend": func(t *testing.T, h *drainTestHandler, conn net.Conn) {
+			writeMessage(t, conn, protocol.MsgDescribe, []byte("Pwait\x00"))
+			writeMessage(t, conn, protocol.MsgFlush, nil) // the server holds the Describe until the next message
+			waitListenerSignal(t, h.started)
+		},
+		"sync waiting on the backend": func(t *testing.T, h *drainTestHandler, conn net.Conn) {
+			writeMessage(t, conn, protocol.MsgExecute, []byte("pipeline\x00\x00\x00\x00\x00"))
+			writeMessage(t, conn, protocol.MsgFlush, nil)
+			typ, _ := readMessage(t, conn)
+			require.Equal(t, byte(protocol.MsgCommandComplete), typ)
+			writeMessage(t, conn, protocol.MsgSync, nil)
 			waitListenerSignal(t, h.started)
 		},
 		"idle in transaction": func(t *testing.T, _ *drainTestHandler, conn net.Conn) {

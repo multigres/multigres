@@ -478,11 +478,11 @@ func (l *Listener) Close() error {
 // running a query or is in a transaction ends as soon as that is over.
 //
 // When ctx ends, Shutdown terminates the sessions still open: it cancels their
-// queries and sends them the same error. It waits up to ShutdownNoticeGrace for
-// them to end, then closes the sockets that are left and returns without
-// waiting for their handlers. Connections with no SQL session to end, which
-// are still in startup or carry a replication stream, are left alone until ctx
-// ends and then closed with no message.
+// backend work and sends them the same error. It waits up to
+// ShutdownNoticeGrace for them to end, then closes the sockets that are left
+// and returns without waiting for their handlers. Connections with no SQL
+// session to end, which are still in startup or carry a replication stream,
+// are left alone until ctx ends and then closed with no message.
 func (l *Listener) Shutdown(ctx context.Context) error {
 	err := l.CloseListener()
 

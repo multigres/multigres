@@ -123,7 +123,8 @@ func TestMultigateway_ShutdownUnderLoad(t *testing.T) {
 // TestMultigateway_ShutdownTellsClients sends SIGTERM to the multigateway with
 // one session of each kind open, and checks what each client receives. The
 // idle one is told at once, a query and a transaction that end in time
-// complete, and a query that doesn't is told before the gateway exits.
+// complete, and a query or a prepare that doesn't is told before the gateway
+// exits.
 func TestMultigateway_ShutdownTellsClients(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping multigateway shutdown test in short mode")
@@ -151,8 +152,10 @@ func TestMultigateway_ShutdownTellsClients(t *testing.T) {
 		}
 	}
 
-	idle, short, long, inTxn := connect(), connect(), connect(), connect()
+	idle, short, long, inTxn, preparing := connect(), connect(), connect(), connect(), connect()
 	_, err := idle.Exec(ctx, "CREATE TABLE shutdown_check (v int)")
+	require.NoError(t, err)
+	_, err = idle.Exec(ctx, "CREATE TABLE shutdown_locked (v int)")
 	require.NoError(t, err)
 	tx, err := inTxn.Begin(ctx)
 	require.NoError(t, err)
@@ -175,6 +178,28 @@ func TestMultigateway_ShutdownTellsClients(t *testing.T) {
 		return err == nil && running == 2
 	}, 10*time.Second, 50*time.Millisecond, "both queries must be running before SIGTERM")
 
+	// Prepare a statement on a table that stays locked until the gateway is
+	// gone. The lock is taken directly on PostgreSQL, so the shutdown doesn't
+	// release it.
+	locker := setup.ConnectPrimaryAdmin(t)
+	lockTx, err := locker.Begin(ctx)
+	require.NoError(t, err)
+	_, err = lockTx.Exec(ctx, "LOCK TABLE shutdown_locked IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+	prepareDone := make(chan error, 1)
+	go func() {
+		_, err := preparing.Prepare(ctx, "locked", "SELECT v FROM shutdown_locked")
+		prepareDone <- err
+	}()
+	lockWaiters := func() int {
+		var n int
+		err := lockTx.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE relation = 'shutdown_locked'::regclass AND NOT granted").Scan(&n)
+		require.NoError(t, err)
+		return n
+	}
+	require.Eventually(t, func() bool { return lockWaiters() == 1 }, 10*time.Second, 50*time.Millisecond,
+		"the prepare must be waiting for the lock before SIGTERM")
+
 	exited := make(chan struct{})
 	start := time.Now()
 	go func() {
@@ -196,6 +221,8 @@ func TestMultigateway_ShutdownTellsClients(t *testing.T) {
 
 	assert.NoError(t, <-shortDone, "a query that ends in time completes")
 	assertAdminShutdown(<-longDone, "query still running at the deadline")
+	assertAdminShutdown(<-prepareDone, "prepare still waiting for a lock at the deadline")
 	<-exited
 	assert.Less(t, time.Since(start), 10*time.Second, "the gateway exits within --onclose-timeout")
+	assert.Zero(t, lockWaiters(), "the prepare is canceled on PostgreSQL too")
 }

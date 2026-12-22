@@ -239,9 +239,6 @@ type Conn struct {
 	// queryCancelFunc cancels the current in-flight query context.
 	// Set by BeginQueryCancel, cleared by EndQueryCancel.
 	queryCancelFunc context.CancelCauseFunc
-	// queriesTerminated makes BeginQueryCancel return a canceled context. Set
-	// by terminateQuery, for a query that starts after it.
-	queriesTerminated bool
 
 	// drain is what Listener.Shutdown uses to end the session.
 	drain sessionDrain
@@ -587,11 +584,8 @@ func (c *Conn) BeginQueryCancel() context.Context {
 	c.queryCancelMu.Lock()
 	defer c.queryCancelMu.Unlock()
 
-	queryCtx, cancel := context.WithCancelCause(c.ctx)
+	queryCtx, cancel := context.WithCancelCause(c.operationContext())
 	c.queryCancelFunc = cancel
-	if c.queriesTerminated {
-		cancel(errAdminShutdown)
-	}
 	return queryCtx
 }
 
@@ -619,18 +613,6 @@ func (c *Conn) CancelQuery() bool {
 		return true
 	}
 	return false
-}
-
-// terminateQuery cancels the in-flight query, and any query that starts later,
-// because the session is being terminated.
-func (c *Conn) terminateQuery() {
-	c.queryCancelMu.Lock()
-	defer c.queryCancelMu.Unlock()
-
-	c.queriesTerminated = true
-	if c.queryCancelFunc != nil {
-		c.queryCancelFunc(errAdminShutdown)
-	}
 }
 
 // PipelineContinues reports whether, during a HandleExecute call, the next
@@ -1460,7 +1442,7 @@ func (c *Conn) handleParse() error {
 
 	// Call the handler to validate and prepare the statement.
 	// The handler is responsible for storing any state it needs.
-	if err := c.handler.HandleParse(c.ctx, c, stmtName, queryStr, paramTypes); err != nil {
+	if err := c.handler.HandleParse(c.operationContext(), c, stmtName, queryStr, paramTypes); err != nil {
 		// Do NOT send ReadyForQuery here. In the extended query protocol, the client
 		// pipelines Parse + Describe + Sync (or Parse + Bind + Execute + Sync).
 		// ReadyForQuery must only be sent in response to Sync. Sending it here would
@@ -1474,7 +1456,7 @@ func (c *Conn) handleParse() error {
 		// Preserve a structured PostgreSQL diagnostic (e.g. 42601 syntax_error
 		// from the parser); only opaque errors are wrapped as MTD04, a genuinely
 		// internal Parse failure. See preserveExtendedQueryError.
-		return c.writeExtendedQueryError(preserveExtendedQueryError(err, mterrors.MTD04))
+		return c.writeExtendedQueryError(preserveExtendedQueryError(c.shutdownError(err), mterrors.MTD04))
 	}
 
 	// Send ParseComplete message. Stays buffered for the rest of the batch.
@@ -1857,12 +1839,12 @@ func (c *Conn) handleDescribe() error {
 
 	// Statement describe ('S') — call handler synchronously. Any prior
 	// Describe('P') was already flushed by handleMessage before this call.
-	desc, err := c.handler.HandleDescribe(c.ctx, c, typ, name)
+	desc, err := c.handler.HandleDescribe(c.operationContext(), c, typ, name)
 	if err != nil {
 		// Preserve a structured diagnostic — 26000 for an unknown prepared
 		// statement, 34000 for an unknown portal — so the two cases stay
 		// distinguishable; only opaque errors become MTD06.
-		return c.writeExtendedQueryError(preserveExtendedQueryError(err, mterrors.MTD06))
+		return c.writeExtendedQueryError(preserveExtendedQueryError(c.shutdownError(err), mterrors.MTD06))
 	}
 
 	// Send ParameterDescription only for statement describes ('S').
@@ -1901,11 +1883,11 @@ func (c *Conn) resolveDeferredPortalDescribe() error {
 	name := c.deferredPortalDescribeName
 	c.deferredPortalDescribe = false
 	c.deferredPortalDescribeName = ""
-	desc, err := c.handler.HandleDescribe(c.ctx, c, 'P', name)
+	desc, err := c.handler.HandleDescribe(c.operationContext(), c, 'P', name)
 	if err != nil {
 		// Preserve a structured diagnostic (34000 for an unknown portal); only
 		// opaque errors become MTD06. See preserveExtendedQueryError.
-		return c.writeExtendedQueryError(preserveExtendedQueryError(err, mterrors.MTD06))
+		return c.writeExtendedQueryError(preserveExtendedQueryError(c.shutdownError(err), mterrors.MTD06))
 	}
 	if desc != nil && desc.Fields != nil {
 		return c.writeRowDescription(desc.Fields)
@@ -2122,28 +2104,30 @@ func (c *Conn) handleSync() error {
 		if err := c.writeError(protocolViolation("invalid Sync message", fmt.Errorf("expected empty body, got %d bytes", bodyLen))); err != nil {
 			return err
 		}
-		if err := c.handler.HandleSync(c.ctx, c); err != nil {
-			if writeErr := c.writeError(preserveExtendedQueryError(err, mterrors.MTD08)); writeErr != nil {
-				return writeErr
-			}
-		}
-		return c.writeReadyForQuery()
+		return c.concludeBatch()
 	}
 
 	c.logger.Debug("sync")
+	return c.concludeBatch()
+}
 
-	// Call the handler.
-	if err := c.handler.HandleSync(c.ctx, c); err != nil {
-		// Even if handler returns error, we still send ReadyForQuery after Sync.
+// concludeBatch gives the handler its Sync callback and answers the Sync.
+func (c *Conn) concludeBatch() error {
+	if err := c.handler.HandleSync(c.operationContext(), c); err != nil {
+		err = c.shutdownError(err)
 		// Preserve a PostgreSQL diagnostic (e.g. a deferred-constraint failure
 		// from the implicit pipeline transaction's commit) so the client sees
 		// the real SQLSTATE rather than a generic wrapper.
 		if writeErr := c.writeError(preserveExtendedQueryError(err, mterrors.MTD08)); writeErr != nil {
 			return writeErr
 		}
+		// The shutdown ends the session: no ReadyForQuery.
+		if errors.Is(err, errAdminShutdown) {
+			return errFatalDiagnosticSent
+		}
 	}
 
-	// Always send ReadyForQuery after Sync.
+	// Any other error still gets ReadyForQuery after Sync.
 	return c.writeReadyForQuery()
 }
 

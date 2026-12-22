@@ -15,6 +15,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -32,7 +34,7 @@ const ShutdownNoticeGrace = time.Second
 const shutdownNoticeWriteTimeout = 5 * time.Second
 
 // errAdminShutdown ends a session because the listener is shutting down. It is
-// also the cancel cause of the queries Shutdown interrupts.
+// also the cancel cause of the backend work Shutdown interrupts.
 var errAdminShutdown = mterrors.NewAdminShutdown()
 
 // readDeadlinePassed makes a blocked or future read return a timeout at once.
@@ -59,6 +61,34 @@ type sessionDrain struct {
 
 	// terminating ends the session at its next read, idle or not.
 	terminating bool
+
+	// opCtx and opCancel are created by operationContext.
+	opOnce   sync.Once
+	opCtx    context.Context
+	opCancel context.CancelCauseFunc
+}
+
+// operationContext returns the context for handler calls that can wait on a
+// backend. It ends with the connection's context, or earlier, with
+// errAdminShutdown as its cause, when terminateSession ends the session. The
+// connection's own context stays usable then, for cleaning up the session.
+func (c *Conn) operationContext() context.Context {
+	c.drain.opOnce.Do(func() {
+		c.drain.opCtx, c.drain.opCancel = context.WithCancelCause(c.ctx)
+	})
+	return c.drain.opCtx
+}
+
+// shutdownError returns errAdminShutdown in place of err, the error of a call
+// made with operationContext, if terminateSession has interrupted the session.
+func (c *Conn) shutdownError(err error) error {
+	if err == nil || fatalDiagnostic(err) != nil {
+		return err
+	}
+	if errors.Is(context.Cause(c.operationContext()), errAdminShutdown) {
+		return errAdminShutdown
+	}
+	return err
 }
 
 // enterCommandLoop records that the command loop now owns the socket's reads.
@@ -126,9 +156,9 @@ func (c *Conn) drainSession() {
 	}
 }
 
-// terminateSession ends the session now: it cancels the running query and
-// interrupts any read. It returns false if the connection has no command loop
-// to end it, so the caller has to close the socket.
+// terminateSession ends the session now: it cancels the work waiting on a
+// backend and interrupts any read. It returns false if the connection has no
+// command loop to end it, so the caller has to close the socket.
 func (c *Conn) terminateSession() bool {
 	c.drain.mu.Lock()
 	defer c.drain.mu.Unlock()
@@ -137,8 +167,11 @@ func (c *Conn) terminateSession() bool {
 	}
 	c.drain.draining = true
 	c.drain.terminating = true
+	// Cancel before interrupting the read, so that a statement whose read
+	// fails finds the reason in its context.
+	c.operationContext()
+	c.drain.opCancel(errAdminShutdown)
 	_ = c.conn.SetReadDeadline(readDeadlinePassed)
-	c.terminateQuery()
 	return true
 }
 
