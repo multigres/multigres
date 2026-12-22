@@ -152,7 +152,7 @@ SELECT $1, ARRAY(
 // error: every transaction gets a fresh GID, and recording one is never retried.
 //
 // A successful return has the durability of any commit in Multigres: it does
-// not prove the standbys have the record (see the design's known limitation).
+// not prove the standbys have the record.
 func (s *Store) Insert(ctx context.Context, gid dtx.GID, participants []*clustermetadatapb.ShardRef) error {
 	if len(participants) == 0 {
 		return fmt.Errorf("distributed transaction %s has no participants", gid)
