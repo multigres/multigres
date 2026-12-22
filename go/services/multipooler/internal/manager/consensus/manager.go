@@ -91,8 +91,8 @@ type ConsensusManager struct {
 	rules    RuleStorer
 	// staticLeader makes this pooler its shard's leader without consensus, for a
 	// shard served by a single pooler (Minigres). Immutable after construction;
-	// see CachedConsensusStatus, StartsAsPrimary, LeaderInRecoveryAction and
-	// ResignGuard for the behavior it changes.
+	// see CachedConsensusStatus, StartsAsPrimary, RewindReadyPending,
+	// LeaderInRecoveryAction and ResignGuard for the behavior it changes.
 	staticLeader bool
 	// broadcaster pushes an immediate health snapshot after a change the
 	// coordinator should see promptly. Immutable after construction; may be nil
@@ -492,6 +492,19 @@ func (cm *ConsensusManager) GetReplicationPrimary() *clustermetadatapb.Replicati
 		return nil
 	}
 	return proto.Clone(cm.replicationPrimary).(*clustermetadatapb.ReplicationPrimary)
+}
+
+// RewindReadyPending reports whether the recorded ReplicationPrimary has not
+// yet been marked rewind-ready, so the postgres monitor should try
+// MarkSelfRewindReady. Always false for a static leader: it has no followers to
+// rewind from it, and with no coordinator there is no ReplicationPrimary to
+// mark, so MarkSelfRewindReady could never succeed and the monitor would retry
+// it on every tick.
+func (cm *ConsensusManager) RewindReadyPending() bool {
+	if cm.staticLeader {
+		return false
+	}
+	return !cm.GetReplicationPrimary().GetRewindReady()
 }
 
 // MarkSelfRewindReady records that this pooler is safe to pg_rewind from: it has

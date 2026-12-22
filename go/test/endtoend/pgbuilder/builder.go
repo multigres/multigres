@@ -39,8 +39,9 @@ const (
 	// PostgresGitRepo is the official PostgreSQL git repository.
 	PostgresGitRepo = "https://github.com/postgres/postgres"
 
-	// PostgresVersion is the git tag to checkout.
-	PostgresVersion = "REL_17_6"
+	// PostgresVersion is the git tag to checkout. It must match POSTGRES_VERSION
+	// in tools/postgres_version.sh; version_test.go checks.
+	PostgresVersion = "REL_17_12"
 
 	// PostgresCacheDir is the default cache directory for PostgreSQL source and builds.
 	PostgresCacheDir = "/tmp/multigres_pg_cache"
@@ -304,8 +305,14 @@ type ExtensionBuildSpec struct {
 	ConfigureArgs []string
 }
 
+// PgVersion returns the PostgreSQL major.minor version ("17.12") derived from
+// PostgresVersion, as the server reports it in server_version.
+func PgVersion() string {
+	return strings.ReplaceAll(strings.TrimPrefix(PostgresVersion, "REL_"), "_", ".")
+}
+
 // PgMajorVersion returns the PostgreSQL major version as a string ("17"),
-// derived from PostgresVersion (e.g. "REL_17_6"). pgrx uses it to form the
+// derived from PostgresVersion (e.g. "REL_17_12"). pgrx uses it to form the
 // per-version feature/init flag ("pg17").
 func PgMajorVersion() string {
 	v := strings.TrimPrefix(PostgresVersion, "REL_")
