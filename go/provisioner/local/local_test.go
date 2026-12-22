@@ -136,6 +136,8 @@ func TestCheckPgBackrestVersion_Parse(t *testing.T) {
 }
 
 func TestCheckPostgresVersion_Parse(t *testing.T) {
+	// Expect the default major even when CI sets the test override.
+	t.Setenv(constants.TestPostgresMajorEnvVar, "")
 	p := &localProvisioner{}
 	tests := []struct {
 		name    string
@@ -151,6 +153,35 @@ func TestCheckPostgresVersion_Parse(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			err := p.checkPostgresVersionFromOutput(tc.out)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestCheckPostgresVersion_TestMajorOverride(t *testing.T) {
+	p := &localProvisioner{}
+	tests := []struct {
+		name     string
+		envValue string
+		out      string
+		wantErr  string
+	}{
+		{"empty uses default", "", "postgres (PostgreSQL) 17.2\n", ""},
+		{"override accepts its major", "18", "postgres (PostgreSQL) 18.7\n", ""},
+		{"override rejects the default major", "18", "postgres (PostgreSQL) 17.2\n", "postgres major version 17 is unsupported; need 18.x"},
+		{"override rejects other majors", "18", "postgres (PostgreSQL) 19.1\n", "need 18.x"},
+		{"non-numeric override", "eighteen", "postgres (PostgreSQL) 18.7\n", constants.TestPostgresMajorEnvVar},
+		{"zero override", "0", "postgres (PostgreSQL) 18.7\n", constants.TestPostgresMajorEnvVar},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(constants.TestPostgresMajorEnvVar, tc.envValue)
 			err := p.checkPostgresVersionFromOutput(tc.out)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -205,6 +236,8 @@ func TestCheckPgBackrestVersion_ExecsBinary(t *testing.T) {
 }
 
 func TestCheckPostgresVersion_ExecsBinary(t *testing.T) {
+	// Expect the default major even when CI sets the test override.
+	t.Setenv(constants.TestPostgresMajorEnvVar, "")
 	p := &localProvisioner{}
 	dir := t.TempDir()
 
@@ -259,6 +292,8 @@ func TestValidateSystemBinaries(t *testing.T) {
 }
 
 func TestCheckRequiredBinaryVersions(t *testing.T) {
+	// Expect the default major even when CI sets the test override.
+	t.Setenv(constants.TestPostgresMajorEnvVar, "")
 	const (
 		goodPgbackrest = "pgBackRest 2.57.0\n"
 		oldPgbackrest  = "pgBackRest 2.55.1\n"

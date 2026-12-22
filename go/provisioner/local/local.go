@@ -354,7 +354,23 @@ func (p *localProvisioner) checkPgBackrestVersionFromOutput(versionStr string) e
 // `postgres --version` output, e.g. "postgres (PostgreSQL) 17.2".
 var postgresVersionRe = regexp.MustCompile(`(?m)^postgres\s+\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?`)
 
-// checkPostgresVersion verifies that the postgres binary is major version constants.RequiredPostgresMajor.
+// requiredPostgresMajor returns the PostgreSQL major the local provisioner
+// requires: constants.RequiredPostgresMajor, or the major named by the
+// test-only constants.TestPostgresMajorEnvVar when it is set.
+func requiredPostgresMajor() (int, error) {
+	v, ok := os.LookupEnv(constants.TestPostgresMajorEnvVar)
+	if !ok || v == "" {
+		return constants.RequiredPostgresMajor, nil
+	}
+	major, err := strconv.Atoi(v)
+	if err != nil || major <= 0 {
+		return 0, fmt.Errorf("%s must be a PostgreSQL major version number, got %q", constants.TestPostgresMajorEnvVar, v)
+	}
+	return major, nil
+}
+
+// checkPostgresVersion verifies that the postgres binary is the major version
+// that requiredPostgresMajor returns.
 func (p *localProvisioner) checkPostgresVersion(binaryPath string) error {
 	cmd := exec.Command(binaryPath, "--version")
 	output, err := cmd.Output()
@@ -375,8 +391,12 @@ func (p *localProvisioner) checkPostgresVersionFromOutput(versionStr string) err
 	if err != nil {
 		return fmt.Errorf("could not parse postgres major version %q: %w", matches[1], err)
 	}
-	if major != constants.RequiredPostgresMajor {
-		return fmt.Errorf("postgres major version %d is unsupported; need %d.x", major, constants.RequiredPostgresMajor)
+	required, err := requiredPostgresMajor()
+	if err != nil {
+		return err
+	}
+	if major != required {
+		return fmt.Errorf("postgres major version %d is unsupported; need %d.x", major, required)
 	}
 	display := matches[1]
 	if len(matches) > 2 && matches[2] != "" {
