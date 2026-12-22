@@ -478,9 +478,9 @@ func (s *managerService) ListTableGroups(ctx context.Context, req *multipoolerma
 	return &multipoolermanagerdatapb.ListTableGroupsResponse{TableGroups: groups}, nil
 }
 
-// GetRoutingSnapshot returns the sharding catalog snapshot.
-func (s *managerService) GetRoutingSnapshot(ctx context.Context, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
-	resp, err := s.manager.GetRoutingSnapshot(ctx, req)
+// GetShardingCatalog returns the sharding catalog snapshot.
+func (s *managerService) GetShardingCatalog(ctx context.Context, req *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
+	resp, err := s.manager.GetShardingCatalog(ctx, req)
 	if err != nil {
 		return nil, mterrors.ToGRPC(err)
 	}

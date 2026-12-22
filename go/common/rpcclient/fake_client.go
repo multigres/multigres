@@ -78,7 +78,7 @@ type FakeClient struct {
 	ResignLeadershipResponses           map[topoclient.ComponentID]*multipoolermanagerdatapb.ResignLeadershipResponse
 	ReconcileFollowersResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.ReconcileFollowersResponse
 	SetPostgresRestartsEnabledResponses map[topoclient.ComponentID]*multipoolermanagerdatapb.SetPostgresRestartsEnabledResponse
-	GetRoutingSnapshotResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.GetRoutingSnapshotResponse
+	GetShardingCatalogResponses         map[topoclient.ComponentID]*multipoolermanagerdatapb.GetShardingCatalogResponse
 	FenceScopesResponses                map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse
 	UnfenceScopesResponses              map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse
 	RefreshCatalogResponses             map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse
@@ -139,7 +139,7 @@ func NewFakeClient() *FakeClient {
 		ResignLeadershipResponses:           make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ResignLeadershipResponse),
 		ReconcileFollowersResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.ReconcileFollowersResponse),
 		SetPostgresRestartsEnabledResponses: make(map[topoclient.ComponentID]*multipoolermanagerdatapb.SetPostgresRestartsEnabledResponse),
-		GetRoutingSnapshotResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.GetRoutingSnapshotResponse),
+		GetShardingCatalogResponses:         make(map[topoclient.ComponentID]*multipoolermanagerdatapb.GetShardingCatalogResponse),
 		FenceScopesResponses:                make(map[topoclient.ComponentID]*multipoolermanagerdatapb.FenceScopesResponse),
 		UnfenceScopesResponses:              make(map[topoclient.ComponentID]*multipoolermanagerdatapb.UnfenceScopesResponse),
 		RefreshCatalogResponses:             make(map[topoclient.ComponentID]*multipoolermanagerdatapb.RefreshCatalogResponse),
@@ -205,11 +205,11 @@ func (f *FakeClient) SetError(poolerID topoclient.ComponentID, err error) {
 	f.Errors[poolerID] = err
 }
 
-// SetGetRoutingSnapshotResponse sets the GetRoutingSnapshot response for a pooler.
-func (f *FakeClient) SetGetRoutingSnapshotResponse(poolerID topoclient.ComponentID, resp *multipoolermanagerdatapb.GetRoutingSnapshotResponse) {
+// SetGetShardingCatalogResponse sets the GetShardingCatalog response for a pooler.
+func (f *FakeClient) SetGetShardingCatalogResponse(poolerID topoclient.ComponentID, resp *multipoolermanagerdatapb.GetShardingCatalogResponse) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.GetRoutingSnapshotResponses[poolerID] = resp
+	f.GetShardingCatalogResponses[poolerID] = resp
 }
 
 // SetStatusResponse sets a Status response for a pooler with no delay.
@@ -585,9 +585,9 @@ func (f *FakeClient) SetPostgresRestartsEnabled(ctx context.Context, pooler *clu
 // Manager Service Methods - Sharding Catalog
 //
 
-func (f *FakeClient) GetRoutingSnapshot(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (f *FakeClient) GetShardingCatalog(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	poolerID := f.getPoolerID(pooler)
-	f.logCall("GetRoutingSnapshot", poolerID)
+	f.logCall("GetShardingCatalog", poolerID)
 
 	if err := f.checkError(poolerID); err != nil {
 		return nil, err
@@ -595,10 +595,10 @@ func (f *FakeClient) GetRoutingSnapshot(ctx context.Context, pooler *clustermeta
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if resp, ok := f.GetRoutingSnapshotResponses[poolerID]; ok {
+	if resp, ok := f.GetShardingCatalogResponses[poolerID]; ok {
 		return resp, nil
 	}
-	return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{}, nil
+	return &multipoolermanagerdatapb.GetShardingCatalogResponse{}, nil
 }
 
 // ConcludePrepared records the call and returns the pooler's error, if any.

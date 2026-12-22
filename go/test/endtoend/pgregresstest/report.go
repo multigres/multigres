@@ -133,6 +133,14 @@ func (pb *PostgresBuilder) WriteMarkdownSummary(t *testing.T, suites []SuiteResu
 			fmt.Fprintf(&sb, "| %d | %s | %s | %s | %s |\n", i+1, test.Name, status, patchCell, duration)
 		}
 		sb.WriteString("\n")
+
+		// A skip that carries a reason is a known gap, not a test that had
+		// nothing to run: say why under the table.
+		for _, test := range s.Results.Tests {
+			if test.Status == "skip" && test.FailReason != "" {
+				fmt.Fprintf(&sb, "- `%s` skipped: %s\n\n", test.Name, test.FailReason)
+			}
+		}
 	}
 
 	// Extension coverage map: the full catalog (covered / pending / unsupported
@@ -194,8 +202,9 @@ func (pb *PostgresBuilder) WriteJSONResults(t *testing.T, suites []SuiteResult) 
 // (republishing the JSON updates the badge with no markdown edits).
 //
 // Filenames are the suite label slug: regression.json, isolation.json,
-// contrib-extension.json, external-extension.json, and overall.json. These
-// names are part of the public badge URL, so keep them stable.
+// libpq-pipeline.json, contrib-extension.json, external-extension.json, and
+// overall.json. These names are part of the public badge URL, so keep them
+// stable.
 func (pb *PostgresBuilder) WriteBadgeEndpoints(t *testing.T, suites []SuiteResult) error {
 	t.Helper()
 

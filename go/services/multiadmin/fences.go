@@ -51,7 +51,7 @@ func (s *MultiadminServer) GetShardingCatalog(ctx context.Context, req *multiadm
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.rpcClient.GetRoutingSnapshot(ctx, pooler, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+	resp, err := s.rpcClient.GetShardingCatalog(ctx, pooler, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	if err != nil {
 		return nil, err
 	}

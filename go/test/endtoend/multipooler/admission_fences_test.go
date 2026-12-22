@@ -50,7 +50,7 @@ type fenceState struct {
 // fences, after checking the snapshot validates as a gateway would.
 func (c routingClients) fences(t *testing.T) (int64, []fenceState) {
 	t.Helper()
-	resp, err := c.manager.GetRoutingSnapshot(t.Context(), &mdpb.GetRoutingSnapshotRequest{})
+	resp, err := c.manager.GetShardingCatalog(t.Context(), &mdpb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	s, err := shardingcatalog.New(resp.GetSnapshot())
 	require.NoError(t, err, "the served snapshot validates")

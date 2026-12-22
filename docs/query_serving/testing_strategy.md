@@ -10,12 +10,13 @@ test file, masks a column, or accepts a divergence, it is documented below.
 
 ## Scoreboard
 
-| Suite      |   Score | What the number covers                                                       |
-| ---------- | ------: | ---------------------------------------------------------------------------- |
-| Regression | 222/222 | Every file in PostgreSQL 17's core `pg_regress` schedule.                    |
-| Isolation  | 117/117 | Every `pg_isolation_regress` concurrency test.                               |
-| Contrib    | 103/103 | Bundled contrib-extension suites (`hstore`, `citext`, `pgcrypto`, …).        |
-| External   | 539/539 | Out-of-tree extensions run through their own suites (`postgis`, `pgtap`, …). |
+| Suite          |   Score | What the number covers                                                                    |
+| -------------- | ------: | ----------------------------------------------------------------------------------------- |
+| Regression     | 222/222 | Every file in PostgreSQL 17's core `pg_regress` schedule.                                 |
+| Isolation      | 117/117 | Every `pg_isolation_regress` concurrency test.                                            |
+| libpq Pipeline |   12/13 | Every `libpq_pipeline` test; `prepared` is a [tracked gap](#5-tracked-gaps-not-accepted). |
+| Contrib        | 103/103 | Bundled contrib-extension suites (`hstore`, `citext`, `pgcrypto`, …).                     |
+| External       | 539/539 | Out-of-tree extensions run through their own suites (`postgis`, `pgtap`, …).              |
 
 These are live counts published by the nightly run (see
 [Coverage tracking](#coverage-tracking-and-reproducibility)). A green number
@@ -59,14 +60,15 @@ We run PostgreSQL's own official suites, unmodified _input SQL_, through a real
 multigres cluster. The harness lives in `go/test/endtoend/pgregresstest/` (see
 its [README](../../go/test/endtoend/pgregresstest/README.md)).
 
-| Suite          | What it runs                                                                                               | Flag                |
-| -------------- | ---------------------------------------------------------------------------------------------------------- | ------------------- |
-| **Regression** | PostgreSQL's `pg_regress` core suite - the same 222 files stock PG runs.                                   | `RUN_PGREGRESS=1`   |
-| **Isolation**  | The `pg_isolation_regress` multi-connection concurrency tests (deadlocks, tuple locks, SSI).               | `RUN_PGISOLATION=1` |
-| **Contrib**    | The regression suites bundled with core contrib extensions.                                                | `RUN_PGCONTRIB=1`   |
-| **External**   | Out-of-tree extensions run through their own upstream suites (`postgis`, `pgtap`, `pgvector`, `pg_cron`…). | `RUN_PGEXTERNAL=1`  |
+| Suite              | What it runs                                                                                               | Flag                |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- | ------------------- |
+| **Regression**     | PostgreSQL's `pg_regress` core suite - the same 222 files stock PG runs.                                   | `RUN_PGREGRESS=1`   |
+| **Isolation**      | The `pg_isolation_regress` multi-connection concurrency tests (deadlocks, tuple locks, SSI).               | `RUN_PGISOLATION=1` |
+| **libpq Pipeline** | The `libpq_pipeline` test program: libpq's pipeline mode and cancel API against the server.                | `RUN_PGPIPELINE=1`  |
+| **Contrib**        | The regression suites bundled with core contrib extensions.                                                | `RUN_PGCONTRIB=1`   |
+| **External**       | Out-of-tree extensions run through their own upstream suites (`postgis`, `pgtap`, `pgvector`, `pg_cron`…). | `RUN_PGEXTERNAL=1`  |
 
-`RUN_EXTENDED_QUERY_SERVING_TESTS=1` runs all four - this is what CI runs. The
+`RUN_EXTENDED_QUERY_SERVING_TESTS=1` runs all five - this is what CI runs. The
 cluster is fully reinitialized between suites, and **external always runs last**,
 because its preloaded libraries are not inert (e.g. `plpgsql_check` emits
 cursor-leak warnings that would pollute earlier suites).
@@ -126,10 +128,10 @@ re-compares. Every result is therefore one of three buckets:
   patch describing a divergence we accept. Counted as a pass.
 - **`fail`** - output differs in a way no patch explains. A genuine residual.
 
-There are **124 committed patch files** today (66 core, 4 contrib, 48 external,
-6 isolation); a meaningful share of every suite is `pass`-with-patch. Those
-files _are_ the reviewable list of divergences - [Known
-divergences](#known-divergences-the-complete-list) is their inventory.
+There are **130 committed patch files** today (68 core, 4 contrib, 48 external,
+7 isolation, 3 libpq pipeline); a meaningful share of every suite is
+`pass`-with-patch. Those files _are_ the reviewable list of divergences -
+[Known divergences](#known-divergences-the-complete-list) is their inventory.
 
 The harness **replaces** `pg_regress`'s own strict-diff verdict: it recomputes
 pass/fail per test from the normalized comparison plus the patch, and overrides
@@ -155,7 +157,7 @@ patch is reviewed like any other diff.
 - **Every safety/security divergence patch carries a `# Known divergence (by
 design)` preamble** _(review)_ naming the blocked capability and any
   deterministic fallout. Comment lines are stripped before the diff applies, so
-  the preamble never affects matching. All 124 patches currently carry a
+  the preamble never affects matching. All 130 patches currently carry a
   preamble.
 - **Pooling-caused differences must be stable across ≥3 consecutive runs**
   _(review)_ before acceptance - a flaky difference is a bug, not a divergence.
@@ -213,10 +215,15 @@ only remove non-determinism symmetrically. The chain (applied in this order) is:
    - Isolation `detach-partition-concurrently-4`: the echoed SQL is rewritten
      back to the upstream text, undoing the backend-pinning injection described
      under [Harness accommodations](#harness-accommodations).
+   - libpq_pipeline traces (every test): the source file, line and routine of an
+     error or notice, which libpq's regress-mode trace prints masked as
+     `F "SSSS" L "SSSS" R "SSSS"`, are dropped. They name PostgreSQL's C source
+     and the gateway does not forward them. Severity, SQLSTATE, message and hint
+     stay verified.
 
 Diffs are generated with stable `--label a/--label b` headers so patch files
 embed no absolute paths or timestamps. All masking is in-code Go, dispatched by
-test name - not driven by patch preambles.
+suite and test name - not driven by patch preambles.
 
 ## Harness accommodations
 
@@ -357,7 +364,8 @@ a test device.
   roles may `SELECT` (writes are admin-only), and it is preserved across
   leader-promotion sidecar sweeps. Writing is gated by
   `--backend-vpid-tracking-enabled` (default off; replicas skip writes since the
-  table is unlogged) and is currently enabled **only for the isolation suite**.
+  table is unlogged) and is currently enabled **only for the isolation and
+  libpq_pipeline suites**.
 
 ### Isolationtester: session mapping and the lock-wait shim
 
@@ -390,6 +398,27 @@ logs to `public.isolation_debug_log`, dumped after the run. The spec
 its VPID and pin the backend before recording the PID a later step cancels
 (otherwise pooling could cancel a different backend); that rewrite's echoed SQL
 is masked back to upstream text in the verifier.
+
+### libpq_pipeline: a Go driver and the cancel probes
+
+`src/test/modules/libpq_pipeline` is a C program, and upstream's driver for it
+(`t/001_libpq_pipeline.pl`) always starts a server of its own. The harness does
+that driver's job in Go against the gateway: it asks the program for its tests,
+runs it once per test with upstream's `-r 700`, and compares the libpq trace of
+each test that ships one against upstream's `traces/<name>.trace` through the
+patch pipeline. The program's exit status is the verdict before any trace is
+read, so a patch can accept a trace difference but never a failed assertion. The
+cluster is reinitialized first, because the traces record the `NOTICE` of each
+test's first `DROP TABLE IF EXISTS`.
+
+One source change is made, idempotently via `git checkout` first. The `cancel`
+test waits for its own backend to go idle, and then to sleep, by looking it up in
+`pg_stat_activity` under `PQbackendPID()` - a VPID through the gateway, so the
+wait would never end. Its two probes are rewritten to join
+`multigres.backend_vpid` to `pg_stat_activity`; a session holding no backend
+counts as idle. The cancel requests themselves, and every assertion about their
+outcome, are upstream's. If a PostgreSQL upgrade moves either probe, the build
+fails instead of leaving the test to hang.
 
 ## Known divergences: the complete list
 
@@ -446,8 +475,20 @@ result rows.** These differences fall below that bar.
   unlogged table is not replicated and is lost on failover; the table is still
   created. See [Unlogged tables](unlogged_tables.md). Appears in `brin`,
   `create_index`, `create_table`, `gist`, `identity`, `spgist`, `alter_table`,
-  `gin`, `publication`, and the two `vector` patches (11 total); `sequence`
-  carries the unlogged-sequence variant of the warning.
+  `gin`, `publication`, the two `vector` patches, and libpq_pipeline
+  `pipeline_abort` (12 total); `sequence` carries the unlogged-sequence variant
+  of the warning.
+- **Extended-protocol acknowledgements before an error.** PostgreSQL raises a
+  plan-time error (`SELECT 0/0`) at Bind and refuses a statement in an aborted
+  transaction at Parse; the gateway acknowledges Parse and Bind itself and
+  relays the error from Execute, so `BindComplete` (and `ParseComplete`) precede
+  it. Eager bind-time planning would cost a backend round-trip on the query path.
+  Same error, SQLSTATE and transaction state. libpq_pipeline `transaction`; also
+  pgproto `error_recovery`.
+- **NOTICE before `RowDescription` under a folded Describe.** A Describe of a
+  portal followed by its Execute is one backend call, and that call's notices are
+  forwarded before its `RowDescription`; PostgreSQL answers Describe first. Both
+  precede the `DataRow`. libpq_pipeline `pipeline_idle`.
 - **`postgres` vs `regression` database naming.** `information_schema` and catalog
   listings report the actual `postgres` database: `domain`, `updatable_views`,
   `sequence`, `psql`, `foreign_data` (its only remaining divergence now that
@@ -488,6 +529,20 @@ rather than of multigres behavior.
   `publication`, isolation `intra-grant-inplace-db`.
 - **No libxml** - `xmlmap` compares against the `_1.out` no-libxml baseline.
 - **Per-run paths** - masked (see normalization).
+
+### 5. Tracked gaps (not accepted)
+
+Failures that are bugs or missing features, listed by name so the suite can stay
+green without a patch hiding them. Each still runs every time: while it fails it
+is reported as skipped with its reason, and once it passes the suite fails until
+its entry is removed (`libpqPipelineKnownGaps`).
+
+- **Protocol-level Describe / Close of a SQL cursor.** The gateway answers
+  `Describe` and `Close` of a portal from its own portal table, which holds only
+  portals created by `Bind`. A cursor opened with SQL `DECLARE CURSOR` is a
+  portal on the backend alone, so describing it by name returns SQLSTATE `34000`
+  ("portal does not exist"), and closing it by name would not close it.
+  libpq_pipeline `prepared`.
 
 ### Extension divergences
 
@@ -685,8 +740,8 @@ for the eager-parse wire contract.
 - **Reports.** Each run writes `compatibility-report.md` (per-suite badges + a
   per-test table with the patch link), the Extension Coverage table,
   `results.json` (consumed by CI to diff runs for regressions), and shields.io
-  badge endpoints (`regression.json`, `isolation.json`, `contrib-extension.json`,
-  `overall.json`).
+  badge endpoints (`regression.json`, `isolation.json`, `libpq-pipeline.json`,
+  `contrib-extension.json`, `overall.json`).
 - **Live badges.** The nightly run publishes those endpoints to GitHub Pages, so
   any README or blog badge shows the current pass count automatically.
 - **Reproducibility.** Stock PG output is platform-sensitive (glibc collation,
@@ -697,10 +752,10 @@ for the eager-parse wire contract.
 
 ## The bottom line
 
-A full green across regression, isolation, contrib, and external means every
-PostgreSQL test we run either matches upstream exactly or matches a difference we
-have deliberately reviewed and written down - and this document, together with
-the 124 patch files, is that written record in full. It is not a claim that
+A full green across regression, isolation, libpq_pipeline, contrib, and external
+means every PostgreSQL test we run either matches upstream exactly or matches a
+difference we have deliberately reviewed and written down - and this document,
+together with the 130 patch files, is that written record in full. It is not a claim that
 multigres is indistinguishable from PostgreSQL. The blocked-by-design operations,
 the cosmetic and pooling divergences, and the tracked limitations above are the
 honest boundary of the product, and the patch pipeline exists precisely so that

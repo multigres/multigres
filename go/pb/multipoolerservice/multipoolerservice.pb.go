@@ -2981,7 +2981,7 @@ type StreamPoolerHealthResponse struct {
 	// shard's durability policy has acknowledged it, except for a commit whose
 	// wait for that acknowledgement was cancelled. A gateway that sees a
 	// routing_version above the snapshot it holds fetches a new one with
-	// GetRoutingSnapshot.
+	// GetShardingCatalog.
 	RoutingVersion int64 `protobuf:"varint,7,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
 	PlanEpoch      int64 `protobuf:"varint,8,opt,name=plan_epoch,json=planEpoch,proto3" json:"plan_epoch,omitempty"`
 	// schema_token changes when this pooler detects a change to the user schema
