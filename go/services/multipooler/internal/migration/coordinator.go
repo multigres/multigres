@@ -24,7 +24,9 @@ import (
 	"time"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 )
 
@@ -343,12 +345,14 @@ type CreateParams struct {
 	// Required — every migration has a source connection.
 	ConnectionName string
 	TargetDatabase string
-	TargetShard    string
-	// TargetTableGroup is the tablegroup the target shard belongs to — needed
-	// alongside TargetDatabase/TargetShard to uniquely identify a shard, since
-	// a database can have multiple tablegroups each with their own shard
-	// namespace. Optional, like TargetShard.
+	// TargetTableGroup is the tablegroup the migration imports into. Empty
+	// means the default tablegroup, the only one supported: the coordinator
+	// runs on the catalog shard and migrates into its own Postgres.
 	TargetTableGroup string
+	// TargetShard must be empty. A migration names no shard: its shards come
+	// from TargetTableGroup (see resolveTarget), and the migration records
+	// them.
+	TargetShard string
 	// Name is optional; when set it must be unique per target database.
 	Name string
 	// Tables is the flat selection ("*", "schema.*", "schema.table"); the RPC
@@ -373,6 +377,36 @@ type CreateParams struct {
 	CallerRole string
 }
 
+// resolveTarget returns the tablegroup and the shard a new migration targets.
+// A migration names its target tablegroup and no shard: the shards come from
+// the tablegroup in the sharding catalog. Only the default tablegroup is
+// supported, since the coordinator runs on the catalog shard and migrates into
+// its own Postgres, and it has a single shard.
+func (c *Coordinator) resolveTarget(ctx context.Context, tableGroup, shard string) (string, string, error) {
+	if shard != "" {
+		return "", "", mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
+			"a migration's target names no shard: its shards come from its target tablegroup")
+	}
+	if tableGroup == "" {
+		tableGroup = constants.DefaultTableGroup
+	}
+	if tableGroup != constants.DefaultTableGroup {
+		return "", "", mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
+			"migration target tablegroup %q is not supported: a migration's target is the %s tablegroup",
+			tableGroup, constants.DefaultTableGroup)
+	}
+	shards, err := c.store.TableGroupShards(ctx, tableGroup)
+	if err != nil {
+		return "", "", err
+	}
+	if len(shards) != 1 {
+		return "", "", mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
+			"tablegroup %q has %d active shards: a migration needs a target tablegroup with exactly one",
+			tableGroup, len(shards))
+	}
+	return tableGroup, shards[0], nil
+}
+
 // CreateMigration records a new migration (phase CREATED). It makes no changes
 // to either database, but it does validate the source read-only up front —
 // reachability, wal_level, and a usable replica identity per table — so an
@@ -387,7 +421,6 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if len(p.Tables) == 0 {
 		return nil, errors.New("at least one table is required")
 	}
-
 	// Resolve the named connection to its current DSN, used once, here, to
 	// validate reachability — it is not what gets persisted on the row (the row
 	// references the connection live by id; see m.ConnectionID below).
@@ -411,6 +444,13 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	}
 	// Only a caller who may use the connection is told it cannot be read.
 	if err := conn.Unreadable(); err != nil {
+		return nil, err
+	}
+
+	// After the connection lookup, which reports a shard that is not the
+	// catalog shard, and before the slow source validation.
+	targetTableGroup, targetShard, err := c.resolveTarget(ctx, p.TargetTableGroup, p.TargetShard)
+	if err != nil {
 		return nil, err
 	}
 
@@ -487,8 +527,8 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		Name:             p.Name,
 		ConnectionID:     conn.ID,
 		TargetDatabase:   p.TargetDatabase,
-		TargetShard:      p.TargetShard,
-		TargetTableGroup: p.TargetTableGroup,
+		TargetShard:      targetShard,
+		TargetTableGroup: targetTableGroup,
 		Tables:           resolvedTables,
 		CopyData:         p.CopyData,
 		SkipSchemaCopy:   p.SkipSchemaCopy,

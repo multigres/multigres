@@ -174,7 +174,6 @@ func newTestBackend(fake migratorpb.MigratorClient) *MigrationBackend {
 	return &MigrationBackend{
 		Client:         func() migratorpb.MigratorClient { return fake },
 		TargetDatabase: "appdb",
-		TargetShard:    "0",
 	}
 }
 
@@ -409,7 +408,7 @@ func TestMigrationDDL_CreateMigration(t *testing.T) {
 	assert.Equal(t, "m", fake.create.GetMigration().GetName())
 	assert.Equal(t, "onprem", fake.create.GetMigration().GetConnectionName())
 	assert.Equal(t, "appdb", fake.create.GetMigration().GetTarget().GetDatabase())
-	assert.Equal(t, "0", fake.create.GetMigration().GetTarget().GetShard())
+	assert.Empty(t, fake.create.GetMigration().GetTarget().GetShard(), "a migration takes its shard from its tablegroup")
 	assert.True(t, fake.create.GetMigration().GetObjects().GetAll())
 
 	_, err = runSQL(t, backend, "CREATE MIGRATION m2 CONNECTION onprem FOR TABLE orders, customers WITH (copy_data = false, sequence_margin = 5)")

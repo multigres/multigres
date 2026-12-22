@@ -84,7 +84,7 @@ func TestCommandConstruction(t *testing.T) {
 			name:  "create",
 			cmd:   AddCreateMigrationCommand(),
 			use:   "create-migration",
-			flags: []string{"admin-server", "connection", "target-database", "target-table-group", "target-shard", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
+			flags: []string{"admin-server", "connection", "target-database", "target-table-group", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
 		},
 		{
 			name:     "set-direction",
