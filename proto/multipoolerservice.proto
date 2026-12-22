@@ -115,6 +115,16 @@ service MultipoolerService {
   // starting up. The reply carries the credential, so use TLS: the transport's
   // authentication is the only authorization.
   rpc GetBackingConnection(GetBackingConnectionRequest) returns (GetBackingConnectionResponse);
+
+  // ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
+  // distributed transaction on the target shard. The coordinator calls it on
+  // every participant once the transaction is decided. Only the current primary
+  // of the target shard serves it; any other pooler refuses with UNAVAILABLE,
+  // and the caller refreshes topology and retries. A prepared transaction that
+  // doesn't exist counts as concluded. A prepared transaction that is still
+  // busy, or a conclusion its standbys haven't confirmed, returns UNAVAILABLE
+  // so the coordinator retries.
+  rpc ConcludePrepared(ConcludePreparedRequest) returns (ConcludePreparedResponse);
 }
 
 // ExecuteQueryRequest represents a request to execute a SQL query
@@ -823,4 +833,25 @@ message CopyStreamInput {
     CopyBidiExecuteRequest request = 1;
     bool end = 2;
   }
+}
+
+// ConcludePreparedRequest concludes a prepared distributed transaction on one
+// participant.
+message ConcludePreparedRequest {
+  // target is the participant shard, with mode WRITABLE.
+  query.Target target = 1;
+
+  // caller_id identifies the caller.
+  mtrpc.CallerID caller_id = 2;
+
+  // gid is the transaction's GID, "multigres:<coordinator shard_id>:<uuid>".
+  string gid = 3;
+
+  // conclusion is COMMIT (COMMIT PREPARED) or ROLLBACK (ROLLBACK PREPARED).
+  TransactionConclusion conclusion = 4;
+}
+
+// ConcludePreparedResponse is empty: success means the prepared transaction is
+// concluded, or didn't exist.
+message ConcludePreparedResponse {
 }
