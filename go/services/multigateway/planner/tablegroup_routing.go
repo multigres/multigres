@@ -240,7 +240,7 @@ func (p *Planner) fallbackTarget(routing Routing) (routeTarget, error) {
 	if routing.Snapshot == nil {
 		return p.noCatalogTarget(), nil
 	}
-	return targetIn(routing.Snapshot.Home(), nil)
+	return onlyShardOf(routing.Snapshot.Home(), nil)
 }
 
 // noCatalogTarget is where every statement goes on a gateway without a
@@ -250,10 +250,10 @@ func (p *Planner) noCatalogTarget() routeTarget {
 	return routeTarget{tableGroup: p.defaultTableGroup, shard: constants.DefaultShard}
 }
 
-// targetIn returns the only shard of group, and refuses with 0A000 when group
-// does not have exactly one active shard. table, when not nil, is the table
-// that led there, for the error.
-func targetIn(group *shardingcatalog.TableGroup, table *ast.RangeVar) (routeTarget, error) {
+// onlyShardOf returns the only shard of group, and refuses with 0A000 when
+// group does not have exactly one active shard. table, when not nil, is the
+// table that led there, for the error.
+func onlyShardOf(group *shardingcatalog.TableGroup, table *ast.RangeVar) (routeTarget, error) {
 	active := group.ActiveShards()
 	if len(active) != 1 {
 		subject := fmt.Sprintf("tablegroup %q", group.Name())
@@ -379,7 +379,7 @@ func (p *Planner) targetForTables(names []*ast.RangeVar, routing Routing) (route
 	for _, m := range groups {
 		only = m
 	}
-	target, err := targetIn(only.group, only.table)
+	target, err := onlyShardOf(only.group, only.table)
 	target.namesTables = true
 	return target, err
 }
