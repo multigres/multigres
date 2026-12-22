@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
+	"github.com/multigres/multigres/go/services/multigateway/planner"
 	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 )
 
@@ -58,9 +59,10 @@ import (
 // only part of the way is refused again, and the next wait is for one past it.
 
 // Catalog is what the executor reads of the sharding catalog: each
-// database's current DatabaseSchema, whose snapshot a plan records the
-// plan_epoch of, the waits of a refused statement, and when a plan_epoch
-// changes. It is the gateway's schema catalog cache (schemacache.Cache).
+// database's current DatabaseSchema, whose snapshot a statement is routed
+// against and a plan records the plan_epoch of, the waits of a refused
+// statement, and when a plan_epoch changes. It is the gateway's schema catalog
+// cache (schemacache.Cache).
 type Catalog interface {
 	// Database returns the database's current schema and sharding catalog
 	// snapshot. It fetches nothing, and fails while the database's snapshot
@@ -83,18 +85,28 @@ type Catalog interface {
 	OnPlanEpochChange(f func())
 }
 
-// currentPlanEpoch is the plan_epoch a plan of a statement on database built
-// now records: that of the database's current DatabaseSchema, 0 (no claim)
-// when it is not loaded yet or the executor has no catalog (minigres).
-func (e *Executor) currentPlanEpoch(database string) int64 {
+// routing is what a statement of the session is routed against now: the
+// sharding catalog snapshot of the database's current DatabaseSchema, read
+// once here so that the tables the statement names, the plan cache and the
+// plan_epoch its pooler calls claim all come from the same snapshot, and the
+// session's search path. Without a catalog (a single-pooler gateway,
+// minigres), or before the database's snapshot is loaded, there is no
+// snapshot: every statement goes to the default tablegroup and plans record
+// plan_epoch 0 (no claim).
+func (e *Executor) routing(conn *server.Conn, state *handler.MultigatewayConnectionState) planner.Routing {
 	if e.catalog == nil {
-		return 0
+		return planner.Routing{}
 	}
-	schema, err := e.catalog.Database(database)
+	schema, err := e.catalog.Database(conn.Database())
 	if err != nil {
-		return 0
+		return planner.Routing{}
 	}
-	return schema.Version().PlanEpoch
+	routing := planner.Routing{Snapshot: schema.Sharding()}
+	if !routing.SingleDestination() {
+		// Otherwise no name is resolved, and the search path is not worked out.
+		routing.SearchPath = planner.EffectiveSearchPath(conn.User(), state)
+	}
+	return routing
 }
 
 // refusedBeforeRunning reports whether err is a pooler's refusal of a call
