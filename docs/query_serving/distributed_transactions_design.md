@@ -146,7 +146,7 @@ a normal `COMMIT`. PostgreSQL handles it. No 2PC involved.
 When `COMMIT` arrives from the client and the transaction has open transactions on more than
 one shard:
 
-```
+```text
 1.  Gateway checks for incompatible session features.
     If any shard has an active temp table reservation or open WITH HOLD cursor, or the
     transaction ran NOTIFY: return error to client. Transaction is rolled back. No PREPARE
@@ -315,14 +315,23 @@ sequenceDiagram
 2PC is a commit-time rule: the gateway uses it whenever a transaction has open transactions
 on more than one shard at `COMMIT`, regardless of how the statements reached those shards.
 
-| Case                                                                              | Behavior                                                                                                                                                                                                                                                                                                                                                                                          |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Explicit `BEGIN ... COMMIT` touching more than one shard                          | 2PC                                                                                                                                                                                                                                                                                                                                                                                               |
-| Simple-query batch (`S1; S2; ...` without BEGIN) touching more than one shard     | 2PC. The gateway already wraps the batch in a synthetic BEGIN/COMMIT, and that COMMIT takes the 2PC path. The last statement's CommandComplete is held until the commit finishes, as today.                                                                                                                                                                                                       |
-| Single autocommit statement that writes to more than one shard                    | The gateway runs it as an implicit transaction (`BEGIN`, statement, `COMMIT`), and the COMMIT takes the 2PC path. Single-shard autocommit statements keep today's path.                                                                                                                                                                                                                           |
-| Autocommit statement that the planner can prove read-only, on more than one shard | No 2PC. A statement counts as read-only only if it is a plain SELECT that calls no volatile function: a function body can write, and the planner cannot see inside it. Any other multi-shard autocommit statement is wrapped as an implicit transaction, as above. Inside an explicit transaction, a read still makes its shard a participant, and the COMMIT uses 2PC if there is more than one. |
-| `COMMIT AND CHAIN` touching more than one shard                                   | 2PC, then the gateway keeps the session in a transaction block and sets the pending BEGIN to the inherited characteristics. The new transaction starts lazily on whichever shards the next statements reach. If the 2PC fails or returns "outcome unknown", no new transaction is started.                                                                                                        |
-| `ROLLBACK AND CHAIN`                                                              | No 2PC. Each shard runs its own chained rollback, as today.                                                                                                                                                                                                                                                                                                                                       |
+- **Explicit `BEGIN ... COMMIT` touching more than one shard:** 2PC.
+- **Simple-query batch (`S1; S2; ...` without BEGIN) touching more than one shard:** 2PC. The gateway already
+  wraps the batch in a synthetic BEGIN/COMMIT, and that COMMIT takes the 2PC path. The last statement's
+  CommandComplete is held until the commit finishes, as today.
+- **Single autocommit statement that writes to more than one shard:** The gateway runs it as an implicit
+  transaction (`BEGIN`, statement, `COMMIT`), and the COMMIT takes the 2PC path. Single-shard autocommit
+  statements keep today's path.
+- **Autocommit statement that the planner can prove read-only, on more than one shard:** No 2PC. A statement
+  counts as read-only only if it is a plain SELECT that calls no volatile function: a function body can write,
+  and the planner cannot see inside it. Any other multi-shard autocommit statement is wrapped as an implicit
+  transaction, as above. Inside an explicit transaction, a read still makes its shard a participant, and the
+  COMMIT uses 2PC if there is more than one.
+- **`COMMIT AND CHAIN` touching more than one shard:** 2PC, then the gateway keeps the session in a
+  transaction block and sets the pending BEGIN to the inherited characteristics. The new transaction starts
+  lazily on whichever shards the next statements reach. If the 2PC fails or returns "outcome unknown", no new
+  transaction is started.
+- **`ROLLBACK AND CHAIN`:** No 2PC. Each shard runs its own chained rollback, as today.
 
 `PREPARE TRANSACTION` cannot chain, so the multi-shard path never uses the pooler's
 `CommitAndChain`.
@@ -371,7 +380,7 @@ those shards never knew sp existed and do not need to release it.
 
 **Scenario: shard joins mid-transaction with nested savepoints**
 
-```
+```text
 BEGIN
   write to shard A           -- shard A joins; pending savepoints: []
   SAVEPOINT sp1              -- pending savepoints: [sp1]; nothing sent to shard A yet
@@ -494,7 +503,7 @@ coordinator has already aborted the transaction and deleted its record.
 
 ## GID Format
 
-```
+```text
 multigres:<coordinator_shard_id>:<uuid_v4>
 
 multigres:42:3f9c2a1e-7b4d-4c8e-9a51-0d2e6f8b1c47
@@ -633,18 +642,45 @@ result.
 The rows follow the protocol in order: `BeginDtx`, PREPARE all, `DecideDtx`, COMMIT PREPARED
 all, reply, delete.
 
-| Where it fails                                               | State left behind                                                                        | Recovery                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Gateway, before `BeginDtx`                                   | Open transactions on reserved connections                                                | Reserved connections are released or time out and roll back. No 2PC state exists.                                                                                                                                                                                                                  |
-| Gateway, after `BeginDtx`, before `DecideDtx`                | PREPARING record, some or all participants prepared                                      | Coordinator sweeper aborts the record once it is older than the PREPARING threshold, then rolls back every participant.                                                                                                                                                                            |
-| Gateway, after `DecideDtx` was sent                          | Coordinator is running the decision                                                      | Coordinator finishes on its own; its work is not tied to the gateway's request. The client sees a lost connection.                                                                                                                                                                                 |
-| Coordinator pooler or PostgreSQL, before the insert succeeds | No record, or a PREPARING record with no PREPAREs                                        | `BeginDtx` fails; the gateway rolls back and returns an error. A leftover record is aborted by the sweeper.                                                                                                                                                                                        |
-| Any participant during PREPARE, or PREPARE times out         | PREPARING record, some participants prepared, possibly one still waiting for its standby | Gateway calls `DecideDtx(ABORT)`. A rollback that finds the prepared transaction busy is retried until the waiting backend finishes. If the gateway also failed, the sweeper aborts after the threshold. A PREPARE that lands late finds no record and is rolled back by the participant watchdog. |
-| Coordinator, compare-and-set to COMMITTED not acknowledged   | PREPARING or COMMITTED, unknown which                                                    | The coordinator stops driving the transaction and replies "outcome unknown" (rule 5). The GID leaves the in-flight set, and the sweeper acts on the record's state.                                                                                                                                |
-| After COMMITTED, during COMMIT PREPARED                      | COMMITTED record, some participants still prepared                                       | Coordinator replies "outcome unknown" after its timeout; the gateway returns the lost-connection error. The sweeper commits the remaining participants.                                                                                                                                            |
-| Participant PostgreSQL fails over after PREPARE              | Prepared transaction on its new primary                                                  | `COMMIT PREPARED` or `ROLLBACK PREPARED` is retried against the new primary.                                                                                                                                                                                                                       |
-| Participant pooler fails before its PREPARE                  | Reserved connection lost, transaction rolled back                                        | PREPARE fails; the gateway aborts and returns an error.                                                                                                                                                                                                                                            |
-| Coordinator shard fails over at any point                    | Records replicated to the new primary                                                    | The new primary's pooler sweeps every record on promotion: COMMITTED and ABORTED immediately, PREPARING once past the threshold.                                                                                                                                                                   |
+- **Gateway, before `BeginDtx`.**
+  - State left behind: Open transactions on reserved connections.
+  - Recovery: Reserved connections are released or time out and roll back. No 2PC state exists.
+- **Gateway, after `BeginDtx`, before `DecideDtx`.**
+  - State left behind: PREPARING record, some or all participants prepared.
+  - Recovery: Coordinator sweeper aborts the record once it is older than the PREPARING threshold, then rolls
+    back every participant.
+- **Gateway, after `DecideDtx` was sent.**
+  - State left behind: Coordinator is running the decision.
+  - Recovery: Coordinator finishes on its own; its work is not tied to the gateway's request. The client sees
+    a lost connection.
+- **Coordinator pooler or PostgreSQL, before the insert succeeds.**
+  - State left behind: No record, or a PREPARING record with no PREPAREs.
+  - Recovery: `BeginDtx` fails; the gateway rolls back and returns an error. A leftover record is aborted by
+    the sweeper.
+- **Any participant during PREPARE, or PREPARE times out.**
+  - State left behind: PREPARING record, some participants prepared, possibly one still waiting for its
+    standby.
+  - Recovery: Gateway calls `DecideDtx(ABORT)`. A rollback that finds the prepared transaction busy is retried
+    until the waiting backend finishes. If the gateway also failed, the sweeper aborts after the threshold. A
+    PREPARE that lands late finds no record and is rolled back by the participant watchdog.
+- **Coordinator, compare-and-set to COMMITTED not acknowledged.**
+  - State left behind: PREPARING or COMMITTED, unknown which.
+  - Recovery: The coordinator stops driving the transaction and replies "outcome unknown" (rule 5). The GID
+    leaves the in-flight set, and the sweeper acts on the record's state.
+- **After COMMITTED, during COMMIT PREPARED.**
+  - State left behind: COMMITTED record, some participants still prepared.
+  - Recovery: Coordinator replies "outcome unknown" after its timeout; the gateway returns the lost-connection
+    error. The sweeper commits the remaining participants.
+- **Participant PostgreSQL fails over after PREPARE.**
+  - State left behind: Prepared transaction on its new primary.
+  - Recovery: `COMMIT PREPARED` or `ROLLBACK PREPARED` is retried against the new primary.
+- **Participant pooler fails before its PREPARE.**
+  - State left behind: Reserved connection lost, transaction rolled back.
+  - Recovery: PREPARE fails; the gateway aborts and returns an error.
+- **Coordinator shard fails over at any point.**
+  - State left behind: Records replicated to the new primary.
+  - Recovery: The new primary's pooler sweeps every record on promotion: COMMITTED and ABORTED immediately,
+    PREPARING once past the threshold.
 
 See [Appendix: Failure Mode Detail](#appendix-failure-mode-detail) for the reasoning behind
 each row.
