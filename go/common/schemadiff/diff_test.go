@@ -257,18 +257,97 @@ func TestDiff_DropsTheTablesOnlyInFrom(t *testing.T) {
 	require.ErrorContains(t, err, "foreign key b_p_fkey of table b")
 }
 
-func TestDiff_RefusesToCreateASerialColumn(t *testing.T) {
-	serial := &Column{Name: "id", Type: "bigint", NotNull: true, Default: "nextval('t_id_seq'::regclass)", Serial: true}
-	_, err := Diff(schema(), schema(table("t", []*Column{serial}, nil, nil)), Options{})
-	require.ErrorContains(t, err, "column t.id is a serial column")
-	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
-	_, err = Diff(schema(table("t", nil, nil, nil)), schema(table("t", []*Column{serial}, nil, nil)), Options{})
-	require.ErrorContains(t, err, "column t.id is a serial column")
+func TestDiff_CreatesSerialColumnsAsSerialTypes(t *testing.T) {
+	serial := func(name, typ, table string) *Column {
+		return &Column{Name: name, Type: typ, NotNull: true, Default: serialDefault(table, name), Serial: true}
+	}
+	created := table("T", []*Column{
+		serial("a", "smallint", "T"),
+		serial("b", "integer", "T"),
+		serial("c", "bigint", "T"),
+	}, nil, nil)
+	assert.Equal(t, `nextval('"T_c_seq"'::regclass)`, created.Columns[2].Default, "the sequence name is quoted as regclass prints it")
+	changes, err := Diff(schema(), schema(created), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE \"T\" (\n\ta smallserial NOT NULL,\n\tb serial NOT NULL,\n\tc bigserial NOT NULL\n)"}, sqls(changes))
+
+	// Added to a table that exists.
+	added := table("t", []*Column{{Name: "x", Type: "text"}, serial("seq", "bigint", "t")}, nil, nil)
+	changes, err = Diff(schema(table("t", []*Column{{Name: "x", Type: "text"}}, nil, nil)), schema(added), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE t ADD COLUMN seq bigserial NOT NULL"}, sqls(changes))
+
 	// An existing serial column is compared like any other.
-	s := schema(table("t", []*Column{serial}, nil, nil))
-	changes, err := Diff(s, s, Options{})
+	changes, err = Diff(schema(added), schema(added), Options{})
 	require.NoError(t, err)
 	assert.Empty(t, changes)
+}
+
+func TestDiff_RefusesASerialColumnItCannotCreate(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		col  *Column
+		err  string
+	}{
+		{
+			// A sequence created and owned explicitly, under another name.
+			"another sequence name",
+			&Column{Name: "id", Type: "bigint", NotNull: true, Default: "nextval('ids'::regclass)", Serial: true},
+			"column t.id is a serial column whose default nextval('ids'::regclass) is not nextval('t_id_seq'::regclass)",
+		},
+		{
+			"a type no serial type has",
+			&Column{Name: "id", Type: "numeric", NotNull: true, Default: "nextval('t_id_seq'::regclass)", Serial: true},
+			"column t.id is a serial column of type numeric",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Diff(schema(), schema(table("t", []*Column{tt.col}, nil, nil)), Options{})
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+			_, err = Diff(schema(table("t", nil, nil, nil)), schema(table("t", []*Column{tt.col}, nil, nil)), Options{})
+			require.ErrorContains(t, err, tt.err, "adding the column")
+		})
+	}
+}
+
+func TestDiff_RefusesSerialColumnChangesItsSequenceWouldNotFollow(t *testing.T) {
+	journal := func(col *Column) *Schema { return schema(table("journal", []*Column{col}, nil, nil)) }
+	declared := &Column{Name: "seq", Type: "integer", NotNull: true, Default: "nextval('journal_seq_seq'::regclass)", Serial: true}
+	for _, tt := range []struct {
+		name string
+		have *Column
+		want *Column
+		err  string
+	}{
+		{
+			// Created as j and renamed: the sequence keeps its first name.
+			"a renamed table",
+			&Column{Name: "seq", Type: "integer", NotNull: true, Default: "nextval('j_seq_seq'::regclass)", Serial: true},
+			declared,
+			"serial column journal.seq calls nextval('j_seq_seq'::regclass) where the target schema calls nextval('journal_seq_seq'::regclass)",
+		},
+		{
+			// ALTER COLUMN ... TYPE would leave the sequence an integer one.
+			"a type change",
+			declared,
+			&Column{Name: "seq", Type: "bigint", NotNull: true, Default: "nextval('journal_seq_seq'::regclass)", Serial: true},
+			"serial column journal.seq changes its type from integer to bigint",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Diff(journal(tt.have), journal(tt.want), Options{})
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+
+	// A serial column's other changes are made as for any column.
+	nullable := *declared
+	nullable.NotNull = false
+	changes, err := Diff(journal(declared), journal(&nullable), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE journal ALTER COLUMN seq DROP NOT NULL"}, sqls(changes))
 }
 
 func TestDiff_KeyColumnTypeChangeRebuildsTheForeignKeysReferencingIt(t *testing.T) {
@@ -521,4 +600,204 @@ func TestDiff_RefusesACycleOfViews(t *testing.T) {
 	_, err := Diff(schema(), withObjects(schema(), []*View{a, b}, nil), Options{})
 	require.ErrorContains(t, err, "cycle")
 	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
+}
+
+func TestDiff_PublicSelectOnATable(t *testing.T) {
+	cols := []*Column{{Name: "id", Type: "integer"}}
+	private := table("t", cols, nil, nil)
+	public := table("t", cols, nil, nil)
+	public.PublicSelect = true
+
+	changes, err := Diff(schema(), schema(public), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE t (\n\tid integer\n)", "GRANT SELECT ON t TO PUBLIC"}, sqls(changes))
+
+	changes, err = Diff(schema(private), schema(public), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "GRANT SELECT ON t TO PUBLIC"}}, changes)
+
+	changes, err = Diff(schema(public), schema(private), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "REVOKE SELECT ON t FROM PUBLIC"}}, changes)
+}
+
+func TestDiff_PublicSelectOnAView(t *testing.T) {
+	private := view("v", "SELECT 1 AS one")
+	public := view("v", "SELECT 1 AS one")
+	public.PublicSelect = true
+
+	changes, err := Diff(schema(), withObjects(schema(), []*View{public}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE VIEW v AS SELECT 1 AS one", "GRANT SELECT ON v TO PUBLIC"}, sqls(changes))
+
+	// Alone, it is a GRANT or REVOKE.
+	changes, err = Diff(withObjects(schema(), []*View{private}, nil), withObjects(schema(), []*View{public}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "v", SQL: "GRANT SELECT ON v TO PUBLIC"}}, changes)
+	changes, err = Diff(withObjects(schema(), []*View{public}, nil), withObjects(schema(), []*View{private}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "v", SQL: "REVOKE SELECT ON v FROM PUBLIC"}}, changes)
+
+	// A rebuilt view gets the grant again; PUBLIC's SELECT is no Unmodeled
+	// grant that would stop the rebuild.
+	changed := view("v", "SELECT 2 AS one")
+	changed.PublicSelect = true
+	changes, err = Diff(withObjects(schema(), []*View{public}, nil), withObjects(schema(), []*View{changed}, nil), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"DROP VIEW v", "CREATE VIEW v AS SELECT 2 AS one", "GRANT SELECT ON v TO PUBLIC"}, sqls(changes))
+}
+
+func TestDiff_Unlogged(t *testing.T) {
+	cols := []*Column{{Name: "id", Type: "integer"}}
+	logged := table("t", cols, nil, nil)
+	unlogged := table("t", cols, nil, nil)
+	unlogged.Unlogged = true
+
+	changes, err := Diff(schema(), schema(unlogged), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "CREATE UNLOGGED TABLE t (\n\tid integer\n)"}}, changes)
+
+	// The change rewrites the table.
+	changes, err = Diff(schema(logged), schema(unlogged), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t SET UNLOGGED", Breaking: true}}, changes)
+	changes, err = Diff(schema(unlogged), schema(logged), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t SET LOGGED", Breaking: true}}, changes)
+}
+
+func TestDiff_UnloggedRebuildsTheForeignKeysReferencingIt(t *testing.T) {
+	fk := &Constraint{Name: "c_p_fkey", Type: ast.CONSTR_FOREIGN, Definition: "FOREIGN KEY (p) REFERENCES p(id)", References: "p"}
+	pkey := &Constraint{Name: "p_pkey", Type: ast.CONSTR_PRIMARY, Definition: "PRIMARY KEY (id)"}
+	parent := func(unlogged bool) *Table {
+		p := table("p", []*Column{{Name: "id", Type: "bigint", NotNull: true}}, []*Constraint{pkey}, nil)
+		p.Unlogged = unlogged
+		return p
+	}
+	child := func(unlogged bool) *Table {
+		c := table("c", []*Column{{Name: "p", Type: "bigint"}}, []*Constraint{fk}, nil)
+		c.Unlogged = unlogged
+		return c
+	}
+	// PostgreSQL refuses to make p UNLOGGED while c, still permanent,
+	// references it, so the foreign key goes first and comes back last.
+	changes, err := Diff(schema(child(false), parent(false)), schema(child(true), parent(true)), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"ALTER TABLE c DROP CONSTRAINT c_p_fkey",
+		"ALTER TABLE c SET UNLOGGED",
+		"ALTER TABLE p SET UNLOGGED",
+		"ALTER TABLE c ADD CONSTRAINT c_p_fkey FOREIGN KEY (p) REFERENCES p(id)",
+	}, sqls(changes))
+}
+
+func compositeType(name string, attrs ...string) *Type {
+	t := &Type{Name: name}
+	for i := 0; i+1 < len(attrs); i += 2 {
+		t.Attributes = append(t.Attributes, &Attribute{Name: attrs[i], Type: attrs[i+1]})
+	}
+	return t
+}
+
+func withTypes(s *Schema, types ...*Type) *Schema {
+	s.Types = map[string]*Type{}
+	for _, t := range types {
+		s.Types[t.Name] = t
+	}
+	return s
+}
+
+func TestDiff_CreatesTypesBeforeTheTablesThatUseThem(t *testing.T) {
+	ref := compositeType("shard_ref", "database", "text", "table_group", "text", "shard", "text COLLATE \"C\"")
+	// a_pair has a shard_ref attribute, so shard_ref comes first despite its
+	// name.
+	pair := compositeType("a_pair", "left", "shard_ref", "right", "shard_ref[]")
+	pair.Uses = []Use{{Kind: UseType, Name: "shard_ref"}}
+	empty := compositeType("empty")
+	tbl := table("t", []*Column{{Name: "target", Type: "shard_ref"}}, nil, nil)
+	tbl.Uses = []Use{{Kind: UseType, Name: "shard_ref"}}
+
+	changes, err := Diff(schema(), withTypes(schema(tbl), pair, empty, ref), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "empty", SQL: "CREATE TYPE empty AS ()"},
+		{Object: "shard_ref", SQL: "CREATE TYPE shard_ref AS (\n\tdatabase text,\n\ttable_group text,\n\tshard text COLLATE \"C\"\n)"},
+		{Object: "a_pair", SQL: "CREATE TYPE a_pair AS (\n\t\"left\" shard_ref,\n\t\"right\" shard_ref[]\n)"},
+		{Object: "t", SQL: "CREATE TABLE t (\n\ttarget shard_ref\n)"},
+	}, changes)
+
+	// Identical types diff to nothing.
+	changes, err = Diff(withTypes(schema(tbl), pair, empty, ref), withTypes(schema(tbl), pair, empty, ref), Options{})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+}
+
+func TestDiff_AddsAttributesAfterTheLastOne(t *testing.T) {
+	from := withTypes(schema(), compositeType("r", "a", "text"), compositeType("s", "x", "integer"))
+	to := withTypes(schema(),
+		compositeType("r", "a", "text", "b", "bigint", "c", "text COLLATE \"C\""),
+		compositeType("s", "x", "integer", "y", "r"))
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "r", SQL: "ALTER TYPE r ADD ATTRIBUTE b bigint"},
+		{Object: "r", SQL: "ALTER TYPE r ADD ATTRIBUTE c text COLLATE \"C\""},
+		{Object: "s", SQL: "ALTER TYPE s ADD ATTRIBUTE y r"},
+	}, changes)
+}
+
+func TestDiff_RefusesOtherTypeChanges(t *testing.T) {
+	from := withTypes(schema(), compositeType("r", "a", "text", "b", "text"))
+	for _, tt := range []struct {
+		name string
+		to   *Schema
+		err  string
+	}{
+		{"dropped attribute", withTypes(schema(), compositeType("r", "a", "text")), "type r drops attribute b"},
+		{"retyped attribute", withTypes(schema(), compositeType("r", "a", "text", "b", "bigint")), "type r changes attribute b from text to bigint"},
+		{"attribute added before another", withTypes(schema(), compositeType("r", "a", "text", "c", "text", "b", "text")), "type r has attribute b where the target schema has c"},
+		{"dropped type", schema(), "type r, which the target schema does not have, would have to be dropped"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Diff(from, tt.to, Options{})
+			require.ErrorContains(t, err, tt.err)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		})
+	}
+
+	// KeepExtra leaves a type only from has alone, even one a kept table
+	// uses.
+	tbl := table("t", []*Column{{Name: "r", Type: "r"}}, nil, nil)
+	tbl.Uses = []Use{{Kind: UseType, Name: "r"}}
+	changes, err := Diff(withTypes(schema(tbl), compositeType("r", "a", "text")), schema(), Options{KeepExtra: true})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+}
+
+func TestDiff_RefusesACycleOfTypes(t *testing.T) {
+	// PostgreSQL cannot create such types; a model with a cycle is refused,
+	// not looped over.
+	a := compositeType("a", "b", "b")
+	a.Uses = []Use{{Kind: UseType, Name: "b"}}
+	b := compositeType("b", "a", "a")
+	b.Uses = []Use{{Kind: UseType, Name: "a"}}
+	_, err := Diff(schema(), withTypes(schema(), a, b), Options{})
+	require.ErrorContains(t, err, "cycle")
+	assert.Equal(t, mtrpcpb.Code_INTERNAL, mterrors.Code(err))
+}
+
+func TestDiff_RefusesATypeOfARowType(t *testing.T) {
+	tbl := table("t", []*Column{{Name: "a", Type: "integer"}}, nil, nil)
+	for _, used := range []Use{{Kind: UseTable, Name: "t"}, {Kind: UseView, Name: "v"}} {
+		holder := compositeType("holder", "row_of", used.Name)
+		holder.Uses = []Use{used}
+		want := withTypes(withObjects(schema(tbl), []*View{view("v", "SELECT t.a FROM t")}, nil), holder)
+		// Whether the type is created or already there, a declaration with it
+		// is refused.
+		for _, from := range []*Schema{schema(), withTypes(schema(), holder)} {
+			_, err := Diff(from, want, Options{KeepExtra: true})
+			require.ErrorContains(t, err, "type holder has an attribute of the row type of "+kindName(used.Kind)+" "+used.Name)
+			assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
+		}
+	}
 }

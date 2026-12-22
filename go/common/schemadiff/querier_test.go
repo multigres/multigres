@@ -128,7 +128,8 @@ func tableRow(name string) []string {
 	return []string{rowTable, name, "", name, "r", "", "", "", "", ""}
 }
 
-// serialColumnRow is the selectSchemaSQL row of a serial bigint column.
+// serialColumnRow is the selectSchemaSQL row of a serial bigint column whose
+// sequence, ids, was created and owned by hand, which Diff cannot create.
 func serialColumnRow(table, name string) []string {
-	return []string{rowColumn, table, "", name, "bigint", "true", "", "", "nextval('t_id_seq'::regclass)", "true"}
+	return []string{rowColumn, table, "", name, "bigint", "true", "", "", "nextval('ids'::regclass)", "true"}
 }

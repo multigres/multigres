@@ -250,11 +250,10 @@ func changeSQL(changes []schemadiff.Change) []string {
 // TestCatalogHistory_EverySnapshotToEveryOther diffs the empty catalog of every
 // snapshot to every other, upgrades and downgrades alike, both dropping the
 // tables the target does not have and keeping them, and requires each diff to
-// converge. Diff refuses every downgrade to legacy: legacy's keys are serial
-// columns, which Diff does not create; and when it keeps the extra tables, it
-// refuses earlier, since legacy re-keys tablegroup, tablegroup_table and
-// shard, which tables legacy does not have (shard_key and later ones)
-// reference.
+// converge. Dropping the extra tables, a downgrade to legacy recreates its
+// tables with their serial keys. Keeping them, Diff refuses it: legacy re-keys
+// tablegroup, tablegroup_table and shard, which tables legacy does not have
+// (shard_key and later ones) reference.
 func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)
@@ -273,13 +272,9 @@ func TestCatalogHistory_EverySnapshotToEveryOther(t *testing.T) {
 				}
 				t.Run(mode.name+"/"+from.name+"_to_"+to.name, func(t *testing.T) {
 					c := s.createDB(t, ctx, "have", from.tables...)
-					if to.name == "legacy" {
-						want := "is a serial column"
-						if mode.opts.KeepExtra {
-							want = "which the target schema does not have, references table"
-						}
+					if to.name == "legacy" && mode.opts.KeepExtra {
 						_, err := schemadiff.Diff(introspectCatalog(t, ctx, c), s.want[to.name], mode.opts)
-						require.ErrorContains(t, err, want)
+						require.ErrorContains(t, err, "which the target schema does not have, references table")
 						return
 					}
 					changes := requireConverges(t, ctx, c, s.want[to.name], mode.opts)
@@ -600,11 +595,12 @@ func readMigrationSchema(t *testing.T) []string {
 }
 
 // TestCatalogDeclaration_KeepsTheMigratorSchema diffs a catalog shard's
-// multigres schema, which also holds the migrator's tables and its
-// stat_migration view, granted to PUBLIC, to the declaration. Introspect must
-// read it, recording the view's grant as Unmodeled; the convergence, which
-// diffs with KeepExtra, changes nothing; a diff without KeepExtra would drop
-// the migrator's schema.
+// multigres schema, which also holds the migrator's tables, the shard_ref type
+// they use, and the stat_migration view, granted to PUBLIC, to the
+// declaration. Introspect must read it, recording PUBLIC's SELECT on the view;
+// the convergence, which diffs with KeepExtra, changes nothing; a diff without
+// KeepExtra refuses to drop the type, and without it would drop the
+// migrator's tables and view.
 func TestCatalogDeclaration_KeepsTheMigratorSchema(t *testing.T) {
 	ctx := t.Context()
 	snaps := readCatalogSnapshots(t)
@@ -616,10 +612,15 @@ func TestCatalogDeclaration_KeepsTheMigratorSchema(t *testing.T) {
 	c := s.createDB(t, ctx, "have", slices.Concat(current.tables, current.seed, readMigrationSchema(t))...)
 	live := introspectCatalog(t, ctx, c)
 	require.Contains(t, live.Views, "stat_migration")
-	assert.Equal(t, "grants", live.Views["stat_migration"].Unmodeled)
+	assert.True(t, live.Views["stat_migration"].PublicSelect)
+	assert.Empty(t, live.Views["stat_migration"].Unmodeled)
+	require.Contains(t, live.Types, "shard_ref")
 
 	assert.Empty(t, changeSQL(convergeCatalog(t, ctx, c)))
 
+	_, err := schemadiff.Diff(live, declared, schemadiff.Options{})
+	require.ErrorContains(t, err, "type shard_ref, which the target schema does not have, would have to be dropped")
+	delete(live.Types, "shard_ref")
 	changes, err := schemadiff.Diff(live, declared, schemadiff.Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{

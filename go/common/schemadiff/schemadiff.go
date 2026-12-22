@@ -30,28 +30,39 @@
 // are therefore unqualified too, and must run with the search_path set to the
 // schema being changed.
 //
-// The model covers ordinary tables: columns (type, collation, default, NOT
-// NULL, identity, stored or virtual generation), constraints (primary key,
-// unique, check, foreign key, exclusion) and the indexes that back no
-// constraint. It covers views (their query) and functions and procedures
-// (their definition, and whether PUBLIC may execute them), with what each
-// uses in the schema, and the functions a table's defaults, constraints,
-// indexes and triggers call. It does not cover sequences, types, table or
-// view options, ownership, other privileges, comments, row security,
-// triggers, or partitioning. Introspect fails on what it cannot model
-// faithfully: a partitioned table, a materialized view, a view with options, a
-// view or function that depends on a constraint, an aggregate or window
-// function. What a view or function has that dropping it would lose (grants,
-// column grants, rules, triggers, comments) Introspect records as Unmodeled.
-// Diff fails when it would drop such an object to create it again, and on any
-// in the target schema, which it could not give them. Diff also fails on a serial column it would have to create, and
-// on a function it would have to drop or create while a table calls it.
+// The model covers ordinary tables: whether they are UNLOGGED, whether PUBLIC
+// may SELECT them, columns (type, collation, default, NOT NULL, identity,
+// stored or virtual generation, serial), constraints (primary key, unique,
+// check, foreign key, exclusion) and the indexes that back no constraint. It
+// covers views (their query, and whether PUBLIC may SELECT them), functions
+// and procedures (their definition, and whether PUBLIC may execute them), and
+// composite types (their attributes), with what each uses in the schema, and
+// the functions a table's defaults, constraints, indexes and triggers call and
+// the composite types its columns have. It does not cover sequences (beyond
+// the one a serial column's default calls), other types, table or view
+// options, ownership, other privileges, comments, row security, triggers, or
+// partitioning. Introspect fails on what it cannot model faithfully: a
+// partitioned table, a typed table, a materialized view, a view with options,
+// a view or function that depends on a constraint, an aggregate or window
+// function. What a view or function has that dropping it would lose (grants
+// other than PUBLIC's, column grants, rules, triggers, comments) Introspect
+// records as Unmodeled.
+//
+// Diff fails when it would drop an object with something Unmodeled to create
+// it again, and on an object of the target schema with something Unmodeled,
+// which it could not give it. It also fails on a serial column it would have
+// to create other than as PostgreSQL's serial types create one, on a serial
+// column that changes its type or whose sequence has another name, on a
+// function it would have to drop or create while a table calls it, on a
+// composite type with an attribute of a table's or view's row type, and on any
+// change to a composite type other than creating it or adding attributes after
+// its last one.
 package schemadiff
 
 import "github.com/multigres/multigres/go/common/parser/ast"
 
-// Schema is the ordinary tables, views and functions of one PostgreSQL
-// schema.
+// Schema is the ordinary tables, views, functions and composite types of one
+// PostgreSQL schema.
 type Schema struct {
 	// Tables are by name.
 	Tables map[string]*Table
@@ -59,6 +70,29 @@ type Schema struct {
 	Views map[string]*View
 	// Functions are the functions and procedures, by Function.Key.
 	Functions map[string]*Function
+	// Types are the composite types made with CREATE TYPE ... AS (...), by
+	// name. The row type of a table or view is not one of them.
+	Types map[string]*Type
+}
+
+// Type is one composite type.
+type Type struct {
+	Name string
+	// Attributes are in attribute-number order.
+	Attributes []*Attribute
+	// Uses are the composite types of the schema its attributes have, each a
+	// Use of kind UseType, and the tables and views whose row type one has,
+	// each of kind UseTable or UseView.
+	Uses []Use
+}
+
+// Attribute is one attribute of a composite type.
+type Attribute struct {
+	Name string
+	// Type is format_type of the attribute's type and typmod, followed by
+	// " COLLATE <name>" when the collation differs from the type's default,
+	// as for Column.Type.
+	Type string
 }
 
 // View is one view.
@@ -67,10 +101,14 @@ type View struct {
 	// Query is pg_get_viewdef of the view: its SELECT, without the trailing
 	// semicolon.
 	Query string
+	// PublicSelect reports whether PUBLIC may SELECT from the view, as it may
+	// once SELECT is granted to PUBLIC.
+	PublicSelect bool
 	// Uses are what the view's query reads in the schema (see Use).
 	Uses []Use
 	// Unmodeled is what the view has that the model does not hold and a DROP
-	// VIEW would lose, such as "grants, rules"; empty for nothing.
+	// VIEW would lose, such as "grants, rules"; empty for nothing. PUBLIC's
+	// SELECT is PublicSelect, not a grant here.
 	Unmodeled string
 }
 
@@ -110,15 +148,15 @@ func (f *Function) Key() string {
 	return f.Name + "(" + f.Arguments + ")"
 }
 
-// Use is a table, view or function that a view or function uses, in the same
-// schema, as pg_depend records it.
+// Use is a table, view, function or composite type that an object uses, in
+// the same schema, as pg_depend records it.
 type Use struct {
 	Kind UseKind
-	// Name is the table or view name, or the Function.Key.
+	// Name is the table, view or type name, or the Function.Key.
 	Name string
 	// Column is the column of a table a view or function uses, or empty for
-	// a use of the table as a whole, such as of its row type. A use of a view
-	// or function has none.
+	// a use of the table as a whole, such as of its row type. A use of a
+	// view, function or type has none.
 	Column string
 }
 
@@ -130,11 +168,17 @@ const (
 	UseTable UseKind = iota
 	UseView
 	UseFunction
+	UseType
 )
 
 // Table is one ordinary table.
 type Table struct {
 	Name string
+	// Unlogged reports an UNLOGGED table (relpersistence 'u').
+	Unlogged bool
+	// PublicSelect reports whether PUBLIC may SELECT from the table, as it
+	// may once SELECT is granted to PUBLIC.
+	PublicSelect bool
 	// Columns are in attribute-number order.
 	Columns []*Column
 	// Constraints are by name. NOT NULL is a column property, not a
@@ -144,7 +188,9 @@ type Table struct {
 	// table's indexes that back no constraint, by index name.
 	Indexes map[string]string
 	// Uses are the functions of the schema that the table's column defaults,
-	// constraints, indexes and triggers call, each a Use of kind UseFunction.
+	// constraints, indexes and triggers call, each a Use of kind UseFunction,
+	// and the composite types of the schema its columns have, each a Use of
+	// kind UseType.
 	Uses []Use
 }
 
@@ -167,8 +213,9 @@ type Column struct {
 	// generated column. A generated column's expression is Default.
 	Generated byte
 	// Serial reports a column that is not an identity column and owns a
-	// sequence, as a serial column does: its Default calls nextval on a
-	// sequence the model does not hold.
+	// sequence, as a serial column does: its Default calls nextval on that
+	// sequence. The model holds the sequence only through Default: not its
+	// options or its current value.
 	Serial bool
 }
 
