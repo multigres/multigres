@@ -163,6 +163,12 @@ func (pm *MultipoolerManager) refreshCatalog(ctx context.Context, minRoutingVers
 		if err != nil {
 			return 0, false, err
 		}
+		// A primary reads the catalog before it admits any request, so caching
+		// the shard's id here means the distributed transaction coordinator
+		// has it without a catalog read of its own (see dtxShardID).
+		if read.shardID > 0 {
+			pm.dtxShardIDCache.Store(read.shardID)
+		}
 		if read.pos.RoutingVersion < minRoutingVersion {
 			return 0, false, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 				"the catalog primary's routing version is %d, below the requested %d", read.pos.RoutingVersion, minRoutingVersion)

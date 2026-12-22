@@ -232,6 +232,18 @@ func (m *mockMultipoolerServiceClient) DiscardTempTables(ctx context.Context, in
 	return nil, nil
 }
 
+func (m *mockMultipoolerServiceClient) BeginDtx(ctx context.Context, in *multipoolerservice.BeginDtxRequest, opts ...grpc.CallOption) (*multipoolerservice.BeginDtxResponse, error) {
+	return nil, nil
+}
+
+func (m *mockMultipoolerServiceClient) DecideDtx(ctx context.Context, in *multipoolerservice.DecideDtxRequest, opts ...grpc.CallOption) (*multipoolerservice.DecideDtxResponse, error) {
+	return nil, nil
+}
+
+func (m *mockMultipoolerServiceClient) ResolveDtx(ctx context.Context, in *multipoolerservice.ResolveDtxRequest, opts ...grpc.CallOption) (*multipoolerservice.ResolveDtxResponse, error) {
+	return nil, nil
+}
+
 func (m *mockMultipoolerServiceClient) ConcludePrepared(ctx context.Context, in *multipoolerservice.ConcludePreparedRequest, opts ...grpc.CallOption) (*multipoolerservice.ConcludePreparedResponse, error) {
 	return nil, nil
 }

@@ -28,6 +28,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connpoolmanager"
+	"github.com/multigres/multigres/go/services/multipooler/internal/dtxcoord"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pubsub"
 	"github.com/multigres/multigres/go/services/multipooler/internal/replication"
@@ -84,6 +85,10 @@ type QueryPoolerServer struct {
 	// StartRequest refuses a new request planned under a lower one
 	// (checkPlanEpochLocked). Guarded by mu.
 	planEpoch int64
+
+	// dtxCoordinator serves BeginDtx, DecideDtx and ResolveDtx once EnableDtx
+	// sets it; nil until then.
+	dtxCoordinator atomic.Pointer[dtxcoord.Coordinator]
 
 	// sealMu guards sealHolds and each drain's seal-hold bool (see
 	// holdSeal in drain.go). Never held while taking mu.

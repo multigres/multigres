@@ -91,6 +91,15 @@ const (
 	// MultipoolerServiceGetBackingConnectionProcedure is the fully-qualified name of the
 	// MultipoolerService's GetBackingConnection RPC.
 	MultipoolerServiceGetBackingConnectionProcedure = "/multipoolerservice.MultipoolerService/GetBackingConnection"
+	// MultipoolerServiceBeginDtxProcedure is the fully-qualified name of the MultipoolerService's
+	// BeginDtx RPC.
+	MultipoolerServiceBeginDtxProcedure = "/multipoolerservice.MultipoolerService/BeginDtx"
+	// MultipoolerServiceDecideDtxProcedure is the fully-qualified name of the MultipoolerService's
+	// DecideDtx RPC.
+	MultipoolerServiceDecideDtxProcedure = "/multipoolerservice.MultipoolerService/DecideDtx"
+	// MultipoolerServiceResolveDtxProcedure is the fully-qualified name of the MultipoolerService's
+	// ResolveDtx RPC.
+	MultipoolerServiceResolveDtxProcedure = "/multipoolerservice.MultipoolerService/ResolveDtx"
 	// MultipoolerServiceConcludePreparedProcedure is the fully-qualified name of the
 	// MultipoolerService's ConcludePrepared RPC.
 	MultipoolerServiceConcludePreparedProcedure = "/multipoolerservice.MultipoolerService/ConcludePrepared"
@@ -170,6 +179,18 @@ type MultipoolerServiceClient interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(context.Context, *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error)
+	// BeginDtx records a distributed transaction as PREPARING on the coordinator
+	// shard. The gateway calls it before any participant prepares. On any error
+	// the gateway rolls the transaction back; it never retries BeginDtx.
+	BeginDtx(context.Context, *connect.Request[multipoolerservice.BeginDtxRequest]) (*connect.Response[multipoolerservice.BeginDtxResponse], error)
+	// DecideDtx decides a distributed transaction on the coordinator shard and
+	// then drives every participant to COMMIT PREPARED or ROLLBACK PREPARED. The
+	// gateway calls it once every participant has prepared (COMMIT) or once a
+	// PREPARE has failed (ABORT).
+	DecideDtx(context.Context, *connect.Request[multipoolerservice.DecideDtxRequest]) (*connect.Response[multipoolerservice.DecideDtxResponse], error)
+	// ResolveDtx tells a participant's watchdog how a distributed transaction
+	// ended, for a prepared transaction it has held for too long.
+	ResolveDtx(context.Context, *connect.Request[multipoolerservice.ResolveDtxRequest]) (*connect.Response[multipoolerservice.ResolveDtxResponse], error)
 	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
 	// distributed transaction on the target shard. The coordinator calls it on
 	// every participant once the transaction is decided. Only the current primary
@@ -276,6 +297,24 @@ func NewMultipoolerServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerServiceMethods.ByName("GetBackingConnection")),
 			connect.WithClientOptions(opts...),
 		),
+		beginDtx: connect.NewClient[multipoolerservice.BeginDtxRequest, multipoolerservice.BeginDtxResponse](
+			httpClient,
+			baseURL+MultipoolerServiceBeginDtxProcedure,
+			connect.WithSchema(multipoolerServiceMethods.ByName("BeginDtx")),
+			connect.WithClientOptions(opts...),
+		),
+		decideDtx: connect.NewClient[multipoolerservice.DecideDtxRequest, multipoolerservice.DecideDtxResponse](
+			httpClient,
+			baseURL+MultipoolerServiceDecideDtxProcedure,
+			connect.WithSchema(multipoolerServiceMethods.ByName("DecideDtx")),
+			connect.WithClientOptions(opts...),
+		),
+		resolveDtx: connect.NewClient[multipoolerservice.ResolveDtxRequest, multipoolerservice.ResolveDtxResponse](
+			httpClient,
+			baseURL+MultipoolerServiceResolveDtxProcedure,
+			connect.WithSchema(multipoolerServiceMethods.ByName("ResolveDtx")),
+			connect.WithClientOptions(opts...),
+		),
 		concludePrepared: connect.NewClient[multipoolerservice.ConcludePreparedRequest, multipoolerservice.ConcludePreparedResponse](
 			httpClient,
 			baseURL+MultipoolerServiceConcludePreparedProcedure,
@@ -301,6 +340,9 @@ type multipoolerServiceClient struct {
 	streamPoolerHealth        *connect.Client[multipoolerservice.StreamPoolerHealthRequest, multipoolerservice.StreamPoolerHealthResponse]
 	notificationStream        *connect.Client[multipoolerservice.NotificationStreamRequest, multipoolerservice.NotificationStreamResponse]
 	getBackingConnection      *connect.Client[multipoolerservice.GetBackingConnectionRequest, multipoolerservice.GetBackingConnectionResponse]
+	beginDtx                  *connect.Client[multipoolerservice.BeginDtxRequest, multipoolerservice.BeginDtxResponse]
+	decideDtx                 *connect.Client[multipoolerservice.DecideDtxRequest, multipoolerservice.DecideDtxResponse]
+	resolveDtx                *connect.Client[multipoolerservice.ResolveDtxRequest, multipoolerservice.ResolveDtxResponse]
 	concludePrepared          *connect.Client[multipoolerservice.ConcludePreparedRequest, multipoolerservice.ConcludePreparedResponse]
 }
 
@@ -372,6 +414,21 @@ func (c *multipoolerServiceClient) NotificationStream(ctx context.Context) *conn
 // GetBackingConnection calls multipoolerservice.MultipoolerService.GetBackingConnection.
 func (c *multipoolerServiceClient) GetBackingConnection(ctx context.Context, req *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error) {
 	return c.getBackingConnection.CallUnary(ctx, req)
+}
+
+// BeginDtx calls multipoolerservice.MultipoolerService.BeginDtx.
+func (c *multipoolerServiceClient) BeginDtx(ctx context.Context, req *connect.Request[multipoolerservice.BeginDtxRequest]) (*connect.Response[multipoolerservice.BeginDtxResponse], error) {
+	return c.beginDtx.CallUnary(ctx, req)
+}
+
+// DecideDtx calls multipoolerservice.MultipoolerService.DecideDtx.
+func (c *multipoolerServiceClient) DecideDtx(ctx context.Context, req *connect.Request[multipoolerservice.DecideDtxRequest]) (*connect.Response[multipoolerservice.DecideDtxResponse], error) {
+	return c.decideDtx.CallUnary(ctx, req)
+}
+
+// ResolveDtx calls multipoolerservice.MultipoolerService.ResolveDtx.
+func (c *multipoolerServiceClient) ResolveDtx(ctx context.Context, req *connect.Request[multipoolerservice.ResolveDtxRequest]) (*connect.Response[multipoolerservice.ResolveDtxResponse], error) {
+	return c.resolveDtx.CallUnary(ctx, req)
 }
 
 // ConcludePrepared calls multipoolerservice.MultipoolerService.ConcludePrepared.
@@ -454,6 +511,18 @@ type MultipoolerServiceHandler interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(context.Context, *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error)
+	// BeginDtx records a distributed transaction as PREPARING on the coordinator
+	// shard. The gateway calls it before any participant prepares. On any error
+	// the gateway rolls the transaction back; it never retries BeginDtx.
+	BeginDtx(context.Context, *connect.Request[multipoolerservice.BeginDtxRequest]) (*connect.Response[multipoolerservice.BeginDtxResponse], error)
+	// DecideDtx decides a distributed transaction on the coordinator shard and
+	// then drives every participant to COMMIT PREPARED or ROLLBACK PREPARED. The
+	// gateway calls it once every participant has prepared (COMMIT) or once a
+	// PREPARE has failed (ABORT).
+	DecideDtx(context.Context, *connect.Request[multipoolerservice.DecideDtxRequest]) (*connect.Response[multipoolerservice.DecideDtxResponse], error)
+	// ResolveDtx tells a participant's watchdog how a distributed transaction
+	// ended, for a prepared transaction it has held for too long.
+	ResolveDtx(context.Context, *connect.Request[multipoolerservice.ResolveDtxRequest]) (*connect.Response[multipoolerservice.ResolveDtxResponse], error)
 	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
 	// distributed transaction on the target shard. The coordinator calls it on
 	// every participant once the transaction is decided. Only the current primary
@@ -556,6 +625,24 @@ func NewMultipoolerServiceHandler(svc MultipoolerServiceHandler, opts ...connect
 		connect.WithSchema(multipoolerServiceMethods.ByName("GetBackingConnection")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerServiceBeginDtxHandler := connect.NewUnaryHandler(
+		MultipoolerServiceBeginDtxProcedure,
+		svc.BeginDtx,
+		connect.WithSchema(multipoolerServiceMethods.ByName("BeginDtx")),
+		connect.WithHandlerOptions(opts...),
+	)
+	multipoolerServiceDecideDtxHandler := connect.NewUnaryHandler(
+		MultipoolerServiceDecideDtxProcedure,
+		svc.DecideDtx,
+		connect.WithSchema(multipoolerServiceMethods.ByName("DecideDtx")),
+		connect.WithHandlerOptions(opts...),
+	)
+	multipoolerServiceResolveDtxHandler := connect.NewUnaryHandler(
+		MultipoolerServiceResolveDtxProcedure,
+		svc.ResolveDtx,
+		connect.WithSchema(multipoolerServiceMethods.ByName("ResolveDtx")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerServiceConcludePreparedHandler := connect.NewUnaryHandler(
 		MultipoolerServiceConcludePreparedProcedure,
 		svc.ConcludePrepared,
@@ -592,6 +679,12 @@ func NewMultipoolerServiceHandler(svc MultipoolerServiceHandler, opts ...connect
 			multipoolerServiceNotificationStreamHandler.ServeHTTP(w, r)
 		case MultipoolerServiceGetBackingConnectionProcedure:
 			multipoolerServiceGetBackingConnectionHandler.ServeHTTP(w, r)
+		case MultipoolerServiceBeginDtxProcedure:
+			multipoolerServiceBeginDtxHandler.ServeHTTP(w, r)
+		case MultipoolerServiceDecideDtxProcedure:
+			multipoolerServiceDecideDtxHandler.ServeHTTP(w, r)
+		case MultipoolerServiceResolveDtxProcedure:
+			multipoolerServiceResolveDtxHandler.ServeHTTP(w, r)
 		case MultipoolerServiceConcludePreparedProcedure:
 			multipoolerServiceConcludePreparedHandler.ServeHTTP(w, r)
 		default:
@@ -657,6 +750,18 @@ func (UnimplementedMultipoolerServiceHandler) NotificationStream(context.Context
 
 func (UnimplementedMultipoolerServiceHandler) GetBackingConnection(context.Context, *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.GetBackingConnection is not implemented"))
+}
+
+func (UnimplementedMultipoolerServiceHandler) BeginDtx(context.Context, *connect.Request[multipoolerservice.BeginDtxRequest]) (*connect.Response[multipoolerservice.BeginDtxResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.BeginDtx is not implemented"))
+}
+
+func (UnimplementedMultipoolerServiceHandler) DecideDtx(context.Context, *connect.Request[multipoolerservice.DecideDtxRequest]) (*connect.Response[multipoolerservice.DecideDtxResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.DecideDtx is not implemented"))
+}
+
+func (UnimplementedMultipoolerServiceHandler) ResolveDtx(context.Context, *connect.Request[multipoolerservice.ResolveDtxRequest]) (*connect.Response[multipoolerservice.ResolveDtxResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.ResolveDtx is not implemented"))
 }
 
 func (UnimplementedMultipoolerServiceHandler) ConcludePrepared(context.Context, *connect.Request[multipoolerservice.ConcludePreparedRequest]) (*connect.Response[multipoolerservice.ConcludePreparedResponse], error) {

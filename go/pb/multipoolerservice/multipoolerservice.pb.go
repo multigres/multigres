@@ -314,6 +314,174 @@ func (TransactionConclusion) EnumDescriptor() ([]byte, []int) {
 	return file_multipoolerservice_proto_rawDescGZIP(), []int{3}
 }
 
+// DtxDecision is the decision a gateway sends in DecideDtx.
+type DtxDecision int32
+
+const (
+	DtxDecision_DTX_DECISION_UNSPECIFIED DtxDecision = 0
+	// Commit: every participant has prepared.
+	DtxDecision_DTX_DECISION_COMMIT DtxDecision = 1
+	// Abort: a participant failed to prepare.
+	DtxDecision_DTX_DECISION_ABORT DtxDecision = 2
+)
+
+// Enum value maps for DtxDecision.
+var (
+	DtxDecision_name = map[int32]string{
+		0: "DTX_DECISION_UNSPECIFIED",
+		1: "DTX_DECISION_COMMIT",
+		2: "DTX_DECISION_ABORT",
+	}
+	DtxDecision_value = map[string]int32{
+		"DTX_DECISION_UNSPECIFIED": 0,
+		"DTX_DECISION_COMMIT":      1,
+		"DTX_DECISION_ABORT":       2,
+	}
+)
+
+func (x DtxDecision) Enum() *DtxDecision {
+	p := new(DtxDecision)
+	*p = x
+	return p
+}
+
+func (x DtxDecision) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DtxDecision) Descriptor() protoreflect.EnumDescriptor {
+	return file_multipoolerservice_proto_enumTypes[4].Descriptor()
+}
+
+func (DtxDecision) Type() protoreflect.EnumType {
+	return &file_multipoolerservice_proto_enumTypes[4]
+}
+
+func (x DtxDecision) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DtxDecision.Descriptor instead.
+func (DtxDecision) EnumDescriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{4}
+}
+
+// DtxOutcome is how DecideDtx ended.
+type DtxOutcome int32
+
+const (
+	DtxOutcome_DTX_OUTCOME_UNSPECIFIED DtxOutcome = 0
+	// The transaction is committed on every participant.
+	DtxOutcome_DTX_OUTCOME_COMMITTED DtxOutcome = 1
+	// The transaction is rolled back, because the gateway decided ABORT or
+	// recovery aborted it first.
+	DtxOutcome_DTX_OUTCOME_ABORTED DtxOutcome = 2
+	// The coordinator can't confirm the outcome: the decision's write did not
+	// return, a participant didn't finish before the commit timeout, or the
+	// record was already gone. Recovery finishes the transaction.
+	DtxOutcome_DTX_OUTCOME_UNKNOWN DtxOutcome = 3
+)
+
+// Enum value maps for DtxOutcome.
+var (
+	DtxOutcome_name = map[int32]string{
+		0: "DTX_OUTCOME_UNSPECIFIED",
+		1: "DTX_OUTCOME_COMMITTED",
+		2: "DTX_OUTCOME_ABORTED",
+		3: "DTX_OUTCOME_UNKNOWN",
+	}
+	DtxOutcome_value = map[string]int32{
+		"DTX_OUTCOME_UNSPECIFIED": 0,
+		"DTX_OUTCOME_COMMITTED":   1,
+		"DTX_OUTCOME_ABORTED":     2,
+		"DTX_OUTCOME_UNKNOWN":     3,
+	}
+)
+
+func (x DtxOutcome) Enum() *DtxOutcome {
+	p := new(DtxOutcome)
+	*p = x
+	return p
+}
+
+func (x DtxOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DtxOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_multipoolerservice_proto_enumTypes[5].Descriptor()
+}
+
+func (DtxOutcome) Type() protoreflect.EnumType {
+	return &file_multipoolerservice_proto_enumTypes[5]
+}
+
+func (x DtxOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DtxOutcome.Descriptor instead.
+func (DtxOutcome) EnumDescriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{5}
+}
+
+// DtxResolution is what ResolveDtx tells a participant to do.
+type DtxResolution int32
+
+const (
+	DtxResolution_DTX_RESOLUTION_UNSPECIFIED DtxResolution = 0
+	// Run COMMIT PREPARED.
+	DtxResolution_DTX_RESOLUTION_COMMITTED DtxResolution = 1
+	// Run ROLLBACK PREPARED. Also the answer when the coordinator has no record
+	// of the transaction.
+	DtxResolution_DTX_RESOLUTION_ABORTED DtxResolution = 2
+	// Not decided yet: ask again later.
+	DtxResolution_DTX_RESOLUTION_PENDING DtxResolution = 3
+)
+
+// Enum value maps for DtxResolution.
+var (
+	DtxResolution_name = map[int32]string{
+		0: "DTX_RESOLUTION_UNSPECIFIED",
+		1: "DTX_RESOLUTION_COMMITTED",
+		2: "DTX_RESOLUTION_ABORTED",
+		3: "DTX_RESOLUTION_PENDING",
+	}
+	DtxResolution_value = map[string]int32{
+		"DTX_RESOLUTION_UNSPECIFIED": 0,
+		"DTX_RESOLUTION_COMMITTED":   1,
+		"DTX_RESOLUTION_ABORTED":     2,
+		"DTX_RESOLUTION_PENDING":     3,
+	}
+)
+
+func (x DtxResolution) Enum() *DtxResolution {
+	p := new(DtxResolution)
+	*p = x
+	return p
+}
+
+func (x DtxResolution) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DtxResolution) Descriptor() protoreflect.EnumDescriptor {
+	return file_multipoolerservice_proto_enumTypes[6].Descriptor()
+}
+
+func (DtxResolution) Type() protoreflect.EnumType {
+	return &file_multipoolerservice_proto_enumTypes[6]
+}
+
+func (x DtxResolution) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DtxResolution.Descriptor instead.
+func (DtxResolution) EnumDescriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{6}
+}
+
 // Phase indicates which phase of the operation this message represents
 type CopyBidiExecuteRequest_Phase int32
 
@@ -351,11 +519,11 @@ func (x CopyBidiExecuteRequest_Phase) String() string {
 }
 
 func (CopyBidiExecuteRequest_Phase) Descriptor() protoreflect.EnumDescriptor {
-	return file_multipoolerservice_proto_enumTypes[4].Descriptor()
+	return file_multipoolerservice_proto_enumTypes[7].Descriptor()
 }
 
 func (CopyBidiExecuteRequest_Phase) Type() protoreflect.EnumType {
-	return &file_multipoolerservice_proto_enumTypes[4]
+	return &file_multipoolerservice_proto_enumTypes[7]
 }
 
 func (x CopyBidiExecuteRequest_Phase) Number() protoreflect.EnumNumber {
@@ -399,11 +567,11 @@ func (x CopyBidiExecuteRequest_Direction) String() string {
 }
 
 func (CopyBidiExecuteRequest_Direction) Descriptor() protoreflect.EnumDescriptor {
-	return file_multipoolerservice_proto_enumTypes[5].Descriptor()
+	return file_multipoolerservice_proto_enumTypes[8].Descriptor()
 }
 
 func (CopyBidiExecuteRequest_Direction) Type() protoreflect.EnumType {
-	return &file_multipoolerservice_proto_enumTypes[5]
+	return &file_multipoolerservice_proto_enumTypes[8]
 }
 
 func (x CopyBidiExecuteRequest_Direction) Number() protoreflect.EnumNumber {
@@ -454,11 +622,11 @@ func (x CopyBidiExecuteResponse_Phase) String() string {
 }
 
 func (CopyBidiExecuteResponse_Phase) Descriptor() protoreflect.EnumDescriptor {
-	return file_multipoolerservice_proto_enumTypes[6].Descriptor()
+	return file_multipoolerservice_proto_enumTypes[9].Descriptor()
 }
 
 func (CopyBidiExecuteResponse_Phase) Type() protoreflect.EnumType {
-	return &file_multipoolerservice_proto_enumTypes[6]
+	return &file_multipoolerservice_proto_enumTypes[9]
 }
 
 func (x CopyBidiExecuteResponse_Phase) Number() protoreflect.EnumNumber {
@@ -3370,6 +3538,345 @@ func (*CopyStreamInput_Request) isCopyStreamInput_Input() {}
 
 func (*CopyStreamInput_End) isCopyStreamInput_Input() {}
 
+// BeginDtxRequest records a distributed transaction as PREPARING.
+type BeginDtxRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// target is the coordinator shard, with mode WRITABLE.
+	Target *query.Target `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// caller_id identifies the caller.
+	CallerId *mtrpc.CallerID `protobuf:"bytes,2,opt,name=caller_id,json=callerId,proto3" json:"caller_id,omitempty"`
+	// gid is the transaction's GID, "multigres:<coordinator shard_id>:<uuid>".
+	Gid string `protobuf:"bytes,3,opt,name=gid,proto3" json:"gid,omitempty"`
+	// participants are every shard that will prepare the transaction, the
+	// coordinator shard included.
+	Participants  []*clustermetadata.ShardRef `protobuf:"bytes,4,rep,name=participants,proto3" json:"participants,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BeginDtxRequest) Reset() {
+	*x = BeginDtxRequest{}
+	mi := &file_multipoolerservice_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginDtxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginDtxRequest) ProtoMessage() {}
+
+func (x *BeginDtxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_multipoolerservice_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginDtxRequest.ProtoReflect.Descriptor instead.
+func (*BeginDtxRequest) Descriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *BeginDtxRequest) GetTarget() *query.Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *BeginDtxRequest) GetCallerId() *mtrpc.CallerID {
+	if x != nil {
+		return x.CallerId
+	}
+	return nil
+}
+
+func (x *BeginDtxRequest) GetGid() string {
+	if x != nil {
+		return x.Gid
+	}
+	return ""
+}
+
+func (x *BeginDtxRequest) GetParticipants() []*clustermetadata.ShardRef {
+	if x != nil {
+		return x.Participants
+	}
+	return nil
+}
+
+// BeginDtxResponse is empty: success means the record is written.
+type BeginDtxResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BeginDtxResponse) Reset() {
+	*x = BeginDtxResponse{}
+	mi := &file_multipoolerservice_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginDtxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginDtxResponse) ProtoMessage() {}
+
+func (x *BeginDtxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_multipoolerservice_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginDtxResponse.ProtoReflect.Descriptor instead.
+func (*BeginDtxResponse) Descriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{36}
+}
+
+// DecideDtxRequest decides a distributed transaction.
+type DecideDtxRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// target is the coordinator shard, with mode WRITABLE.
+	Target *query.Target `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// caller_id identifies the caller.
+	CallerId *mtrpc.CallerID `protobuf:"bytes,2,opt,name=caller_id,json=callerId,proto3" json:"caller_id,omitempty"`
+	// gid is the transaction's GID.
+	Gid string `protobuf:"bytes,3,opt,name=gid,proto3" json:"gid,omitempty"`
+	// decision is COMMIT or ABORT.
+	Decision      DtxDecision `protobuf:"varint,4,opt,name=decision,proto3,enum=multipoolerservice.DtxDecision" json:"decision,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecideDtxRequest) Reset() {
+	*x = DecideDtxRequest{}
+	mi := &file_multipoolerservice_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecideDtxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecideDtxRequest) ProtoMessage() {}
+
+func (x *DecideDtxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_multipoolerservice_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecideDtxRequest.ProtoReflect.Descriptor instead.
+func (*DecideDtxRequest) Descriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *DecideDtxRequest) GetTarget() *query.Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *DecideDtxRequest) GetCallerId() *mtrpc.CallerID {
+	if x != nil {
+		return x.CallerId
+	}
+	return nil
+}
+
+func (x *DecideDtxRequest) GetGid() string {
+	if x != nil {
+		return x.Gid
+	}
+	return ""
+}
+
+func (x *DecideDtxRequest) GetDecision() DtxDecision {
+	if x != nil {
+		return x.Decision
+	}
+	return DtxDecision_DTX_DECISION_UNSPECIFIED
+}
+
+// DecideDtxResponse carries how the transaction ended. A DecideDtx(ABORT) that
+// finds the transaction committed is a FAILED_PRECONDITION error instead.
+type DecideDtxResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Outcome       DtxOutcome             `protobuf:"varint,1,opt,name=outcome,proto3,enum=multipoolerservice.DtxOutcome" json:"outcome,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecideDtxResponse) Reset() {
+	*x = DecideDtxResponse{}
+	mi := &file_multipoolerservice_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecideDtxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecideDtxResponse) ProtoMessage() {}
+
+func (x *DecideDtxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_multipoolerservice_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecideDtxResponse.ProtoReflect.Descriptor instead.
+func (*DecideDtxResponse) Descriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *DecideDtxResponse) GetOutcome() DtxOutcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return DtxOutcome_DTX_OUTCOME_UNSPECIFIED
+}
+
+// ResolveDtxRequest asks how a distributed transaction ended.
+type ResolveDtxRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// target is the coordinator shard, with mode WRITABLE.
+	Target *query.Target `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// caller_id identifies the caller.
+	CallerId *mtrpc.CallerID `protobuf:"bytes,2,opt,name=caller_id,json=callerId,proto3" json:"caller_id,omitempty"`
+	// gid is the transaction's GID.
+	Gid           string `protobuf:"bytes,3,opt,name=gid,proto3" json:"gid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveDtxRequest) Reset() {
+	*x = ResolveDtxRequest{}
+	mi := &file_multipoolerservice_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveDtxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveDtxRequest) ProtoMessage() {}
+
+func (x *ResolveDtxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_multipoolerservice_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveDtxRequest.ProtoReflect.Descriptor instead.
+func (*ResolveDtxRequest) Descriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *ResolveDtxRequest) GetTarget() *query.Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *ResolveDtxRequest) GetCallerId() *mtrpc.CallerID {
+	if x != nil {
+		return x.CallerId
+	}
+	return nil
+}
+
+func (x *ResolveDtxRequest) GetGid() string {
+	if x != nil {
+		return x.Gid
+	}
+	return ""
+}
+
+// ResolveDtxResponse tells the participant what to do.
+type ResolveDtxResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Resolution    DtxResolution          `protobuf:"varint,1,opt,name=resolution,proto3,enum=multipoolerservice.DtxResolution" json:"resolution,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveDtxResponse) Reset() {
+	*x = ResolveDtxResponse{}
+	mi := &file_multipoolerservice_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveDtxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveDtxResponse) ProtoMessage() {}
+
+func (x *ResolveDtxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_multipoolerservice_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveDtxResponse.ProtoReflect.Descriptor instead.
+func (*ResolveDtxResponse) Descriptor() ([]byte, []int) {
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *ResolveDtxResponse) GetResolution() DtxResolution {
+	if x != nil {
+		return x.Resolution
+	}
+	return DtxResolution_DTX_RESOLUTION_UNSPECIFIED
+}
+
 // ConcludePreparedRequest concludes a prepared distributed transaction on one
 // participant.
 type ConcludePreparedRequest struct {
@@ -3388,7 +3895,7 @@ type ConcludePreparedRequest struct {
 
 func (x *ConcludePreparedRequest) Reset() {
 	*x = ConcludePreparedRequest{}
-	mi := &file_multipoolerservice_proto_msgTypes[35]
+	mi := &file_multipoolerservice_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3400,7 +3907,7 @@ func (x *ConcludePreparedRequest) String() string {
 func (*ConcludePreparedRequest) ProtoMessage() {}
 
 func (x *ConcludePreparedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolerservice_proto_msgTypes[35]
+	mi := &file_multipoolerservice_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3413,7 +3920,7 @@ func (x *ConcludePreparedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConcludePreparedRequest.ProtoReflect.Descriptor instead.
 func (*ConcludePreparedRequest) Descriptor() ([]byte, []int) {
-	return file_multipoolerservice_proto_rawDescGZIP(), []int{35}
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ConcludePreparedRequest) GetTarget() *query.Target {
@@ -3454,7 +3961,7 @@ type ConcludePreparedResponse struct {
 
 func (x *ConcludePreparedResponse) Reset() {
 	*x = ConcludePreparedResponse{}
-	mi := &file_multipoolerservice_proto_msgTypes[36]
+	mi := &file_multipoolerservice_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3466,7 +3973,7 @@ func (x *ConcludePreparedResponse) String() string {
 func (*ConcludePreparedResponse) ProtoMessage() {}
 
 func (x *ConcludePreparedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_multipoolerservice_proto_msgTypes[36]
+	mi := &file_multipoolerservice_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3479,7 +3986,7 @@ func (x *ConcludePreparedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConcludePreparedResponse.ProtoReflect.Descriptor instead.
 func (*ConcludePreparedResponse) Descriptor() ([]byte, []int) {
-	return file_multipoolerservice_proto_rawDescGZIP(), []int{36}
+	return file_multipoolerservice_proto_rawDescGZIP(), []int{42}
 }
 
 var File_multipoolerservice_proto protoreflect.FileDescriptor
@@ -3698,7 +4205,28 @@ const file_multipoolerservice_proto_rawDesc = "" +
 	"\x0fCopyStreamInput\x12F\n" +
 	"\arequest\x18\x01 \x01(\v2*.multipoolerservice.CopyBidiExecuteRequestH\x00R\arequest\x12\x12\n" +
 	"\x03end\x18\x02 \x01(\bH\x00R\x03endB\a\n" +
-	"\x05input\"\xcb\x01\n" +
+	"\x05input\"\xb7\x01\n" +
+	"\x0fBeginDtxRequest\x12%\n" +
+	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12,\n" +
+	"\tcaller_id\x18\x02 \x01(\v2\x0f.mtrpc.CallerIDR\bcallerId\x12\x10\n" +
+	"\x03gid\x18\x03 \x01(\tR\x03gid\x12=\n" +
+	"\fparticipants\x18\x04 \x03(\v2\x19.clustermetadata.ShardRefR\fparticipants\"\x12\n" +
+	"\x10BeginDtxResponse\"\xb6\x01\n" +
+	"\x10DecideDtxRequest\x12%\n" +
+	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12,\n" +
+	"\tcaller_id\x18\x02 \x01(\v2\x0f.mtrpc.CallerIDR\bcallerId\x12\x10\n" +
+	"\x03gid\x18\x03 \x01(\tR\x03gid\x12;\n" +
+	"\bdecision\x18\x04 \x01(\x0e2\x1f.multipoolerservice.DtxDecisionR\bdecision\"M\n" +
+	"\x11DecideDtxResponse\x128\n" +
+	"\aoutcome\x18\x01 \x01(\x0e2\x1e.multipoolerservice.DtxOutcomeR\aoutcome\"z\n" +
+	"\x11ResolveDtxRequest\x12%\n" +
+	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12,\n" +
+	"\tcaller_id\x18\x02 \x01(\v2\x0f.mtrpc.CallerIDR\bcallerId\x12\x10\n" +
+	"\x03gid\x18\x03 \x01(\tR\x03gid\"W\n" +
+	"\x12ResolveDtxResponse\x12A\n" +
+	"\n" +
+	"resolution\x18\x01 \x01(\x0e2!.multipoolerservice.DtxResolutionR\n" +
+	"resolution\"\xcb\x01\n" +
 	"\x17ConcludePreparedRequest\x12%\n" +
 	"\x06target\x18\x01 \x01(\v2\r.query.TargetR\x06target\x12,\n" +
 	"\tcaller_id\x18\x02 \x01(\v2\x0f.mtrpc.CallerIDR\bcallerId\x12\x10\n" +
@@ -3734,7 +4262,22 @@ const file_multipoolerservice_proto_rawDesc = "" +
 	"\x15TransactionConclusion\x12&\n" +
 	"\"TRANSACTION_CONCLUSION_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dTRANSACTION_CONCLUSION_COMMIT\x10\x01\x12#\n" +
-	"\x1fTRANSACTION_CONCLUSION_ROLLBACK\x10\x022\xc4\r\n" +
+	"\x1fTRANSACTION_CONCLUSION_ROLLBACK\x10\x02*\\\n" +
+	"\vDtxDecision\x12\x1c\n" +
+	"\x18DTX_DECISION_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13DTX_DECISION_COMMIT\x10\x01\x12\x16\n" +
+	"\x12DTX_DECISION_ABORT\x10\x02*v\n" +
+	"\n" +
+	"DtxOutcome\x12\x1b\n" +
+	"\x17DTX_OUTCOME_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15DTX_OUTCOME_COMMITTED\x10\x01\x12\x17\n" +
+	"\x13DTX_OUTCOME_ABORTED\x10\x02\x12\x17\n" +
+	"\x13DTX_OUTCOME_UNKNOWN\x10\x03*\x85\x01\n" +
+	"\rDtxResolution\x12\x1e\n" +
+	"\x1aDTX_RESOLUTION_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18DTX_RESOLUTION_COMMITTED\x10\x01\x12\x1a\n" +
+	"\x16DTX_RESOLUTION_ABORTED\x10\x02\x12\x1a\n" +
+	"\x16DTX_RESOLUTION_PENDING\x10\x032\xd2\x0f\n" +
 	"\x12MultipoolerService\x12a\n" +
 	"\fExecuteQuery\x12'.multipoolerservice.ExecuteQueryRequest\x1a(.multipoolerservice.ExecuteQueryResponse\x12f\n" +
 	"\rStreamExecute\x12(.multipoolerservice.StreamExecuteRequest\x1a).multipoolerservice.StreamExecuteResponse0\x01\x12h\n" +
@@ -3749,7 +4292,11 @@ const file_multipoolerservice_proto_rawDesc = "" +
 	"\x19ReleaseReservedConnection\x124.multipoolerservice.ReleaseReservedConnectionRequest\x1a5.multipoolerservice.ReleaseReservedConnectionResponse\x12u\n" +
 	"\x12StreamPoolerHealth\x12-.multipoolerservice.StreamPoolerHealthRequest\x1a..multipoolerservice.StreamPoolerHealthResponse0\x01\x12w\n" +
 	"\x12NotificationStream\x12-.multipoolerservice.NotificationStreamRequest\x1a..multipoolerservice.NotificationStreamResponse(\x010\x01\x12y\n" +
-	"\x14GetBackingConnection\x12/.multipoolerservice.GetBackingConnectionRequest\x1a0.multipoolerservice.GetBackingConnectionResponse\x12m\n" +
+	"\x14GetBackingConnection\x12/.multipoolerservice.GetBackingConnectionRequest\x1a0.multipoolerservice.GetBackingConnectionResponse\x12U\n" +
+	"\bBeginDtx\x12#.multipoolerservice.BeginDtxRequest\x1a$.multipoolerservice.BeginDtxResponse\x12X\n" +
+	"\tDecideDtx\x12$.multipoolerservice.DecideDtxRequest\x1a%.multipoolerservice.DecideDtxResponse\x12[\n" +
+	"\n" +
+	"ResolveDtx\x12%.multipoolerservice.ResolveDtxRequest\x1a&.multipoolerservice.ResolveDtxResponse\x12m\n" +
 	"\x10ConcludePrepared\x12+.multipoolerservice.ConcludePreparedRequest\x1a,.multipoolerservice.ConcludePreparedResponseB9Z7github.com/multigres/multigres/go/pb/multipoolerserviceb\x06proto3"
 
 var (
@@ -3764,203 +4311,229 @@ func file_multipoolerservice_proto_rawDescGZIP() []byte {
 	return file_multipoolerservice_proto_rawDescData
 }
 
-var file_multipoolerservice_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_multipoolerservice_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
+var file_multipoolerservice_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
+var file_multipoolerservice_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
 var file_multipoolerservice_proto_goTypes = []any{
 	(ExecuteStreamOperation)(0),               // 0: multipoolerservice.ExecuteStreamOperation
 	(ReplicationMode)(0),                      // 1: multipoolerservice.ReplicationMode
 	(ReservationReason)(0),                    // 2: multipoolerservice.ReservationReason
 	(TransactionConclusion)(0),                // 3: multipoolerservice.TransactionConclusion
-	(CopyBidiExecuteRequest_Phase)(0),         // 4: multipoolerservice.CopyBidiExecuteRequest.Phase
-	(CopyBidiExecuteRequest_Direction)(0),     // 5: multipoolerservice.CopyBidiExecuteRequest.Direction
-	(CopyBidiExecuteResponse_Phase)(0),        // 6: multipoolerservice.CopyBidiExecuteResponse.Phase
-	(*ExecuteQueryRequest)(nil),               // 7: multipoolerservice.ExecuteQueryRequest
-	(*ExecuteQueryResponse)(nil),              // 8: multipoolerservice.ExecuteQueryResponse
-	(*StreamExecuteRequest)(nil),              // 9: multipoolerservice.StreamExecuteRequest
-	(*StreamExecuteResponse)(nil),             // 10: multipoolerservice.StreamExecuteResponse
-	(*ExecuteStreamRequest)(nil),              // 11: multipoolerservice.ExecuteStreamRequest
-	(*ExecuteStreamResponse)(nil),             // 12: multipoolerservice.ExecuteStreamResponse
-	(*PortalStreamExecuteRequest)(nil),        // 13: multipoolerservice.PortalStreamExecuteRequest
-	(*PortalExecuteOptions)(nil),              // 14: multipoolerservice.PortalExecuteOptions
-	(*PortalStreamExecuteResponse)(nil),       // 15: multipoolerservice.PortalStreamExecuteResponse
-	(*DescribeRequest)(nil),                   // 16: multipoolerservice.DescribeRequest
-	(*DescribeResponse)(nil),                  // 17: multipoolerservice.DescribeResponse
-	(*GetAuthCredentialsRequest)(nil),         // 18: multipoolerservice.GetAuthCredentialsRequest
-	(*GetAuthCredentialsResponse)(nil),        // 19: multipoolerservice.GetAuthCredentialsResponse
-	(*CopyBidiExecuteRequest)(nil),            // 20: multipoolerservice.CopyBidiExecuteRequest
-	(*CopyBidiExecuteResponse)(nil),           // 21: multipoolerservice.CopyBidiExecuteResponse
-	(*StreamReplicationInit)(nil),             // 22: multipoolerservice.StreamReplicationInit
-	(*StreamReplicationRequest)(nil),          // 23: multipoolerservice.StreamReplicationRequest
-	(*StreamReplicationReady)(nil),            // 24: multipoolerservice.StreamReplicationReady
-	(*StreamReplicationError)(nil),            // 25: multipoolerservice.StreamReplicationError
-	(*StreamReplicationResponse)(nil),         // 26: multipoolerservice.StreamReplicationResponse
-	(*ConcludeTransactionRequest)(nil),        // 27: multipoolerservice.ConcludeTransactionRequest
-	(*SessionSettingsSnapshot)(nil),           // 28: multipoolerservice.SessionSettingsSnapshot
-	(*ConcludeTransactionResponse)(nil),       // 29: multipoolerservice.ConcludeTransactionResponse
-	(*DiscardTempTablesRequest)(nil),          // 30: multipoolerservice.DiscardTempTablesRequest
-	(*DiscardTempTablesResponse)(nil),         // 31: multipoolerservice.DiscardTempTablesResponse
-	(*ReleaseReservedConnectionRequest)(nil),  // 32: multipoolerservice.ReleaseReservedConnectionRequest
-	(*ReleaseReservedConnectionResponse)(nil), // 33: multipoolerservice.ReleaseReservedConnectionResponse
-	(*StreamPoolerHealthRequest)(nil),         // 34: multipoolerservice.StreamPoolerHealthRequest
-	(*StreamPoolerHealthResponse)(nil),        // 35: multipoolerservice.StreamPoolerHealthResponse
-	(*BackingConnection)(nil),                 // 36: multipoolerservice.BackingConnection
-	(*GetBackingConnectionRequest)(nil),       // 37: multipoolerservice.GetBackingConnectionRequest
-	(*GetBackingConnectionResponse)(nil),      // 38: multipoolerservice.GetBackingConnectionResponse
-	(*NotificationStreamRequest)(nil),         // 39: multipoolerservice.NotificationStreamRequest
-	(*NotificationStreamResponse)(nil),        // 40: multipoolerservice.NotificationStreamResponse
-	(*CopyStreamInput)(nil),                   // 41: multipoolerservice.CopyStreamInput
-	(*ConcludePreparedRequest)(nil),           // 42: multipoolerservice.ConcludePreparedRequest
-	(*ConcludePreparedResponse)(nil),          // 43: multipoolerservice.ConcludePreparedResponse
-	nil,                                       // 44: multipoolerservice.ExecuteStreamRequest.PropagationEntry
-	nil,                                       // 45: multipoolerservice.SessionSettingsSnapshot.VarsEntry
-	(*query.Target)(nil),                      // 46: query.Target
-	(*mtrpc.CallerID)(nil),                    // 47: mtrpc.CallerID
-	(*query.ExecuteOptions)(nil),              // 48: query.ExecuteOptions
-	(*query.QueryResult)(nil),                 // 49: query.QueryResult
-	(*query.ReservedState)(nil),               // 50: query.ReservedState
-	(*query.ReservationOptions)(nil),          // 51: query.ReservationOptions
-	(*query.QueryResultPayload)(nil),          // 52: query.QueryResultPayload
-	(*status.Status)(nil),                     // 53: google.rpc.Status
-	(*query.PreparedStatement)(nil),           // 54: query.PreparedStatement
-	(*query.Portal)(nil),                      // 55: query.Portal
-	(*query.StatementDescription)(nil),        // 56: query.StatementDescription
-	(*query.PgDiagnostic)(nil),                // 57: query.PgDiagnostic
-	(*query.UserAuth)(nil),                    // 58: query.UserAuth
-	(*clustermetadata.ID)(nil),                // 59: clustermetadata.ID
-	(clustermetadata.PoolerServingStatus)(0),  // 60: clustermetadata.PoolerServingStatus
-	(*clustermetadata.RoutingState)(nil),      // 61: clustermetadata.RoutingState
-	(*durationpb.Duration)(nil),               // 62: google.protobuf.Duration
-	(*query.PgNotification)(nil),              // 63: query.PgNotification
+	(DtxDecision)(0),                          // 4: multipoolerservice.DtxDecision
+	(DtxOutcome)(0),                           // 5: multipoolerservice.DtxOutcome
+	(DtxResolution)(0),                        // 6: multipoolerservice.DtxResolution
+	(CopyBidiExecuteRequest_Phase)(0),         // 7: multipoolerservice.CopyBidiExecuteRequest.Phase
+	(CopyBidiExecuteRequest_Direction)(0),     // 8: multipoolerservice.CopyBidiExecuteRequest.Direction
+	(CopyBidiExecuteResponse_Phase)(0),        // 9: multipoolerservice.CopyBidiExecuteResponse.Phase
+	(*ExecuteQueryRequest)(nil),               // 10: multipoolerservice.ExecuteQueryRequest
+	(*ExecuteQueryResponse)(nil),              // 11: multipoolerservice.ExecuteQueryResponse
+	(*StreamExecuteRequest)(nil),              // 12: multipoolerservice.StreamExecuteRequest
+	(*StreamExecuteResponse)(nil),             // 13: multipoolerservice.StreamExecuteResponse
+	(*ExecuteStreamRequest)(nil),              // 14: multipoolerservice.ExecuteStreamRequest
+	(*ExecuteStreamResponse)(nil),             // 15: multipoolerservice.ExecuteStreamResponse
+	(*PortalStreamExecuteRequest)(nil),        // 16: multipoolerservice.PortalStreamExecuteRequest
+	(*PortalExecuteOptions)(nil),              // 17: multipoolerservice.PortalExecuteOptions
+	(*PortalStreamExecuteResponse)(nil),       // 18: multipoolerservice.PortalStreamExecuteResponse
+	(*DescribeRequest)(nil),                   // 19: multipoolerservice.DescribeRequest
+	(*DescribeResponse)(nil),                  // 20: multipoolerservice.DescribeResponse
+	(*GetAuthCredentialsRequest)(nil),         // 21: multipoolerservice.GetAuthCredentialsRequest
+	(*GetAuthCredentialsResponse)(nil),        // 22: multipoolerservice.GetAuthCredentialsResponse
+	(*CopyBidiExecuteRequest)(nil),            // 23: multipoolerservice.CopyBidiExecuteRequest
+	(*CopyBidiExecuteResponse)(nil),           // 24: multipoolerservice.CopyBidiExecuteResponse
+	(*StreamReplicationInit)(nil),             // 25: multipoolerservice.StreamReplicationInit
+	(*StreamReplicationRequest)(nil),          // 26: multipoolerservice.StreamReplicationRequest
+	(*StreamReplicationReady)(nil),            // 27: multipoolerservice.StreamReplicationReady
+	(*StreamReplicationError)(nil),            // 28: multipoolerservice.StreamReplicationError
+	(*StreamReplicationResponse)(nil),         // 29: multipoolerservice.StreamReplicationResponse
+	(*ConcludeTransactionRequest)(nil),        // 30: multipoolerservice.ConcludeTransactionRequest
+	(*SessionSettingsSnapshot)(nil),           // 31: multipoolerservice.SessionSettingsSnapshot
+	(*ConcludeTransactionResponse)(nil),       // 32: multipoolerservice.ConcludeTransactionResponse
+	(*DiscardTempTablesRequest)(nil),          // 33: multipoolerservice.DiscardTempTablesRequest
+	(*DiscardTempTablesResponse)(nil),         // 34: multipoolerservice.DiscardTempTablesResponse
+	(*ReleaseReservedConnectionRequest)(nil),  // 35: multipoolerservice.ReleaseReservedConnectionRequest
+	(*ReleaseReservedConnectionResponse)(nil), // 36: multipoolerservice.ReleaseReservedConnectionResponse
+	(*StreamPoolerHealthRequest)(nil),         // 37: multipoolerservice.StreamPoolerHealthRequest
+	(*StreamPoolerHealthResponse)(nil),        // 38: multipoolerservice.StreamPoolerHealthResponse
+	(*BackingConnection)(nil),                 // 39: multipoolerservice.BackingConnection
+	(*GetBackingConnectionRequest)(nil),       // 40: multipoolerservice.GetBackingConnectionRequest
+	(*GetBackingConnectionResponse)(nil),      // 41: multipoolerservice.GetBackingConnectionResponse
+	(*NotificationStreamRequest)(nil),         // 42: multipoolerservice.NotificationStreamRequest
+	(*NotificationStreamResponse)(nil),        // 43: multipoolerservice.NotificationStreamResponse
+	(*CopyStreamInput)(nil),                   // 44: multipoolerservice.CopyStreamInput
+	(*BeginDtxRequest)(nil),                   // 45: multipoolerservice.BeginDtxRequest
+	(*BeginDtxResponse)(nil),                  // 46: multipoolerservice.BeginDtxResponse
+	(*DecideDtxRequest)(nil),                  // 47: multipoolerservice.DecideDtxRequest
+	(*DecideDtxResponse)(nil),                 // 48: multipoolerservice.DecideDtxResponse
+	(*ResolveDtxRequest)(nil),                 // 49: multipoolerservice.ResolveDtxRequest
+	(*ResolveDtxResponse)(nil),                // 50: multipoolerservice.ResolveDtxResponse
+	(*ConcludePreparedRequest)(nil),           // 51: multipoolerservice.ConcludePreparedRequest
+	(*ConcludePreparedResponse)(nil),          // 52: multipoolerservice.ConcludePreparedResponse
+	nil,                                       // 53: multipoolerservice.ExecuteStreamRequest.PropagationEntry
+	nil,                                       // 54: multipoolerservice.SessionSettingsSnapshot.VarsEntry
+	(*query.Target)(nil),                      // 55: query.Target
+	(*mtrpc.CallerID)(nil),                    // 56: mtrpc.CallerID
+	(*query.ExecuteOptions)(nil),              // 57: query.ExecuteOptions
+	(*query.QueryResult)(nil),                 // 58: query.QueryResult
+	(*query.ReservedState)(nil),               // 59: query.ReservedState
+	(*query.ReservationOptions)(nil),          // 60: query.ReservationOptions
+	(*query.QueryResultPayload)(nil),          // 61: query.QueryResultPayload
+	(*status.Status)(nil),                     // 62: google.rpc.Status
+	(*query.PreparedStatement)(nil),           // 63: query.PreparedStatement
+	(*query.Portal)(nil),                      // 64: query.Portal
+	(*query.StatementDescription)(nil),        // 65: query.StatementDescription
+	(*query.PgDiagnostic)(nil),                // 66: query.PgDiagnostic
+	(*query.UserAuth)(nil),                    // 67: query.UserAuth
+	(*clustermetadata.ID)(nil),                // 68: clustermetadata.ID
+	(clustermetadata.PoolerServingStatus)(0),  // 69: clustermetadata.PoolerServingStatus
+	(*clustermetadata.RoutingState)(nil),      // 70: clustermetadata.RoutingState
+	(*durationpb.Duration)(nil),               // 71: google.protobuf.Duration
+	(*query.PgNotification)(nil),              // 72: query.PgNotification
+	(*clustermetadata.ShardRef)(nil),          // 73: clustermetadata.ShardRef
 }
 var file_multipoolerservice_proto_depIdxs = []int32{
-	46,  // 0: multipoolerservice.ExecuteQueryRequest.target:type_name -> query.Target
-	47,  // 1: multipoolerservice.ExecuteQueryRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 2: multipoolerservice.ExecuteQueryRequest.options:type_name -> query.ExecuteOptions
-	49,  // 3: multipoolerservice.ExecuteQueryResponse.result:type_name -> query.QueryResult
-	50,  // 4: multipoolerservice.ExecuteQueryResponse.reserved_state:type_name -> query.ReservedState
-	46,  // 5: multipoolerservice.StreamExecuteRequest.target:type_name -> query.Target
-	47,  // 6: multipoolerservice.StreamExecuteRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 7: multipoolerservice.StreamExecuteRequest.options:type_name -> query.ExecuteOptions
-	51,  // 8: multipoolerservice.StreamExecuteRequest.reservation_options:type_name -> query.ReservationOptions
-	52,  // 9: multipoolerservice.StreamExecuteResponse.result:type_name -> query.QueryResultPayload
-	50,  // 10: multipoolerservice.StreamExecuteResponse.reserved_state:type_name -> query.ReservedState
-	9,   // 11: multipoolerservice.ExecuteStreamRequest.request:type_name -> multipoolerservice.StreamExecuteRequest
-	13,  // 12: multipoolerservice.ExecuteStreamRequest.portal_stream_execute:type_name -> multipoolerservice.PortalStreamExecuteRequest
-	7,   // 13: multipoolerservice.ExecuteStreamRequest.execute_query:type_name -> multipoolerservice.ExecuteQueryRequest
-	16,  // 14: multipoolerservice.ExecuteStreamRequest.describe:type_name -> multipoolerservice.DescribeRequest
-	27,  // 15: multipoolerservice.ExecuteStreamRequest.conclude_transaction:type_name -> multipoolerservice.ConcludeTransactionRequest
-	30,  // 16: multipoolerservice.ExecuteStreamRequest.discard_temp_tables:type_name -> multipoolerservice.DiscardTempTablesRequest
-	32,  // 17: multipoolerservice.ExecuteStreamRequest.release_reserved_connection:type_name -> multipoolerservice.ReleaseReservedConnectionRequest
-	20,  // 18: multipoolerservice.ExecuteStreamRequest.copy_bidi_execute:type_name -> multipoolerservice.CopyBidiExecuteRequest
-	41,  // 19: multipoolerservice.ExecuteStreamRequest.copy_input:type_name -> multipoolerservice.CopyStreamInput
-	44,  // 20: multipoolerservice.ExecuteStreamRequest.propagation:type_name -> multipoolerservice.ExecuteStreamRequest.PropagationEntry
-	10,  // 21: multipoolerservice.ExecuteStreamResponse.response:type_name -> multipoolerservice.StreamExecuteResponse
-	15,  // 22: multipoolerservice.ExecuteStreamResponse.portal_stream_execute:type_name -> multipoolerservice.PortalStreamExecuteResponse
-	8,   // 23: multipoolerservice.ExecuteStreamResponse.execute_query:type_name -> multipoolerservice.ExecuteQueryResponse
-	17,  // 24: multipoolerservice.ExecuteStreamResponse.describe:type_name -> multipoolerservice.DescribeResponse
-	29,  // 25: multipoolerservice.ExecuteStreamResponse.conclude_transaction:type_name -> multipoolerservice.ConcludeTransactionResponse
-	31,  // 26: multipoolerservice.ExecuteStreamResponse.discard_temp_tables:type_name -> multipoolerservice.DiscardTempTablesResponse
-	33,  // 27: multipoolerservice.ExecuteStreamResponse.release_reserved_connection:type_name -> multipoolerservice.ReleaseReservedConnectionResponse
-	21,  // 28: multipoolerservice.ExecuteStreamResponse.copy_bidi_execute:type_name -> multipoolerservice.CopyBidiExecuteResponse
-	53,  // 29: multipoolerservice.ExecuteStreamResponse.completion:type_name -> google.rpc.Status
+	55,  // 0: multipoolerservice.ExecuteQueryRequest.target:type_name -> query.Target
+	56,  // 1: multipoolerservice.ExecuteQueryRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 2: multipoolerservice.ExecuteQueryRequest.options:type_name -> query.ExecuteOptions
+	58,  // 3: multipoolerservice.ExecuteQueryResponse.result:type_name -> query.QueryResult
+	59,  // 4: multipoolerservice.ExecuteQueryResponse.reserved_state:type_name -> query.ReservedState
+	55,  // 5: multipoolerservice.StreamExecuteRequest.target:type_name -> query.Target
+	56,  // 6: multipoolerservice.StreamExecuteRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 7: multipoolerservice.StreamExecuteRequest.options:type_name -> query.ExecuteOptions
+	60,  // 8: multipoolerservice.StreamExecuteRequest.reservation_options:type_name -> query.ReservationOptions
+	61,  // 9: multipoolerservice.StreamExecuteResponse.result:type_name -> query.QueryResultPayload
+	59,  // 10: multipoolerservice.StreamExecuteResponse.reserved_state:type_name -> query.ReservedState
+	12,  // 11: multipoolerservice.ExecuteStreamRequest.request:type_name -> multipoolerservice.StreamExecuteRequest
+	16,  // 12: multipoolerservice.ExecuteStreamRequest.portal_stream_execute:type_name -> multipoolerservice.PortalStreamExecuteRequest
+	10,  // 13: multipoolerservice.ExecuteStreamRequest.execute_query:type_name -> multipoolerservice.ExecuteQueryRequest
+	19,  // 14: multipoolerservice.ExecuteStreamRequest.describe:type_name -> multipoolerservice.DescribeRequest
+	30,  // 15: multipoolerservice.ExecuteStreamRequest.conclude_transaction:type_name -> multipoolerservice.ConcludeTransactionRequest
+	33,  // 16: multipoolerservice.ExecuteStreamRequest.discard_temp_tables:type_name -> multipoolerservice.DiscardTempTablesRequest
+	35,  // 17: multipoolerservice.ExecuteStreamRequest.release_reserved_connection:type_name -> multipoolerservice.ReleaseReservedConnectionRequest
+	23,  // 18: multipoolerservice.ExecuteStreamRequest.copy_bidi_execute:type_name -> multipoolerservice.CopyBidiExecuteRequest
+	44,  // 19: multipoolerservice.ExecuteStreamRequest.copy_input:type_name -> multipoolerservice.CopyStreamInput
+	53,  // 20: multipoolerservice.ExecuteStreamRequest.propagation:type_name -> multipoolerservice.ExecuteStreamRequest.PropagationEntry
+	13,  // 21: multipoolerservice.ExecuteStreamResponse.response:type_name -> multipoolerservice.StreamExecuteResponse
+	18,  // 22: multipoolerservice.ExecuteStreamResponse.portal_stream_execute:type_name -> multipoolerservice.PortalStreamExecuteResponse
+	11,  // 23: multipoolerservice.ExecuteStreamResponse.execute_query:type_name -> multipoolerservice.ExecuteQueryResponse
+	20,  // 24: multipoolerservice.ExecuteStreamResponse.describe:type_name -> multipoolerservice.DescribeResponse
+	32,  // 25: multipoolerservice.ExecuteStreamResponse.conclude_transaction:type_name -> multipoolerservice.ConcludeTransactionResponse
+	34,  // 26: multipoolerservice.ExecuteStreamResponse.discard_temp_tables:type_name -> multipoolerservice.DiscardTempTablesResponse
+	36,  // 27: multipoolerservice.ExecuteStreamResponse.release_reserved_connection:type_name -> multipoolerservice.ReleaseReservedConnectionResponse
+	24,  // 28: multipoolerservice.ExecuteStreamResponse.copy_bidi_execute:type_name -> multipoolerservice.CopyBidiExecuteResponse
+	62,  // 29: multipoolerservice.ExecuteStreamResponse.completion:type_name -> google.rpc.Status
 	0,   // 30: multipoolerservice.ExecuteStreamResponse.supported_operations:type_name -> multipoolerservice.ExecuteStreamOperation
-	46,  // 31: multipoolerservice.PortalStreamExecuteRequest.target:type_name -> query.Target
-	54,  // 32: multipoolerservice.PortalStreamExecuteRequest.prepared_statement:type_name -> query.PreparedStatement
-	55,  // 33: multipoolerservice.PortalStreamExecuteRequest.portal:type_name -> query.Portal
-	47,  // 34: multipoolerservice.PortalStreamExecuteRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 35: multipoolerservice.PortalStreamExecuteRequest.options:type_name -> query.ExecuteOptions
-	14,  // 36: multipoolerservice.PortalStreamExecuteRequest.portal_options:type_name -> multipoolerservice.PortalExecuteOptions
-	51,  // 37: multipoolerservice.PortalStreamExecuteRequest.reservation_options:type_name -> query.ReservationOptions
-	52,  // 38: multipoolerservice.PortalStreamExecuteResponse.result:type_name -> query.QueryResultPayload
-	50,  // 39: multipoolerservice.PortalStreamExecuteResponse.reserved_state:type_name -> query.ReservedState
-	46,  // 40: multipoolerservice.DescribeRequest.target:type_name -> query.Target
-	54,  // 41: multipoolerservice.DescribeRequest.prepared_statement:type_name -> query.PreparedStatement
-	55,  // 42: multipoolerservice.DescribeRequest.portal:type_name -> query.Portal
-	47,  // 43: multipoolerservice.DescribeRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 44: multipoolerservice.DescribeRequest.options:type_name -> query.ExecuteOptions
-	56,  // 45: multipoolerservice.DescribeResponse.description:type_name -> query.StatementDescription
-	4,   // 46: multipoolerservice.CopyBidiExecuteRequest.phase:type_name -> multipoolerservice.CopyBidiExecuteRequest.Phase
-	5,   // 47: multipoolerservice.CopyBidiExecuteRequest.direction:type_name -> multipoolerservice.CopyBidiExecuteRequest.Direction
-	46,  // 48: multipoolerservice.CopyBidiExecuteRequest.target:type_name -> query.Target
-	47,  // 49: multipoolerservice.CopyBidiExecuteRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 50: multipoolerservice.CopyBidiExecuteRequest.options:type_name -> query.ExecuteOptions
-	51,  // 51: multipoolerservice.CopyBidiExecuteRequest.reservation_options:type_name -> query.ReservationOptions
-	6,   // 52: multipoolerservice.CopyBidiExecuteResponse.phase:type_name -> multipoolerservice.CopyBidiExecuteResponse.Phase
-	50,  // 53: multipoolerservice.CopyBidiExecuteResponse.reserved_state:type_name -> query.ReservedState
-	49,  // 54: multipoolerservice.CopyBidiExecuteResponse.result:type_name -> query.QueryResult
-	57,  // 55: multipoolerservice.CopyBidiExecuteResponse.notices:type_name -> query.PgDiagnostic
-	57,  // 56: multipoolerservice.CopyBidiExecuteResponse.error_diagnostic:type_name -> query.PgDiagnostic
-	46,  // 57: multipoolerservice.StreamReplicationInit.target:type_name -> query.Target
-	47,  // 58: multipoolerservice.StreamReplicationInit.caller_id:type_name -> mtrpc.CallerID
+	55,  // 31: multipoolerservice.PortalStreamExecuteRequest.target:type_name -> query.Target
+	63,  // 32: multipoolerservice.PortalStreamExecuteRequest.prepared_statement:type_name -> query.PreparedStatement
+	64,  // 33: multipoolerservice.PortalStreamExecuteRequest.portal:type_name -> query.Portal
+	56,  // 34: multipoolerservice.PortalStreamExecuteRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 35: multipoolerservice.PortalStreamExecuteRequest.options:type_name -> query.ExecuteOptions
+	17,  // 36: multipoolerservice.PortalStreamExecuteRequest.portal_options:type_name -> multipoolerservice.PortalExecuteOptions
+	60,  // 37: multipoolerservice.PortalStreamExecuteRequest.reservation_options:type_name -> query.ReservationOptions
+	61,  // 38: multipoolerservice.PortalStreamExecuteResponse.result:type_name -> query.QueryResultPayload
+	59,  // 39: multipoolerservice.PortalStreamExecuteResponse.reserved_state:type_name -> query.ReservedState
+	55,  // 40: multipoolerservice.DescribeRequest.target:type_name -> query.Target
+	63,  // 41: multipoolerservice.DescribeRequest.prepared_statement:type_name -> query.PreparedStatement
+	64,  // 42: multipoolerservice.DescribeRequest.portal:type_name -> query.Portal
+	56,  // 43: multipoolerservice.DescribeRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 44: multipoolerservice.DescribeRequest.options:type_name -> query.ExecuteOptions
+	65,  // 45: multipoolerservice.DescribeResponse.description:type_name -> query.StatementDescription
+	7,   // 46: multipoolerservice.CopyBidiExecuteRequest.phase:type_name -> multipoolerservice.CopyBidiExecuteRequest.Phase
+	8,   // 47: multipoolerservice.CopyBidiExecuteRequest.direction:type_name -> multipoolerservice.CopyBidiExecuteRequest.Direction
+	55,  // 48: multipoolerservice.CopyBidiExecuteRequest.target:type_name -> query.Target
+	56,  // 49: multipoolerservice.CopyBidiExecuteRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 50: multipoolerservice.CopyBidiExecuteRequest.options:type_name -> query.ExecuteOptions
+	60,  // 51: multipoolerservice.CopyBidiExecuteRequest.reservation_options:type_name -> query.ReservationOptions
+	9,   // 52: multipoolerservice.CopyBidiExecuteResponse.phase:type_name -> multipoolerservice.CopyBidiExecuteResponse.Phase
+	59,  // 53: multipoolerservice.CopyBidiExecuteResponse.reserved_state:type_name -> query.ReservedState
+	58,  // 54: multipoolerservice.CopyBidiExecuteResponse.result:type_name -> query.QueryResult
+	66,  // 55: multipoolerservice.CopyBidiExecuteResponse.notices:type_name -> query.PgDiagnostic
+	66,  // 56: multipoolerservice.CopyBidiExecuteResponse.error_diagnostic:type_name -> query.PgDiagnostic
+	55,  // 57: multipoolerservice.StreamReplicationInit.target:type_name -> query.Target
+	56,  // 58: multipoolerservice.StreamReplicationInit.caller_id:type_name -> mtrpc.CallerID
 	1,   // 59: multipoolerservice.StreamReplicationInit.mode:type_name -> multipoolerservice.ReplicationMode
-	58,  // 60: multipoolerservice.StreamReplicationInit.user_auth:type_name -> query.UserAuth
-	22,  // 61: multipoolerservice.StreamReplicationRequest.init:type_name -> multipoolerservice.StreamReplicationInit
-	57,  // 62: multipoolerservice.StreamReplicationError.diagnostic:type_name -> query.PgDiagnostic
-	24,  // 63: multipoolerservice.StreamReplicationResponse.ready:type_name -> multipoolerservice.StreamReplicationReady
-	25,  // 64: multipoolerservice.StreamReplicationResponse.error:type_name -> multipoolerservice.StreamReplicationError
-	46,  // 65: multipoolerservice.ConcludeTransactionRequest.target:type_name -> query.Target
-	47,  // 66: multipoolerservice.ConcludeTransactionRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 67: multipoolerservice.ConcludeTransactionRequest.options:type_name -> query.ExecuteOptions
+	67,  // 60: multipoolerservice.StreamReplicationInit.user_auth:type_name -> query.UserAuth
+	25,  // 61: multipoolerservice.StreamReplicationRequest.init:type_name -> multipoolerservice.StreamReplicationInit
+	66,  // 62: multipoolerservice.StreamReplicationError.diagnostic:type_name -> query.PgDiagnostic
+	27,  // 63: multipoolerservice.StreamReplicationResponse.ready:type_name -> multipoolerservice.StreamReplicationReady
+	28,  // 64: multipoolerservice.StreamReplicationResponse.error:type_name -> multipoolerservice.StreamReplicationError
+	55,  // 65: multipoolerservice.ConcludeTransactionRequest.target:type_name -> query.Target
+	56,  // 66: multipoolerservice.ConcludeTransactionRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 67: multipoolerservice.ConcludeTransactionRequest.options:type_name -> query.ExecuteOptions
 	3,   // 68: multipoolerservice.ConcludeTransactionRequest.conclusion:type_name -> multipoolerservice.TransactionConclusion
-	28,  // 69: multipoolerservice.ConcludeTransactionRequest.rollback_session_settings:type_name -> multipoolerservice.SessionSettingsSnapshot
-	45,  // 70: multipoolerservice.SessionSettingsSnapshot.vars:type_name -> multipoolerservice.SessionSettingsSnapshot.VarsEntry
-	49,  // 71: multipoolerservice.ConcludeTransactionResponse.result:type_name -> query.QueryResult
-	50,  // 72: multipoolerservice.ConcludeTransactionResponse.reserved_state:type_name -> query.ReservedState
-	46,  // 73: multipoolerservice.DiscardTempTablesRequest.target:type_name -> query.Target
-	47,  // 74: multipoolerservice.DiscardTempTablesRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 75: multipoolerservice.DiscardTempTablesRequest.options:type_name -> query.ExecuteOptions
-	49,  // 76: multipoolerservice.DiscardTempTablesResponse.result:type_name -> query.QueryResult
-	50,  // 77: multipoolerservice.DiscardTempTablesResponse.reserved_state:type_name -> query.ReservedState
-	46,  // 78: multipoolerservice.ReleaseReservedConnectionRequest.target:type_name -> query.Target
-	47,  // 79: multipoolerservice.ReleaseReservedConnectionRequest.caller_id:type_name -> mtrpc.CallerID
-	48,  // 80: multipoolerservice.ReleaseReservedConnectionRequest.options:type_name -> query.ExecuteOptions
-	50,  // 81: multipoolerservice.ReleaseReservedConnectionResponse.reserved_state:type_name -> query.ReservedState
-	59,  // 82: multipoolerservice.StreamPoolerHealthResponse.pooler_id:type_name -> clustermetadata.ID
-	60,  // 83: multipoolerservice.StreamPoolerHealthResponse.serving_status:type_name -> clustermetadata.PoolerServingStatus
-	61,  // 84: multipoolerservice.StreamPoolerHealthResponse.routing_state:type_name -> clustermetadata.RoutingState
-	62,  // 85: multipoolerservice.StreamPoolerHealthResponse.recommended_staleness_timeout:type_name -> google.protobuf.Duration
-	36,  // 86: multipoolerservice.GetBackingConnectionResponse.connection:type_name -> multipoolerservice.BackingConnection
-	46,  // 87: multipoolerservice.NotificationStreamRequest.target:type_name -> query.Target
-	63,  // 88: multipoolerservice.NotificationStreamResponse.notification:type_name -> query.PgNotification
-	20,  // 89: multipoolerservice.CopyStreamInput.request:type_name -> multipoolerservice.CopyBidiExecuteRequest
-	46,  // 90: multipoolerservice.ConcludePreparedRequest.target:type_name -> query.Target
-	47,  // 91: multipoolerservice.ConcludePreparedRequest.caller_id:type_name -> mtrpc.CallerID
-	3,   // 92: multipoolerservice.ConcludePreparedRequest.conclusion:type_name -> multipoolerservice.TransactionConclusion
-	7,   // 93: multipoolerservice.MultipoolerService.ExecuteQuery:input_type -> multipoolerservice.ExecuteQueryRequest
-	9,   // 94: multipoolerservice.MultipoolerService.StreamExecute:input_type -> multipoolerservice.StreamExecuteRequest
-	11,  // 95: multipoolerservice.MultipoolerService.ExecuteStream:input_type -> multipoolerservice.ExecuteStreamRequest
-	13,  // 96: multipoolerservice.MultipoolerService.PortalStreamExecute:input_type -> multipoolerservice.PortalStreamExecuteRequest
-	16,  // 97: multipoolerservice.MultipoolerService.Describe:input_type -> multipoolerservice.DescribeRequest
-	18,  // 98: multipoolerservice.MultipoolerService.GetAuthCredentials:input_type -> multipoolerservice.GetAuthCredentialsRequest
-	20,  // 99: multipoolerservice.MultipoolerService.CopyBidiExecute:input_type -> multipoolerservice.CopyBidiExecuteRequest
-	23,  // 100: multipoolerservice.MultipoolerService.StreamReplication:input_type -> multipoolerservice.StreamReplicationRequest
-	27,  // 101: multipoolerservice.MultipoolerService.ConcludeTransaction:input_type -> multipoolerservice.ConcludeTransactionRequest
-	30,  // 102: multipoolerservice.MultipoolerService.DiscardTempTables:input_type -> multipoolerservice.DiscardTempTablesRequest
-	32,  // 103: multipoolerservice.MultipoolerService.ReleaseReservedConnection:input_type -> multipoolerservice.ReleaseReservedConnectionRequest
-	34,  // 104: multipoolerservice.MultipoolerService.StreamPoolerHealth:input_type -> multipoolerservice.StreamPoolerHealthRequest
-	39,  // 105: multipoolerservice.MultipoolerService.NotificationStream:input_type -> multipoolerservice.NotificationStreamRequest
-	37,  // 106: multipoolerservice.MultipoolerService.GetBackingConnection:input_type -> multipoolerservice.GetBackingConnectionRequest
-	42,  // 107: multipoolerservice.MultipoolerService.ConcludePrepared:input_type -> multipoolerservice.ConcludePreparedRequest
-	8,   // 108: multipoolerservice.MultipoolerService.ExecuteQuery:output_type -> multipoolerservice.ExecuteQueryResponse
-	10,  // 109: multipoolerservice.MultipoolerService.StreamExecute:output_type -> multipoolerservice.StreamExecuteResponse
-	12,  // 110: multipoolerservice.MultipoolerService.ExecuteStream:output_type -> multipoolerservice.ExecuteStreamResponse
-	15,  // 111: multipoolerservice.MultipoolerService.PortalStreamExecute:output_type -> multipoolerservice.PortalStreamExecuteResponse
-	17,  // 112: multipoolerservice.MultipoolerService.Describe:output_type -> multipoolerservice.DescribeResponse
-	19,  // 113: multipoolerservice.MultipoolerService.GetAuthCredentials:output_type -> multipoolerservice.GetAuthCredentialsResponse
-	21,  // 114: multipoolerservice.MultipoolerService.CopyBidiExecute:output_type -> multipoolerservice.CopyBidiExecuteResponse
-	26,  // 115: multipoolerservice.MultipoolerService.StreamReplication:output_type -> multipoolerservice.StreamReplicationResponse
-	29,  // 116: multipoolerservice.MultipoolerService.ConcludeTransaction:output_type -> multipoolerservice.ConcludeTransactionResponse
-	31,  // 117: multipoolerservice.MultipoolerService.DiscardTempTables:output_type -> multipoolerservice.DiscardTempTablesResponse
-	33,  // 118: multipoolerservice.MultipoolerService.ReleaseReservedConnection:output_type -> multipoolerservice.ReleaseReservedConnectionResponse
-	35,  // 119: multipoolerservice.MultipoolerService.StreamPoolerHealth:output_type -> multipoolerservice.StreamPoolerHealthResponse
-	40,  // 120: multipoolerservice.MultipoolerService.NotificationStream:output_type -> multipoolerservice.NotificationStreamResponse
-	38,  // 121: multipoolerservice.MultipoolerService.GetBackingConnection:output_type -> multipoolerservice.GetBackingConnectionResponse
-	43,  // 122: multipoolerservice.MultipoolerService.ConcludePrepared:output_type -> multipoolerservice.ConcludePreparedResponse
-	108, // [108:123] is the sub-list for method output_type
-	93,  // [93:108] is the sub-list for method input_type
-	93,  // [93:93] is the sub-list for extension type_name
-	93,  // [93:93] is the sub-list for extension extendee
-	0,   // [0:93] is the sub-list for field type_name
+	31,  // 69: multipoolerservice.ConcludeTransactionRequest.rollback_session_settings:type_name -> multipoolerservice.SessionSettingsSnapshot
+	54,  // 70: multipoolerservice.SessionSettingsSnapshot.vars:type_name -> multipoolerservice.SessionSettingsSnapshot.VarsEntry
+	58,  // 71: multipoolerservice.ConcludeTransactionResponse.result:type_name -> query.QueryResult
+	59,  // 72: multipoolerservice.ConcludeTransactionResponse.reserved_state:type_name -> query.ReservedState
+	55,  // 73: multipoolerservice.DiscardTempTablesRequest.target:type_name -> query.Target
+	56,  // 74: multipoolerservice.DiscardTempTablesRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 75: multipoolerservice.DiscardTempTablesRequest.options:type_name -> query.ExecuteOptions
+	58,  // 76: multipoolerservice.DiscardTempTablesResponse.result:type_name -> query.QueryResult
+	59,  // 77: multipoolerservice.DiscardTempTablesResponse.reserved_state:type_name -> query.ReservedState
+	55,  // 78: multipoolerservice.ReleaseReservedConnectionRequest.target:type_name -> query.Target
+	56,  // 79: multipoolerservice.ReleaseReservedConnectionRequest.caller_id:type_name -> mtrpc.CallerID
+	57,  // 80: multipoolerservice.ReleaseReservedConnectionRequest.options:type_name -> query.ExecuteOptions
+	59,  // 81: multipoolerservice.ReleaseReservedConnectionResponse.reserved_state:type_name -> query.ReservedState
+	68,  // 82: multipoolerservice.StreamPoolerHealthResponse.pooler_id:type_name -> clustermetadata.ID
+	69,  // 83: multipoolerservice.StreamPoolerHealthResponse.serving_status:type_name -> clustermetadata.PoolerServingStatus
+	70,  // 84: multipoolerservice.StreamPoolerHealthResponse.routing_state:type_name -> clustermetadata.RoutingState
+	71,  // 85: multipoolerservice.StreamPoolerHealthResponse.recommended_staleness_timeout:type_name -> google.protobuf.Duration
+	39,  // 86: multipoolerservice.GetBackingConnectionResponse.connection:type_name -> multipoolerservice.BackingConnection
+	55,  // 87: multipoolerservice.NotificationStreamRequest.target:type_name -> query.Target
+	72,  // 88: multipoolerservice.NotificationStreamResponse.notification:type_name -> query.PgNotification
+	23,  // 89: multipoolerservice.CopyStreamInput.request:type_name -> multipoolerservice.CopyBidiExecuteRequest
+	55,  // 90: multipoolerservice.BeginDtxRequest.target:type_name -> query.Target
+	56,  // 91: multipoolerservice.BeginDtxRequest.caller_id:type_name -> mtrpc.CallerID
+	73,  // 92: multipoolerservice.BeginDtxRequest.participants:type_name -> clustermetadata.ShardRef
+	55,  // 93: multipoolerservice.DecideDtxRequest.target:type_name -> query.Target
+	56,  // 94: multipoolerservice.DecideDtxRequest.caller_id:type_name -> mtrpc.CallerID
+	4,   // 95: multipoolerservice.DecideDtxRequest.decision:type_name -> multipoolerservice.DtxDecision
+	5,   // 96: multipoolerservice.DecideDtxResponse.outcome:type_name -> multipoolerservice.DtxOutcome
+	55,  // 97: multipoolerservice.ResolveDtxRequest.target:type_name -> query.Target
+	56,  // 98: multipoolerservice.ResolveDtxRequest.caller_id:type_name -> mtrpc.CallerID
+	6,   // 99: multipoolerservice.ResolveDtxResponse.resolution:type_name -> multipoolerservice.DtxResolution
+	55,  // 100: multipoolerservice.ConcludePreparedRequest.target:type_name -> query.Target
+	56,  // 101: multipoolerservice.ConcludePreparedRequest.caller_id:type_name -> mtrpc.CallerID
+	3,   // 102: multipoolerservice.ConcludePreparedRequest.conclusion:type_name -> multipoolerservice.TransactionConclusion
+	10,  // 103: multipoolerservice.MultipoolerService.ExecuteQuery:input_type -> multipoolerservice.ExecuteQueryRequest
+	12,  // 104: multipoolerservice.MultipoolerService.StreamExecute:input_type -> multipoolerservice.StreamExecuteRequest
+	14,  // 105: multipoolerservice.MultipoolerService.ExecuteStream:input_type -> multipoolerservice.ExecuteStreamRequest
+	16,  // 106: multipoolerservice.MultipoolerService.PortalStreamExecute:input_type -> multipoolerservice.PortalStreamExecuteRequest
+	19,  // 107: multipoolerservice.MultipoolerService.Describe:input_type -> multipoolerservice.DescribeRequest
+	21,  // 108: multipoolerservice.MultipoolerService.GetAuthCredentials:input_type -> multipoolerservice.GetAuthCredentialsRequest
+	23,  // 109: multipoolerservice.MultipoolerService.CopyBidiExecute:input_type -> multipoolerservice.CopyBidiExecuteRequest
+	26,  // 110: multipoolerservice.MultipoolerService.StreamReplication:input_type -> multipoolerservice.StreamReplicationRequest
+	30,  // 111: multipoolerservice.MultipoolerService.ConcludeTransaction:input_type -> multipoolerservice.ConcludeTransactionRequest
+	33,  // 112: multipoolerservice.MultipoolerService.DiscardTempTables:input_type -> multipoolerservice.DiscardTempTablesRequest
+	35,  // 113: multipoolerservice.MultipoolerService.ReleaseReservedConnection:input_type -> multipoolerservice.ReleaseReservedConnectionRequest
+	37,  // 114: multipoolerservice.MultipoolerService.StreamPoolerHealth:input_type -> multipoolerservice.StreamPoolerHealthRequest
+	42,  // 115: multipoolerservice.MultipoolerService.NotificationStream:input_type -> multipoolerservice.NotificationStreamRequest
+	40,  // 116: multipoolerservice.MultipoolerService.GetBackingConnection:input_type -> multipoolerservice.GetBackingConnectionRequest
+	45,  // 117: multipoolerservice.MultipoolerService.BeginDtx:input_type -> multipoolerservice.BeginDtxRequest
+	47,  // 118: multipoolerservice.MultipoolerService.DecideDtx:input_type -> multipoolerservice.DecideDtxRequest
+	49,  // 119: multipoolerservice.MultipoolerService.ResolveDtx:input_type -> multipoolerservice.ResolveDtxRequest
+	51,  // 120: multipoolerservice.MultipoolerService.ConcludePrepared:input_type -> multipoolerservice.ConcludePreparedRequest
+	11,  // 121: multipoolerservice.MultipoolerService.ExecuteQuery:output_type -> multipoolerservice.ExecuteQueryResponse
+	13,  // 122: multipoolerservice.MultipoolerService.StreamExecute:output_type -> multipoolerservice.StreamExecuteResponse
+	15,  // 123: multipoolerservice.MultipoolerService.ExecuteStream:output_type -> multipoolerservice.ExecuteStreamResponse
+	18,  // 124: multipoolerservice.MultipoolerService.PortalStreamExecute:output_type -> multipoolerservice.PortalStreamExecuteResponse
+	20,  // 125: multipoolerservice.MultipoolerService.Describe:output_type -> multipoolerservice.DescribeResponse
+	22,  // 126: multipoolerservice.MultipoolerService.GetAuthCredentials:output_type -> multipoolerservice.GetAuthCredentialsResponse
+	24,  // 127: multipoolerservice.MultipoolerService.CopyBidiExecute:output_type -> multipoolerservice.CopyBidiExecuteResponse
+	29,  // 128: multipoolerservice.MultipoolerService.StreamReplication:output_type -> multipoolerservice.StreamReplicationResponse
+	32,  // 129: multipoolerservice.MultipoolerService.ConcludeTransaction:output_type -> multipoolerservice.ConcludeTransactionResponse
+	34,  // 130: multipoolerservice.MultipoolerService.DiscardTempTables:output_type -> multipoolerservice.DiscardTempTablesResponse
+	36,  // 131: multipoolerservice.MultipoolerService.ReleaseReservedConnection:output_type -> multipoolerservice.ReleaseReservedConnectionResponse
+	38,  // 132: multipoolerservice.MultipoolerService.StreamPoolerHealth:output_type -> multipoolerservice.StreamPoolerHealthResponse
+	43,  // 133: multipoolerservice.MultipoolerService.NotificationStream:output_type -> multipoolerservice.NotificationStreamResponse
+	41,  // 134: multipoolerservice.MultipoolerService.GetBackingConnection:output_type -> multipoolerservice.GetBackingConnectionResponse
+	46,  // 135: multipoolerservice.MultipoolerService.BeginDtx:output_type -> multipoolerservice.BeginDtxResponse
+	48,  // 136: multipoolerservice.MultipoolerService.DecideDtx:output_type -> multipoolerservice.DecideDtxResponse
+	50,  // 137: multipoolerservice.MultipoolerService.ResolveDtx:output_type -> multipoolerservice.ResolveDtxResponse
+	52,  // 138: multipoolerservice.MultipoolerService.ConcludePrepared:output_type -> multipoolerservice.ConcludePreparedResponse
+	121, // [121:139] is the sub-list for method output_type
+	103, // [103:121] is the sub-list for method input_type
+	103, // [103:103] is the sub-list for extension type_name
+	103, // [103:103] is the sub-list for extension extendee
+	0,   // [0:103] is the sub-list for field type_name
 }
 
 func init() { file_multipoolerservice_proto_init() }
@@ -4007,8 +4580,8 @@ func file_multipoolerservice_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_multipoolerservice_proto_rawDesc), len(file_multipoolerservice_proto_rawDesc)),
-			NumEnums:      7,
-			NumMessages:   39,
+			NumEnums:      10,
+			NumMessages:   45,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

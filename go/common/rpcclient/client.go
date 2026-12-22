@@ -106,6 +106,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	consensusdatapb "github.com/multigres/multigres/go/pb/consensusdata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 )
 
 // ManagerHealthStream is the bidirectional health channel to a multipooler.
@@ -258,6 +259,14 @@ type MultipoolerClient interface {
 	// ReloadConfig triggers a PostgreSQL configuration reload on a pooler and
 	// confirms it took effect, returning the advanced pg_conf_load_time().
 	ReloadConfig(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.ReloadConfigRequest) (*multipoolermanagerdatapb.ReloadConfigResponse, error)
+
+	//
+	// Query Service Methods - Distributed transactions
+	//
+
+	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
+	// distributed transaction on a participant shard's primary pooler.
+	ConcludePrepared(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolerpb.ConcludePreparedRequest) (*multipoolerpb.ConcludePreparedResponse, error)
 
 	//
 	// Manager Service Methods - Health Streaming
