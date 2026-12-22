@@ -260,12 +260,13 @@ pgexternal-update-patches: build ## Regenerate testdata/pg17/patches/external/*.
 	RUN_PGEXTERNAL=1 PGREGRESS_PATCH_MODE=generate \
 	go test -v -timeout 180m -run TestPostgreSQLRegression ./go/test/endtoend/pgregresstest/...
 
-# Regenerate the FULL pgregress patch set (regression + isolation + contrib +
-# external) inside an ubuntu-24.04 container that mirrors CI. The patch set is
-# platform-sensitive (locale collation, timezone formatting, error-cursor
-# positions), so it MUST be regenerated on Linux — running the targets above
-# directly on macOS produces patches that fail CI verification. Patches are
-# written back into the working tree via a bind mount. Requires Docker.
+# Regenerate the FULL pgregress patch set (regression + isolation +
+# libpq_pipeline + contrib + external) inside an ubuntu-24.04 container that
+# mirrors CI. The patch set is platform-sensitive (locale collation, timezone
+# formatting, error-cursor positions), so it MUST be regenerated on Linux —
+# running the targets above directly on macOS produces patches that fail CI
+# verification. Patches are written back into the working tree via a bind
+# mount. Requires Docker.
 pgregress-update-patches-docker: ## Regenerate ALL pgregress patches in a CI-matching Linux container (Docker).
 	./docker/pgregress-generate.sh
 

@@ -1,7 +1,7 @@
 # PostgreSQL Compatibility Tests
 
-This test package validates multigres compatibility by running PostgreSQL's official regression and isolation test
-suites against a multigres cluster.
+This test package validates multigres compatibility by running PostgreSQL's official regression, isolation and
+libpq_pipeline test suites against a multigres cluster.
 
 ## Overview
 
@@ -9,13 +9,15 @@ The test performs the following steps:
 
 1. **Checkout PostgreSQL source**: Clones PostgreSQL 17.12 (REL_17_12, set in `tools/postgres_version.sh`) from GitHub
 2. **Build with make**: Compiles PostgreSQL using traditional ./configure and make
-3. **Build isolation tools** (if enabled): Builds `isolationtester` and `pg_isolation_regress`
+3. **Build isolation tools and the libpq_pipeline program** (if enabled): Builds `isolationtester`,
+   `pg_isolation_regress` and `libpq_pipeline`
 4. **Configure PATH**: Prepends the built PostgreSQL bin directory to PATH
 5. **Spin up multigres cluster**: Creates a 2-node cluster with multigateway using the built PostgreSQL, or a
    single Minigres process when `MULTIGRES_E2E_TOPOLOGY=minigres`
 6. **Run regression tests** (if enabled): Executes PostgreSQL regression tests through multigateway
 7. **Run isolation tests** (if enabled): Executes multi-connection concurrency tests through multigateway
-8. **Report results**: Generates a unified compatibility report; any failed, timed-out, or unexecuted test fails the Go test
+8. **Run libpq_pipeline tests** (if enabled): Executes libpq pipeline-mode and cancel tests through multigateway
+9. **Report results**: Generates a unified compatibility report; any failed, timed-out, or unexecuted test fails the Go test
 
 **Important**: The test builds PostgreSQL from source and uses those binaries for the test cluster. This ensures the
 PostgreSQL server and the regression test library (`regress.so`) are from the same version, avoiding symbol
@@ -50,16 +52,18 @@ xcode-select --install
 
 ### Basic Usage
 
-The test is **disabled by default**. Five env vars enable it; setting more
+The test is **disabled by default**. Six env vars enable it; setting more
 than one is fine (the union runs):
 
 - `RUN_EXTENDED_QUERY_SERVING_TESTS=1` — runs **all** suites (regression,
-  isolation, contrib, external). This is what CI uses (matches the "Run Extended
-  Query Serving Tests" PR label, and also the broader "Run all Query Serving
-  Tests" label).
+  isolation, libpq_pipeline, contrib, external). This is what CI uses (matches
+  the "Run Extended Query Serving Tests" PR label, and also the broader "Run all
+  Query Serving Tests" label).
 - `RUN_PGREGRESS=1` — runs the regression suite only. Useful for local
   iteration when you don't need isolation.
 - `RUN_PGISOLATION=1` — runs the isolation suite only.
+- `RUN_PGPIPELINE=1` — runs the libpq_pipeline suite only (see
+  "libpq Pipeline Tests" below).
 - `RUN_PGCONTRIB=1` — runs the contrib extension suite only (see
   "Contrib Extension Tests" below).
 - `RUN_PGEXTERNAL=1` — runs the external extension suite only (see
@@ -74,6 +78,9 @@ RUN_PGREGRESS=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
 
 # Local iteration: isolation only
 RUN_PGISOLATION=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
+
+# Local iteration: libpq_pipeline only
+RUN_PGPIPELINE=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
 
 # Without any of these, the test is skipped
 go test -v ./go/test/endtoend/pgregresstest/...
@@ -105,10 +112,11 @@ drops genuine divergences, and the result fails CI verification on Linux.
 Regenerate inside the CI-matching container instead (requires Docker):
 
 ```bash
-make pgregress-update-patches-docker        # full set: regression + isolation + contrib + external
+make pgregress-update-patches-docker        # full set: regression + isolation + libpq_pipeline + contrib + external
 
 # Scope down or pass subsets via the wrapper directly:
 RUN_VARS="RUN_PGREGRESS=1" docker/pgregress-generate.sh                     # core regression only
+RUN_VARS="RUN_PGPIPELINE=1" docker/pgregress-generate.sh                    # libpq_pipeline only
 RUN_VARS="RUN_PGEXTERNAL=1" docker/pgregress-generate.sh                    # external extensions only
 PGREGRESS_TESTS="boolean char" RUN_VARS="RUN_PGREGRESS=1" docker/pgregress-generate.sh
 PLATFORM=linux/amd64 docker/pgregress-generate.sh                          # byte-for-byte CI arch (slower, emulated)
@@ -130,12 +138,54 @@ PGREGRESS_TESTS="boolean char" RUN_PGREGRESS=1 go test -v -timeout 60m ./go/test
 # Run specific isolation tests only
 PGISOLATION_TESTS="deadlock-simple tuplelock-update" RUN_PGISOLATION=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
 
+# Run specific libpq_pipeline tests only
+PGPIPELINE_TESTS="pipeline_abort transaction" RUN_PGPIPELINE=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
+
 # Run specific contrib modules only (directory names under contrib/)
 PGCONTRIB_TESTS="citext hstore" RUN_PGCONTRIB=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
 
 # Run specific external extensions only (catalog names)
 PGEXTERNAL_TESTS="vector" RUN_PGEXTERNAL=1 go test -v -timeout 60m ./go/test/endtoend/pgregresstest/...
 ```
+
+## libpq Pipeline Tests
+
+`RUN_PGPIPELINE=1` (or the extended gate) runs PostgreSQL's
+`src/test/modules/libpq_pipeline`: a C program that drives libpq's pipeline mode
+and its cancel API and asserts on what comes back. It covers pipelined
+extended-protocol behavior with a real libpq; `pipeline_abort`, for one, checks
+that a pipeline with a failed statement rolls back as one implicit transaction.
+
+- **Driver**: upstream's `t/001_libpq_pipeline.pl` always starts a server of its
+  own, so `libpq_pipeline.go` does the same job against multigateway. It asks the
+  program for its tests (`libpq_pipeline tests`), runs it once per test with
+  `-r 700`, and passes `-t` for the tests that ship a trace. A PostgreSQL upgrade
+  that adds a test or a trace runs it without a change here.
+- **Verdict**: the program's exit status first, then its trace. A patch can
+  accept a trace that differs from upstream's; nothing accepts a test whose own
+  assertions failed.
+- **Traces**: the expected output is `traces/<name>.trace` in the PostgreSQL
+  source, and accepted divergences are patches under
+  `testdata/pg17/patches/libpq_pipeline/`. Errors and notices are compared
+  without their masked source-location fields (`F "SSSS" L "SSSS" R "SSSS"`),
+  which the gateway does not forward.
+- **Cluster**: reinitialized for the suite, with backend vpid tracking on. The
+  traces record the NOTICE of each test's first `DROP TABLE IF EXISTS`, so the
+  database must be one no earlier run has touched.
+- **`cancel`**: the test looks its own backend up in `pg_stat_activity` under
+  `PQbackendPID()`, which through the gateway is a virtual pid, and waits with no
+  timeout. The harness rewrites its two probes to go through
+  `multigres.backend_vpid` before building the program (`patchLibpqPipeline`), as
+  it does for the isolation suite's lock probe.
+- **Known gaps**: `libpqPipelineKnownGaps` lists tests that fail for a reason
+  that is tracked instead of accepted. Such a test still runs: while it fails it
+  is reported as skipped with the reason, and once it passes the suite fails
+  until its entry is removed. Today that is `prepared`: the gateway answers a
+  protocol-level Describe or Close of a portal from its own portal table, so a
+  cursor created by SQL `DECLARE CURSOR` gets `34000 portal does not exist`.
+
+Per-test stdout, stderr, traces and `regression.diffs` land in the
+`libpq_pipeline/` directory next to the report.
 
 ## Contrib Extension Tests
 
@@ -550,6 +600,7 @@ Each suite gets a stable JSON URL under `https://multigres.github.io/multigres/p
 | Overall            | `https://multigres.github.io/multigres/pgregress/overall.json`            | `![Overall](https://img.shields.io/endpoint?url=https://multigres.github.io/multigres/pgregress/overall.json)`                       |
 | Regression         | `https://multigres.github.io/multigres/pgregress/regression.json`         | `![Regression](https://img.shields.io/endpoint?url=https://multigres.github.io/multigres/pgregress/regression.json)`                 |
 | Isolation          | `https://multigres.github.io/multigres/pgregress/isolation.json`          | `![Isolation](https://img.shields.io/endpoint?url=https://multigres.github.io/multigres/pgregress/isolation.json)`                   |
+| libpq Pipeline     | `https://multigres.github.io/multigres/pgregress/libpq-pipeline.json`     | `![libpq Pipeline](https://img.shields.io/endpoint?url=https://multigres.github.io/multigres/pgregress/libpq-pipeline.json)`         |
 | Contrib Extension  | `https://multigres.github.io/multigres/pgregress/contrib-extension.json`  | `![Contrib Extension](https://img.shields.io/endpoint?url=https://multigres.github.io/multigres/pgregress/contrib-extension.json)`   |
 | External Extension | `https://multigres.github.io/multigres/pgregress/external-extension.json` | `![External Extension](https://img.shields.io/endpoint?url=https://multigres.github.io/multigres/pgregress/external-extension.json)` |
 
@@ -628,6 +679,7 @@ go/test/endtoend/pgregresstest/
 ├── main_test.go           # TestMain, shared setup management
 ├── postgres_builder.go    # PostgreSQL build and test execution
 ├── pgregress_test.go      # Regression + isolation test implementation
+├── libpq_pipeline.go      # libpq_pipeline suite driver
 ├── patch_verify.go        # Patch verification logic
 └── patch_verify_test.go   # Tests for patch verification
 ```

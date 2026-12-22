@@ -23,6 +23,13 @@
 # (session scrubber, reserved inactivity kill, rebalancer). Whether one of
 # those lands inside the test's window is timing, observed as both t and f
 # across CI runs.
+#
+# The idx_scan / idx_tup_fetch columns of the tenk2 scan-counter check are not
+# patched but masked by the verifier (normalizeTenk2IndexScanCheck): the
+# enable_bitmapscan=off index scan runs on another pooled backend, which flushes
+# its pending stats only when idle and at most once per second, so whether
+# those counters are visible when the test reads them is timing, observed as
+# both t and f. The seq_scan and seq_tup_read columns stay strict.
 --- a
 +++ b
 @@ -116,10 +116,10 @@
