@@ -232,6 +232,10 @@ func (m *mockMultipoolerServiceClient) DiscardTempTables(ctx context.Context, in
 	return nil, nil
 }
 
+func (m *mockMultipoolerServiceClient) ConcludePrepared(ctx context.Context, in *multipoolerservice.ConcludePreparedRequest, opts ...grpc.CallOption) (*multipoolerservice.ConcludePreparedResponse, error) {
+	return nil, nil
+}
+
 // Ensure mockMultipoolerServiceClient implements the interface
 var _ multipoolerservice.MultipoolerServiceClient = (*mockMultipoolerServiceClient)(nil)
 

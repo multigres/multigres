@@ -50,6 +50,7 @@ const (
 	MultipoolerService_StreamPoolerHealth_FullMethodName        = "/multipoolerservice.MultipoolerService/StreamPoolerHealth"
 	MultipoolerService_NotificationStream_FullMethodName        = "/multipoolerservice.MultipoolerService/NotificationStream"
 	MultipoolerService_GetBackingConnection_FullMethodName      = "/multipoolerservice.MultipoolerService/GetBackingConnection"
+	MultipoolerService_ConcludePrepared_FullMethodName          = "/multipoolerservice.MultipoolerService/ConcludePrepared"
 )
 
 // MultipoolerServiceClient is the client API for MultipoolerService service.
@@ -130,6 +131,15 @@ type MultipoolerServiceClient interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(ctx context.Context, in *GetBackingConnectionRequest, opts ...grpc.CallOption) (*GetBackingConnectionResponse, error)
+	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
+	// distributed transaction on the target shard. The coordinator calls it on
+	// every participant once the transaction is decided. Only the current primary
+	// of the target shard serves it; any other pooler refuses with UNAVAILABLE,
+	// and the caller refreshes topology and retries. A prepared transaction that
+	// doesn't exist counts as concluded. A prepared transaction that is still
+	// busy, or a conclusion its standbys haven't confirmed, returns UNAVAILABLE
+	// so the coordinator retries.
+	ConcludePrepared(ctx context.Context, in *ConcludePreparedRequest, opts ...grpc.CallOption) (*ConcludePreparedResponse, error)
 }
 
 type multipoolerServiceClient struct {
@@ -319,6 +329,16 @@ func (c *multipoolerServiceClient) GetBackingConnection(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *multipoolerServiceClient) ConcludePrepared(ctx context.Context, in *ConcludePreparedRequest, opts ...grpc.CallOption) (*ConcludePreparedResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConcludePreparedResponse)
+	err := c.cc.Invoke(ctx, MultipoolerService_ConcludePrepared_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MultipoolerServiceServer is the server API for MultipoolerService service.
 // All implementations must embed UnimplementedMultipoolerServiceServer
 // for forward compatibility.
@@ -397,6 +417,15 @@ type MultipoolerServiceServer interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(context.Context, *GetBackingConnectionRequest) (*GetBackingConnectionResponse, error)
+	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
+	// distributed transaction on the target shard. The coordinator calls it on
+	// every participant once the transaction is decided. Only the current primary
+	// of the target shard serves it; any other pooler refuses with UNAVAILABLE,
+	// and the caller refreshes topology and retries. A prepared transaction that
+	// doesn't exist counts as concluded. A prepared transaction that is still
+	// busy, or a conclusion its standbys haven't confirmed, returns UNAVAILABLE
+	// so the coordinator retries.
+	ConcludePrepared(context.Context, *ConcludePreparedRequest) (*ConcludePreparedResponse, error)
 	mustEmbedUnimplementedMultipoolerServiceServer()
 }
 
@@ -448,6 +477,9 @@ func (UnimplementedMultipoolerServiceServer) NotificationStream(grpc.BidiStreami
 }
 func (UnimplementedMultipoolerServiceServer) GetBackingConnection(context.Context, *GetBackingConnectionRequest) (*GetBackingConnectionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetBackingConnection not implemented")
+}
+func (UnimplementedMultipoolerServiceServer) ConcludePrepared(context.Context, *ConcludePreparedRequest) (*ConcludePreparedResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ConcludePrepared not implemented")
 }
 func (UnimplementedMultipoolerServiceServer) mustEmbedUnimplementedMultipoolerServiceServer() {}
 func (UnimplementedMultipoolerServiceServer) testEmbeddedByValue()                            {}
@@ -657,6 +689,24 @@ func _MultipoolerService_GetBackingConnection_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerService_ConcludePrepared_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConcludePreparedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerServiceServer).ConcludePrepared(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerService_ConcludePrepared_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerServiceServer).ConcludePrepared(ctx, req.(*ConcludePreparedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MultipoolerService_ServiceDesc is the grpc.ServiceDesc for MultipoolerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -691,6 +741,10 @@ var MultipoolerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBackingConnection",
 			Handler:    _MultipoolerService_GetBackingConnection_Handler,
+		},
+		{
+			MethodName: "ConcludePrepared",
+			Handler:    _MultipoolerService_ConcludePrepared_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

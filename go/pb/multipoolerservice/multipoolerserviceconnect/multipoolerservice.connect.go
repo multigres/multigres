@@ -91,6 +91,9 @@ const (
 	// MultipoolerServiceGetBackingConnectionProcedure is the fully-qualified name of the
 	// MultipoolerService's GetBackingConnection RPC.
 	MultipoolerServiceGetBackingConnectionProcedure = "/multipoolerservice.MultipoolerService/GetBackingConnection"
+	// MultipoolerServiceConcludePreparedProcedure is the fully-qualified name of the
+	// MultipoolerService's ConcludePrepared RPC.
+	MultipoolerServiceConcludePreparedProcedure = "/multipoolerservice.MultipoolerService/ConcludePrepared"
 )
 
 // MultipoolerServiceClient is a client for the multipoolerservice.MultipoolerService service.
@@ -167,6 +170,15 @@ type MultipoolerServiceClient interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(context.Context, *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error)
+	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
+	// distributed transaction on the target shard. The coordinator calls it on
+	// every participant once the transaction is decided. Only the current primary
+	// of the target shard serves it; any other pooler refuses with UNAVAILABLE,
+	// and the caller refreshes topology and retries. A prepared transaction that
+	// doesn't exist counts as concluded. A prepared transaction that is still
+	// busy, or a conclusion its standbys haven't confirmed, returns UNAVAILABLE
+	// so the coordinator retries.
+	ConcludePrepared(context.Context, *connect.Request[multipoolerservice.ConcludePreparedRequest]) (*connect.Response[multipoolerservice.ConcludePreparedResponse], error)
 }
 
 // NewMultipoolerServiceClient constructs a client for the multipoolerservice.MultipoolerService
@@ -264,6 +276,12 @@ func NewMultipoolerServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerServiceMethods.ByName("GetBackingConnection")),
 			connect.WithClientOptions(opts...),
 		),
+		concludePrepared: connect.NewClient[multipoolerservice.ConcludePreparedRequest, multipoolerservice.ConcludePreparedResponse](
+			httpClient,
+			baseURL+MultipoolerServiceConcludePreparedProcedure,
+			connect.WithSchema(multipoolerServiceMethods.ByName("ConcludePrepared")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -283,6 +301,7 @@ type multipoolerServiceClient struct {
 	streamPoolerHealth        *connect.Client[multipoolerservice.StreamPoolerHealthRequest, multipoolerservice.StreamPoolerHealthResponse]
 	notificationStream        *connect.Client[multipoolerservice.NotificationStreamRequest, multipoolerservice.NotificationStreamResponse]
 	getBackingConnection      *connect.Client[multipoolerservice.GetBackingConnectionRequest, multipoolerservice.GetBackingConnectionResponse]
+	concludePrepared          *connect.Client[multipoolerservice.ConcludePreparedRequest, multipoolerservice.ConcludePreparedResponse]
 }
 
 // ExecuteQuery calls multipoolerservice.MultipoolerService.ExecuteQuery.
@@ -353,6 +372,11 @@ func (c *multipoolerServiceClient) NotificationStream(ctx context.Context) *conn
 // GetBackingConnection calls multipoolerservice.MultipoolerService.GetBackingConnection.
 func (c *multipoolerServiceClient) GetBackingConnection(ctx context.Context, req *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error) {
 	return c.getBackingConnection.CallUnary(ctx, req)
+}
+
+// ConcludePrepared calls multipoolerservice.MultipoolerService.ConcludePrepared.
+func (c *multipoolerServiceClient) ConcludePrepared(ctx context.Context, req *connect.Request[multipoolerservice.ConcludePreparedRequest]) (*connect.Response[multipoolerservice.ConcludePreparedResponse], error) {
+	return c.concludePrepared.CallUnary(ctx, req)
 }
 
 // MultipoolerServiceHandler is an implementation of the multipoolerservice.MultipoolerService
@@ -430,6 +454,15 @@ type MultipoolerServiceHandler interface {
 	// starting up. The reply carries the credential, so use TLS: the transport's
 	// authentication is the only authorization.
 	GetBackingConnection(context.Context, *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error)
+	// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a
+	// distributed transaction on the target shard. The coordinator calls it on
+	// every participant once the transaction is decided. Only the current primary
+	// of the target shard serves it; any other pooler refuses with UNAVAILABLE,
+	// and the caller refreshes topology and retries. A prepared transaction that
+	// doesn't exist counts as concluded. A prepared transaction that is still
+	// busy, or a conclusion its standbys haven't confirmed, returns UNAVAILABLE
+	// so the coordinator retries.
+	ConcludePrepared(context.Context, *connect.Request[multipoolerservice.ConcludePreparedRequest]) (*connect.Response[multipoolerservice.ConcludePreparedResponse], error)
 }
 
 // NewMultipoolerServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -523,6 +556,12 @@ func NewMultipoolerServiceHandler(svc MultipoolerServiceHandler, opts ...connect
 		connect.WithSchema(multipoolerServiceMethods.ByName("GetBackingConnection")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerServiceConcludePreparedHandler := connect.NewUnaryHandler(
+		MultipoolerServiceConcludePreparedProcedure,
+		svc.ConcludePrepared,
+		connect.WithSchema(multipoolerServiceMethods.ByName("ConcludePrepared")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/multipoolerservice.MultipoolerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case MultipoolerServiceExecuteQueryProcedure:
@@ -553,6 +592,8 @@ func NewMultipoolerServiceHandler(svc MultipoolerServiceHandler, opts ...connect
 			multipoolerServiceNotificationStreamHandler.ServeHTTP(w, r)
 		case MultipoolerServiceGetBackingConnectionProcedure:
 			multipoolerServiceGetBackingConnectionHandler.ServeHTTP(w, r)
+		case MultipoolerServiceConcludePreparedProcedure:
+			multipoolerServiceConcludePreparedHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -616,4 +657,8 @@ func (UnimplementedMultipoolerServiceHandler) NotificationStream(context.Context
 
 func (UnimplementedMultipoolerServiceHandler) GetBackingConnection(context.Context, *connect.Request[multipoolerservice.GetBackingConnectionRequest]) (*connect.Response[multipoolerservice.GetBackingConnectionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.GetBackingConnection is not implemented"))
+}
+
+func (UnimplementedMultipoolerServiceHandler) ConcludePrepared(context.Context, *connect.Request[multipoolerservice.ConcludePreparedRequest]) (*connect.Response[multipoolerservice.ConcludePreparedResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.ConcludePrepared is not implemented"))
 }
