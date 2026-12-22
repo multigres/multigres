@@ -748,6 +748,17 @@ func (s *poolerService) DiscardTempTables(ctx context.Context, req *multipoolerp
 	}, nil
 }
 
+// ConcludePrepared runs COMMIT PREPARED or ROLLBACK PREPARED for a distributed
+// transaction on this pooler's PostgreSQL. See
+// poolerserver.QueryPoolerServer.ConcludePrepared.
+func (s *poolerService) ConcludePrepared(ctx context.Context, req *multipoolerpb.ConcludePreparedRequest) (*multipoolerpb.ConcludePreparedResponse, error) {
+	callerid.AnnotateSpan(ctx, req.GetCallerId())
+	if err := s.pooler.ConcludePrepared(ctx, req.GetTarget(), req.GetGid(), req.GetConclusion()); err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return &multipoolerpb.ConcludePreparedResponse{}, nil
+}
+
 // ReleaseReservedConnection forcefully releases a reserved connection regardless of reason.
 func (s *poolerService) ReleaseReservedConnection(ctx context.Context, req *multipoolerpb.ReleaseReservedConnectionRequest) (*multipoolerpb.ReleaseReservedConnectionResponse, error) {
 	callerid.AnnotateSpan(ctx, req.GetCallerId())
