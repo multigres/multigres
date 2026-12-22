@@ -2577,8 +2577,16 @@ func (e *Executor) ReleaseReservedConnection(
 	// success without flipping cleanupFailed. ReadCopyDoneResponse would
 	// happen to drain the same bytes but treat the ErrorResponse as a
 	// failure, falsely marking the conn unrecyclable.
+	//
+	// The exchange runs under the cancel watcher, like every other COPY step:
+	// a backend that is not reading (in a row trigger, waiting on a lock) does
+	// not answer the CopyFail until it is done, and a release must not wait
+	// past its deadline for that. The other steps here go through Query, which
+	// watches ctx itself. The watcher is stopped before the conn is released,
+	// so a cancel cannot reach the conn's next statement.
 	if !cleanupFailed && protoutil.HasCopyReason(reservedConn.RemainingReasons()) {
 		conn := reservedConn.Conn()
+		stopWatch := conn.WatchContextCancel(ctx)
 		if err := conn.WriteCopyFail("connection closing"); err != nil {
 			e.logger.ErrorContext(ctx, "CopyFail write failed during release", //nolint:sloglint // message intentionally starts with an operation name or proper noun
 				"reserved_conn_id", options.ReservedConnectionId, "error", err)
@@ -2588,6 +2596,7 @@ func (e *Executor) ReleaseReservedConnection(
 				"reserved_conn_id", options.ReservedConnectionId, "error", err)
 			cleanupFailed = true
 		}
+		stopWatch()
 	}
 
 	// Step 3: If there are temp tables, discard them so the backend is clean

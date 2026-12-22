@@ -226,6 +226,51 @@ func TestCopySendData_CancelledRequest(t *testing.T) {
 	require.NoError(t, err, "the connection must be as it was before the cancelled chunk")
 }
 
+// TestReleaseReservedConnection_StuckCopyHonoursDeadline: the release of a
+// reservation that is in the middle of a COPY sends a CopyFail and waits for
+// the answer. A backend that is not reading does not answer, and the release
+// must then give up when its request is cancelled or times out, instead of
+// waiting for as long as the backend takes.
+//
+// The fake server stands in for that backend: it drops a CopyFail that arrives
+// outside a COPY and sends nothing back.
+func TestReleaseReservedConnection_StuckCopyHonoursDeadline(t *testing.T) {
+	e, pool, cache := newInUseTestExecutor(t)
+
+	rconn, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
+	require.NoError(t, err)
+	rconn.AddReservationReason(protoutil.ReasonCopy)
+	rconn.EndUse()
+	opts := &query.ExecuteOptions{ReservedConnectionId: uint64(rconn.ConnID())}
+	backend := rconn.Conn()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.ReleaseReservedConnection(ctx, nil, opts, false)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		// Unblock the release so that the test can end: without an admin pool
+		// nothing else closes this connection.
+		backend.RawConn().ForceClose()
+		<-done
+		t.Fatal("the release was still waiting for an answer to its CopyFail 10s after its deadline")
+	}
+
+	// The backend never confirmed that the COPY ended, so it is closed and not
+	// handed to another session. (The pool opens a new connection in its
+	// place, so an idle one is expected.)
+	assert.Zero(t, pool.Stats().Active, "the reservation must be gone")
+	assert.True(t, backend.IsClosed(), "a backend left in the middle of a COPY must not go back to the pool")
+}
+
 // TestBegin_KeepsReservedConnInUse: the transaction handle Begin returns holds
 // its connection by pointer for the whole transaction and nothing looks it up
 // by ID, so only staying in use keeps the idle killer away from it.
