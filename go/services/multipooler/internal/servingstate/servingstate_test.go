@@ -29,6 +29,7 @@ func TestServingHoldNaming(t *testing.T) {
 		HoldSuspectedDivergence,
 		HoldMigrationImport,
 		HoldPostgresRestart,
+		HoldPlannedFailover,
 	}
 
 	t.Run("no hold has nothing to say", func(t *testing.T) {
@@ -40,10 +41,21 @@ func TestServingHoldNaming(t *testing.T) {
 		t.Run(h.String(), func(t *testing.T) {
 			assert.NotEmpty(t, h.Reason(), "a hold that refuses a request must say why")
 			assert.NotEqual(t, "invalid", h.String(), "every hold needs a name for logs")
-			assert.NotContains(t, strings.ToLower(h.Reason()), "planned failover",
-				"a hold is not a planned failover — that is the HoldNone case")
+			if h != HoldPlannedFailover {
+				assert.NotContains(t, strings.ToLower(h.Reason()), "planned failover",
+					"only the planned resignation path may claim a failover")
+			}
 		})
 	}
+
+	// The message that started this: every refusal claimed a planned failover.
+	// Only the hold the planned path sets may say so, and the paths that drain
+	// without naming a hold, a forced demotion among them, fall back to the
+	// serving status rather than to a cause they were never given.
+	t.Run("no hold cannot claim a failover", func(t *testing.T) {
+		assert.Empty(t, HoldNone.Reason())
+		assert.Contains(t, HoldPlannedFailover.Reason(), "planned failover")
+	})
 
 	// A value outside the set reaches logs as "invalid" rather than a bare
 	// number, and says nothing to a client: a hold nobody declared cannot

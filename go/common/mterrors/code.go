@@ -305,11 +305,14 @@ var (
 	// and a disabled pooler all refuse through this same code. Build it with
 	// NewNotServing so the message names which one, rather than leaving the
 	// reader to assume a failover. The gateway's classifyError uses the code,
-	// not the message, to trigger failover buffering for PRIMARY queries.
+	// not the message, to trigger failover buffering for PRIMARY queries. Only
+	// those are buffered and retried: a replica returning MTF01 for a
+	// MODE_INCONSISTENT query is returned to the client as it is, so the
+	// description promises no retry.
 	MTF01 = &MTError{
 		ID: "MTF01", Severity: "ERROR",
 		Format:      "not accepting new queries",
-		Description: "The pooler is not serving. The query will be retried automatically.",
+		Description: "The pooler is not serving. The message names what is holding it; if this error reaches the client, retry the query.",
 	}
 
 	// MTF02 is returned by multipooler when its target is fenced: an operation

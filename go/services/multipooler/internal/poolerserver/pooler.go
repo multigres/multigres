@@ -247,6 +247,19 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 
 	s.mu.Lock()
 
+	// Only the hold changed: same status, same routing role. The drain that put
+	// the pooler here has already run, and running it again would spend another
+	// grace period under the action lock. Record the new reason in place so
+	// refusals name it, and leave the transition alone.
+	if servingStatus == s.servingStatus && routingRole == s.routingRole && state.Hold != s.hold {
+		s.logger.InfoContext(ctx, "serving hold changed",
+			"hold_from", s.hold.String(), "hold_to", state.Hold.String(),
+			"status", servingStatus.String())
+		s.hold = state.Hold
+		s.mu.Unlock()
+		return nil
+	}
+
 	s.logger.InfoContext(ctx, "transitioning serving type",
 		"routing_from", s.routingRole.String(), "routing_to", routingRole.String(),
 		"status_from", s.servingStatus.String(), "status_to", servingStatus.String())
@@ -300,20 +313,24 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 }
 
 // notServingRefusal builds the refusal for a request the serving gate turns
-// away, naming what refuses it: the hold if there is one, otherwise the status,
-// which at this point can only be a drain for a planned failover or a disabled
-// pooler. It takes both rather than reading the server so a drain can build its
-// refusal from the state it is transitioning to, which it reaches only once the
-// drain it refuses for has finished.
+// away, naming what refuses it. It takes the status and hold rather than
+// reading the server so a drain can build its refusal from the state it is
+// transitioning to, which it reaches only once the drain it refuses for has
+// finished.
+//
+// DISABLED outranks the hold: the close path carries the previous hold forward,
+// and whatever held the pooler before, a disabled pooler needs reopening before
+// it serves again. A drain with no hold says only that it is draining — the
+// paths that drain without one, a forced demotion among them, are not a planned
+// failover, which sets HoldPlannedFailover.
 func notServingRefusal(status clustermetadatapb.PoolerServingStatus, hold servingstate.ServingHold) error {
-	reason := hold.Reason()
-	if reason == "" {
-		reason = "a planned failover is in progress"
-		if status == clustermetadatapb.PoolerServingStatus_DISABLED {
-			reason = "the pooler is disabled"
-		}
+	if status == clustermetadatapb.PoolerServingStatus_DISABLED {
+		return mterrors.NewNotServing("the pooler is disabled")
 	}
-	return mterrors.NewNotServing(reason)
+	if reason := hold.Reason(); reason != "" {
+		return mterrors.NewNotServing(reason)
+	}
+	return mterrors.NewNotServing("the pooler is draining")
 }
 
 // notServingLocked builds the refusal from the state the pooler is in now.

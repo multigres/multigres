@@ -71,15 +71,30 @@ func TestNotServingRefusalNamesTheHold(t *testing.T) {
 			want:   servingstate.HoldPostgresRestart.Reason(),
 		},
 		{
-			name:   "draining with no hold is the failover it always claimed to be",
+			name:   "the planned path is the one that may name a failover",
+			status: clustermetadatapb.PoolerServingStatus_DRAINING,
+			hold:   servingstate.HoldPlannedFailover,
+			want:   servingstate.HoldPlannedFailover.Reason(),
+		},
+		{
+			name:   "draining with no hold claims no cause it was not given",
 			status: clustermetadatapb.PoolerServingStatus_DRAINING,
 			hold:   servingstate.HoldNone,
-			want:   "a planned failover is in progress",
+			want:   "the pooler is draining",
 		},
 		{
 			name:   "disabled says so instead of inventing a failover",
 			status: clustermetadatapb.PoolerServingStatus_DISABLED,
 			hold:   servingstate.HoldNone,
+			want:   "the pooler is disabled",
+		},
+		{
+			// The close path sets DISABLED and carries the previous hold
+			// forward, so the hold outlives what it held. Reopening the pooler
+			// is what restores serving, whatever drained it first.
+			name:   "disabled outranks a hold left over from before the close",
+			status: clustermetadatapb.PoolerServingStatus_DISABLED,
+			hold:   servingstate.HoldMigrationImport,
 			want:   "the pooler is disabled",
 		},
 	}
@@ -109,6 +124,7 @@ func TestNotServingRefusalKeepsTheCode(t *testing.T) {
 		servingstate.HoldSuspectedDivergence,
 		servingstate.HoldMigrationImport,
 		servingstate.HoldPostgresRestart,
+		servingstate.HoldPlannedFailover,
 	} {
 		t.Run(hold.String(), func(t *testing.T) {
 			pooler := newStartRequestTestServer()
@@ -186,6 +202,47 @@ func TestOnStateChangeCarriesTheHoldToRefusals(t *testing.T) {
 	assert.Contains(t, msg, "the pooler is disabled")
 	assert.NotContains(t, msg, servingstate.HoldSuspectedDivergence.Reason(),
 		"a lifted hold must not keep explaining refusals")
+}
+
+// TestHoldChangeUpdatesTheReasonInPlace guards the cost of carrying the hold in
+// the fanned-out state: the state manager compares it, so a pooler that stays
+// DRAINING while the reason changes reaches the gate again. That must update
+// the reason, not re-run the drain — a second drain can spend another grace
+// period under the action lock, and the first one may not have finished its
+// work.
+func TestHoldChangeUpdatesTheReasonInPlace(t *testing.T) {
+	mock := newDrainMockPoolManager()
+	pooler := newTestPoolerWithDrain(mock)
+	ctx := t.Context()
+
+	require.NoError(t, pooler.OnStateChange(ctx, servingstate.State{
+		Routing:       servingstate.RoutingState{Role: servingstate.RoutingRoleReplica},
+		ServingStatus: clustermetadatapb.PoolerServingStatus_SERVING,
+	}))
+	require.NoError(t, pooler.OnStateChange(ctx, servingstate.State{
+		Routing:       servingstate.RoutingState{Role: servingstate.RoutingRoleReplica},
+		ServingStatus: clustermetadatapb.PoolerServingStatus_DRAINING,
+		Hold:          servingstate.HoldMigrationImport,
+	}))
+	drained := mock.drainWaitCount()
+	require.Positive(t, drained, "the transition into DRAINING must drain")
+
+	// Same status, same routing role, a different hold.
+	require.NoError(t, pooler.OnStateChange(ctx, servingstate.State{
+		Routing:       servingstate.RoutingState{Role: servingstate.RoutingRoleReplica},
+		ServingStatus: clustermetadatapb.PoolerServingStatus_DRAINING,
+		Hold:          servingstate.HoldSuspectedDivergence,
+	}))
+	assert.Equal(t, drained, mock.drainWaitCount(),
+		"a hold-only change must not drain the pooler a second time")
+
+	err := admit(pooler.StartRequest(nil, RequestSingleQuery))
+	requireMTF01(t, err)
+	msg := refusalMessage(t, err)
+	assert.Contains(t, msg, servingstate.HoldSuspectedDivergence.Reason(),
+		"the new hold must still reach a refused client")
+	assert.NotContains(t, msg, servingstate.HoldMigrationImport.Reason(),
+		"the replaced hold must stop explaining refusals")
 }
 
 // TestRefusalDuringTheDrainNamesTheHold covers the window the flake fell into:

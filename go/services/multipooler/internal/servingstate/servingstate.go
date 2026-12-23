@@ -62,6 +62,10 @@ const (
 	// HoldPostgresRestart means postgres is being restarted, so serving is
 	// retracted until its role and WAL safety are known again.
 	HoldPostgresRestart
+	// HoldPlannedFailover means this pooler is resigning leadership for a
+	// planned failover, so it stops serving before the election starts. Only
+	// the planned path sets it: a forced demotion drains without a hold.
+	HoldPlannedFailover
 )
 
 // String names the hold for logs and metric tags.
@@ -75,6 +79,8 @@ func (h ServingHold) String() string {
 		return "migration-import"
 	case HoldPostgresRestart:
 		return "postgres-restart"
+	case HoldPlannedFailover:
+		return "planned-failover"
 	default:
 		return "invalid"
 	}
@@ -90,6 +96,8 @@ func (h ServingHold) Reason() string {
 		return "a migration is importing into this shard"
 	case HoldPostgresRestart:
 		return "postgres is restarting"
+	case HoldPlannedFailover:
+		return "a planned failover is in progress"
 	default:
 		return ""
 	}

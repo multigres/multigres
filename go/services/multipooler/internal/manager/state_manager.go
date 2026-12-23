@@ -314,7 +314,8 @@ func (ssm *StateManager) Unregister(component StateAware) {
 //
 // The hold is compared too, so a pooler that stays DRAINING while the reason
 // changes still reaches the query gate: the status is the same but what the
-// gate must tell a client is not.
+// gate must tell a client is not. The gate records a hold-only change in place
+// rather than draining again — see QueryPoolerServer.OnStateChange.
 func sameFanout(a, b servingstate.State) bool {
 	return a.ServingStatus == b.ServingStatus &&
 		a.Hold == b.Hold &&
