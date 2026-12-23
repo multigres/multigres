@@ -200,8 +200,16 @@ func (s *Server) handleConn(conn net.Conn) {
 
 // allocPort finds a free port, records it in the registry, and returns it.
 // The listener is closed immediately so the port can be bound by callers.
+//
+// The probe binds the wildcard address, which is what the services under test
+// bind (":<port>"). Probing the loopback address only proves the port is free
+// on 127.0.0.1: a listener holding the wildcard address does not conflict with
+// a bind to 127.0.0.1, so such a port would pass the probe and then fail to
+// bind in the test.
 func (s *Server) allocPort() (int, error) {
-	l, err := net.Listen("tcp", "localhost:0")
+	//nolint:gosec // G102: the probe must bind the wildcard address because
+	// that is the address the services under test bind.
+	l, err := net.Listen("tcp", ":0")
 	if err != nil {
 		return 0, fmt.Errorf("open listener: %w", err)
 	}

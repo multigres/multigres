@@ -66,6 +66,10 @@ func TestAllocReturnsUniquePort(t *testing.T) {
 
 // TestAllocPortIsImmediatelyBindable verifies that a port returned by AllocPort
 // can be bound immediately without any Release step.
+//
+// The bind uses the wildcard address because that is what the services under
+// test bind. A port that is only bindable on the loopback address is of no use
+// to them.
 func TestAllocPortIsImmediatelyBindable(t *testing.T) {
 	socket, _ := startTestServer(t)
 	c, err := poolserver.Connect(socket)
@@ -75,7 +79,7 @@ func TestAllocPortIsImmediatelyBindable(t *testing.T) {
 	port, err := c.AllocPort()
 	require.NoError(t, err)
 
-	l, bindErr := net.Listen("tcp", fmt.Sprintf("localhost:%d", port))
+	l, bindErr := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	require.NoError(t, bindErr, "port %d should be bindable immediately after AllocPort", port)
 	l.Close()
 

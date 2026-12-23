@@ -130,7 +130,11 @@ func getFreePortLocal(t *testing.T) int {
 	}()
 
 	for {
-		lis, err := net.Listen("tcp", "localhost:0")
+		// Probe the wildcard address, which is what the services under test
+		// bind. A port that is only free on the loopback address is of no use
+		// to them.
+		//nolint:gosec // G102: deliberate, for the reason above.
+		lis, err := net.Listen("tcp", ":0")
 		if err != nil {
 			t.Fatalf("failed to allocate free port: %v", err)
 		}
