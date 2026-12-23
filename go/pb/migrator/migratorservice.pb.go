@@ -47,9 +47,10 @@ const (
 	MigrationPhase_MIGRATION_PHASE_SCHEMA_COPY        MigrationPhase = 3
 	MigrationPhase_MIGRATION_PHASE_CREATE_PUBLICATION MigrationPhase = 4
 	MigrationPhase_MIGRATION_PHASE_COPYING            MigrationPhase = 5
-	MigrationPhase_MIGRATION_PHASE_DROPPED            MigrationPhase = 6
-	MigrationPhase_MIGRATION_PHASE_FAILED             MigrationPhase = 7
-	MigrationPhase_MIGRATION_PHASE_COMPLETING         MigrationPhase = 8
+	// DROPPED is never returned: dropping a migration deletes it.
+	MigrationPhase_MIGRATION_PHASE_DROPPED    MigrationPhase = 6
+	MigrationPhase_MIGRATION_PHASE_FAILED     MigrationPhase = 7
+	MigrationPhase_MIGRATION_PHASE_COMPLETING MigrationPhase = 8
 	// IMPORTING/EXPORTING are the caught-up steady states (importing from / serving
 	// and exporting to the external database). SWITCHING_TO_* are the transient
 	// cutover (to export) and roll-back (to import). STREAMING/SWITCHING (the
@@ -572,7 +573,8 @@ type MigrationStatus struct {
 	CreatedAt        *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	// active_direction is which side is currently the publisher.
 	ActiveDirection MigrationDirection `protobuf:"varint,10,opt,name=active_direction,json=activeDirection,proto3,enum=migrator.MigrationDirection" json:"active_direction,omitempty"`
-	// streaming_since is set when the migration first reaches STREAMING.
+	// streaming_since is set when the migration first catches up and reaches
+	// IMPORTING.
 	StreamingSince *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=streaming_since,json=streamingSince,proto3" json:"streaming_since,omitempty"`
 	// lag_bytes / lag_seconds are the live replication lag measured on the current
 	// publisher (the external source in IMPORT, the Multigres target in EXPORT):
@@ -1264,7 +1266,8 @@ func (*MigrationRef_Name) isMigrationRef_Ref() {}
 // catch-up) — there is no separate start action, since there is nothing yet
 // to resume. Otherwise this performs the symmetric cutover/rollback: drain
 // the current publisher, flip direction, establish the reverse link.
-// Requires a caught-up STREAMING state for an already-running migration.
+// A migration that is already running must be caught up (IMPORTING or
+// EXPORTING).
 type SetMigrationDirectionRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Ref       *MigrationRef          `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
@@ -1897,9 +1900,9 @@ func (x *ReseedReverseLinkResponse) GetStatus() *MigrationStatus {
 // CreateConnection, GetConnection, ListConnections, DropConnection and
 // CreateMigration fail with FAILED_PRECONDITION. Every migration
 // references one by id via Migration.connection_name. Connections are
-// immutable once created: there is no in-place update, only create/drop —
-// so a migration's resolved source never changes underneath it except by
-// pointing it at a different, newly-created connection.
+// immutable once created: there is no in-place update, only create/drop.
+// A migration's connection is fixed when the migration is created, so its
+// source never changes underneath it.
 type Connection struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    int64                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -2395,8 +2398,8 @@ func (x *ListConnectionsResponse) GetConnections() []*Connection {
 }
 
 // DropConnectionRequest is addressed by ref (id or name). Dropping a
-// connection still referenced by a migration (migration.connection_id) fails
-// with a foreign-key-violation error; point those migrations elsewhere first.
+// connection that a migration or a foreign tablegroup still references fails
+// with FAILED_PRECONDITION; drop those first.
 type DropConnectionRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Ref      *ConnectionRef         `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`

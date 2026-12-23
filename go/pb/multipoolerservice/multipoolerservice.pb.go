@@ -2940,7 +2940,8 @@ type BackingConnection struct {
 	// which redacts it.
 	Password string `protobuf:"bytes,6,opt,name=password,proto3" json:"password,omitempty"`
 	// ssl_mode, ssl_root_cert and ssl_negotiation are the TLS settings of the
-	// connection; empty keeps the pooler's configured default.
+	// connection. ssl_mode is always set; an empty ssl_root_cert or
+	// ssl_negotiation keeps the pooler's configured default.
 	SslMode        string `protobuf:"bytes,7,opt,name=ssl_mode,json=sslMode,proto3" json:"ssl_mode,omitempty"`
 	SslRootCert    string `protobuf:"bytes,8,opt,name=ssl_root_cert,json=sslRootCert,proto3" json:"ssl_root_cert,omitempty"`
 	SslNegotiation string `protobuf:"bytes,9,opt,name=ssl_negotiation,json=sslNegotiation,proto3" json:"ssl_negotiation,omitempty"`
@@ -3105,7 +3106,7 @@ type GetBackingConnectionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// connection is the external PostgreSQL that serves the tablegroup.
 	Connection *BackingConnection `protobuf:"bytes,1,opt,name=connection,proto3" json:"connection,omitempty"`
-	// managed is set when the tablegroup has no backing connection.
+	// managed is set when the tablegroup is not a foreign tablegroup.
 	Managed       bool `protobuf:"varint,2,opt,name=managed,proto3" json:"managed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

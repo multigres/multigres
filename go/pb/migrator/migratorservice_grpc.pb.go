@@ -76,14 +76,14 @@ type MigratorClient interface {
 	// ReseedReverseLink repairs a degraded EXPORT reverse link: an explicit,
 	// operator-triggered full-copy reseed, addressed by ref (id or name).
 	ReseedReverseLink(ctx context.Context, in *ReseedReverseLinkRequest, opts ...grpc.CallOption) (*ReseedReverseLinkResponse, error)
-	// CreateConnection stores a named source conninfo, shard-scoped.
+	// CreateConnection stores a named source conninfo on the catalog shard.
 	CreateConnection(ctx context.Context, in *CreateConnectionRequest, opts ...grpc.CallOption) (*CreateConnectionResponse, error)
 	// GetConnection returns one connection, addressed by ref (id or name).
 	GetConnection(ctx context.Context, in *GetConnectionRequest, opts ...grpc.CallOption) (*GetConnectionResponse, error)
 	// ListConnections returns every stored connection in full.
 	ListConnections(ctx context.Context, in *ListConnectionsRequest, opts ...grpc.CallOption) (*ListConnectionsResponse, error)
-	// DropConnection removes a connection. Fails if a migration still
-	// references it.
+	// DropConnection removes a connection. Fails if a migration or a foreign
+	// tablegroup still references it.
 	DropConnection(ctx context.Context, in *DropConnectionRequest, opts ...grpc.CallOption) (*DropConnectionResponse, error)
 }
 
@@ -235,14 +235,14 @@ type MigratorServer interface {
 	// ReseedReverseLink repairs a degraded EXPORT reverse link: an explicit,
 	// operator-triggered full-copy reseed, addressed by ref (id or name).
 	ReseedReverseLink(context.Context, *ReseedReverseLinkRequest) (*ReseedReverseLinkResponse, error)
-	// CreateConnection stores a named source conninfo, shard-scoped.
+	// CreateConnection stores a named source conninfo on the catalog shard.
 	CreateConnection(context.Context, *CreateConnectionRequest) (*CreateConnectionResponse, error)
 	// GetConnection returns one connection, addressed by ref (id or name).
 	GetConnection(context.Context, *GetConnectionRequest) (*GetConnectionResponse, error)
 	// ListConnections returns every stored connection in full.
 	ListConnections(context.Context, *ListConnectionsRequest) (*ListConnectionsResponse, error)
-	// DropConnection removes a connection. Fails if a migration still
-	// references it.
+	// DropConnection removes a connection. Fails if a migration or a foreign
+	// tablegroup still references it.
 	DropConnection(context.Context, *DropConnectionRequest) (*DropConnectionResponse, error)
 	mustEmbedUnimplementedMigratorServer()
 }

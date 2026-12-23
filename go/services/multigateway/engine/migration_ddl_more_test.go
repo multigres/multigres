@@ -299,11 +299,6 @@ func TestMigrationDDLHelpers_parseBoolOption(t *testing.T) {
 	}
 }
 
-func TestMigrationDDLHelpers_boolText(t *testing.T) {
-	assert.Equal(t, "t", boolText(true))
-	assert.Equal(t, "f", boolText(false))
-}
-
 func TestMigrationDDLHelpers_defElemValue(t *testing.T) {
 	assert.Equal(t, "", defElemValue(ast.NewDefElem("x", nil)), "nil arg yields empty")
 	assert.Equal(t, "h", defElemValue(defElem("host", "h")), "reads the literal's unescaped value")

@@ -77,7 +77,7 @@ const (
 
 // Manager orchestrates per-user connection pools with a shared admin pool.
 // Each user gets their own RegularPool and ReservedPool that connect directly
-// as that user via trust/peer authentication.
+// as that user, with SCRAM passthrough.
 //
 // The manager uses an atomic snapshot pattern for lock-free reads on the hot path.
 // Most connection requests (for existing users) complete with just an atomic load
@@ -414,9 +414,9 @@ func (m *Manager) buildClientConfig(user, password string) *client.Config {
 // buildUserClientConfig creates a client.Config for a per-user pool dial.
 // When the session carried ClientKey / ServerKey (forwarded via
 // ExecuteOptions.UserAuth), the returned config authenticates to PostgreSQL
-// using those keys. Absent keys fall back to the empty-password path, which
-// only succeeds against a pg_hba.conf that still trusts the local socket for
-// the dialing user — the template's narrow admin-user trust exception.
+// using those keys. Without keys, the admin user authenticates with the
+// admin password; any other user gets an empty password, and pg_hba.conf
+// (scram-sha-256 on every line) refuses the dial.
 func (m *Manager) buildUserClientConfig(user string, clientKey, serverKey []byte) *client.Config {
 	// If SCRAM passthrough keys are present, use them — no password needed.
 	// Otherwise we need a password to authenticate. When the requested user
@@ -721,8 +721,8 @@ func (m *Manager) GetAdminConn(ctx context.Context) (admin.PooledConn, error) {
 
 // GetRegularConn acquires a regular connection for the specified user,
 // optionally carrying SCRAM passthrough keys from the caller's session. Keys
-// may be nil for admin/internal callers that dial via the local-trust line in
-// pg_hba.conf. When non-nil, keys are consumed only when this call triggers
+// may be nil for admin/internal callers, which dial as the admin user with its
+// password. When non-nil, keys are consumed only when this call triggers
 // first-time pool creation for the user; subsequent calls reuse the existing
 // pool regardless of the keys they pass. The caller must call Recycle() on
 // the returned connection to return it to the pool.

@@ -25,7 +25,7 @@ import (
 
 // PoolManager defines the interface for connection pool management.
 // Each user gets their own RegularPool and ReservedPool that connect
-// directly as that user (using trust/peer auth), eliminating the need
+// directly as that user (with SCRAM passthrough), eliminating the need
 // for SET ROLE.
 //
 // This interface is useful for testing components that depend on the manager,
@@ -75,8 +75,8 @@ type PoolManager interface {
 
 	// GetRegularConn acquires a regular connection for the specified user,
 	// optionally carrying SCRAM passthrough keys from the caller's session.
-	// Keys may be nil for admin/internal callers that dial via the
-	// local-trust line in pg_hba.conf. When non-nil, keys are consumed only
+	// Keys may be nil for admin/internal callers, which dial as the admin
+	// user with its password. When non-nil, keys are consumed only
 	// when this call triggers first-time user-pool creation; subsequent
 	// calls reuse the existing pool regardless of the keys they pass.
 	GetRegularConn(ctx context.Context, user string, clientKey, serverKey []byte) (regular.PooledConn, error)

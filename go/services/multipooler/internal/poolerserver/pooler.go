@@ -44,7 +44,7 @@ import (
 //
 // The lifecycle of the pooler is managed by the MultipoolerManager.
 // The connection pool manager (connpoolmanager) handles all database connections,
-// including per-user connection pools with trust/peer authentication.
+// including per-user connection pools that authenticate with SCRAM passthrough.
 type QueryPoolerServer struct {
 	logger      *slog.Logger
 	poolManager connpoolmanager.PoolManager

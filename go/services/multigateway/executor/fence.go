@@ -34,7 +34,8 @@ import (
 // A pooler whose target an operation has fenced refuses new application work
 // with MTF02 before running any of it. The statement's plan, not only its
 // targets, may be stale when a fence lifts (a routing switch, a revert, an
-// unfence): table rules apply when a statement is planned. So the executor
+// unfence): the catalog the statement was planned against may have changed
+// under it. So the executor
 // does not wait for a new leader, which a fenced shard never gets: it waits
 // until the catalog snapshot no longer fences the target that refused it,
 // plans the statement again, and runs it again. A statement in a transaction
