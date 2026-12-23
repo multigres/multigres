@@ -45,6 +45,15 @@ func TestServingHoldNaming(t *testing.T) {
 		})
 	}
 
+	// A value outside the set reaches logs as "invalid" rather than a bare
+	// number, and says nothing to a client: a hold nobody declared cannot
+	// explain a refusal, so the gate falls back to the serving status.
+	t.Run("an unknown hold names itself and claims nothing", func(t *testing.T) {
+		unknown := ServingHold(len(holds) + 99)
+		assert.Equal(t, "invalid", unknown.String())
+		assert.Empty(t, unknown.Reason())
+	})
+
 	t.Run("reasons are distinct", func(t *testing.T) {
 		seen := map[string]ServingHold{}
 		for _, h := range holds {
