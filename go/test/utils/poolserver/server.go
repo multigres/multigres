@@ -44,7 +44,11 @@
 // immediately bindable by child processes without any extra Release step.
 //
 // When the test completes, it calls Return so the server removes the port from
-// its registry and the number becomes available for future allocations.
+// its registry and the number becomes available for future allocations. A
+// client returns a port only once nothing is listening on it, because the
+// process that was given the port may outlive the test that allocated it; the
+// server also reclaims every port a client still holds when that client
+// disconnects.
 //
 // # Usage
 //

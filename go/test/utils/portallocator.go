@@ -36,6 +36,10 @@ var (
 	warnNoPool sync.Once          // prints the "no pool server" warning at most once
 )
 
+// releaser frees allocated ports once nothing is listening on them. See
+// portReleaser for why a port is not freed the moment its test finishes.
+var releaser = newPortReleaser()
+
 const (
 	poolConnectRetries = 10
 	poolConnectDelay   = 500 * time.Millisecond
@@ -81,8 +85,9 @@ func getPoolClient() *poolserver.Client {
 // in-process behaviour: the OS assigns a free port via net.Listen(":0") and
 // the port is tracked in a process-local cache to prevent duplicates.
 //
-// Ports are automatically released from the cache (and returned to the pool
-// server, if in use) when the test completes via t.Cleanup.
+// Ports are released from the cache (and returned to the pool server, if in
+// use) from t.Cleanup, but only once nothing is listening on them: a test may
+// hand its port to a process that outlives it. See portReleaser.
 func GetFreePort(t *testing.T) int {
 	t.Helper()
 	if client := getPoolClient(); client != nil {
@@ -104,11 +109,15 @@ func getFreePortFromPool(t *testing.T, client *poolserver.Client) int {
 	// this process (belt-and-suspenders; the server already guarantees this).
 	portCache.Store(port, true)
 
+	// Hand the port back only once nothing is listening on it. The process
+	// that was given this port may outlive the test that allocated it.
 	t.Cleanup(func() {
-		portCache.Delete(port)
-		if err := client.ReturnPort(port); err != nil {
-			t.Logf("warning: failed to return port %d to pool server: %v", port, err)
-		}
+		releaser.release(port, func() {
+			portCache.Delete(port)
+			if err := client.ReturnPort(port); err != nil {
+				warnHeldPort(port, err)
+			}
+		})
 	})
 
 	return port
@@ -132,7 +141,7 @@ func getFreePortLocal(t *testing.T) int {
 	for {
 		// Probe the wildcard address, which is what the services under test
 		// bind. A port that is only free on the loopback address is of no use
-		// to them.
+		// to them — see portIsFree.
 		//nolint:gosec // G102: deliberate, for the reason above.
 		lis, err := net.Listen("tcp", ":0")
 		if err != nil {
@@ -147,7 +156,7 @@ func getFreePortLocal(t *testing.T) int {
 			// Successfully claimed this port
 			lis.Close()
 			t.Cleanup(func() {
-				portCache.Delete(port)
+				releaser.release(port, func() { portCache.Delete(port) })
 			})
 			return port
 		}
