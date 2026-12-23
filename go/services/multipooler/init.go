@@ -117,6 +117,11 @@ type Multipooler struct {
 	// Zero keeps the built-in default (see health_provider.go). Lower values let
 	// tests detect a frozen pooler quickly instead of waiting the full window.
 	healthStreamStalenessTimeout viperutil.Value[time.Duration]
+	// standbyStuckDivergenceThreshold overrides how long a standby must stay
+	// unable to stream from the recorded leader before the monitor concludes its
+	// WAL diverged. Zero keeps the built-in default. Lower values let tests reach
+	// the verdict without waiting the full window.
+	standbyStuckDivergenceThreshold viperutil.Value[time.Duration]
 	// migrationTargetAdvertiseHost/Port is the gateway address advertised to an
 	// external source in the EXPORT-direction reverse subscription's CONNECTION.
 	// It must point at the multigateway, whose replication=database tunnel
@@ -289,6 +294,11 @@ func NewMultipooler(telemetry *telemetry.Telemetry, reg *viperutil.Registry, res
 			FlagName: "health-stream-staleness-timeout",
 			Dynamic:  false,
 		}),
+		standbyStuckDivergenceThreshold: viperutil.Configure(reg, "standby-stuck-divergence-threshold", viperutil.Options[time.Duration]{
+			Default:  0,
+			FlagName: "standby-stuck-divergence-threshold",
+			Dynamic:  false,
+		}),
 		migrationTargetAdvertiseHost: viperutil.Configure(reg, "migration-target-advertise-host", viperutil.Options[string]{
 			Default:  "",
 			FlagName: "migration-target-advertise-host",
@@ -417,6 +427,7 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 	flags.Int("pg-port", mp.pgPort.Default(), "PostgreSQL port number")
 	flags.Int("heartbeat-interval-milliseconds", mp.heartbeatIntervalMs.Default(), "interval in milliseconds between heartbeat writes")
 	flags.Duration("health-stream-staleness-timeout", mp.healthStreamStalenessTimeout.Default(), "staleness window advertised to the gateway health stream; 0 keeps the built-in default")
+	flags.Duration("standby-stuck-divergence-threshold", mp.standbyStuckDivergenceThreshold.Default(), "how long a standby must stay unable to stream from the recorded leader before its WAL is treated as diverged; 0 keeps the built-in default")
 	flags.String("migration-target-advertise-host", mp.migrationTargetAdvertiseHost.Default(), "gateway address advertised to an external source in the Migrator EXPORT-direction reverse subscription (must be a multigateway reachable from the source, not this pooler's cluster-internal hostname); required for EXPORT")
 	flags.Int("migration-target-advertise-port", mp.migrationTargetAdvertisePort.Default(), "Postgres-facing port paired with --migration-target-advertise-host; 0 selects the gateway's default Postgres protocol port")
 	flags.Int("replication-stats-poll-interval-milliseconds", mp.replicationStatsPollIntervalMs.Default(), "interval in milliseconds between logical-replication connection metrics polls")
@@ -447,6 +458,7 @@ func (mp *Multipooler) RegisterFlags(flags *pflag.FlagSet) {
 		mp.pgPort,
 		mp.heartbeatIntervalMs,
 		mp.healthStreamStalenessTimeout,
+		mp.standbyStuckDivergenceThreshold,
 		mp.migrationTargetAdvertiseHost,
 		mp.migrationTargetAdvertisePort,
 		mp.replicationStatsPollIntervalMs,
@@ -697,20 +709,21 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 
 	logger.InfoContext(startCtx, "initializing MultipoolerManager")
 	poolerManager, err := manager.NewMultipoolerManager(logger, multipooler, &manager.Config{
-		SocketFilePath:                 socketFilePath,
-		TopoClient:                     mp.ts,
-		HeartbeatIntervalMs:            mp.heartbeatIntervalMs.Get(),
-		HealthStreamStalenessTimeout:   mp.healthStreamStalenessTimeout.Get(),
-		MigrationTargetAdvertiseHost:   mp.migrationTargetAdvertiseHost.Get(),
-		MigrationTargetAdvertisePort:   mp.migrationTargetAdvertisePort.Get(),
-		ReplicationStatsPollIntervalMs: mp.replicationStatsPollIntervalMs.Get(),
-		SchemaTokenInterval:            mp.schemaTokenInterval.Get(),
-		PgctldAddr:                     mp.pgctldAddr.Get(),
-		ConsensusEnabled:               consensusEnabled,
-		ConnPoolConfig:                 mp.connPoolConfig,
-		WALCommandWrappers:             mp.walCommandWrappers.Get(),
-		BackendVpidTrackingEnabled:     mp.backendVpidTrackingEnabled.Get() && !unmanaged,
-		SlotBasedReplicationEnabled:    mp.slotBasedReplicationEnabled.Get,
+		SocketFilePath:                  socketFilePath,
+		TopoClient:                      mp.ts,
+		HeartbeatIntervalMs:             mp.heartbeatIntervalMs.Get(),
+		HealthStreamStalenessTimeout:    mp.healthStreamStalenessTimeout.Get(),
+		StandbyStuckDivergenceThreshold: mp.standbyStuckDivergenceThreshold.Get(),
+		MigrationTargetAdvertiseHost:    mp.migrationTargetAdvertiseHost.Get(),
+		MigrationTargetAdvertisePort:    mp.migrationTargetAdvertisePort.Get(),
+		ReplicationStatsPollIntervalMs:  mp.replicationStatsPollIntervalMs.Get(),
+		SchemaTokenInterval:             mp.schemaTokenInterval.Get(),
+		PgctldAddr:                      mp.pgctldAddr.Get(),
+		ConsensusEnabled:                consensusEnabled,
+		ConnPoolConfig:                  mp.connPoolConfig,
+		WALCommandWrappers:              mp.walCommandWrappers.Get(),
+		BackendVpidTrackingEnabled:      mp.backendVpidTrackingEnabled.Get() && !unmanaged,
+		SlotBasedReplicationEnabled:     mp.slotBasedReplicationEnabled.Get,
 		// pgBackRest TLS certificate paths for connecting to primary's pgBackRest server
 		PgBackRestCertFile: adopted.pgBackRestCertFile,
 		PgBackRestKeyFile:  adopted.pgBackRestKeyFile,

@@ -1503,6 +1503,11 @@ func (pm *MultipoolerManager) restartPostgresAsStandby(ctx context.Context, stat
 		return mterrors.Wrap(err, "failed to restart as standby")
 	}
 
+	// Fresh instance, and this node is a standby again from here on. The demote
+	// caller marks suspected divergence right after, which closes the
+	// stuck-standby gate anyway, but the resign caller does not.
+	pm.resetStandbyStuckDebounce()
+
 	// Reopen connections after restart
 	pm.reopenConnections(ctx)
 

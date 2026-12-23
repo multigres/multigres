@@ -2540,6 +2540,135 @@ func TestStartPostgres_MarksSuspectedDivergenceAfterCrashRecovery(t *testing.T) 
 	}
 }
 
+// TestBringingPostgresUpResetsStandbyStuckDebounce covers the invariant that
+// bringing postgres back up starts the diverged-standby debounce over.
+//
+// standbyStuckSince measures one continuous stretch of not streaming from the
+// recorded leader. A restore replaces the data directory and a start replaces
+// the instance, so neither can inherit that stretch: the node has to find the
+// leader again from scratch. Without the reset, a standby that had been
+// not-streaming for longer than the threshold before the restore is already
+// over budget when it comes back, and the very next monitor tick marks it
+// diverged — a node held DRAINING for a wait that finished before it existed.
+func TestBringingPostgresUpResetsStandbyStuckDebounce(t *testing.T) {
+	// Older than any threshold, so a surviving value trips divergence at once.
+	stale := time.Now().Add(-time.Hour).UnixNano()
+
+	t.Run("start", func(t *testing.T) {
+		pm := newTestManager(t)
+		pm.pgctldClient = &mockPgctldClient{startResponse: &pgctldpb.StartResponse{}}
+		pm.standbyStuckSince.Store(stale)
+
+		lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+		require.NoError(t, err)
+		defer pm.actionLock.Release(lockCtx)
+
+		require.NoError(t, pm.startPostgres(lockCtx))
+		assert.Zero(t, pm.standbyStuckSince.Load(), "a started instance must not inherit the old instance's stuck time")
+	})
+
+	t.Run("restore", func(t *testing.T) {
+		pm := newTestManager(t)
+		pm.pgctldClient = &mockPgctldClient{}
+		pm.standbyStuckSince.Store(stale)
+
+		require.NoError(t, pm.startPostgreSQLAfterRestore(t.Context(), "backup-1"))
+		assert.Zero(t, pm.standbyStuckSince.Load(), "a restored data directory must not inherit the old instance's stuck time")
+	})
+
+	// The demote and resign paths. The demote caller marks suspected divergence
+	// straight after, which closes the stuck-standby gate, but the resign caller
+	// does not, so this restart has to clear the clock itself.
+	t.Run("restart as standby", func(t *testing.T) {
+		pm, _, _ := newRestartAsStandbyTestManager(t, newStandbyRestartQueryService(), "")
+		pm.standbyStuckSince.Store(stale)
+
+		lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+		require.NoError(t, err)
+		defer pm.actionLock.Release(lockCtx)
+
+		require.NoError(t, pm.restartPostgresAsStandby(lockCtx, &demotionState{isReadOnly: false}))
+		assert.Zero(t, pm.standbyStuckSince.Load(), "a demoted or resigned node must not inherit its pre-leadership stuck time")
+	})
+
+	t.Run("post-rewind restart", func(t *testing.T) {
+		pm, _, _ := newRestartAsStandbyTestManager(t, newStandbyRestartQueryService(), "")
+		pm.standbyStuckSince.Store(stale)
+
+		require.NoError(t, restartAsStandbyNoRewindForTest(t, pm, "source-host", 5433))
+		assert.Zero(t, pm.standbyStuckSince.Load(), "the node the rewind just repaired must not be re-marked on stale stuck time")
+	})
+}
+
+// newStandbyRestartQueryService answers the handful of queries the
+// restart-as-standby paths run after pgctld brings postgres back: the
+// connection probe, the recovery-mode check and the conninfo reload.
+func newStandbyRestartQueryService() *mock.QueryService {
+	qs := mock.NewQueryService()
+	qs.AddQueryPattern("SELECT 1", mock.MakeQueryResult([]string{"?column?"}, [][]any{{1}}))
+	qs.AddQueryPattern("SELECT pg_is_in_recovery", mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{true}}))
+	qs.AddQueryPattern("ALTER SYSTEM SET primary_conninfo", mock.MakeQueryResult([]string{}, [][]any{}))
+	qs.AddQueryPatternOnce("pg_conf_load_time", mock.MakeQueryResult([]string{"date_part"}, [][]any{{"1704067200"}}))
+	qs.AddQueryPattern("SELECT pg_reload_conf", mock.MakeQueryResult([]string{"pg_reload_conf"}, [][]any{{true}}))
+	qs.AddQueryPattern("pg_conf_load_time", mock.MakeQueryResult([]string{"date_part"}, [][]any{{"1704067201"}}))
+	return qs
+}
+
+// TestResetStandbyStuckDebounceStillDetectsDivergence is the counterpart to
+// TestBringingPostgresUpResetsStandbyStuckDebounce: the reset must postpone a
+// divergence verdict, not suppress it.
+//
+// The first observation after a reset has to re-arm the timer from scratch and
+// report "not stuck" — a surviving stale value would report stuck immediately,
+// which is the bug. The next observation past the threshold must then still
+// conclude divergence, so a standby that really cannot stream is caught one
+// full window after the node comes up.
+func TestResetStandbyStuckDebounceStillDetectsDivergence(t *testing.T) {
+	recordedID := &clustermetadatapb.ID{
+		Component: clustermetadatapb.ID_MULTIPOOLER,
+		Cell:      "zone1",
+		Name:      "primary-pooler",
+	}
+	seedRP := &clustermetadatapb.ReplicationPrimary{
+		Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
+			RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5},
+			LeaderId:   recordedID,
+		}},
+		Primary: &clustermetadatapb.PoolerAddress{Id: recordedID, Host: "primary.example.com", PostgresPort: 5432},
+	}
+
+	cols := []string{"replay_lsn", "receive_lsn", "is_paused", "pause_state", "xact_time", "conninfo", "wal_receiver_status", "last_msg_receive_time", "wal_receiver_status_interval", "wal_receiver_timeout"}
+	notStreaming := [][]any{{"0/5000000", "0/5000000", "f", "not paused", "2025-01-15 12:00:00+00", "", "", nil, nil, nil}}
+
+	mockQueryService := mock.NewQueryService()
+	mockQueryService.AddQueryPattern("pg_last_wal_replay_lsn", mock.MakeQueryResult(cols, notStreaming))
+
+	pm, _ := setupManagerWithMockDB(t, mockQueryService, &fakeRuleStore{pos: makeRulePosition(0)})
+	// A threshold this short makes the second observation cross it without a
+	// sleep, so the test asserts ordering rather than racing a wall clock.
+	pm.config.StandbyStuckDivergenceThreshold = time.Nanosecond
+	pm.leaderReachableFn = func(string, int32) bool { return true }
+
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test-seed")
+	require.NoError(t, err)
+	require.NoError(t, pm.consensusMgr.RecordTermPrimary(lockCtx, seedRP))
+	pm.actionLock.Release(lockCtx)
+
+	connInfo, err := parseAndRedactPrimaryConnInfo("host=primary.example.com port=5432 user=replicator")
+	require.NoError(t, err)
+	state := postgresState{connInfo: connInfo}
+
+	pm.standbyStuckSince.Store(time.Now().Add(-time.Hour).UnixNano())
+	pm.resetStandbyStuckDebounce()
+
+	assert.False(t, pm.standbyStuckDiverged(t.Context(), state),
+		"the first observation after a bring-up must re-arm the timer, not inherit the old verdict")
+	assert.NotZero(t, pm.standbyStuckSince.Load(), "and it must arm the timer rather than leave it unset")
+
+	assert.True(t, pm.standbyStuckDiverged(t.Context(), state),
+		"a standby that stays unable to stream must still be marked once the window elapses")
+}
+
 // TestDiscoverPostgresState_SeedsConnectionBudget covers the Status →
 // SeedConnectionBudget translation: reported reserved GUCs (including a
 // legitimate zero) carry through, absent ones become -1 (unknown), an
