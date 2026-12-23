@@ -160,37 +160,58 @@ func (p *ParseState) coerceParamHook(param *ast.Param, targetTypeId Oid, _ int32
 }
 
 // CheckVariableParameters verifies, after analysis in variable mode, that
-// every Param in the tree agrees with the parameter type finally deduced -
-// parse_param.c:268 (check_variable_parameters). Some Params might still
-// be UNKNOWN, if there wasn't anything to force their coercion, and yet
-// other instances seen later might have gotten coerced: "$1 IS NULL AND
-// $1 = 1" leaves the first $1 unknown while the second deduces int4.
+// every Param in an analyzed expression agrees with the parameter type
+// finally deduced. It is check_variable_parameters (parse_param.c:268) for a
+// standalone expression, where upstream's takes a whole Query; statement
+// analysis ([ParseAnalyzeVarparams]) runs the Query form itself. Some
+// Params might still be UNKNOWN, if there wasn't anything to force their
+// coercion, and yet other instances seen later might have gotten coerced:
+// "$1 IS NULL AND $1 = 1" leaves the first $1 unknown while the second
+// deduces int4.
 //
 // As upstream notes, this intentionally does not check that every
 // parameter got a non-UNKNOWN type; the Parse-message handler does that
-// over [ParseState.ParamTypes] (postgres.c exec_parse_message), and the
-// target-list rule that resolves a bare "$1" to text is statement-level
-// analysis. Both belong to the caller.
+// over [ParseState.ParamTypes] (postgres.c exec_parse_message).
 func (p *ParseState) CheckVariableParameters(expr ast.Node) error {
-	// If numParams is zero then no Params were generated, so no work.
-	if len(p.paramTypes) == 0 {
-		return nil
-	}
 	return recoverErr(func() {
-		walkExpr(expr, func(n ast.Node) bool {
-			param, ok := n.(*ast.Param)
-			if !ok || param.Paramkind != ast.PARAM_EXTERN {
-				return true
-			}
+		// If numParams is zero then no Params were generated, so no work
+		if len(p.paramTypes) > 0 {
+			walkExpr(expr, p.checkParameterResolutionWalker)
+		}
+	})
+}
+
+// checkVariableParameters checks for consistent assignment of variable
+// parameters after completion of parsing - parse_param.c:268
+// (check_variable_parameters).
+func (p *ParseState) checkVariableParameters(query *ast.Query) {
+	// If numParams is zero then no Params were generated, so no work
+	if len(p.paramTypes) > 0 {
+		queryTreeWalker(query, p.checkParameterResolutionWalker)
+	}
+}
+
+// checkParameterResolutionWalker is the walker for checkVariableParameters
+// - parse_param.c:286 (check_parameter_resolution_walker). It follows this
+// package's walker convention: walkExpr and queryTreeWalker call it on
+// every node and descend themselves, so it returns true to continue.
+// Upstream's walker also recurses into a Query, an RTE subquery or a
+// not-yet-planned sublink subquery; analysis produces neither yet.
+func (p *ParseState) checkParameterResolutionWalker(node ast.Node) bool {
+	if param, ok := node.(*ast.Param); ok {
+		if param.Paramkind == ast.PARAM_EXTERN {
 			paramno := param.Paramid
-			if paramno <= 0 || paramno > len(p.paramTypes) { // shouldn't happen, but...
+
+			if paramno <= 0 || // shouldn't happen, but...
+				paramno > len(p.paramTypes) {
 				ereport(mterrors.PgSSUndefinedParameter, "there is no parameter $%d", paramno)
 			}
+
 			if param.Paramtype != p.paramTypes[paramno-1] {
 				ereport(mterrors.PgSSAmbiguousParameter,
 					"could not determine data type of parameter $%d", paramno)
 			}
-			return true
-		})
-	})
+		}
+	}
+	return true
 }

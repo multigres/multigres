@@ -215,6 +215,11 @@ const (
 	PgDefaultSuperuserReservedConnections = 3
 	PgDefaultReservedConnections          = 0
 
+	// PgMaxTupleAttributeNumber is PostgreSQL's MaxTupleAttributeNumber
+	// (htup_details.h:34): the most columns a tuple, and so a query's target
+	// list, can have.
+	PgMaxTupleAttributeNumber = 1664
+
 	// DefaultSlowQueryThreshold is the duration after which a query is logged at WARN level.
 	DefaultSlowQueryThreshold = 1 * time.Second
 

@@ -28,7 +28,128 @@ package analyze
 
 import (
 	"github.com/multigres/multigres/go/common/parser/ast"
+	"github.com/multigres/multigres/go/common/parser/pgoid"
+	"github.com/multigres/multigres/go/common/pgeval/pgerror"
 )
+
+// transformTargetEntry transforms any ordinary "expression-type" node into
+// a targetlist entry - parse_target.c:75. This is exported upstream so that
+// parse_clause.c can generate targetlist entries for ORDER/GROUP BY items
+// that are not already in the targetlist.
+//
+// node is the (untransformed) parse tree for the value expression; expr is
+// the transformed expression, or nil if the caller didn't do it yet;
+// colname is the column name to be assigned, or "" if none yet set (the
+// grammar rejects a zero-length identifier, so "" stands in for upstream's
+// NULL); resjunk is true if the target should be marked resjunk, ie, it is
+// not wanted in the final projected tuple.
+func (p *ParseState) transformTargetEntry(node, expr ast.Node, exprKind ParseExprKind,
+	colname string, resjunk bool,
+) *ast.TargetEntry {
+	// Transform the node if caller didn't do it already
+	if expr == nil {
+		// If it's a SetToDefault node and we should allow that, pass it
+		// through unmodified. (transformExpr will throw the appropriate
+		// error if we're disallowing it.)
+		if _, ok := node.(*ast.SetToDefault); ok && exprKind == EXPR_KIND_UPDATE_SOURCE {
+			expr = node
+		} else {
+			expr = p.transformExpr(node, exprKind)
+		}
+	}
+
+	if colname == "" && !resjunk {
+		// Generate a suitable column name for a column without any explicit
+		// 'AS ColumnName' clause.
+		colname = FigureColname(node)
+	}
+
+	resno := ast.AttrNumber(p.nextResno)
+	p.nextResno++
+	return makeTargetEntry(expr, resno, colname, resjunk)
+}
+
+// transformTargetList turns a list of ResTarget's into a list of
+// TargetEntry's - parse_target.c:121.
+//
+// This code acts mostly the same for SELECT, UPDATE, or RETURNING lists;
+// the main thing is to transform the given expressions (the "val" fields).
+// The exprKind parameter distinguishes these cases when necessary.
+// (Upstream also attaches the resjunk items of an UPDATE multiassignment,
+// p_multiassign_exprs; UPDATE is not ported.)
+func (p *ParseState) transformTargetList(targetlist *ast.NodeList, exprKind ParseExprKind) []*ast.TargetEntry {
+	var pTarget []*ast.TargetEntry
+
+	// Expand "something.*" in SELECT and RETURNING, but not UPDATE
+	expandStar := exprKind != EXPR_KIND_UPDATE_SOURCE
+
+	if targetlist == nil {
+		return pTarget
+	}
+	for _, item := range targetlist.Items {
+		res, ok := item.(*ast.ResTarget)
+		if !ok {
+			pgerror.Elogf("unrecognized node type: %s", nodeTypeName(item))
+		}
+
+		// Check for "something.*". Depending on the complexity of the
+		// "something", the star could appear as the last field in
+		// ColumnRef, or as the last indirection item in A_Indirection.
+		if expandStar {
+			switch val := res.Val.(type) {
+			case *ast.ColumnRef:
+				if _, star := llast(val.Fields).(*ast.A_Star); star {
+					// It is something.*, expand into multiple items
+					pTarget = append(pTarget, p.expandColumnRefStar(val, true)...)
+					continue
+				}
+			case *ast.A_Indirection:
+				if _, star := llast(val.Indirection).(*ast.A_Star); star {
+					// It is something.*, expand into multiple items
+					pTarget = append(pTarget, p.expandIndirectionStar(val, true, exprKind)...)
+					continue
+				}
+			}
+		}
+
+		// Not "something.*", or we want to treat that as a plain whole-row
+		// variable, so transform as a single expression
+		pTarget = append(pTarget, p.transformTargetEntry(res.Val, nil, exprKind, res.Name, false))
+	}
+
+	return pTarget
+}
+
+// expandColumnRefStar transforms foo.* into a list of expressions or
+// targetlist entries - parse_target.c:1120 (ExpandColumnRefStar). Not
+// ported: expansion needs a range table. A star is a column reference, and
+// is rejected as column references are.
+func (p *ParseState) expandColumnRefStar(_ *ast.ColumnRef, _ bool) []*ast.TargetEntry {
+	unsupported("ColumnRef expressions are not supported by the gateway evaluation engine")
+	return nil
+}
+
+// expandIndirectionStar transforms foo.* into a list of expressions or
+// targetlist entries - parse_target.c:1345 (ExpandIndirectionStar). Not
+// ported: the indirection it expands is rejected as A_Indirection
+// expressions are.
+func (p *ParseState) expandIndirectionStar(_ *ast.A_Indirection, _ bool, _ ParseExprKind) []*ast.TargetEntry {
+	unsupported("A_Indirection expressions are not supported by the gateway evaluation engine")
+	return nil
+}
+
+// resolveTargetListUnknowns converts any unknown-type targetlist entries
+// to type text - parse_target.c:288. We do this after we've exhausted all
+// other ways of identifying the output column types of a query.
+func (p *ParseState) resolveTargetListUnknowns(targetlist []*ast.TargetEntry) {
+	for _, tle := range targetlist {
+		restype := exprType(tle.Expr)
+		if restype == pgoid.UNKNOWNOID {
+			tle.Expr = expression(p.coerceType(tle.Expr, restype, pgoid.TEXTOID, -1,
+				ast.COERCION_IMPLICIT, ast.COERCE_IMPLICIT_CAST, -1))
+		}
+	}
+}
 
 // FigureColname chooses the output column name for an unaliased target
 // list expression - parse_target.c:1704. It inspects the raw (unanalyzed)

@@ -42,6 +42,12 @@
 // payload until a coercion runs the target type's input function on it,
 // exactly as upstream.
 //
+// [ParseAnalyzeFixedparams] and [ParseAnalyzeVarparams] are statement-level
+// analysis (analyze.c:104, :144): they turn a raw statement into a Query. Today that covers a SELECT without
+// FROM, whose target list and WHERE clause are analyzed as above and whose
+// unknown-type output columns resolve to text (parse_target.c:288), and a
+// utility statement, which is wrapped in a CMD_UTILITY Query untransformed.
+//
 // Overload resolution is the upstream algorithm in full: the exact-match
 // shortcut, the type-coercion-request interpretation of typename(x), the
 // candidate shortlist by implicit coercibility (parse_func.c
@@ -61,7 +67,9 @@
 // so a caller can route the statement to PostgreSQL instead:
 //
 //   - column references, subqueries, row constructors and anything else
-//     that needs a relation context;
+//     that needs a relation context, and so a FROM clause and every other
+//     SELECT clause (WITH, GROUP BY, HAVING, ORDER BY, DISTINCT, LIMIT,
+//     WINDOW, row locking), VALUES, set operations and the DML statements;
 //   - aggregate, window and set-returning calls;
 //   - COLLATE and collation assignment (parse_collate.c);
 //   - type modifiers such as numeric(10,2) (typmodin functions);
@@ -90,20 +98,32 @@ import (
 
 // ParseState is the per-statement state of analysis - parse_node.h:180.
 // Upstream's struct carries the range table, namespace and many flags;
-// only what expression analysis needs exists here, which today is the
-// parameter-type state of parse_param.c. A ParseState is not safe for
-// concurrent use.
+// only what the ported analysis needs exists here: the parameter-type
+// state of parse_param.c and the statement-level fields a FROM-less SELECT
+// uses. A ParseState is not safe for concurrent use.
 type ParseState struct {
 	paramTypes []Oid
 	paramMode  paramMode
+
+	// exprKind is p_expr_kind: what kind of expression is being parsed.
+	exprKind ParseExprKind
+	// nextResno is p_next_resno: the next targetlist resno to assign.
+	nextResno int
+	// resolveUnknowns is p_resolve_unknowns: resolve unknown-type SELECT
+	// output columns as type text.
+	resolveUnknowns bool
 }
 
 // NewParseState returns a state with no parameter types declared: a $n
 // reference is then "there is no parameter $n", as in upstream without a
 // paramref hook. See [ParseState.SetFixedParameters] and
-// [ParseState.SetVariableParameters].
+// [ParseState.SetVariableParameters]. The defaults are make_parsestate's
+// (parse_node.c:39).
 func NewParseState() *ParseState {
-	return &ParseState{}
+	return &ParseState{
+		nextResno:       1,
+		resolveUnknowns: true,
+	}
 }
 
 // TransformExpr analyzes a raw expression into a typed one - parse_expr.c:120.
@@ -144,6 +164,23 @@ func FormatTypeBe(typeOid Oid) string {
 // recoverErr runs fn and converts an ereport into the returned error.
 func recoverErr(fn func()) error {
 	return pgerror.Recover(fn)
+}
+
+// transformExpr analyzes a raw expression of the given kind -
+// parse_expr.c:120. The exported [ParseState.TransformExpr] analyzes a
+// standalone expression and leaves the kind EXPR_KIND_NONE.
+func (p *ParseState) transformExpr(expr ast.Node, exprKind ParseExprKind) ast.Node {
+	// Save and restore identity of expression type we're parsing.
+	if exprKind == EXPR_KIND_NONE {
+		pgerror.Elogf("transformExpr called with EXPR_KIND_NONE")
+	}
+	svExprKind := p.exprKind
+	p.exprKind = exprKind
+
+	result := p.transformExprRecurse(expr)
+
+	p.exprKind = svExprKind
+	return result
 }
 
 // transformExprRecurse dispatches on the raw node kind - parse_expr.c:138.

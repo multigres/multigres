@@ -78,6 +78,7 @@ const (
 	PgSSWrongObjectType       = "42809" // wrong_object_type
 	PgSSCannotCoerce          = "42846" // cannot_coerce
 	PgSSTooManyArguments      = "54023" // too_many_arguments
+	PgSSTooManyColumns        = "54011" // too_many_columns
 )
 
 // NewQueryCanceled creates a PgDiagnostic for an explicit cancel request
