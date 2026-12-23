@@ -159,8 +159,8 @@ func (env *tableGroupTestEnv) queriesMatching(substr string) []string {
 	return out
 }
 
-// backingDSN is a usable dsn for the catalog database of these tests.
-const backingDSN = "host=db.example.com port=5432 dbname=" + testTableGroupDB + " user=app password=secret"
+// foreignDSN is a usable dsn for the catalog database of these tests.
+const foreignDSN = "host=db.example.com port=5432 dbname=" + testTableGroupDB + " user=app password=secret"
 
 // expectConnection registers the lookup of a connection by name: the connection a libpq string
 // names, completed, as CREATE CONNECTION stores it, with no owner.
@@ -198,7 +198,7 @@ func (env *tableGroupTestEnv) expectConnectionServes(name, state string) {
 var connectionTableGroupPattern = "^" + regexp.QuoteMeta(selectConnectionTableGroupSQL) + "$"
 
 // connectionLookupPattern matches the read of a connection by name.
-var connectionLookupPattern = "^" + regexp.QuoteMeta(selectBackingConnectionSQL) + "$"
+var connectionLookupPattern = "^" + regexp.QuoteMeta(selectForeignConnectionSQL) + "$"
 
 func (env *tableGroupTestEnv) expectPrimary() {
 	env.expect("SELECT pg_is_in_recovery", []string{"pg_is_in_recovery"}, [][]any{{"f"}})
@@ -347,7 +347,7 @@ func TestCreateTableGroup_ExistingActive(t *testing.T) {
 				env.expectPrimary()
 				env.expectLock()
 				if tc.requested != "" {
-					env.expectConnection(11, backingDSN)
+					env.expectConnection(11, foreignDSN)
 				}
 				env.nameTakenBy(testTableGroupID, tableGroupStateActive, tc.existing)
 
@@ -362,7 +362,7 @@ func TestCreateTableGroup_ExistingActive(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.expectPrimary()
 		env.expectLock()
-		env.expectConnection(11, backingDSN)
+		env.expectConnection(11, foreignDSN)
 		env.nameTakenBy(testTableGroupID, tableGroupStateActive, "src")
 
 		_, alreadyExists, err := env.createAs(t, "external", "src", true)
@@ -594,7 +594,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.expectPrimary()
 		env.expectLock()
-		env.expectConnection(11, backingDSN)
+		env.expectConnection(11, foreignDSN)
 		env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 		env.expect("INSERT INTO multigres.shard", nil, nil)
 		env.expect("INSERT INTO multigres.foreign_tablegroup", nil, nil)
@@ -611,7 +611,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 		// locked against a concurrent delete until the foreign_tablegroup row that references
 		// it is written.
 		assert.Contains(t, env.queries[2], "FROM multigres.catalog_state FOR UPDATE")
-		assert.Equal(t, selectBackingConnectionSQL, env.queries[3])
+		assert.Equal(t, selectForeignConnectionSQL, env.queries[3])
 		assert.True(t, strings.HasSuffix(env.queries[3], "FOR KEY SHARE"))
 		assert.Equal(t, []any{"src"}, env.args[3])
 		// No other tablegroup is on the connection.
@@ -637,7 +637,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 				env.expectPrimary()
 				env.expectLock()
 				env.expectConnectionServes("other", state)
-				env.expectConnection(11, backingDSN)
+				env.expectConnection(11, foreignDSN)
 				_, err := env.pm.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
 					Name: "external", Connection: "src", IfNotExists: true,
 				})
@@ -660,7 +660,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 				env.expectPrimary()
 				env.expectLock()
 				register(env)
-				env.expectConnection(11, backingDSN)
+				env.expectConnection(11, foreignDSN)
 				_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "the connection's tablegroup")
@@ -754,7 +754,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 				env.expect(connectionLookupPattern, []string{"connection_id", "owner_role", "conninfo"}, [][]any{{"not a number", "", ""}})
 			},
 			"the ownership check fails": func(env *tableGroupTestEnv) {
-				env.expectConnectionOwnedBy(11, "owner", backingDSN)
+				env.expectConnectionOwnedBy(11, "owner", foreignDSN)
 				env.qs.AddQueryPatternWithError(regexp.QuoteMeta(migration.ConnectionUseDeniedSQL), errors.New("pg_has_role failed"))
 			},
 		} {
@@ -779,7 +779,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 			env := newCatalogTestEnv(t)
 			env.expectPrimary()
 			env.expectLock()
-			env.expectConnection(11, backingDSN)
+			env.expectConnection(11, foreignDSN)
 			env.nameTakenBy(testTableGroupID, tableGroupStateActive, "src")
 			_, err := env.pm.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
 				Name: "external", Connection: "src", IfNotExists: true,
@@ -799,7 +799,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 				env := newCatalogTestEnv(t)
 				env.expectPrimary()
 				env.expectLock()
-				env.expectConnection(11, backingDSN)
+				env.expectConnection(11, foreignDSN)
 				register(env)
 				env.nameTakenBy(testTableGroupID, tableGroupStateCreating, "src")
 				_, err := env.pm.CreateForeignTableGroup(t.Context(), foreign())
@@ -839,7 +839,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 			env := newCatalogTestEnv(t)
 			env.expectPrimary()
 			env.expectLock()
-			env.expectConnectionOwnedBy(11, "owner", backingDSN)
+			env.expectConnectionOwnedBy(11, "owner", foreignDSN)
 			env.expect(regexp.QuoteMeta(migration.ConnectionUseDeniedSQL), []string{"?column?"}, nil)
 			env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 			env.expect("INSERT INTO multigres.shard", nil, nil)
@@ -860,7 +860,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 				env := newCatalogTestEnv(t)
 				env.expectPrimary()
 				env.expectLock()
-				env.expectConnectionOwnedBy(11, tc.owner, backingDSN)
+				env.expectConnectionOwnedBy(11, tc.owner, foreignDSN)
 				env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 				env.expect("INSERT INTO multigres.shard", nil, nil)
 				env.expect("INSERT INTO multigres.foreign_tablegroup", nil, nil)
@@ -895,7 +895,7 @@ func TestCreateForeignTableGroup(t *testing.T) {
 					env.expectPrimary()
 					env.expectLock()
 					if tc.requested != "" {
-						env.expectConnection(11, backingDSN)
+						env.expectConnection(11, foreignDSN)
 					}
 					env.nameTakenBy(testTableGroupID, tableGroupStateCreating, tc.existing)
 					env.expect("SELECT shard_name FROM multigres.shard", []string{"shard_name"}, [][]any{{"0-inf"}})

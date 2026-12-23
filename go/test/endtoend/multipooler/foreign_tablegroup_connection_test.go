@@ -36,12 +36,13 @@ import (
 	"github.com/multigres/multigres/go/test/utils"
 )
 
-// TestBackingConnectionsAreServedFromTheCatalog verifies, against a real catalog shard, that the
-// default primary says how a tablegroup is served from the catalog: GetBackingConnection, asked by
-// tablegroup id, returns the connection of a foreign tablegroup in multigres.connections,
-// the table the migrator shares, structured, whether it was written in SQL as an operator does or
-// created through the migrator, and says that a managed tablegroup is managed.
-func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
+// TestForeignTableGroupConnectionsAreServedFromTheCatalog verifies, against a real catalog
+// shard, that the default primary says how a tablegroup is served from the catalog:
+// GetBackingConnection, asked by tablegroup id, returns the connection of a foreign tablegroup
+// in multigres.connections, the table the migrator shares, structured, whether it was written
+// in SQL as an operator does or created through the migrator, and says that a managed
+// tablegroup is managed.
+func TestForeignTableGroupConnectionsAreServedFromTheCatalog(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping end-to-end tests in short mode")
 	}
@@ -73,7 +74,7 @@ func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 	// migrator creates. Both name the database the cluster serves, which a foreign tablegroup on
 	// them must.
 	_, err = primaryDB.Exec(fmt.Sprintf(`INSERT INTO multigres.connections (name, dsn, conninfo)
-		VALUES ('backing-src', 'not read', '{"host":["db.example.com"],"port":[6543],"dbname":"%s","user":"alice","password":"s3cret","sslmode":"verify-full","sslrootcert":"/ca.pem"}')`, database))
+		VALUES ('foreign-src', 'not read', '{"host":["db.example.com"],"port":[6543],"dbname":"%s","user":"alice","password":"s3cret","sslmode":"verify-full","sslrootcert":"/ca.pem"}')`, database))
 	require.NoError(t, err)
 	_, err = migrator.CreateConnection(utils.WithShortDeadline(t), &migratorpb.CreateConnectionRequest{
 		Connection: &migratorpb.Connection{Name: "migrator-src", Dsn: fmt.Sprintf("host=source.example.com port=5433 dbname=%s user=repl password='p w'", database)},
@@ -92,7 +93,7 @@ func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 		require.NoError(t, err)
 		return resp.GetTablegroupId()
 	}
-	backingID := create("backingtg", "backing-src")
+	foreignID := create("foreigntg", "foreign-src")
 	migratorID := create("migratortg", "migrator-src")
 	managedID := create("managedtg", "")
 
@@ -102,11 +103,11 @@ func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 	}
 
 	t.Run("GetBackingConnection", func(t *testing.T) {
-		resp, err := get(backingID)
+		resp, err := get(foreignID)
 		require.NoError(t, err)
 		assert.False(t, resp.GetManaged())
 		got := resp.GetConnection()
-		assert.Equal(t, "backing-src", got.GetName())
+		assert.Equal(t, "foreign-src", got.GetName())
 		assert.Equal(t, []string{"db.example.com"}, got.GetHosts())
 	})
 
@@ -130,7 +131,7 @@ func TestBackingConnectionsAreServedFromTheCatalog(t *testing.T) {
 			names = append(names, c.GetName())
 		}
 		assert.Contains(t, names, "migrator-src")
-		assert.Contains(t, names, "backing-src")
+		assert.Contains(t, names, "foreign-src")
 	})
 
 	t.Run("a connection the migrator created is servable as it is", func(t *testing.T) {
