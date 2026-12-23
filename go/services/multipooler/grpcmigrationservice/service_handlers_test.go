@@ -94,6 +94,7 @@ func migrationRow(id int64, name string) *sqltypes.Row {
 		nil,                                       // streaming_since
 		sqltypes.Value(""),                        // owner_role
 		sqltypes.Value(`["public.orders"]`),       // tables
+		nil,                                       // copy_recovery (NULL)
 	}}
 }
 
