@@ -83,6 +83,15 @@ type StateManager struct {
 	// postgres monitor via Mutate's PostgresMode field. Guarded by mu.
 	pgMode pgmode.Mode
 
+	// hold is the serving hold last fanned out: what is keeping this pooler from
+	// serving, when a hold is what produced the status. Several holds produce the
+	// same DRAINING status, so the status cannot say which one; the query gate
+	// needs the distinction to tell a client what refused it. Carried forward by
+	// Mutate like pgMode, and re-derived from fresh observations every drift
+	// tick, so a hold left behind by a path that does not set one is corrected
+	// rather than sticking. Guarded by mu.
+	hold servingstate.ServingHold
+
 	// consensusStatus returns this pooler's live consensus snapshot (e.g.
 	// ConsensusManager.CachedConsensusStatus). Injected — queried live, not stored —
 	// so the derived routing role (write-safety) reflects a revocation or a new
@@ -195,6 +204,7 @@ func (ssm *StateManager) RegisterAndSync(ctx context.Context, component StateAwa
 	return component.OnStateChange(ctx, servingstate.State{
 		Routing:       ssm.deriveRoutingState(ssm.pgMode, ssm.consensusStatus()),
 		ServingStatus: ssm.record.ServingStatus(),
+		Hold:          ssm.hold,
 	})
 }
 
@@ -255,6 +265,7 @@ func (ssm *StateManager) targetLocked(fn func(s *servingStateMutation)) (cur, ne
 	cur = servingStateMutation{
 		PostgresMode:  ssm.pgMode,
 		ServingStatus: ssm.record.ServingStatus(),
+		Hold:          ssm.hold,
 	}
 	next = cur
 	fn(&next)
@@ -271,6 +282,7 @@ func (ssm *StateManager) targetLocked(fn func(s *servingStateMutation)) (cur, ne
 	target = servingstate.State{
 		Routing:       ssm.deriveRoutingState(next.PostgresMode, cs),
 		ServingStatus: next.ServingStatus,
+		Hold:          next.Hold,
 	}
 	return cur, next, target
 }
@@ -299,8 +311,13 @@ func (ssm *StateManager) Unregister(component StateAware) {
 // states dedup to an identical published form. Re-notifying transition-style
 // components (query server, heartbeat) on a rule-only bump is idempotent: they
 // gate on role + serving.
+//
+// The hold is compared too, so a pooler that stays DRAINING while the reason
+// changes still reaches the query gate: the status is the same but what the
+// gate must tell a client is not.
 func sameFanout(a, b servingstate.State) bool {
 	return a.ServingStatus == b.ServingStatus &&
+		a.Hold == b.Hold &&
 		a.Routing.Role == b.Routing.Role &&
 		proto.Equal(a.Routing.Rule, b.Routing.Rule)
 }
@@ -344,6 +361,18 @@ type servingStateMutation struct {
 	// (pg_is_in_recovery): pgmode.Primary or pgmode.InRecovery.
 	PostgresMode  pgmode.Mode
 	ServingStatus clustermetadatapb.PoolerServingStatus
+
+	// Hold is what is holding serving back, when a hold is what produced
+	// ServingStatus. Set it through applyHold rather than on its own, so the
+	// status and the reason for it can never disagree.
+	Hold servingstate.ServingHold
+}
+
+// applyHold records hold and reconciles ServingStatus to it: a hold drains a
+// serving pooler, and lifting the last one lets a drained pooler serve again.
+func (s *servingStateMutation) applyHold(hold servingstate.ServingHold) {
+	s.Hold = hold
+	s.ServingStatus = reconciledServingStatus(s.ServingStatus, hold)
 }
 
 // Mutate applies fn to the current state, fans the resulting effective state out
@@ -416,7 +445,8 @@ func (ssm *StateManager) Mutate(ctx context.Context, fn func(s *servingStateMuta
 	ssm.logger.InfoContext(ctx, "serving state changed",
 		"routing_role", target.Routing.Role.String(), "prev_routing_role", prevRoutingRole.String(),
 		"status", target.ServingStatus.String(), "prev_status", cur.ServingStatus.String(),
-		"postgres_mode", next.PostgresMode.String(), "prev_postgres_mode", cur.PostgresMode.String())
+		"postgres_mode", next.PostgresMode.String(), "prev_postgres_mode", cur.PostgresMode.String(),
+		"hold", next.Hold.String(), "prev_hold", cur.Hold.String())
 
 	// Fan out first so a failed transition leaves the record untouched.
 	if err := ssm.fanOutLocked(ctx, target); err != nil {
@@ -425,6 +455,7 @@ func (ssm *StateManager) Mutate(ctx context.Context, fn func(s *servingStateMuta
 	// Components converged — keep the local physical state in step with what they
 	// received before the (fallible) record write.
 	ssm.pgMode = next.PostgresMode
+	ssm.hold = next.Hold
 
 	// Project the full routing state onto the topology record. The record holds
 	// the whole routing state (role + rule, replicas included); PoolerType is
@@ -464,7 +495,7 @@ func (ssm *StateManager) ForceMigrationHold(ctx context.Context) error {
 // auto-reconciled. Requires the action lock.
 func (ssm *StateManager) ReconcileMigrationHold(ctx context.Context, hold bool) error {
 	return ssm.Mutate(ctx, func(s *servingStateMutation) {
-		s.ServingStatus = reconciledServingStatus(s.ServingStatus, hold)
+		s.applyHold(observedHold(false, hold))
 	})
 }
 
@@ -489,9 +520,11 @@ func (ssm *StateManager) hasDrift(pgMode pgmode.Mode, suspectedDivergence, migra
 	if ssm.lastFannedOut == nil {
 		return true
 	}
+	hold := observedHold(suspectedDivergence, migrationHold)
 	observed := servingstate.State{
 		Routing:       ssm.deriveRoutingState(pgMode, ssm.consensusStatus()),
-		ServingStatus: reconciledServingStatus(ssm.record.ServingStatus(), suspectedDivergence || migrationHold),
+		ServingStatus: reconciledServingStatus(ssm.record.ServingStatus(), hold),
+		Hold:          hold,
 	}
 	// Compare with sameFanout (proto-aware), not raw struct equality: the routing
 	// state carries a *RuleNumber pointer that == would compare by identity, so a
@@ -499,18 +532,35 @@ func (ssm *StateManager) hasDrift(pgMode pgmode.Mode, suspectedDivergence, migra
 	return !sameFanout(*ssm.lastFannedOut, observed)
 }
 
-// reconciledServingStatus applies a serving hold: a suspected divergence or
-// an active IMPORT migration on this shard. A hold forces SERVING to
-// DRAINING; releasing it completes a transient DRAINING back to SERVING.
+// reconciledServingStatus applies a serving hold: a suspected divergence, an
+// active IMPORT migration on this shard, a restarting postgres. Any hold forces
+// SERVING to DRAINING; HoldNone completes a transient DRAINING back to SERVING.
 // DISABLED is sticky and never auto-reconciled here.
-func reconciledServingStatus(status clustermetadatapb.PoolerServingStatus, hold bool) clustermetadatapb.PoolerServingStatus {
-	if hold && status == clustermetadatapb.PoolerServingStatus_SERVING {
+//
+// Prefer servingStateMutation.applyHold, which also records which hold it was.
+// The status cannot carry that: every hold lands on the same DRAINING.
+func reconciledServingStatus(status clustermetadatapb.PoolerServingStatus, hold servingstate.ServingHold) clustermetadatapb.PoolerServingStatus {
+	if hold != servingstate.HoldNone && status == clustermetadatapb.PoolerServingStatus_SERVING {
 		return clustermetadatapb.PoolerServingStatus_DRAINING
 	}
-	if !hold && status == clustermetadatapb.PoolerServingStatus_DRAINING {
+	if hold == servingstate.HoldNone && status == clustermetadatapb.PoolerServingStatus_DRAINING {
 		return clustermetadatapb.PoolerServingStatus_SERVING
 	}
 	return status
+}
+
+// observedHold names the hold the monitor's fresh observations imply. Divergence
+// outranks an importing migration: it is the one that needs a rewind, and the
+// one whose absence from an error message has misled an investigation before.
+func observedHold(suspectedDivergence, migrationHold bool) servingstate.ServingHold {
+	switch {
+	case suspectedDivergence:
+		return servingstate.HoldSuspectedDivergence
+	case migrationHold:
+		return servingstate.HoldMigrationImport
+	default:
+		return servingstate.HoldNone
+	}
 }
 
 // fixDrift re-applies the effective state from a freshly-observed recovery flag
@@ -521,7 +571,7 @@ func reconciledServingStatus(status clustermetadatapb.PoolerServingStatus, hold 
 func (ssm *StateManager) fixDrift(ctx context.Context, pgMode pgmode.Mode, suspectedDivergence, migrationHold bool) error {
 	return ssm.Mutate(ctx, func(s *servingStateMutation) {
 		s.PostgresMode = pgMode
-		s.ServingStatus = reconciledServingStatus(s.ServingStatus, suspectedDivergence || migrationHold)
+		s.applyHold(observedHold(suspectedDivergence, migrationHold))
 	})
 }
 

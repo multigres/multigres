@@ -36,7 +36,7 @@ import (
 // migration ran the IMPORT teardown path: it waited on a source-side slot that does
 // not exist for an export and hung until the caller's deadline (DeadlineExceeded).
 // Worse, the COMPLETING phase tripped the serving gate, so the shard was stranded
-// non-serving (the gateway reported MTF01 "planned failover in progress") with no
+// non-serving (the gateway reported MTF01, the pooler refusing new queries) with no
 // recovery. This drives the exact sequence and asserts the graceful drop completes,
 // restores serving, and tears down the EXPORT-side objects (proving it took the
 // correct, export, direction rather than the import one).

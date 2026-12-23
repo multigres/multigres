@@ -100,7 +100,7 @@ func newStartRequestTestServer() *QueryPoolerServer {
 	}
 }
 
-// requireMTF01 asserts that err is the MTF01 (planned-failover) gateway-buffering signal.
+// requireMTF01 asserts that err is the MTF01 not-serving gateway-buffering signal.
 func requireMTF01(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)

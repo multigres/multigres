@@ -92,7 +92,7 @@ const transactionReadOnlyOptionName = "transaction_read_only"
 // for a newer catalog snapshot and plans again.
 // Only PRIMARY traffic is buffered, and only for:
 //   - no writable primary in the gateway's current routing view
-//   - MTF01: multipooler signals planned failover (SERVING_RDONLY)
+//   - MTF01: multipooler is not serving — a planned failover, or another hold
 //   - an internal pre-execution marker from backend acquisition
 //   - 25006, or the exact 0A000 BEGIN READ WRITE recovery rejection, when the
 //     request is safe to replay: a single autocommit query, or the first
