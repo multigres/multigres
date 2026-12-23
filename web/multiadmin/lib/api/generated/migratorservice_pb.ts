@@ -191,6 +191,31 @@ export enum MigrationEvent {
    * @generated from enum value: MIGRATION_EVENT_FAILED = 7;
    */
   FAILED = 7,
+
+  /**
+   * RESEED: the EXPORT reverse link was dropped and recreated with a fresh
+   * full copy (ReseedReverseLink). detail carries the reason.
+   *
+   * @generated from enum value: MIGRATION_EVENT_RESEED = 8;
+   */
+  RESEED = 8,
+
+  /**
+   * REVERSE_LINK_DEGRADED: the EXPORT reverse link was found unusable and
+   * recorded as degraded; ReseedReverseLink repairs it. detail carries the
+   * reason.
+   *
+   * @generated from enum value: MIGRATION_EVENT_REVERSE_LINK_DEGRADED = 9;
+   */
+  REVERSE_LINK_DEGRADED = 9,
+
+  /**
+   * QUIESCE_RESTORE_FAILED: restoring the CONNECT privileges that the cutover
+   * revoked failed, so a manual GRANT may be needed. detail carries the error.
+   *
+   * @generated from enum value: MIGRATION_EVENT_QUIESCE_RESTORE_FAILED = 10;
+   */
+  QUIESCE_RESTORE_FAILED = 10,
 }
 // Retrieve enum metadata with: proto3.getEnumType(MigrationEvent)
 proto3.util.setEnumType(MigrationEvent, "migrator.MigrationEvent", [
@@ -202,6 +227,9 @@ proto3.util.setEnumType(MigrationEvent, "migrator.MigrationEvent", [
   { no: 5, name: "MIGRATION_EVENT_DEACTIVATE" },
   { no: 6, name: "MIGRATION_EVENT_DROP" },
   { no: 7, name: "MIGRATION_EVENT_FAILED" },
+  { no: 8, name: "MIGRATION_EVENT_RESEED" },
+  { no: 9, name: "MIGRATION_EVENT_REVERSE_LINK_DEGRADED" },
+  { no: 10, name: "MIGRATION_EVENT_QUIESCE_RESTORE_FAILED" },
 ]);
 
 /**

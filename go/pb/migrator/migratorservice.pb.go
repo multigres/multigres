@@ -186,29 +186,45 @@ const (
 	MigrationEvent_MIGRATION_EVENT_DEACTIVATE  MigrationEvent = 5
 	MigrationEvent_MIGRATION_EVENT_DROP        MigrationEvent = 6
 	MigrationEvent_MIGRATION_EVENT_FAILED      MigrationEvent = 7
+	// RESEED: the EXPORT reverse link was dropped and recreated with a fresh
+	// full copy (ReseedReverseLink). detail carries the reason.
+	MigrationEvent_MIGRATION_EVENT_RESEED MigrationEvent = 8
+	// REVERSE_LINK_DEGRADED: the EXPORT reverse link was found unusable and
+	// recorded as degraded; ReseedReverseLink repairs it. detail carries the
+	// reason.
+	MigrationEvent_MIGRATION_EVENT_REVERSE_LINK_DEGRADED MigrationEvent = 9
+	// QUIESCE_RESTORE_FAILED: restoring the CONNECT privileges that the cutover
+	// revoked failed, so a manual GRANT may be needed. detail carries the error.
+	MigrationEvent_MIGRATION_EVENT_QUIESCE_RESTORE_FAILED MigrationEvent = 10
 )
 
 // Enum value maps for MigrationEvent.
 var (
 	MigrationEvent_name = map[int32]string{
-		0: "MIGRATION_EVENT_UNSPECIFIED",
-		1: "MIGRATION_EVENT_CREATE",
-		2: "MIGRATION_EVENT_START",
-		3: "MIGRATION_EVENT_PHASE",
-		4: "MIGRATION_EVENT_ACTIVATE",
-		5: "MIGRATION_EVENT_DEACTIVATE",
-		6: "MIGRATION_EVENT_DROP",
-		7: "MIGRATION_EVENT_FAILED",
+		0:  "MIGRATION_EVENT_UNSPECIFIED",
+		1:  "MIGRATION_EVENT_CREATE",
+		2:  "MIGRATION_EVENT_START",
+		3:  "MIGRATION_EVENT_PHASE",
+		4:  "MIGRATION_EVENT_ACTIVATE",
+		5:  "MIGRATION_EVENT_DEACTIVATE",
+		6:  "MIGRATION_EVENT_DROP",
+		7:  "MIGRATION_EVENT_FAILED",
+		8:  "MIGRATION_EVENT_RESEED",
+		9:  "MIGRATION_EVENT_REVERSE_LINK_DEGRADED",
+		10: "MIGRATION_EVENT_QUIESCE_RESTORE_FAILED",
 	}
 	MigrationEvent_value = map[string]int32{
-		"MIGRATION_EVENT_UNSPECIFIED": 0,
-		"MIGRATION_EVENT_CREATE":      1,
-		"MIGRATION_EVENT_START":       2,
-		"MIGRATION_EVENT_PHASE":       3,
-		"MIGRATION_EVENT_ACTIVATE":    4,
-		"MIGRATION_EVENT_DEACTIVATE":  5,
-		"MIGRATION_EVENT_DROP":        6,
-		"MIGRATION_EVENT_FAILED":      7,
+		"MIGRATION_EVENT_UNSPECIFIED":            0,
+		"MIGRATION_EVENT_CREATE":                 1,
+		"MIGRATION_EVENT_START":                  2,
+		"MIGRATION_EVENT_PHASE":                  3,
+		"MIGRATION_EVENT_ACTIVATE":               4,
+		"MIGRATION_EVENT_DEACTIVATE":             5,
+		"MIGRATION_EVENT_DROP":                   6,
+		"MIGRATION_EVENT_FAILED":                 7,
+		"MIGRATION_EVENT_RESEED":                 8,
+		"MIGRATION_EVENT_REVERSE_LINK_DEGRADED":  9,
+		"MIGRATION_EVENT_QUIESCE_RESTORE_FAILED": 10,
 	}
 )
 
@@ -2669,7 +2685,7 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\x12MigrationDirection\x12#\n" +
 	"\x1fMIGRATION_DIRECTION_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aMIGRATION_DIRECTION_IMPORT\x10\x01\x12\x1e\n" +
-	"\x1aMIGRATION_DIRECTION_EXPORT\x10\x02*\xf7\x01\n" +
+	"\x1aMIGRATION_DIRECTION_EXPORT\x10\x02*\xea\x02\n" +
 	"\x0eMigrationEvent\x12\x1f\n" +
 	"\x1bMIGRATION_EVENT_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16MIGRATION_EVENT_CREATE\x10\x01\x12\x19\n" +
@@ -2678,7 +2694,11 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\x18MIGRATION_EVENT_ACTIVATE\x10\x04\x12\x1e\n" +
 	"\x1aMIGRATION_EVENT_DEACTIVATE\x10\x05\x12\x18\n" +
 	"\x14MIGRATION_EVENT_DROP\x10\x06\x12\x1a\n" +
-	"\x16MIGRATION_EVENT_FAILED\x10\a2\xde\a\n" +
+	"\x16MIGRATION_EVENT_FAILED\x10\a\x12\x1a\n" +
+	"\x16MIGRATION_EVENT_RESEED\x10\b\x12)\n" +
+	"%MIGRATION_EVENT_REVERSE_LINK_DEGRADED\x10\t\x12*\n" +
+	"&MIGRATION_EVENT_QUIESCE_RESTORE_FAILED\x10\n" +
+	"2\xde\a\n" +
 	"\bMigrator\x12V\n" +
 	"\x0fCreateMigration\x12 .migrator.CreateMigrationRequest\x1a!.migrator.CreateMigrationResponse\x12M\n" +
 	"\fGetMigration\x12\x1d.migrator.GetMigrationRequest\x1a\x1e.migrator.GetMigrationResponse\x12S\n" +
