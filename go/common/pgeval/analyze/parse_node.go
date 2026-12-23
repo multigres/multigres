@@ -39,7 +39,7 @@ import (
 
 // This file ports make_const (parse_node.c:347), the node constructors from
 // makefuncs.c that analysis uses, and the input-function call that turns a
-// literal's text into a Datum (parse_type.c:654 stringTypeDatum, fmgr.c:1534
+// literal's text into a Datum (parse_type.c:654 stringTypeDatum, fmgr.c:1530
 // InputFunctionCall).
 
 // makeConst builds a Const node - makefuncs.c:343. The gateway never sees a
@@ -154,7 +154,7 @@ func pgStrtoint64Safe(s string) (int64, bool) {
 
 // stringTypeDatum converts a literal's text to a Datum of the given type
 // through the type's input function - parse_type.c:654, calling
-// OidInputFunctionCall (fmgr.c:1680) and InputFunctionCall (fmgr.c:1534).
+// OidInputFunctionCall (fmgr.c:1754) and InputFunctionCall (fmgr.c:1530).
 // A nil str is the NULL input upstream passes for a NULL literal.
 func stringTypeDatum(tp *pgcatalog.Type, str *string, atttypmod int32) datum.Datum {
 	flinfo, err := fmgr.FmgrInfoFor(tp.Input)
