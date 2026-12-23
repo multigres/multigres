@@ -337,10 +337,15 @@ const (
 	snapshotShardIndicesQuery    = "SELECT shard_index_id, name, type, params::text, state FROM multigres.shard_index ORDER BY shard_index_id"
 	snapshotShardKeysQuery       = "SELECT shard_key_id, table_id, shard_index_id, name, role, state FROM multigres.shard_key ORDER BY shard_key_id"
 	snapshotShardKeyColumnsQuery = "SELECT shard_key_id, column_name FROM multigres.shard_key_column ORDER BY shard_key_id, position"
+	// snapshotOperationsQuery reads the unfinished imports. Creating an import
+	// and finishing it both advance routing_version, so the operations in a
+	// snapshot change only with it. Other kinds change state without that, so
+	// they are not in a snapshot.
+	snapshotOperationsQuery = "SELECT operation_id::text, kind FROM multigres.operation WHERE kind = '" + importOperationKind + "' AND " + unfinishedOperationSQL + " ORDER BY operation_id"
 )
 
-// loadRoutingSnapshot reads every catalog entity, admission fences and the
-// home tablegroup included, in the caller's transaction.
+// loadRoutingSnapshot reads every catalog entity, admission fences, the home
+// tablegroup and unfinished imports included, in the caller's transaction.
 // It leaves the versions for the caller to fill in.
 func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*shardingcatalogpb.Snapshot, error) {
 	s := &shardingcatalogpb.Snapshot{}
@@ -461,6 +466,18 @@ func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*sharding
 	}
 	if err := executor.ScanSingleRow(res, &s.HomeTablegroupId); err != nil {
 		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
+	}
+
+	res, err = tx.Query(ctx, snapshotOperationsQuery)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read operations")
+	}
+	for _, row := range res.Rows {
+		var op shardingcatalogpb.Operation
+		if err := executor.ScanRow(row, &op.OperationId, &op.Kind); err != nil {
+			return nil, mterrors.Wrap(err, "failed to read operation row")
+		}
+		s.Operations = append(s.Operations, &op)
 	}
 	return s, nil
 }

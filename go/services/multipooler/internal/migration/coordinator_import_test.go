@@ -241,6 +241,8 @@ func TestDropMigration_ForceKeepsTheRowWhenTheCancellationFails(t *testing.T) {
 
 // An import completes by switching first, which is not supported yet: a
 // graceful drop and PHASE EXPORT are refused, and the migration is untouched.
+// PHASE EXPORT must never finish the import's catalog operation: only DROP
+// MIGRATION does, and the gateway refuses schema changes until then.
 func TestImport_CannotSwitchOrCompleteYet(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.src.resolved = []string{"public.orders"}

@@ -154,6 +154,13 @@ func (e *Executor) SetMigrationBackend(b *engine.MigrationBackend) {
 	e.planner.SetMigrationBackend(b)
 }
 
+// SetShardingCatalog sets the snapshots that tell the planner a migration is
+// importing into a database, during which a schema change is refused. Must
+// be called before connections are accepted.
+func (e *Executor) SetShardingCatalog(catalog planner.CatalogSource) {
+	e.planner.SetShardingCatalog(catalog)
+}
+
 // StreamExecute executes a query and streams results back via the callback function.
 //
 // For cacheable statements (SELECT, INSERT, UPDATE, DELETE), the executor

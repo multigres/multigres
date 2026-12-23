@@ -1,0 +1,168 @@
+// Copyright 2026 Supabase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package planner
+
+import (
+	"bytes"
+	"errors"
+	"log/slog"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/pgprotocol/server"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
+)
+
+const testImportOperation = "6f1c2a4e-0000-4000-8000-000000000001"
+
+// fakeCatalog serves one snapshot per database.
+type fakeCatalog map[string]*shardingcatalog.Snapshot
+
+func (f fakeCatalog) Snapshot(database string) *shardingcatalog.Snapshot { return f[database] }
+
+// testSnapshot is a snapshot with only the default tablegroup, and the given
+// unfinished imports.
+func testSnapshot(t *testing.T, operations ...string) *shardingcatalog.Snapshot {
+	t.Helper()
+	pb := &shardingcatalogpb.Snapshot{
+		RoutingVersion: 1,
+		Tablegroups: []*shardingcatalogpb.TableGroup{
+			{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE},
+		},
+		Shards: []*shardingcatalogpb.Shard{{
+			ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{},
+			State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
+		}},
+	}
+	for _, id := range operations {
+		pb.Operations = append(pb.Operations, &shardingcatalogpb.Operation{OperationId: id, Kind: "import"})
+	}
+	snap, err := shardingcatalog.New(pb)
+	require.NoError(t, err)
+	return snap
+}
+
+func TestChangesSchema(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE TABLE t (id int)",
+		"CREATE UNLOGGED TABLE t (id int)",
+		"ALTER TABLE t ADD COLUMN v text",
+		"DROP TABLE t",
+		"DROP TABLE IF EXISTS tmp_t",
+		"CREATE INDEX ON t (id)",
+		"CREATE VIEW v AS SELECT 1",
+		"CREATE MATERIALIZED VIEW mv AS SELECT 1",
+		"CREATE TABLE t2 AS SELECT 1",
+		"SELECT 1 INTO t2",
+		"EXPLAIN ANALYZE CREATE TABLE t2 AS SELECT 1",
+		"CREATE SEQUENCE s",
+		"ALTER SEQUENCE s RESTART",
+		"CREATE SCHEMA app",
+		"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+		"CREATE TYPE mood AS ENUM ('ok')",
+		"CREATE EXTENSION pg_trgm",
+		"CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+		"ALTER TABLE t RENAME TO u",
+		"COMMENT ON TABLE t IS 'x'",
+		"GRANT SELECT ON t TO app",
+		"REVOKE SELECT ON t FROM app",
+		"CREATE POLICY p ON t USING (true)",
+	} {
+		assert.True(t, changesSchema(parseOne(t, sql)), sql)
+	}
+	for _, sql := range []string{
+		"SELECT 1",
+		"SELECT 1 UNION SELECT 2",
+		"INSERT INTO t VALUES (1)",
+		"UPDATE t SET v = 1",
+		"DELETE FROM t",
+		"TRUNCATE t",
+		"COPY t FROM STDIN",
+		"BEGIN",
+		"COMMIT",
+		"SET search_path = app",
+		"SHOW search_path",
+		"EXPLAIN SELECT 1",
+		"EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+		"PREPARE p AS SELECT 1",
+		"EXECUTE p",
+		"DEALLOCATE p",
+		"LOCK TABLE t",
+		"VACUUM t",
+		"ANALYZE t",
+		"REINDEX TABLE t",
+		"REFRESH MATERIALIZED VIEW mv",
+		"CALL p()",
+		"DO $$ BEGIN END $$",
+		"CREATE TEMP TABLE tmp_t (id int)",
+		"CREATE TEMP TABLE tmp_t AS SELECT 1",
+		"SELECT 1 INTO TEMP tmp_t",
+		"CREATE TEMP VIEW tmp_v AS SELECT 1",
+		"CREATE TEMP SEQUENCE tmp_s",
+		"CREATE ROLE app",
+		"ALTER ROLE app LOGIN",
+		"DROP ROLE app",
+		"GRANT app TO other",
+		"CREATE CONNECTION onprem OPTIONS (host 'h')",
+		"CREATE MIGRATION v2_in FROM v2 INTO default",
+		"DROP MIGRATION v2_in FORCE",
+		"CREATE FOREIGN TABLEGROUP v2 CONNECTION onprem",
+		"ALTER FOREIGN TABLEGROUP v2 ADD TABLES IN SCHEMA public",
+		"DROP FOREIGN TABLEGROUP v2",
+	} {
+		assert.False(t, changesSchema(parseOne(t, sql)), sql)
+	}
+}
+
+func TestPlan_RefusesSchemaChangesWhileImporting(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil))
+	p := NewPlanner("default", logger, nil)
+	p.SetShardingCatalog(fakeCatalog{
+		"app":   testSnapshot(t, testImportOperation),
+		"other": testSnapshot(t),
+	})
+	conn := func(db string) *server.Conn {
+		return server.NewTestConn(&bytes.Buffer{}, server.WithTestDatabase(db)).Conn
+	}
+
+	ddl := "CREATE TABLE t (id int)"
+	_, err := p.Plan(ddl, parseOne(t, ddl), conn("app"), PlanOptions{})
+	require.Error(t, err)
+	var diag *mterrors.PgDiagnostic
+	require.True(t, errors.As(err, &diag), "%T: %v", err, err)
+	assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+	assert.Equal(t, "schema changes are not allowed while a migration imports into this database", diag.Message)
+	assert.Contains(t, diag.Detail, testImportOperation)
+	assert.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE")
+
+	for _, sql := range []string{"INSERT INTO t VALUES (1)", "CREATE TEMP TABLE tmp_t (id int)", "DROP MIGRATION v2_in FORCE"} {
+		_, err := p.Plan(sql, parseOne(t, sql), conn("app"), PlanOptions{})
+		assert.NoError(t, err, "%s is not a schema change", sql)
+	}
+	for _, db := range []string{"other", "unknown"} {
+		_, err := p.Plan(ddl, parseOne(t, ddl), conn(db), PlanOptions{})
+		assert.NoError(t, err, "%s has no import, or no snapshot yet", db)
+	}
+
+	// Without a catalog (a single pooler) nothing is refused.
+	q := NewPlanner("default", logger, nil)
+	_, err = q.Plan(ddl, parseOne(t, ddl), conn("app"), PlanOptions{})
+	assert.NoError(t, err)
+}

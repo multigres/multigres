@@ -57,6 +57,8 @@ type Snapshot struct {
 	// fences is every admission fence, ordered by id.
 	fences     []*Fence
 	fencesByID map[int64]*Fence
+	// operations is every unfinished import, ordered by operation id.
+	operations []*Operation
 }
 
 // tableName keys Snapshot.tables. It is unexported on purpose: callers look a
@@ -134,6 +136,13 @@ type Fence struct {
 	version int64
 }
 
+// Operation is an unfinished operation that moves data into the database's
+// tablegroups: an import.
+type Operation struct {
+	id   string
+	kind string
+}
+
 // New validates pb and builds a Snapshot from it. It rejects a snapshot in
 // which:
 //
@@ -150,7 +159,8 @@ type Fence struct {
 //   - a table has more than one active primary shard key;
 //   - a fence's id is repeated, a reference does not resolve, its shard is not
 //     in its tablegroup, its state is unknown, or two fences have the same
-//     scope (the same tablegroup, and the same shard or both none).
+//     scope (the same tablegroup, and the same shard or both none);
+//   - an operation's id is empty or repeated.
 //
 // pb is not retained, except for the key ranges of its shards, which must not
 // be modified afterward.
@@ -283,7 +293,29 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 	if err := s.addFences(pb.GetFences()); err != nil {
 		return nil, err
 	}
+	if err := s.addOperations(pb.GetOperations()); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+// addOperations records every operation, checking that ids are set and
+// unique.
+func (s *Snapshot) addOperations(ops []*shardingcatalogpb.Operation) error {
+	seen := make(map[string]struct{}, len(ops))
+	for _, op := range ops {
+		id := op.GetOperationId()
+		if id == "" {
+			return mterrors.NewInvalidShardingCatalogSnapshot("an operation has no id")
+		}
+		if _, dup := seen[id]; dup {
+			return mterrors.NewInvalidShardingCatalogSnapshot("operation id %s is repeated", id)
+		}
+		seen[id] = struct{}{}
+		s.operations = append(s.operations, &Operation{id: id, kind: op.GetKind()})
+	}
+	slices.SortFunc(s.operations, func(a, b *Operation) int { return cmp.Compare(a.id, b.id) })
+	return nil
 }
 
 // addFences attaches every fence to its scope, checking ids, references,
@@ -456,6 +488,9 @@ func (s *Snapshot) TableGroups() []*TableGroup { return s.tableGroups }
 // Fences returns every admission fence, in any state and of any scope,
 // ordered by id.
 func (s *Snapshot) Fences() []*Fence { return s.fences }
+
+// Operations returns every unfinished import, ordered by operation id.
+func (s *Snapshot) Operations() []*Operation { return s.operations }
 
 // FenceByID returns the fence with catalog id id.
 func (s *Snapshot) FenceByID(id int64) (*Fence, bool) {
@@ -661,6 +696,12 @@ func (si *ShardIndex) State() shardingcatalogpb.ShardIndexState { return si.stat
 
 // ID is the fence's catalog id.
 func (f *Fence) ID() int64 { return f.id }
+
+// ID is the operation's uuid.
+func (op *Operation) ID() string { return op.id }
+
+// Kind is the operation's kind: "import".
+func (op *Operation) Kind() string { return op.kind }
 
 // OperationID is the uuid of the operation that owns the fence.
 func (f *Fence) OperationID() string { return f.operationID }

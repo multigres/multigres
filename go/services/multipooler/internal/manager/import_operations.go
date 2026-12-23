@@ -376,7 +376,9 @@ func createImportOperation(ctx context.Context, tx executor.InternalTx, c import
 		operationID, importOperationKind, importStatePreparing, string(request)); err != nil {
 		return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to create import operation")
 	}
-	return catalogNoSnapshotChange, nil
+	// A snapshot holds the unfinished imports, so the gateway learns of this
+	// one with the next routing_version.
+	return catalogRoutingChange, nil
 }
 
 // checkImportTableGroupsUnused refuses an import while another unfinished
@@ -414,6 +416,10 @@ func checkImportTableGroupsUnused(ctx context.Context, tx executor.InternalTx, s
 	return nil
 }
 
+// Only DROP MIGRATION finishes an import's operation: FORCE cancels it here.
+// The gateway refuses schema changes while the operation is unfinished, so
+// switching an import, PHASE EXPORT, must leave it unfinished.
+//
 // CancelImport cancels the import operation operationID, in one catalog
 // write: it deletes the operation's fences, moves it to failed with reason as
 // its last error, and runs write in the same transaction (the migrator's
@@ -471,8 +477,8 @@ func cancelImportOperation(ctx context.Context, tx executor.InternalTx, operatio
 			"import %s is done and can no longer be cancelled", operationID)
 	}
 
-	// A finished operation holds no fence. The fences are in the snapshot, so
-	// the write is a routing change even when the operation had none.
+	// A finished operation holds no fence, and is not in a snapshot, so the
+	// write is a routing change.
 	if err := deleteOperationFences(ctx, tx, operationID); err != nil {
 		return catalogNoSnapshotChange, err
 	}

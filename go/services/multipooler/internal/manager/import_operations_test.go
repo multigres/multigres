@@ -53,6 +53,16 @@ func importSourceResults() map[string]*sqltypes.Result {
 	}
 }
 
+// importOperationsResult is snapshotOperationsQuery's read of the unfinished
+// imports ids.
+func importOperationsResult(ids ...string) *sqltypes.Result {
+	rows := make([][]any, 0, len(ids))
+	for _, id := range ids {
+		rows = append(rows, []any{id, importOperationKind})
+	}
+	return mock.MakeQueryResult([]string{"operation_id", "kind"}, rows)
+}
+
 // importSourceTablesResult is selectImportSourceTablesSQL's read of tables
 // ("schema.table").
 func importSourceTablesResult(tables ...string) *sqltypes.Result {
@@ -86,7 +96,7 @@ func TestCreateImportOperation(t *testing.T) {
 	tx := &fakeCatalogTx{results: importSourceResults()}
 	change, err := createImportOperation(context.Background(), tx, testImportCreation())
 	require.NoError(t, err)
-	assert.Equal(t, catalogNoSnapshotChange, change, "an import changes nothing a routing snapshot holds")
+	assert.Equal(t, catalogRoutingChange, change, "a snapshot holds the unfinished imports")
 
 	writes := importWrites(tx)
 	require.Len(t, writes, 1, "the operation is the only write: the tables stay members of the source")
@@ -344,9 +354,13 @@ func TestCancelImportOperation_States(t *testing.T) {
 // back.
 func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	expectImport := func(env *tableGroupTestEnv) {
-		env.expectCatalogWrite(importSourceResults())
+		results := importSourceResults()
+		results[selectFencesSQL] = fenceResult()
+		results[snapshotOperationsQuery] = importOperationsResult(importOp)
+		env.expectCatalogWrite(results)
 		env.expect("^"+regexp.QuoteMeta(selectTableGroupOperationSQL)+"$", []string{"operation_id", "kind"}, nil)
 		env.expect("^"+regexp.QuoteMeta(insertImportOperationSQL)+"$", nil, nil)
+		env.expect("SET routing_version = routing_version \\+ 1 RETURNING", []string{"routing_version", "plan_epoch"}, [][]any{{int64(6), int64(2)}})
 	}
 
 	t.Run("commits together", func(t *testing.T) {
@@ -361,7 +375,8 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ran)
 		assert.Equal(t, "COMMIT", env.queries[len(env.queries)-1])
-		assert.Empty(t, env.queriesMatching("UPDATE multigres.catalog_state"), "no version advances")
+		assert.NotEmpty(t, env.queriesMatching("SET routing_version = routing_version"),
+			"routing_version advances: a snapshot holds the unfinished imports")
 	})
 	t.Run("the caller's failure rolls back", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
@@ -390,6 +405,7 @@ func TestCancelImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	results := cancelResults(importOperationKind, importStatePreparing)
 	results[selectFencesSQL] = fenceResult()
+	results[snapshotOperationsQuery] = importOperationsResult()
 	env.expectCatalogWrite(results)
 	env.expect("^"+regexp.QuoteMeta(deleteOperationFencesSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(failImportOperationSQL)+"$", nil, nil)

@@ -4730,6 +4730,23 @@ components:
         - FENCE_STATE_FENCED
       title: FenceState
       type: string
+    shardingcatalog.Operation:
+      additionalProperties: false
+      description: |-
+        Operation is an unfinished operation that moves data into the database's
+         tablegroups and whose start and end change routing, so that both advance
+         routing_version: an import.
+      properties:
+        kind:
+          description: 'kind is the operation''s kind: "import".'
+          title: kind
+          type: string
+        operationId:
+          description: operation_id is the operation's uuid.
+          title: operation_id
+          type: string
+      title: Operation
+      type: object
     shardingcatalog.Shard:
       additionalProperties: false
       description: Shard is one key range of a tablegroup.
@@ -4879,6 +4896,15 @@ components:
           pattern: ^-?[0-9]+$
           title: home_tablegroup_id
           type: string
+        operations:
+          description: |-
+            operations are the unfinished imports, ordered by operation_id. A gateway
+             refuses schema changes while there is one: an import's replication does
+             not carry them.
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Operation'
+          title: operations
+          type: array
         planEpoch:
           description: |-
             plan_epoch advances with every catalog change that can change how an

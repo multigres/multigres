@@ -391,6 +391,14 @@ func (c *Cache) OnPlanEpochChange(f func()) {
 	c.onPlanEpochChange.Store(&f)
 }
 
+// Snapshot returns the database's installed sharding catalog snapshot, or nil
+// when none has been fetched yet (shardingcatalogcache.Cache.Installed). It
+// fetches nothing.
+func (c *Cache) Snapshot(name string) *shardingcatalog.Snapshot {
+	snap, _ := c.sharding.Installed(name)
+	return snap
+}
+
 // WaitForUnfenced is the sharding catalog cache's
 // (shardingcatalogcache.Cache.WaitForUnfenced). When it returns for a
 // plan_epoch past plannedEpoch, the snapshot with it has been pushed to this

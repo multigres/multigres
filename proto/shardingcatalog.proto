@@ -164,6 +164,16 @@ message Fence {
   int64 version = 6;
 }
 
+// Operation is an unfinished operation that moves data into the database's
+// tablegroups and whose start and end change routing, so that both advance
+// routing_version: an import.
+message Operation {
+  // operation_id is the operation's uuid.
+  string operation_id = 1;
+  // kind is the operation's kind: "import".
+  string kind = 2;
+}
+
 // Snapshot is the whole sharding catalog of one database, read in a single
 // transaction. Entities in every state are included; a reader decides which
 // ones it uses. References between entities are by id.
@@ -190,4 +200,8 @@ message Snapshot {
   // exactly one active shard. The catalog itself stays on the default
   // tablegroup whatever the home is.
   int64 home_tablegroup_id = 10;
+  // operations are the unfinished imports, ordered by operation_id. A gateway
+  // refuses schema changes while there is one: an import's replication does
+  // not carry them.
+  repeated Operation operations = 11;
 }

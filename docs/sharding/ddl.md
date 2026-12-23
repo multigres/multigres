@@ -102,6 +102,15 @@ The tables stay members of the foreign tablegroup until the import's cutover.
 `CREATE MIGRATION` moves none, and neither does cancelling the migration
 (`DROP MIGRATION ... FORCE`).
 
+From `CREATE MIGRATION` until `DROP MIGRATION`, the gateway refuses
+statements that change the database's schema, with
+`object_not_in_prerequisite_state`: the import's replication does not carry
+them. It still runs queries, data changes, temporary objects, role statements,
+and the migration, connection and tablegroup statements. The check is best
+effort. A gateway sees the import only once its catalog snapshot has caught up
+with `CREATE MIGRATION`, and it does not see a schema change made inside a
+function, a procedure or a `DO` block.
+
 A tablegroup name is a lowercase DNS label: letters, digits and hyphens,
 starting and ending with a letter or digit, at most 25 characters. The name is
 reused as a Kubernetes resource name, a pooler flag and a backup path, so it is

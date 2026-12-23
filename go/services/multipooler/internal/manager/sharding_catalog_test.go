@@ -145,7 +145,7 @@ func (f *fakeCatalogTx) writes() []fakeCatalogCall {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectOperationSQL, selectFencesSQL, selectFenceAcksSQL, selectShardPrimariesSQL,
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery, snapshotShardIndicesQuery,
-			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, snapshotHomeQuery:
+			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, snapshotHomeQuery, snapshotOperationsQuery:
 			continue
 		}
 		out = append(out, c)
@@ -229,7 +229,7 @@ func (env *tableGroupTestEnv) expectCatalogWrite(results map[string]*sqltypes.Re
 		{int64(11), int64(3), "0-80", "", "80", "active"},
 		{int64(12), int64(3), "80-inf", "80", "", "active"},
 	})
-	for _, q := range []string{snapshotTablesQuery, snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery} {
+	for _, q := range []string{snapshotTablesQuery, snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, snapshotOperationsQuery} {
 		env.expect("^"+regexp.QuoteMeta(q)+"$", nil, nil)
 	}
 	env.expectCommit()

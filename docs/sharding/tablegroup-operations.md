@@ -287,6 +287,14 @@ stay its members until the import's cutover: the catalog write that creates
 the import's operation moves no table, and neither does cancelling the import.
 Membership is plain placement, which no operation owns.
 
+The routing snapshot lists each unfinished import (`Snapshot.operations`).
+Only `DROP MIGRATION` finishes an import's operation; switching does not.
+Creating an import and ending it both advance `routing_version`, so the list
+changes only when `routing_version` advances. A gateway refuses schema changes
+while the list is not empty (see [the tablegroup DDL](ddl.md)). The list
+carries only imports, because other operations change state without advancing
+`routing_version`.
+
 A tablegroup is either foreign or managed, and `CreateTableGroup` never creates
 a foreign one. The default tablegroup is never foreign. A foreign tablegroup's shard
 cannot be split: no operation changes a tablegroup's shards after creation yet
