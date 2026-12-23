@@ -17,17 +17,7 @@ package utils
 import (
 	"fmt"
 	"net"
-	"os"
 	"sync"
-	"time"
-)
-
-// Backoff bounds for the re-probe loop. A port that is still bound is almost
-// always a service that is shutting down, so probe often at first and back off
-// for the clusters that stay up for a whole package.
-const (
-	releaseProbeMinInterval = 250 * time.Millisecond
-	releaseProbeMaxInterval = 5 * time.Second
 )
 
 // portIsFree reports whether a listener can be opened on port.
@@ -45,43 +35,46 @@ func portIsFree(port int) bool {
 	return true
 }
 
-// portReleaser frees ports only once nothing is listening on them.
+// portReleaser decides whether a port may go back into circulation when the
+// test that allocated it finishes.
 //
 // A test may hand its port to a process that outlives the test: a cluster
 // shared by every test in a package is built with the first test's *testing.T,
 // so its ports are released when that test ends while its processes keep
-// running for the rest of the package. A process can also take longer to shut
-// down than the test waits for. Releasing such a port lets it be handed to
-// another test — in another test binary, through the pool server — whose
+// running for the rest of the package. Releasing such a port lets it be handed
+// to another test — in another test binary, through the pool server — whose
 // service then fails to bind it.
 //
-// So release is conditional: a port whose listener is gone is freed straight
-// away, and a port that is still bound is re-probed in the background until it
-// is. A port that is never freed stays allocated for the lifetime of the test
-// binary, which is the safe direction: the pool server reclaims every port a
-// client still holds when that client disconnects at process exit.
+// So a port that is still bound when its test finishes is held for the rest of
+// the test binary's life, and never probed again. Re-probing it would be wrong:
+// a port being unbound does not mean its owner is gone. Tests deliberately stop
+// a service and restart it on the same port — the postgres monitor tests leave
+// postgres down for seconds at a time — and a port handed back during that
+// window is exactly the collision this guards against. Within one test binary
+// there is no way to tell that outage apart from a shutdown, so the only safe
+// answer is to keep the reservation.
+//
+// Holding a port costs nothing: ports come from the OS ephemeral range, the
+// ports that end up held are the long-lived cluster ones that would be held to
+// the end of the run anyway, and the pool server reclaims every port a client
+// still holds when that client disconnects at process exit.
 type portReleaser struct {
 	// probe reports whether a port is free. Replaced in tests.
 	probe func(int) bool
-	// minInterval and maxInterval bound the re-probe backoff.
-	minInterval, maxInterval time.Duration
 
-	mu      sync.Mutex
-	pending map[int]func() // port -> what to run once it is free
-	running bool
+	mu   sync.Mutex
+	held map[int]struct{}
 }
 
 func newPortReleaser() *portReleaser {
 	return &portReleaser{
-		probe:       portIsFree,
-		minInterval: releaseProbeMinInterval,
-		maxInterval: releaseProbeMaxInterval,
-		pending:     make(map[int]func()),
+		probe: portIsFree,
+		held:  make(map[int]struct{}),
 	}
 }
 
-// release runs free as soon as nothing is listening on port: immediately when
-// the port is already free, otherwise from the background re-probe loop.
+// release runs free if nothing is listening on port, and otherwise holds the
+// port for the lifetime of the test binary.
 func (r *portReleaser) release(port int, free func()) {
 	if r.probe(port) {
 		free()
@@ -90,74 +83,12 @@ func (r *portReleaser) release(port int, free func()) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pending[port] = free
-	if !r.running {
-		r.running = true
-		go r.reprobe()
-	}
+	r.held[port] = struct{}{}
 }
 
-// pendingCount reports how many ports are waiting to be freed.
-func (r *portReleaser) pendingCount() int {
+// heldCount reports how many ports are held for the lifetime of the binary.
+func (r *portReleaser) heldCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.pending)
-}
-
-// reprobe retries the pending ports until all of them are free, then exits.
-// release starts it again when a port needs holding.
-func (r *portReleaser) reprobe() {
-	interval := r.minInterval
-	for {
-		time.Sleep(interval)
-
-		r.mu.Lock()
-		ports := make([]int, 0, len(r.pending))
-		for port := range r.pending {
-			ports = append(ports, port)
-		}
-		r.mu.Unlock()
-
-		freed := 0
-		for _, port := range ports {
-			if !r.probe(port) {
-				continue
-			}
-			r.mu.Lock()
-			free := r.pending[port]
-			delete(r.pending, port)
-			r.mu.Unlock()
-			if free != nil {
-				free()
-			}
-			freed++
-		}
-
-		r.mu.Lock()
-		if len(r.pending) == 0 {
-			r.running = false
-			r.mu.Unlock()
-			return
-		}
-		r.mu.Unlock()
-
-		interval = r.nextInterval(interval, freed)
-	}
-}
-
-// nextInterval returns the delay before the next re-probe round. It backs off
-// while nothing is being freed, because a cluster shared by a whole package
-// holds its ports for minutes, and resets as soon as a port comes back.
-func (r *portReleaser) nextInterval(current time.Duration, freed int) time.Duration {
-	if freed > 0 {
-		return r.minInterval
-	}
-	return min(current*2, r.maxInterval)
-}
-
-// warnHeldPort reports a port that could not be freed when the test that
-// allocated it finished. It writes to stderr rather than t.Logf because the
-// re-probe loop outlives the test.
-func warnHeldPort(port int, err error) {
-	fmt.Fprintf(os.Stderr, "warning: failed to return port %d to pool server: %v\n", port, err)
+	return len(r.held)
 }

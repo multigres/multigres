@@ -36,8 +36,8 @@ var (
 	warnNoPool sync.Once          // prints the "no pool server" warning at most once
 )
 
-// releaser frees allocated ports once nothing is listening on them. See
-// portReleaser for why a port is not freed the moment its test finishes.
+// releaser decides whether an allocated port may go back into circulation when
+// its test finishes. See portReleaser for why a bound port is kept instead.
 var releaser = newPortReleaser()
 
 const (
@@ -86,8 +86,9 @@ func getPoolClient() *poolserver.Client {
 // the port is tracked in a process-local cache to prevent duplicates.
 //
 // Ports are released from the cache (and returned to the pool server, if in
-// use) from t.Cleanup, but only once nothing is listening on them: a test may
-// hand its port to a process that outlives it. See portReleaser.
+// use) from t.Cleanup, but only if nothing is listening on them: a test may
+// hand its port to a process that outlives it, and such a port is held for the
+// rest of the run. See portReleaser.
 func GetFreePort(t *testing.T) int {
 	t.Helper()
 	if client := getPoolClient(); client != nil {
@@ -109,13 +110,13 @@ func getFreePortFromPool(t *testing.T, client *poolserver.Client) int {
 	// this process (belt-and-suspenders; the server already guarantees this).
 	portCache.Store(port, true)
 
-	// Hand the port back only once nothing is listening on it. The process
-	// that was given this port may outlive the test that allocated it.
+	// Hand the port back only if nothing is listening on it. The process that
+	// was given this port may outlive the test that allocated it.
 	t.Cleanup(func() {
 		releaser.release(port, func() {
 			portCache.Delete(port)
 			if err := client.ReturnPort(port); err != nil {
-				warnHeldPort(port, err)
+				t.Logf("failed to return port %d to pool server: %v", port, err)
 			}
 		})
 	})

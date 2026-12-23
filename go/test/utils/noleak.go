@@ -69,15 +69,7 @@ func ensureNoLeaks() error {
 }
 
 func ensureNoGoroutines() error {
-	ignored := []goleak.Option{
-		// The port releaser re-probes held ports in the background and is
-		// deliberately not bound to any one test: a port handed to a process
-		// that outlives its test is freed once that process exits. Its
-		// goroutine exits on its own once nothing is pending.
-		// IgnoreAnyFunction, not IgnoreTopFunction: the goroutine is usually
-		// parked in time.Sleep between probes, so reprobe is not the top frame.
-		goleak.IgnoreAnyFunction("github.com/multigres/multigres/go/test/utils.(*portReleaser).reprobe"),
-	}
+	ignored := []goleak.Option{}
 
 	var err error
 	for range 5 {
