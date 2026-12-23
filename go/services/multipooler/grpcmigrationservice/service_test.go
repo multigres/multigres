@@ -81,6 +81,26 @@ func TestPhaseToProto(t *testing.T) {
 	require.Equal(t, migratorpb.MigrationPhase_MIGRATION_PHASE_UNSPECIFIED, phaseToProto(migration.Phase("bogus")))
 }
 
+// TestEventToProto: every journal event the coordinator writes has its own
+// MigrationEvent, so GetMigrationJournal never reports one as UNSPECIFIED.
+func TestEventToProto(t *testing.T) {
+	for in, want := range map[migration.JournalEvent]migratorpb.MigrationEvent{
+		migration.JournalEventCreate:               migratorpb.MigrationEvent_MIGRATION_EVENT_CREATE,
+		migration.JournalEventStart:                migratorpb.MigrationEvent_MIGRATION_EVENT_START,
+		migration.JournalEventPhase:                migratorpb.MigrationEvent_MIGRATION_EVENT_PHASE,
+		migration.JournalEventActivate:             migratorpb.MigrationEvent_MIGRATION_EVENT_ACTIVATE,
+		migration.JournalEventDeactivate:           migratorpb.MigrationEvent_MIGRATION_EVENT_DEACTIVATE,
+		migration.JournalEventDrop:                 migratorpb.MigrationEvent_MIGRATION_EVENT_DROP,
+		migration.JournalEventFailed:               migratorpb.MigrationEvent_MIGRATION_EVENT_FAILED,
+		migration.JournalEventReseed:               migratorpb.MigrationEvent_MIGRATION_EVENT_RESEED,
+		migration.JournalEventReverseLinkDegraded:  migratorpb.MigrationEvent_MIGRATION_EVENT_REVERSE_LINK_DEGRADED,
+		migration.JournalEventQuiesceRestoreFailed: migratorpb.MigrationEvent_MIGRATION_EVENT_QUIESCE_RESTORE_FAILED,
+	} {
+		require.Equal(t, want, eventToProto(in), "event %s", in)
+	}
+	require.Equal(t, migratorpb.MigrationEvent_MIGRATION_EVENT_UNSPECIFIED, eventToProto(migration.JournalEvent("bogus")))
+}
+
 func TestDirToProto(t *testing.T) {
 	require.Equal(t, migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT, dirToProto(migration.DirectionImport))
 	require.Equal(t, migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT, dirToProto(migration.DirectionExport))

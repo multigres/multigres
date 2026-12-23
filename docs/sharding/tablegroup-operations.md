@@ -202,7 +202,7 @@ transaction left open, or every catalog write waits on it.
   connections; one it may not use is `NOT_FOUND`, like one that does not
   exist, so its name cannot be probed. The connection must then be one the
   pooler would accept (one server with host, port, database and user, and only
-  the parameters a backing connection carries) and serve the cluster's
+  the parameters a pooler's connection carries) and serve the cluster's
   database (`FAILED_PRECONDITION`). The foreign tablegroup's pooler would
   refuse to start on any of these, so the creation refuses first. A
   connection that already serves another foreign tablegroup, in any state, is

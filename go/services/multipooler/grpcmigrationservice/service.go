@@ -470,6 +470,12 @@ func eventToProto(e migration.JournalEvent) migratorpb.MigrationEvent {
 		return migratorpb.MigrationEvent_MIGRATION_EVENT_DROP
 	case migration.JournalEventFailed:
 		return migratorpb.MigrationEvent_MIGRATION_EVENT_FAILED
+	case migration.JournalEventReseed:
+		return migratorpb.MigrationEvent_MIGRATION_EVENT_RESEED
+	case migration.JournalEventReverseLinkDegraded:
+		return migratorpb.MigrationEvent_MIGRATION_EVENT_REVERSE_LINK_DEGRADED
+	case migration.JournalEventQuiesceRestoreFailed:
+		return migratorpb.MigrationEvent_MIGRATION_EVENT_QUIESCE_RESTORE_FAILED
 	default:
 		return migratorpb.MigrationEvent_MIGRATION_EVENT_UNSPECIFIED
 	}

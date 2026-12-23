@@ -31,7 +31,7 @@ import (
 var repoRoot = filepath.Join("..", "..", "..", "..")
 
 // versionVarRe matches a KEY="value" assignment in tools/postgres_version.sh.
-var versionVarRe = regexp.MustCompile(`^([A-Z_]+)="([^"]*)"$`)
+var versionVarRe = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)="([^"]*)"$`)
 
 // readPostgresVersionFile parses tools/postgres_version.sh, the single source
 // of truth for the PostgreSQL version CI and the images run on.
@@ -52,27 +52,42 @@ func readPostgresVersionFile(t *testing.T) map[string]string {
 	return vars
 }
 
+// pinnedMajorRe matches the POSTGRES_N_VERSION key of a pinned major.
+var pinnedMajorRe = regexp.MustCompile(`^POSTGRES_(\d+)_VERSION$`)
+
 // TestPostgresVersionPinsAgree fails when a copy of the pinned PostgreSQL
 // version drifts from tools/postgres_version.sh. Dockerfiles and Go constants
 // can't read that file, so they carry copies that this test keeps in step.
 func TestPostgresVersionPinsAgree(t *testing.T) {
 	vars := readPostgresVersionFile(t)
-	for _, key := range []string{
-		"POSTGRES_VERSION", "POSTGRES_APT_VERSION", "POSTGRES_IMAGE",
-	} {
-		require.NotEmpty(t, vars[key], "tools/postgres_version.sh must set %s", key)
+
+	// Every pinned major's version and apt version must agree.
+	var majors []string
+	for key, version := range vars {
+		m := pinnedMajorRe.FindStringSubmatch(key)
+		if m == nil {
+			continue
+		}
+		major := m[1]
+		majors = append(majors, major)
+		assert.Regexp(t, `^`+major+`\.\d+$`, version, "%s must be %s.minor", key, major)
+		aptKey := "POSTGRES_" + major + "_APT_VERSION"
+		assert.True(t, strings.HasPrefix(vars[aptKey], version+"-"),
+			"%s %q must be a package of PostgreSQL %s", aptKey, vars[aptKey], version)
 	}
-	version := vars["POSTGRES_VERSION"]
-	require.Regexp(t, `^\d+\.\d+$`, version, "POSTGRES_VERSION must be major.minor")
 
+	// The default major also feeds the images and the source build, which
+	// carry copies of its pins.
+	major := vars["POSTGRES_DEFAULT_MAJOR"]
+	require.Contains(t, majors, major, "POSTGRES_DEFAULT_MAJOR must name a pinned major")
+	version := vars["POSTGRES_"+major+"_VERSION"]
 	assert.Equal(t, version, PgVersion(),
-		"pgbuilder.PostgresVersion must be the git tag for POSTGRES_VERSION")
-	assert.True(t, strings.HasPrefix(vars["POSTGRES_APT_VERSION"], version+"-"),
-		"POSTGRES_APT_VERSION %q must be a package of PostgreSQL %s", vars["POSTGRES_APT_VERSION"], version)
+		"pgbuilder.PostgresVersion must be the git tag for POSTGRES_%s_VERSION", major)
 
-	image := vars["POSTGRES_IMAGE"]
+	imageKey := "POSTGRES_" + major + "_IMAGE"
+	image := vars[imageKey]
 	require.Regexp(t, `^postgres:`+regexp.QuoteMeta(version)+`@sha256:[0-9a-f]{64}$`, image,
-		"POSTGRES_IMAGE must be postgres:%s pinned by digest", version)
+		"%s must be postgres:%s pinned by digest", imageKey, version)
 
 	for _, tc := range []struct {
 		file string
@@ -85,6 +100,6 @@ func TestPostgresVersionPinsAgree(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join(repoRoot, tc.file))
 		require.NoError(t, err)
 		assert.True(t, strings.Contains(string(data), tc.want),
-			"%s must contain %q (POSTGRES_IMAGE from tools/postgres_version.sh)", tc.file, tc.want)
+			"%s must contain %q (%s from tools/postgres_version.sh)", tc.file, tc.want, imageKey)
 	}
 }

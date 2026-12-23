@@ -119,10 +119,10 @@ type RolAuthInfo struct {
 //   - rolcanlogin=false → ErrLoginDisabled (SQLSTATE 28000 at the gateway)
 //   - rolvaliduntil in the past → ErrPasswordExpired (SQLSTATE 28P01)
 //
-// These checks run at the admin layer because the per-user downstream pool
-// connection (local Unix socket, trust auth in pg_hba.conf) bypasses PG's
-// own password-based enforcement of rolvaliduntil, so without filtering here
-// an expired password would authenticate successfully through multigateway.
+// These checks run here because multigateway authenticates the client itself,
+// from the verifier returned here, so PostgreSQL's own login checks never see
+// the client. A per-user pool's dial does go through them, but only when it
+// opens a connection, and the pool reuses connections it opened earlier.
 //
 // Precedence matches PostgreSQL (src/backend/libpq/auth.c CheckPasswordAuth):
 // login-disabled is checked before password validity.

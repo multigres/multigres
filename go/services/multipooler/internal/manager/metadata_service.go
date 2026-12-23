@@ -47,7 +47,7 @@ func (pm *MultipoolerManager) requireDefaultPrimary(database string) error {
 }
 
 // GetBackingConnection says how a tablegroup is served, from the default primary's catalog: the
-// backing connection of a foreign tablegroup, or that it is managed.
+// connection of a foreign tablegroup, or that it is managed.
 func (pm *MultipoolerManager) GetBackingConnection(ctx context.Context, req *multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
 	if err := pm.requireDefaultPrimary(req.GetDatabase()); err != nil {
 		return nil, err

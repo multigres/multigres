@@ -268,6 +268,10 @@ func (e *Executor) QueryArgs(ctx context.Context, sql string, args ...any) (*sql
 // reserved pool, the mechanism for holding a backend outside normal pooling)
 // and starts a transaction on it, returning a handle that owns the reserved
 // connection until Commit or Rollback is called.
+//
+// The handle never calls EndUse, so the connection stays in use from here to
+// its release and the inactivity timeout does not apply to it: nothing looks
+// it up by ID, so nothing would otherwise show that the transaction is active.
 func (e *Executor) Begin(ctx context.Context) (InternalTx, error) {
 	// Enable SQL text in trace spans for internal queries (safe - no user data).
 	ctx = client.WithQueryTracing(ctx, client.QueryTracingConfig{

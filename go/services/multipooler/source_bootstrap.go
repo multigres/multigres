@@ -45,7 +45,7 @@ func warnInsecureCredentialTransport(ctx context.Context, logger *slog.Logger, c
 	if conn.Password == "" || tls {
 		return
 	}
-	logger.WarnContext(ctx, "the password of the backing connection was fetched from the default primary over a gRPC transport without TLS; configure TLS between the poolers",
+	logger.WarnContext(ctx, "the password of the foreign tablegroup's connection was fetched from the default primary over a gRPC transport without TLS; configure TLS between the poolers",
 		"connection", conn.Name)
 }
 
@@ -82,11 +82,11 @@ func (d *defaultPrimarySource) TableGroupConnection(ctx context.Context, tablegr
 // isPermanentBootstrapError reports an answer asking again does not change: the default primary
 // refused the request (INVALID_ARGUMENT), the tablegroup is not in the catalog (NOT_FOUND) or
 // cannot be served (FAILED_PRECONDITION: a tablegroup being dropped, a stored connection a pooler
-// cannot front), or the source's reply is unusable (errInvalidBackingConnection). Anything else
+// cannot front), or the source's reply is unusable (errInvalidConnection). Anything else
 // may pass, UNAVAILABLE and transport errors included: the default primary may be starting or
 // failing over.
 func isPermanentBootstrapError(err error) bool {
-	if errors.Is(err, errInvalidBackingConnection) {
+	if errors.Is(err, errInvalidConnection) {
 		return true
 	}
 	switch status.Code(err) {
