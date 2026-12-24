@@ -291,7 +291,7 @@ func (pm *MultipoolerManager) completeCreateTableGroup(ctx context.Context, op o
 			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to complete operation")
 		}
 		if len(res.Rows) == 0 {
-			return catalogNoSnapshotChange, nil // completed, failed or cancelled by another pass or caller
+			return catalogNothingWritten, nil // completed, failed or cancelled by another pass or caller
 		}
 		if err := deleteOperationFences(ctx, tx, op.id); err != nil {
 			return catalogNoSnapshotChange, err
@@ -334,7 +334,7 @@ func (pm *MultipoolerManager) failCreateTableGroup(ctx context.Context, op opera
 			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to fail operation")
 		}
 		if len(res.Rows) == 0 {
-			return catalogNoSnapshotChange, nil
+			return catalogNothingWritten, nil
 		}
 		if err := deleteOperationFences(ctx, tx, op.id); err != nil {
 			return catalogNoSnapshotChange, err
@@ -480,7 +480,7 @@ func (pm *MultipoolerManager) finishDropTableGroup(ctx context.Context, name str
 			return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to delete tablegroup")
 		}
 		if len(res.Rows) == 0 {
-			return catalogNoSnapshotChange, nil // deleted by another pass
+			return catalogNothingWritten, nil // deleted by another pass
 		}
 		res, err = tx.QueryArgs(ctx,
 			"UPDATE multigres.operation SET state = $3, last_error = NULL, updated_at = now() WHERE kind = $1 AND state = $2 AND (request->>'tablegroup_id')::bigint = $4 RETURNING operation_id::text",

@@ -237,7 +237,7 @@ func applyFenceChange(ctx context.Context, tx executor.InternalTx, current catal
 	}
 	result.awaitedFences = append(result.awaitedFences, plan.pending...)
 	if len(plan.inserts) == 0 && len(plan.deletes) == 0 {
-		return catalogNoSnapshotChange, result, nil
+		return catalogNothingWritten, result, nil
 	}
 	return catalogRoutingChange, result, nil
 }

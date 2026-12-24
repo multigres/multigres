@@ -720,7 +720,7 @@ func applyFenceAbandon(ctx context.Context, tx executor.InternalTx, operationID 
 		}
 	}
 	if len(deleted) == 0 {
-		return catalogNoSnapshotChange, nil, nil
+		return catalogNothingWritten, nil, nil
 	}
 	return catalogRoutingChange, deleted, nil
 }

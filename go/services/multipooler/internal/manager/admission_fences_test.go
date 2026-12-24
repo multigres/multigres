@@ -370,7 +370,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		tx.results[selectFencesSQL] = fenceResult([]any{70, importOp, 3, 11, fenceStateFencing, 4})
 		got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next, fence(importOp, "commerce", "0-80"))
 		require.NoError(t, err)
-		assert.Equal(t, catalogNoSnapshotChange, got)
+		assert.Equal(t, catalogNothingWritten, got)
 		assert.Empty(t, tx.writes())
 		assert.Equal(t, []catalogFence{{
 			fenceID: 70, operationID: importOp, scope: onShard(3, 11), state: fenceStateFencing, version: 4,
@@ -398,7 +398,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 			tx := newFakeCatalogTx()
 			got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next, c)
 			require.NoError(t, err)
-			assert.Equal(t, catalogNoSnapshotChange, got)
+			assert.Equal(t, catalogNothingWritten, got)
 			assert.Empty(t, tx.writes())
 			assert.Empty(t, result.awaitedFences, "nothing to wait for")
 		})
@@ -426,7 +426,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		got, _, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next,
 			fence(strings.ReplaceAll(importOp, "-", ""), "commerce", "0-80"))
 		require.NoError(t, err)
-		assert.Equal(t, catalogNoSnapshotChange, got)
+		assert.Equal(t, catalogNothingWritten, got)
 		assert.Empty(t, tx.writes())
 	})
 	t.Run("a refused change writes nothing", func(t *testing.T) {

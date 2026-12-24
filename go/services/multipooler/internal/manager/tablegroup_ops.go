@@ -853,7 +853,7 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 	// tablegroup the caller means is gone.
 	if len(res.Rows) == 0 || (req.GetTablegroupId() != 0 && id != req.GetTablegroupId()) {
 		if req.GetIfExists() {
-			return &multipoolermanagerdatapb.DropTableGroupResponse{NotFound: true}, catalogNoSnapshotChange, nil
+			return &multipoolermanagerdatapb.DropTableGroupResponse{NotFound: true}, catalogNothingWritten, nil
 		}
 		return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %q does not exist", req.GetName())
 	}
@@ -930,7 +930,7 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 			if err := executor.ScanRow(res.Rows[0], &opID); err != nil {
 				return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read tablegroup operation")
 			}
-			return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id}, catalogNoSnapshotChange, nil
+			return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id}, catalogNothingWritten, nil
 		default:
 			return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "tablegroup %q is dropping with %d pending operations, want 1", req.GetName(), len(res.Rows))
 		}

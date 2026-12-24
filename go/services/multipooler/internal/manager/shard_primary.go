@@ -154,7 +154,7 @@ func (pm *MultipoolerManager) RegisterShardPrimary(ctx context.Context, req *mul
 			return catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND,
 				"shard %q of tablegroup %q (id %d) is not in the catalog", req.GetShard(), req.GetTablegroup(), req.GetTablegroupId())
 		}
-		return catalogNoSnapshotChange, nil
+		return catalogNothingWritten, nil
 	})
 	switch {
 	case behind != nil:
