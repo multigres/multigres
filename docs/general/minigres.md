@@ -225,12 +225,12 @@ binaries pass none and use every pooler in the topology.
 - **Shutdown drains the gateway before the pooler stops.** On SIGTERM, clients
   see what a standalone multigateway gives them. For `--lameduck-period` both
   halves keep serving and new connections are still accepted. Then the gateway
-  stops accepting connections and waits for the open ones to end, for at most
-  `--onclose-timeout`, and cuts the rest, as the multigateway process exiting
-  would. Only then does the pooler stop serving and stop PostgreSQL. Until a
-  connection ends, its queries work. (`ProcessResources.SequencedShutdown`
-  stops each half from registering its own shutdown hook; `cmd/minigres` runs
-  them in this order.)
+  stops accepting connections and ends the open sessions with `57P01`
+  (admin_shutdown), as PostgreSQL does: idle ones at once, and busy ones when
+  their query or transaction ends or, at the latest, shortly before
+  `--onclose-timeout`. Only then does the pooler stop serving and stop
+  PostgreSQL. (`ProcessResources.SequencedShutdown` stops each half from
+  registering its own shutdown hook; `cmd/minigres` runs them in this order.)
 - **Observability differs on the query path.** The direct path has no
   pooler-side operation span and no transport metrics: traces go from the
   gateway's spans straight to the pooler's internal spans, and the gateway's

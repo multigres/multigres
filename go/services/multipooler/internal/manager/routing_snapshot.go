@@ -489,8 +489,18 @@ func (pm *MultipoolerManager) refreshCatalogVersions(ctx context.Context) {
 	pm.healthStreamer.observeCatalogVersions(rs.GetRule(), v)
 }
 
+// refreshesCatalogVersions reports whether this pooler runs the catalog
+// version refresh (runCatalogVersionRefresh): only poolers of the catalog
+// shard do, and not a static leader (Config.StaticLeader, Minigres). Its
+// gateway has no sharding catalog cache, the only reader of the versions the
+// refresh publishes, and no other pooler writes its catalog.
+func (pm *MultipoolerManager) refreshesCatalogVersions() bool {
+	return pm.isCatalogShard() && !pm.config.StaticLeader
+}
+
 // runCatalogVersionRefresh rereads catalog_state every interval until ctx
-// ends. It runs only on poolers of the catalog shard.
+// ends. It runs only on poolers of the catalog shard, and not on a static
+// leader (refreshesCatalogVersions).
 func (pm *MultipoolerManager) runCatalogVersionRefresh(ctx context.Context, interval time.Duration) {
 	pm.refreshCatalogVersions(ctx)
 	ticker := time.NewTicker(interval)

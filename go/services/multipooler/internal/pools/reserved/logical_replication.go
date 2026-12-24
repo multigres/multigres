@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"strconv"
+	"time"
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
@@ -75,6 +76,9 @@ func logicalReplicationClientConfig(base client.Config, connID int64) client.Con
 // hold: the wrapper is tainted at release time so Recycle closes the socket
 // instead of returning it to the idle list.
 //
+// The connection is returned in use, as from NewConn, and stays in use until
+// Release: the caller streams on it for its whole life and never calls EndUse.
+//
 // The caller must call Release when the session ends. Every Release reason
 // taints the wrapper (see Pool.release) before Recycle so the underlying
 // socket is closed and the cap slot freed.
@@ -130,6 +134,10 @@ func (p *Pool) NewLogicalReplicationConn(ctx context.Context) (*Conn, error) {
 
 	c := newConn(pooled, connID, p, nil)
 	c.AddReservationReason(protoutil.ReasonLogicalReplication)
+	// In use by the caller, as from NewConn. The caller streams on it until
+	// Release and never calls EndUse, so it stays in use for its whole life.
+	c.inUse = 1
+	c.inUseSince = time.Now()
 
 	// Deliberately leave inactivityTimeout = 0 so the reserved pool's idleKiller
 	// never evicts this connection. Idle teardown for replication-mode sessions

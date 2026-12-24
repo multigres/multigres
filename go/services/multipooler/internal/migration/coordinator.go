@@ -149,10 +149,10 @@ func (c *Coordinator) openSource(ctx context.Context, m *Migration) (migrationSo
 // cannot: Conn.ForPooler is applied where a foreign tablegroup is created on it and where it is served.
 func (c *Coordinator) CreateConnection(ctx context.Context, conn *Connection) error {
 	if conn.Name == "" {
-		return errors.New("connection name is required")
+		return fmt.Errorf("%w: connection name is required", ErrInvalidConnection)
 	}
 	if conn.DSN == "" {
-		return errors.New("connection dsn is required")
+		return fmt.Errorf("%w: connection dsn is required", ErrInvalidConnection)
 	}
 	conninfo, err := backingconn.FromDSN(conn.DSN)
 	if err != nil {
@@ -742,7 +742,7 @@ func (c *Coordinator) GetMigrationJournal(ctx context.Context, ref Ref, callerRo
 }
 
 // DropOptions controls DropMigration. Default (neither set) drains to lag zero
-// first and requires a caught-up STREAMING state. Wait blocks until it becomes
+// first and requires a caught-up state (IMPORTING or EXPORTING). Wait blocks until it becomes
 // completable; Force skips the drain and tears down from any phase.
 type DropOptions struct {
 	Wait        bool
@@ -760,8 +760,9 @@ type DropOptions struct {
 
 // DropMigration tears down a migration's replication link and removes the row.
 // Default: drain (quiesce publisher, wait slot-confirmed), advance the surviving
-// writer's sequences, then drop sub/pub/slot. Requires STREAMING unless Wait
-// (block until STREAMING) or Force (skip the drain).
+// writer's sequences, then drop sub/pub/slot. Requires a caught-up state
+// (IMPORTING or EXPORTING) unless Wait (block until caught up) or Force (skip
+// the drain).
 func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptions) (*Projection, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1234,8 +1235,8 @@ var ErrNotReady = errors.New("migration not ready to activate")
 type ActivateOptions struct {
 	// MaxLagBytes is the readiness threshold: activation waits until the live
 	// replication lag is at or below this before it quiesces the source and cuts
-	// over. 0 uses DefaultActivateMaxLagBytes; a value above MaxActivateMaxLagBytes
-	// is refused.
+	// over. 0 uses DefaultActivateMaxLagBytes. MaxActivateMaxLagBytes is the
+	// recommended upper bound; a larger value is not refused.
 	MaxLagBytes uint64
 	// WaitTimeout bounds the readiness wait. 0 uses DefaultActivateWaitTimeout.
 	WaitTimeout time.Duration
@@ -1392,7 +1393,7 @@ func (c *Coordinator) checkReverseLinkCaughtUp(ctx context.Context, m *Migration
 // barrier + flip: drain the current publisher, advance the new writer's
 // sequences, tear down the current link, and establish the reverse link
 // (copy_data=false). Setting the current direction is a no-op; the switch
-// requires a caught-up STREAMING state.
+// requires a caught-up state (IMPORTING or EXPORTING).
 //
 // Switching to EXPORT additionally gates on replication readiness (opts):
 // before quiescing the source, it waits until the live replication lag falls
@@ -2261,6 +2262,9 @@ func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction)
 			// ACTIVATE fully succeeds. The helper only restores a recorded quiesce.
 			c.restoreSourceConnect(ctx, m, src)
 			logErr("drop source publication", src.DropPublication(m.PublicationName()))
+			if m.CopyRecovery != nil {
+				logErr("drop table recovery publication", src.DropPublication(copyRecoveryPublication(m)))
+			}
 			// Left behind if a switch back to IMPORT could not drop it.
 			logErr("drop fail-back apply role", src.DropFailbackApplyRole(m.FailbackApplyRoleName()))
 		}
@@ -2288,7 +2292,7 @@ type ReconcileResult struct {
 }
 
 // Reconcile refreshes every in-flight migration: it advances COPYING to
-// STREAMING once the initial copy is caught up. It is the body run on the
+// IMPORTING once the initial copy is caught up. It is the body run on the
 // become-primary trigger and the periodic timer. It returns the outcome of
 // each migration it attempted, successful ones included, and a separate error
 // when the migrations could not be listed. A migration whose phase has no
@@ -2327,9 +2331,15 @@ func (c *Coordinator) reconcileLocked(ctx context.Context, m *Migration) error {
 func (c *Coordinator) reconcileStep(ctx context.Context, m *Migration) (bool, error) {
 	switch m.Phase {
 	case PhaseCopying:
+		if m.CopyRecovery != nil {
+			return true, c.reconcileCopyRecovery(ctx, m)
+		}
 		status, err := c.target.SubscriptionStatus(ctx, m.SubscriptionName())
 		if err != nil {
 			return true, err
+		}
+		if !status.CaughtUp {
+			return true, c.startCopyRecovery(ctx, m)
 		}
 		if status.CaughtUp {
 			now := c.now()
@@ -2569,7 +2579,7 @@ func (c *Coordinator) project(ctx context.Context, m *Migration, status *Subscri
 	if status != nil {
 		p.TotalRelations = status.TotalRelations
 		p.ReadyRelations = status.ReadyRelations
-		p.CaughtUp = status.CaughtUp
+		p.CaughtUp = status.CaughtUp && m.CopyRecovery == nil
 		p.ReceivedLSN = status.ReceivedLSN
 		p.LatestEndLSN = status.LatestEndLSN
 		p.LagBytes = status.LagBytes
