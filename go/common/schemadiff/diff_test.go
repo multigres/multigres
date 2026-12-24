@@ -606,7 +606,7 @@ func TestDiff_PublicSelectOnATable(t *testing.T) {
 	cols := []*Column{{Name: "id", Type: "integer"}}
 	private := table("t", cols, nil, nil)
 	public := table("t", cols, nil, nil)
-	public.PublicSelect = true
+	public.PublicPrivileges = []string{"SELECT"}
 
 	changes, err := Diff(schema(), schema(public), Options{})
 	require.NoError(t, err)
@@ -619,6 +619,66 @@ func TestDiff_PublicSelectOnATable(t *testing.T) {
 	changes, err = Diff(schema(public), schema(private), Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []Change{{Object: "t", SQL: "REVOKE SELECT ON t FROM PUBLIC"}}, changes)
+}
+
+// TestDiff_PublicPrivilegesOnATable checks that Diff revokes the privileges
+// PUBLIC holds only in from and grants those it holds only in to.
+func TestDiff_PublicPrivilegesOnATable(t *testing.T) {
+	cols := []*Column{{Name: "id", Type: "integer"}}
+	writable := table("t", cols, nil, nil)
+	writable.PublicPrivileges = []string{"DELETE", "INSERT", "SELECT"}
+	readable := table("t", cols, nil, nil)
+	readable.PublicPrivileges = []string{"SELECT", "UPDATE"}
+
+	changes, err := Diff(schema(), schema(writable), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE t (\n\tid integer\n)", "GRANT DELETE, INSERT, SELECT ON t TO PUBLIC"}, sqls(changes))
+
+	changes, err = Diff(schema(writable), schema(readable), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "t", SQL: "REVOKE DELETE, INSERT ON t FROM PUBLIC"},
+		{Object: "t", SQL: "GRANT UPDATE ON t TO PUBLIC"},
+	}, changes)
+
+	changes, err = Diff(schema(writable), schema(writable), Options{})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+}
+
+// TestDiff_StorageOptions checks that Diff creates a table with its storage
+// options, sets the ones to has or has with another value, and resets the
+// ones only from has.
+func TestDiff_StorageOptions(t *testing.T) {
+	cols := []*Column{{Name: "id", Type: "integer"}}
+	plain := table("t", cols, nil, nil)
+	tuned := table("t", cols, nil, nil)
+	tuned.Options = map[string]string{"fillfactor": "70", "autovacuum_enabled": "false"}
+	retuned := table("t", cols, nil, nil)
+	retuned.Options = map[string]string{"fillfactor": "80", "autovacuum_vacuum_threshold": "100"}
+
+	changes, err := Diff(schema(), schema(tuned), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE t (\n\tid integer\n) WITH (autovacuum_enabled = 'false', fillfactor = '70')"}, sqls(changes))
+
+	changes, err = Diff(schema(plain), schema(tuned), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t SET (autovacuum_enabled = 'false', fillfactor = '70')"}}, changes)
+
+	changes, err = Diff(schema(tuned), schema(retuned), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Object: "t", SQL: "ALTER TABLE t SET (autovacuum_vacuum_threshold = '100', fillfactor = '80')"},
+		{Object: "t", SQL: "ALTER TABLE t RESET (autovacuum_enabled)"},
+	}, changes)
+
+	changes, err = Diff(schema(tuned), schema(plain), Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t RESET (autovacuum_enabled, fillfactor)"}}, changes)
+
+	changes, err = Diff(schema(tuned), schema(tuned), Options{})
+	require.NoError(t, err)
+	assert.Empty(t, changes)
 }
 
 func TestDiff_PublicSelectOnAView(t *testing.T) {
