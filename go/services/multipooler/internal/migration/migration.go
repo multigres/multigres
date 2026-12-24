@@ -366,12 +366,18 @@ BEGIN
 		  AND conrelid = to_regclass('multigres.migration')
 		  AND confrelid = to_regclass('multigres.connections')
 	) THEN
-		ALTER TABLE multigres.migration
-			ADD CONSTRAINT migration_connections_fkey FOREIGN KEY (connection_id)
-			REFERENCES multigres.connections (connection_id) NOT VALID;
+		` + ConnectionForeignKeySQL + `;
 	END IF;
 END
 $fk$`
+
+// ConnectionForeignKeySQL is the statement AddConnectionForeignKeySQL runs
+// where the constraint is missing. It is a constant of its own so that the
+// catalog shard's declared schema (shardDeclaration in the manager package)
+// declares the constraint with the statement that creates it.
+const ConnectionForeignKeySQL = `ALTER TABLE multigres.migration
+			ADD CONSTRAINT migration_connections_fkey FOREIGN KEY (connection_id)
+			REFERENCES multigres.connections (connection_id) NOT VALID`
 
 // MigrationNameUniqueIndexSQL enforces per-database uniqueness of the optional
 // migration name. It is a partial unique index so multiple unnamed (NULL)
