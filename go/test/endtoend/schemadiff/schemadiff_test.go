@@ -386,6 +386,29 @@ func TestDiffConverges(t *testing.T) {
 			},
 		},
 		{
+			name: "NOT VALID foreign key added, and validated one made NOT VALID",
+			have: `CREATE TABLE p (id integer PRIMARY KEY);
+				CREATE TABLE added (p integer);
+				CREATE TABLE loosened (p integer REFERENCES p);
+				CREATE TABLE same (p integer);
+				ALTER TABLE same ADD CONSTRAINT same_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID;
+				INSERT INTO added VALUES (7)`,
+			want: `CREATE TABLE p (id integer PRIMARY KEY);
+				CREATE TABLE added (p integer);
+				ALTER TABLE added ADD CONSTRAINT added_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID;
+				CREATE TABLE loosened (p integer);
+				ALTER TABLE loosened ADD CONSTRAINT loosened_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID;
+				CREATE TABLE same (p integer);
+				ALTER TABLE same ADD CONSTRAINT same_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID`,
+			// The row of added references no row of p: NOT VALID adds the key
+			// without checking it.
+			changes: []string{
+				"ALTER TABLE loosened DROP CONSTRAINT loosened_p_fkey",
+				"ALTER TABLE added ADD CONSTRAINT added_p_fkey FOREIGN KEY (p) REFERENCES p(id) NOT VALID",
+				"ALTER TABLE loosened ADD CONSTRAINT loosened_p_fkey FOREIGN KEY (p) REFERENCES p(id) NOT VALID",
+			},
+		},
+		{
 			name: "PUBLIC privileges other than SELECT granted and revoked",
 			have: `CREATE TABLE narrowed (id integer);
 				GRANT ALL ON narrowed TO PUBLIC;
