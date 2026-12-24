@@ -654,8 +654,8 @@ func TestDiff_StorageOptions(t *testing.T) {
 	plain := table("t", cols, nil, nil)
 	tuned := table("t", cols, nil, nil)
 	tuned.Options = map[string]string{"fillfactor": "70", "autovacuum_enabled": "false"}
-	retuned := table("t", cols, nil, nil)
-	retuned.Options = map[string]string{"fillfactor": "80", "autovacuum_vacuum_threshold": "100"}
+	adjusted := table("t", cols, nil, nil)
+	adjusted.Options = map[string]string{"fillfactor": "80", "autovacuum_vacuum_threshold": "100"}
 
 	changes, err := Diff(schema(), schema(tuned), Options{})
 	require.NoError(t, err)
@@ -665,7 +665,7 @@ func TestDiff_StorageOptions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []Change{{Object: "t", SQL: "ALTER TABLE t SET (autovacuum_enabled = 'false', fillfactor = '70')"}}, changes)
 
-	changes, err = Diff(schema(tuned), schema(retuned), Options{})
+	changes, err = Diff(schema(tuned), schema(adjusted), Options{})
 	require.NoError(t, err)
 	assert.Equal(t, []Change{
 		{Object: "t", SQL: "ALTER TABLE t SET (autovacuum_vacuum_threshold = '100', fillfactor = '80')"},

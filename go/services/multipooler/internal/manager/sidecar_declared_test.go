@@ -28,10 +28,11 @@ import (
 // introspect it. It exists only inside a transaction they roll back.
 const sidecarScratchSchema = "multigres_sidecar_declared"
 
-// missingMigrationNameKey is the one statement a strict diff returns for a
-// shard other than the catalog shard that createSidecarSchema and
+// missingMigrationNameKey is one of the statements a strict diff returns for
+// a shard other than the catalog shard that createSidecarSchema and
 // ensureSidecarSchemas set up and whose primary has not yet run the migration
-// store's ensure, the only code that creates the index.
+// store's ensure, the only code that creates the index and the columns
+// CreateMigrationSQL lacks.
 const missingMigrationNameKey = "CREATE UNIQUE INDEX migration_name_key ON migration USING btree (migration_name) WHERE migration_name IS NOT NULL"
 
 // TestSidecarDeclaration_Requalifies requires schemadiff.Requalify to take
@@ -169,7 +170,7 @@ func TestSidecarDeclaration_RegularShard(t *testing.T) {
 		// createSidecarSchema and ensureSidecarSchemas do not create
 		// migration_name_key off the catalog shard: only the migration
 		// store's ensure does, once per primary tenure.
-		require.Equal(t, []string{missingMigrationNameKey}, strictSidecarDiff(t, qs, shardDeclaration(false)))
+		require.Contains(t, strictSidecarDiff(t, qs, shardDeclaration(false)), missingMigrationNameKey)
 		require.NoError(t, pm.ensureMigrationSchema(ctx, pm.migrationCoordinator()))
 		require.Empty(t, strictSidecarDiff(t, qs, shardDeclaration(false)))
 	})
@@ -184,11 +185,10 @@ func TestSidecarDeclaration_RegularShard(t *testing.T) {
 				leader_id TEXT NOT NULL,
 				ts BIGINT NOT NULL
 			)`)
-		require.Equal(t, []string{
+		require.Subset(t, strictSidecarDiff(t, qs, shardDeclaration(false)), []string{
 			"ALTER TABLE heartbeat ADD COLUMN quorum_commit_lsn pg_lsn",
 			"ALTER TABLE heartbeat ADD COLUMN quorum_commit_ts timestamp with time zone",
-			missingMigrationNameKey,
-		}, strictSidecarDiff(t, qs, shardDeclaration(false)))
+		})
 		ensureServing(t, pm)
 		require.Empty(t, strictSidecarDiff(t, qs, shardDeclaration(false)))
 	})

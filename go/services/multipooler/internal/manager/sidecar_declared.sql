@@ -107,7 +107,9 @@ CREATE TABLE multigres.rule_history (
 	PRIMARY KEY (coordinator_term, leader_subterm)
 );
 
--- migration.CreateMigrationSQL. connection_id has no foreign key here:
+-- migration.CreateMigrationSQL, with the columns the migration store's
+-- EnsureSchema adds to it (migrationUpgradeColumns), of which copy_recovery is
+-- not in CreateMigrationSQL. connection_id has no foreign key here:
 -- multigres.connections exists on the catalog shard only.
 CREATE TABLE multigres.migration (
 	migration_id              bigint PRIMARY KEY,
@@ -128,14 +130,15 @@ CREATE TABLE multigres.migration (
 	quiesce_roles_had_connect text    NOT NULL DEFAULT '{}',
 	last_error                text    NOT NULL DEFAULT '',
 	reverse_link_error        text    NOT NULL DEFAULT '',
-	streaming_since           timestamptz
+	streaming_since           timestamptz,
+	copy_recovery             jsonb
 );
 
 -- migration.MigrationNameUniqueIndexSQL. Partial, so that any number of
 -- unnamed migrations coexist. Only the migration store's EnsureSchema creates
--- it: a shard has it once its primary has run that ensure
--- (ensureMigrationSchema, or ensureCatalogMigrationSchema on the catalog
--- shard), not from createSidecarSchema alone.
+-- it, as it does copy_recovery: a shard has both once its primary has run
+-- that ensure (ensureMigrationSchema, or ensureCatalogMigrationSchema on the
+-- catalog shard), not from createSidecarSchema alone.
 CREATE UNIQUE INDEX migration_name_key
 	ON multigres.migration (migration_name) WHERE migration_name IS NOT NULL;
 

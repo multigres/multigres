@@ -432,11 +432,11 @@ func TestDiffConverges(t *testing.T) {
 		{
 			name: "storage options created, set and reset",
 			have: `CREATE TABLE tuned (id integer);
-				CREATE TABLE retuned (id integer) WITH (fillfactor = 70, autovacuum_enabled = false);
+				CREATE TABLE adjusted (id integer) WITH (fillfactor = 70, autovacuum_enabled = false);
 				CREATE TABLE plain (id integer) WITH (fillfactor = 70);
 				CREATE TABLE respelled (id integer) WITH (autovacuum_vacuum_scale_factor = 0)`,
 			want: `CREATE TABLE tuned (id integer) WITH (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 100);
-				CREATE TABLE retuned (id integer) WITH (fillfactor = 80, autovacuum_analyze_threshold = 100);
+				CREATE TABLE adjusted (id integer) WITH (fillfactor = 80, autovacuum_analyze_threshold = 100);
 				CREATE TABLE plain (id integer);
 				CREATE TABLE respelled (id integer) WITH (autovacuum_vacuum_scale_factor = 0.0);
 				CREATE UNLOGGED TABLE created (id integer) WITH (fillfactor = 50, autovacuum_enabled = off)`,
@@ -444,10 +444,10 @@ func TestDiffConverges(t *testing.T) {
 			// are two values.
 			changes: []string{
 				"CREATE UNLOGGED TABLE created (\n\tid integer\n) WITH (autovacuum_enabled = 'off', fillfactor = '50')",
+				"ALTER TABLE adjusted SET (autovacuum_analyze_threshold = '100', fillfactor = '80')",
+				"ALTER TABLE adjusted RESET (autovacuum_enabled)",
 				"ALTER TABLE plain RESET (fillfactor)",
 				"ALTER TABLE respelled SET (autovacuum_vacuum_scale_factor = '0.0')",
-				"ALTER TABLE retuned SET (autovacuum_analyze_threshold = '100', fillfactor = '80')",
-				"ALTER TABLE retuned RESET (autovacuum_enabled)",
 				"ALTER TABLE tuned SET (autovacuum_vacuum_scale_factor = '0', autovacuum_vacuum_threshold = '100')",
 			},
 		},
