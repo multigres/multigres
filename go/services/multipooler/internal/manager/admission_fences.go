@@ -39,7 +39,7 @@ import (
 // fence. Raising a fence inserts a FENCING row, stamped with the
 // routing_version it commits at; FenceScopes moves it to FENCED once every
 // shard in its scope has acknowledged it (fence_coordinator.go); lifting it
-// deletes the row and its acks. Fence writes are writeCatalog writers,
+// deletes the row and its acks. Fence writes are catalogStore.write writers,
 // validated here against a shardingCatalog loaded under the catalog_state row
 // lock (sharding_catalog.go). One change fences or unfences a list of scopes,
 // all or nothing, at one routing version.
@@ -172,12 +172,12 @@ type fenceChangeResult struct {
 }
 
 // changeFences validates change and, when it alters any fence, writes it
-// through writeCatalog. It returns the versions after the change with what the
+// through catalogStore.write. It returns the versions after the change with what the
 // change did; a change that already holds writes nothing and returns the
 // current versions.
 func (pm *MultipoolerManager) changeFences(ctx context.Context, change fenceChange) (fenceChangeResult, error) {
 	var result fenceChangeResult
-	versions, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64) (catalogChange, error) {
+	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, current catalogVersions, next int64) (catalogChange, error) {
 		written, r, err := applyFenceChange(ctx, tx, current, next, change)
 		result = r
 		return written, err

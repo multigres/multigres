@@ -34,7 +34,7 @@ import (
 //
 // routing_version (multigres.catalog_state) advances by one in every catalog
 // transaction that changes what a snapshot contains, so two snapshots at the
-// same version are identical. Every catalog write goes through writeCatalog,
+// same version are identical. Every catalog write goes through catalogStore.write,
 // which owns that protocol: it locks the catalog_state row before the writer
 // touches anything else; when the writer reports a routing change, it checks
 // the resulting snapshot and advances the version once (and plan_epoch with it
@@ -49,20 +49,16 @@ import (
 // order and advances the versions as its migrations declare.
 //
 // The catalog primary also publishes the versions on its health stream (see
-// healthStreamer.observeCatalogVersions). It reads them only from committed
-// state: under synchronous replication PostgreSQL makes a commit visible to
-// other sessions only after the synchronous standbys have acknowledged it
-// (RecordTransactionCommit waits in SyncRepWaitForLSN before
-// ProcArrayEndTransaction), so a version read on the primary, or returned by a
-// committed write, has been acknowledged under the shard's durability policy
-// and survives a failover. The exception is a commit whose wait for the
-// standbys was cancelled or whose backend was terminated while waiting:
-// PostgreSQL then makes it visible locally without the acknowledgement. Such a
-// version can be lost in a failover and reused by the next primary with
-// different contents. That is why GetShardingCatalog stamps every answer with
-// the consensus rule it was the primary under, and gateways order snapshots
-// by (rule, version): the next primary always serves under a higher rule, so
-// its snapshot replaces a lost version whatever their version numbers.
+// healthStreamer.observeCatalogVersions). They tell a gateway when to fetch
+// and promise nothing more: a version on the stream may not be durable. What
+// GetShardingCatalog answers is durable (see catalogStore), so a version
+// a reader was served is never lost in a failover.
+//
+// GetShardingCatalog also stamps every answer with the consensus rule it was
+// the primary under, and readers order snapshots by (rule, version). That
+// covers the one way routing_version still moves back: a catalog shard
+// restored from a backup holds an older version, and its primary serves it
+// under a higher rule, so its snapshot replaces the newer one readers hold.
 
 // Shard index and shard key states and roles, matching the CHECK constraints
 // in pg_catalog_schema.go.
@@ -120,17 +116,23 @@ type catalogVersions struct {
 
 const catalogVersionsQuery = "SELECT routing_version, plan_epoch FROM multigres.catalog_state"
 
-// catalogChange is what a writeCatalog writer's change does to the catalog
+// catalogChange is what a catalogStore.write writer's change does to the catalog
 // versions. The transaction commits whichever it is; only an error from the
 // writer rolls it back. Values are ordered by strength, so the max of several
 // changes is the change they make together (see ensureCatalogSchema).
 type catalogChange int
 
 const (
-	// catalogNoSnapshotChange means the writer changed nothing a snapshot
-	// contains: it wrote nothing, or only rows outside the snapshot such as
-	// operation rows. No version advances.
-	catalogNoSnapshotChange catalogChange = iota
+	// catalogNothingWritten means the writer wrote no row at all: what it was
+	// asked to do already holds, or no longer applies. No version advances,
+	// and the catalog store has no new write for the cohort to hold (see
+	// catalogStore). It is the weakest change and sits below the zero value,
+	// so that a writer has to say it: one that reports nothing written after
+	// writing a row would have that row served before it is durable.
+	catalogNothingWritten catalogChange = iota - 1
+	// catalogNoSnapshotChange, the zero value, means the writer wrote only
+	// rows outside the snapshot, such as operation rows. No version advances.
+	catalogNoSnapshotChange
 	// catalogRoutingChange means the writer changed rows a snapshot contains;
 	// routing_version advances.
 	catalogRoutingChange
@@ -148,82 +150,6 @@ const (
 // transaction open: it neither commits nor rolls back. What it wrote commits
 // unless it returns an error, which rolls everything back.
 type catalogWriter func(ctx context.Context, tx executor.InternalTx, current catalogVersions, nextRoutingVersion int64) (catalogChange, error)
-
-// writeCatalog runs write in a catalog write transaction on the admin pool,
-// under tableGroupOpTimeout. See the file comment for the protocol it owns.
-// It refuses to run unless this pooler is the elected primary of the catalog
-// shard, so no writer has to check that itself. A pooler that is not the
-// primary is refused with UNAVAILABLE, whatever the reason the check failed:
-// a caller that checked first has lost the primary since, which says nothing
-// about the catalog, so the caller rediscovers the primary and retries. It
-// returns the advanced
-// versions, or for catalogNoSnapshotChange, where nothing advances and nothing
-// is published, the current versions unchanged.
-func (pm *MultipoolerManager) writeCatalog(ctx context.Context, write catalogWriter) (catalogVersions, error) {
-	if err := pm.checkCatalogShard(); err != nil {
-		return catalogVersions{}, err
-	}
-	// The versions are published under the rule this pooler is the primary
-	// under when it begins; a commit cannot succeed across a demotion, which
-	// makes postgres read-only.
-	rule, err := pm.catalogPrimaryRule(ctx)
-	if err != nil {
-		return catalogVersions{}, mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
-	}
-	qs, err := pm.catalogQueryService()
-	if err != nil {
-		return catalogVersions{}, err
-	}
-	execCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
-	defer cancel()
-	tx, err := qs.BeginAdmin(execCtx)
-	if err != nil {
-		return catalogVersions{}, mterrors.Wrap(err, "failed to begin catalog transaction")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	current, err := lockCatalogState(execCtx, tx)
-	if err != nil {
-		return catalogVersions{}, err
-	}
-
-	next := current.routingVersion + 1
-	change, err := write(execCtx, tx, current, next)
-	if err != nil {
-		return catalogVersions{}, err
-	}
-	var invalidatePlans bool
-	switch change {
-	case catalogNoSnapshotChange:
-		if err := tx.Commit(execCtx); err != nil {
-			return catalogVersions{}, mterrors.Wrap(err, "failed to commit catalog transaction")
-		}
-		return current, nil
-	case catalogRoutingChange:
-	case catalogInvalidatesPlans:
-		invalidatePlans = true
-	default:
-		return catalogVersions{}, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "unknown catalog change %d", change)
-	}
-
-	if err := validateCatalogWrite(execCtx, tx); err != nil {
-		return catalogVersions{}, err
-	}
-	versions, err := advanceCatalogVersions(execCtx, tx, invalidatePlans)
-	if err != nil {
-		return catalogVersions{}, err
-	}
-	// The lock held since lockCatalogState makes this hold; check it, since
-	// the writer may have recorded next in the rows it wrote.
-	if versions.routingVersion != next {
-		return catalogVersions{}, mterrors.Errorf(mtrpcpb.Code_INTERNAL,
-			"catalog routing_version advanced to %d, not the %d the writer was given", versions.routingVersion, next)
-	}
-	if err := tx.Commit(execCtx); err != nil {
-		return catalogVersions{}, mterrors.Wrap(err, "failed to commit catalog transaction")
-	}
-	pm.publishCatalogWrite(rule, versions)
-	return versions, nil
-}
 
 // validateCatalogWrite reads the snapshot the writer's transaction would
 // commit, its own writes included, and checks it the way gateways do
@@ -260,7 +186,7 @@ func loadCatalogSnapshot(ctx context.Context, tx executor.InternalTx) (*sharding
 }
 
 // lockCatalogState locks the catalog_state row for the rest of the
-// transaction and returns the versions it holds. Only writeCatalog calls it,
+// transaction and returns the versions it holds. Only catalogStore.write calls it,
 // before the writer runs.
 func lockCatalogState(ctx context.Context, tx executor.InternalTx) (catalogVersions, error) {
 	res, err := tx.Query(ctx, catalogVersionsQuery+" FOR UPDATE")
@@ -277,7 +203,7 @@ func lockCatalogState(ctx context.Context, tx executor.InternalTx) (catalogVersi
 // advanceCatalogVersions advances routing_version by one, and plan_epoch too
 // when invalidatePlans is set, in the caller's transaction, which holds the
 // lock from lockCatalogState. It returns the new versions to publish once the
-// transaction has committed. Only writeCatalog calls it.
+// transaction has committed. Only catalogStore.write calls it.
 func advanceCatalogVersions(ctx context.Context, tx executor.InternalTx, invalidatePlans bool) (catalogVersions, error) {
 	query := "UPDATE multigres.catalog_state SET routing_version = routing_version + 1 RETURNING routing_version, plan_epoch"
 	if invalidatePlans {
@@ -302,7 +228,7 @@ func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multi
 	}
 	// A pooler off the catalog shard never serves the catalog, so the caller
 	// is wrong to ask it. One on the catalog shard that is not its elected
-	// primary is refused with UNAVAILABLE, as writeCatalog refuses it: the
+	// primary is refused with UNAVAILABLE, as catalogStore.write refuses it: the
 	// caller rediscovers the primary and asks again.
 	if err := pm.checkCatalogShard(); err != nil {
 		return nil, err
@@ -317,6 +243,7 @@ func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multi
 	}
 	execCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
 	defer cancel()
+	generation := pm.catalog.beginRead()
 	tx, err := qs.BeginAdmin(execCtx)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to begin catalog snapshot transaction")
@@ -352,6 +279,12 @@ func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multi
 		snapshot.RoutingVersion = v.routingVersion
 		snapshot.PlanEpoch = v.planEpoch
 		out.Snapshot = snapshot
+	}
+	// Answer only with durable state (see catalogStore). The read is done, so
+	// end the transaction rather than hold its connection through the wait.
+	_ = tx.Rollback(ctx)
+	if err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
+		return nil, err
 	}
 	// The answer is labelled with the rule checked before the read. Check
 	// again: a pooler that is no longer the primary fails as it would have

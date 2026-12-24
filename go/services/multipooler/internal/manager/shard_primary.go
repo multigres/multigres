@@ -130,7 +130,7 @@ func (pm *MultipoolerManager) RegisterShardPrimary(ctx context.Context, req *mul
 	// catalogBehind updates catalog_state, which the write holds locked, so
 	// it runs once the write is over.
 	var behind error
-	_, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	_, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		r := req.GetConsensusRule()
 		res, err := tx.QueryArgs(ctx, registerShardPrimarySQL, req.GetTablegroupId(), req.GetTablegroup(), req.GetShard(),
 			r.GetCoordinatorTerm(), r.GetLeaderSubterm(), req.GetPoolerId())
@@ -160,7 +160,7 @@ func (pm *MultipoolerManager) RegisterShardPrimary(ctx context.Context, req *mul
 	case behind != nil:
 		return nil, pm.catalogBehind(ctx, behind)
 	case mterrors.ExtractSQLSTATE(err) == mterrors.PgSSUndefinedTable:
-		// catalog_state itself is missing (writeCatalog's lock failed).
+		// catalog_state itself is missing (catalogStore.write's lock failed).
 		return nil, pm.catalogNeverCreated()
 	case err != nil:
 		return nil, err

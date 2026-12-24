@@ -84,6 +84,7 @@ func newTableGroupTestEnv(t *testing.T, tableGroup, shard string) *tableGroupTes
 		shutdownCtx:  t.Context(),
 	}
 	env.pm.stateManager.pgMode = pgmode.Primary
+	holdOwnCatalogDurably(env.pm)
 	return env
 }
 
@@ -131,7 +132,7 @@ func (env *tableGroupTestEnv) nameTakenBy(id int64, state, connection string) {
 	env.expect(regexp.QuoteMeta(selectTableGroupConnectionSQL), []string{"name"}, served)
 }
 
-// expectLock registers what writeCatalog does before its writer runs: the
+// expectLock registers what catalogStore.write does before its writer runs: the
 // catalog primary check and the catalog_state lock.
 func (env *tableGroupTestEnv) expectLock() {
 	env.expectPrimary()
@@ -270,7 +271,7 @@ func TestCreateTableGroup_RecordsIntent(t *testing.T) {
 	_, err = uuid.Parse(resp.OperationId)
 	require.NoError(t, err, "operation id is a UUID")
 
-	// The RPC checks for the catalog primary and writeCatalog checks again;
+	// The RPC checks for the catalog primary and catalogStore.write checks again;
 	// the catalog_state lock comes before any other catalog row, the snapshot
 	// the write would commit is checked, and the version advances once,
 	// inside the transaction.

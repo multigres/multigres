@@ -40,7 +40,7 @@ import (
 // topology watch and no wake-up on a new operation; the first pass runs
 // immediately on start.
 //
-// Only the primary runs a pass, and every write goes through writeCatalog
+// Only the primary runs a pass, and every write goes through catalogStore.write
 // (routing_snapshot.go), which checks the primary again, serializes catalog
 // writers on the catalog_state lock, advances and publishes routing_version
 // for a change the snapshot contains, and commits. A pooler demoted between
@@ -280,10 +280,10 @@ func (pm *MultipoolerManager) reconcileCreations(ctx context.Context, ops []oper
 // cancellation flag, so a concurrent or repeated completion finds nothing to
 // do and reports no change, and a cancel that landed after this pass read the
 // operation wins: the operation stays creating with the flag set, and the next
-// pass fails it. writeCatalog advances routing_version and publishes it, so
+// pass fails it. catalogStore.write advances routing_version and publishes it, so
 // gateways learn the shard map changed.
 func (pm *MultipoolerManager) completeCreateTableGroup(ctx context.Context, op operationRow) error {
-	versions, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		res, err := tx.QueryArgs(ctx,
 			"UPDATE multigres.operation SET state = $2, last_error = NULL, updated_at = now() WHERE operation_id = $1 AND state = $3 AND NOT cancel_requested RETURNING operation_id",
 			op.id, operationStateDone, operationStateCreating)
@@ -326,7 +326,7 @@ func (pm *MultipoolerManager) completeCreateTableGroup(ctx context.Context, op o
 // completeCreateTableGroup. The tablegroup's state is in the snapshot, so
 // this is a routing change.
 func (pm *MultipoolerManager) failCreateTableGroup(ctx context.Context, op operationRow, reason string) error {
-	_, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	_, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		res, err := tx.QueryArgs(ctx,
 			"UPDATE multigres.operation SET state = $2, last_error = $3, updated_at = now() WHERE operation_id = $1 AND state = $4 RETURNING operation_id",
 			op.id, operationStateFailed, reason, operationStateCreating)
@@ -438,7 +438,7 @@ func (pm *MultipoolerManager) tableGroupClaimHeld(ctx context.Context, id int64)
 // Until
 // the commit the dropping row keeps the name from being reused, so no claim
 // deleted here can belong to a newer tablegroup of the name; the residual case
-// is a former primary that still passes writeCatalog's primary check while the
+// is a former primary that still passes catalogStore.write's primary check while the
 // real primary has finished this drop and a recreated tablegroup has already
 // bootstrapped, which needs a split brain lasting through a whole
 // provisioning. The tablegroup delete is conditional on the state, so a
@@ -446,7 +446,7 @@ func (pm *MultipoolerManager) tableGroupClaimHeld(ctx context.Context, id int64)
 // reports no change. A failed creation has no drop operation; its creation
 // operation already reads failed.
 func (pm *MultipoolerManager) finishDropTableGroup(ctx context.Context, name string, id int64) error {
-	_, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	_, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		if err := checkDroppingTableGroupUnfenced(ctx, tx, name, id); err != nil {
 			return catalogNoSnapshotChange, err
 		}
@@ -513,12 +513,12 @@ func (pm *MultipoolerManager) finishDropTableGroup(ctx context.Context, name str
 }
 
 // writeOperationRow runs one best-effort update of operation rows through
-// writeCatalog. Operation rows are outside the snapshot, so the write commits
+// catalogStore.write. Operation rows are outside the snapshot, so the write commits
 // without advancing a version, but it still takes the catalog_state lock:
 // every catalog write goes through the one path (see routing_snapshot.go). A
 // failure is logged and the next pass tries again.
 func (pm *MultipoolerManager) writeOperationRow(ctx context.Context, what, query string, args ...any) {
-	_, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	_, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		_, err := tx.QueryArgs(ctx, query, args...)
 		return catalogNoSnapshotChange, err
 	})

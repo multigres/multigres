@@ -120,7 +120,7 @@ import (
 // FENCING, so it never lifts a fence the other call committed; if it deletes
 // fences the other call still waits on, that call fails as for any lifted
 // fence, and its own cleanup lifts the rest. Calls of other operations are
-// serialized by writeCatalog and refused by the overlap rule, as before.
+// serialized by catalogStore.write and refused by the overlap rule, as before.
 // ============================================================================
 
 // Timing of FenceScopes and UnfenceScopes. Vars so tests can shorten them.
@@ -598,7 +598,7 @@ func (pm *MultipoolerManager) nudgeUnfencedShards(ctx context.Context, shards []
 }
 
 // catalogFenceStore is the fenceStore of the catalog primary: the catalog
-// itself, through writeCatalog for the writes.
+// itself, through catalogStore.write for the writes.
 type catalogFenceStore struct {
 	pm *MultipoolerManager
 }
@@ -644,7 +644,7 @@ func (s catalogFenceStore) readFenceProgress(ctx context.Context, operationID st
 
 func (s catalogFenceStore) commitFences(ctx context.Context, operationID string, fences []catalogFence) (catalogVersions, []*shardingcatalog.Shard, error) {
 	var missing []*shardingcatalog.Shard
-	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, next int64) (catalogChange, error) {
+	versions, err := s.pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, next int64) (catalogChange, error) {
 		change, m, err := applyFenceCommit(ctx, tx, next, operationID, fences)
 		missing = m
 		return change, err
@@ -657,7 +657,7 @@ func (s catalogFenceStore) commitFences(ctx context.Context, operationID string,
 
 func (s catalogFenceStore) abandonFences(ctx context.Context, operationID string, awaited []catalogFence) (catalogVersions, []*shardingcatalog.Fence, error) {
 	var deleted []*shardingcatalog.Fence
-	versions, err := s.pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	versions, err := s.pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		change, d, err := applyFenceAbandon(ctx, tx, operationID, awaited)
 		deleted = d
 		return change, err
