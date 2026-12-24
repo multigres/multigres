@@ -102,6 +102,14 @@ func NewIdleSessionTimeout() *PgDiagnostic {
 		"terminating connection due to idle-session timeout", "")
 }
 
+// NewAdminShutdown creates the PgDiagnostic that ends a client session because
+// the server is shutting down. SQLSTATE 57P01, severity FATAL, with the message
+// PostgreSQL sends when it terminates a backend.
+func NewAdminShutdown() *PgDiagnostic {
+	return NewPgError("FATAL", PgSSAdminShutdown,
+		"terminating connection due to administrator command", "")
+}
+
 // NewReservedConnectionTerminated creates a PgDiagnostic for a reserved
 // connection that was terminated before its in-flight work could continue or
 // be concluded. This fires for several distinct, unrelated reasons — most

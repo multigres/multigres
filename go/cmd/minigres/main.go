@@ -260,13 +260,13 @@ func (m *minigres) run(ctx context.Context) error {
 // them. First the lameduck period (--lameduck-period): both halves keep
 // serving, and new connections are still accepted, as a standalone
 // multigateway does until its OnClose hooks run. Then the gateway stops
-// accepting connections and waits for the open ones to end, for at most
-// --onclose-timeout, the bound servenv gives a standalone multigateway's
-// shutdown, and cuts the rest, as that process exiting would. Only then does
-// the pooler stop serving and stop PostgreSQL. Run in parallel, as their own
-// hooks, the pooler would refuse the open connections' queries until the
-// gateway closed them. servenv sleeps only what is left of the lameduck
-// period after OnTermSync, so it is not waited twice.
+// accepting connections and ends the open sessions, within --onclose-timeout,
+// the bound servenv gives a standalone multigateway's shutdown (see
+// multigateway.Shutdown). Only then does the pooler stop serving and stop
+// PostgreSQL. Run in parallel, as their own hooks, the pooler would refuse the
+// open connections' queries until the gateway closed them. servenv sleeps only
+// what is left of the lameduck period after OnTermSync, so it is not waited
+// twice.
 func (m *minigres) shutdown(ctx context.Context) {
 	time.Sleep(m.senv.LameduckPeriod())
 	drainCtx, cancel := context.WithTimeout(ctxutil.Detach(ctx), m.senv.OnCloseTimeout())

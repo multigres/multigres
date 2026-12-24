@@ -1854,8 +1854,12 @@ func TestCreateConnection_ValidatesAndAssignsID(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.c.now = func() time.Time { return time.Unix(1_800_000_000, 0) }
 
-	require.ErrorContains(t, tc.c.CreateConnection(context.Background(), &Connection{DSN: "host=x dbname=app user=u password=p"}), "name is required")
-	require.ErrorContains(t, tc.c.CreateConnection(context.Background(), &Connection{Name: "src2"}), "dsn is required")
+	err := tc.c.CreateConnection(context.Background(), &Connection{DSN: "host=x dbname=app user=u password=p"})
+	require.ErrorIs(t, err, ErrInvalidConnection)
+	require.ErrorContains(t, err, "name is required")
+	err = tc.c.CreateConnection(context.Background(), &Connection{Name: "src2"})
+	require.ErrorIs(t, err, ErrInvalidConnection)
+	require.ErrorContains(t, err, "dsn is required")
 
 	conn := &Connection{Name: "src2", DSN: "host=src2 dbname=app user=u password=p"}
 	require.NoError(t, tc.c.CreateConnection(context.Background(), conn))

@@ -170,10 +170,10 @@ type Multipooler struct {
 	connPoolConfig *connpoolmanager.Config
 	// managerClientConfig configures the client this pooler dials the manager
 	// service of the catalog's default primary with (TLS, etc.): to read its
-	// admission fences, and for an unmanaged pooler to learn its backing
-	// connection (see catalogSource). Nil for a static leader, which does
-	// neither: its settings are not even created, so they cannot clash with a
-	// gateway's in the same process.
+	// admission fences, and for an unmanaged pooler to learn the connection of
+	// its foreign tablegroup (see catalogSource). Nil for a static leader, which
+	// does neither: its settings are not even created, so they cannot clash with
+	// a gateway's in the same process.
 	managerClientConfig *rpcclient.ConnConfig
 	// connections overrides the default primary as the connection source (tests only).
 	connections connectionSource
@@ -582,11 +582,11 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 	multipooler.ServingStatus = clustermetadatapb.PoolerServingStatus_DISABLED
 	multipooler.LeadershipMode = mode
 
-	// An unmanaged pooler takes its endpoint and credentials from its shard's backing
-	// connection, and has no pgctld, no data directory and no backups. A managed one takes the
-	// admin password from its own configuration, manages backup keys, and adopts the
-	// configuration pgctld owns (postgres port, pooler dir, pgBackRest port and cert paths)
-	// from its Status RPC, unless explicitly configured here: pgctld is the process that
+	// An unmanaged pooler takes its endpoint and credentials from the connection of its foreign
+	// tablegroup, read from the catalog, and has no pgctld, no data directory and no backups. A
+	// managed one takes the admin password from its own configuration, manages backup keys, and
+	// adopts the configuration pgctld owns (postgres port, pooler dir, pgBackRest port and cert
+	// paths) from its Status RPC, unless explicitly configured here: pgctld is the process that
 	// actually applies these values, so adopting them removes a class of hand-balanced flag
 	// duplication.
 	var (
@@ -595,17 +595,17 @@ func (mp *Multipooler) Init(startCtx context.Context, ts topoclient.Store) error
 		adopted         adoptedPgctldValues
 	)
 	if unmanaged {
-		backing := lead.backing
-		warnInsecureCredentialTransport(startCtx, logger, backing, mp.managerClientConfig.TLSConfigured())
+		conn := lead.conn
+		warnInsecureCredentialTransport(startCtx, logger, conn, mp.managerClientConfig.TLSConfigured())
 
 		// The endpoint of an unmanaged pooler is set here and nowhere else: the record
 		// publishes its port, the TLS validation below checks its host, and the manager
 		// dials, probes and serves from it, so they can never disagree.
-		externalBackend = &manager.ExternalBackend{Host: backing.Host(), Port: backing.Port(), Database: backing.Database}
-		if err := checkBackingDatabase(backing, mp.database.Get()); err != nil {
+		externalBackend = &manager.ExternalBackend{Host: conn.Host(), Port: conn.Port(), Database: conn.Database}
+		if err := checkConnectionDatabase(conn, mp.database.Get()); err != nil {
 			return err
 		}
-		mp.connPoolConfig.SetBackingCredentials(backing.User, backing.Password, backing.SSLMode, backing.SSLRootCert, backing.SSLNegotiation)
+		mp.connPoolConfig.SetConnectionCredentials(conn.User, conn.Password, conn.SSLMode, conn.SSLRootCert, conn.SSLNegotiation)
 		multipooler.PortMap["postgres"] = int32(externalBackend.Port)
 		// The record is published once the server runs, with every pooler's (see
 		// StartTopoRegistration), not while the manager comes up: a gateway dials a pooler as

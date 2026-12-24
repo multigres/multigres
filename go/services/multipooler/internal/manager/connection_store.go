@@ -79,35 +79,35 @@ func (s *connectionStore) TableGroupConnection(ctx context.Context, tablegroupID
 	if name == "" { // the left joins found no connection: a managed tablegroup
 		return nil, true, nil
 	}
-	reply, err = backingFromColumns(name, conninfo)
+	reply, err = connectionFromColumns(name, conninfo)
 	if err != nil {
 		return nil, false, err
 	}
 	return reply, true, nil
 }
 
-// errUnusableConnection is a stored connection that cannot be a backing connection. It is a fact
+// errUnusableConnection is a stored connection that a pooler cannot front. It is a fact
 // about the persisted connection, not a transient failure, so it is FAILED_PRECONDITION. The
 // message never carries a value of the connection, which holds the password: the errors of
 // backingconn name at most a libpq parameter, and the rest are fixed text.
 func errUnusableConnection(format string, args ...any) error {
-	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "backing connection is not usable: "+format, args...)
+	return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "connection is not usable by a foreign tablegroup: "+format, args...)
 }
 
-// backingReply returns a valid connection as the reply, refused, naming the connection, unless a
-// pooler can front it.
-func backingReply(conn *backingconn.Conn) (*multipoolerservicepb.BackingConnection, error) {
+// connectionReply returns a valid connection as the reply, refused, naming the connection,
+// unless a pooler can front it.
+func connectionReply(conn *backingconn.Conn) (*multipoolerservicepb.BackingConnection, error) {
 	if err := conn.ForPooler(); err != nil {
 		return nil, errUnusableConnection("connection %q: %s", conn.Name, err)
 	}
 	return conn.ToProto(), nil
 }
 
-// backingFromColumns returns the connection of a row of multigres.connections, read by its
+// connectionFromColumns returns the connection of a row of multigres.connections, read by its
 // columns, as the reply. A refusal names the connection once: one that cannot be read is
 // FAILED_PRECONDITION, as TableGroupConnection reports it, and so is one that is not valid or that a
 // pooler cannot front.
-func backingFromColumns(name, conninfo string) (*multipoolerservicepb.BackingConnection, error) {
+func connectionFromColumns(name, conninfo string) (*multipoolerservicepb.BackingConnection, error) {
 	conn, err := migration.ConnFromColumns(name, conninfo)
 	switch {
 	case errors.Is(err, migration.ErrConnectionUnreadable):
@@ -116,5 +116,5 @@ func backingFromColumns(name, conninfo string) (*multipoolerservicepb.BackingCon
 		// ConnFromColumns's errors name the connection already.
 		return nil, errUnusableConnection("%s", err)
 	}
-	return backingReply(conn)
+	return connectionReply(conn)
 }
