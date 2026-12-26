@@ -15,6 +15,8 @@
 package planner
 
 import (
+	"github.com/multigres/multigres/go/common/dtx"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 )
@@ -28,6 +30,10 @@ import (
 //   - SAVEPOINT, RELEASE, ROLLBACK TO: Pass through to backend; on success,
 //     update the gateway's savepoint stack so SessionSettings and gateway-managed
 //     variables track PostgreSQL's GUC stack semantics.
+//
+// PREPARE TRANSACTION, COMMIT PREPARED and ROLLBACK PREPARED are refused when
+// their identifier carries the prefix Multigres reserves for its own prepared
+// transactions, so a client can neither collide with nor conclude them.
 func (p *Planner) planTransactionStmt(
 	sql string,
 	stmt *ast.TransactionStmt,
@@ -37,6 +43,10 @@ func (p *Planner) planTransactionStmt(
 		"savepoint", stmt.SavepointName,
 		"sql", sql)
 
+	if err := checkReservedGID(stmt); err != nil {
+		return nil, err
+	}
+
 	primitive := engine.NewTransactionPrimitive(stmt.Kind, stmt.SavepointName, stmt.Chain, sql, p.defaultTableGroup, p.txnMetrics)
 	plan := engine.NewPlan(sql, primitive)
 
@@ -45,4 +55,17 @@ func (p *Planner) planTransactionStmt(
 		"kind", stmt.Kind.String())
 
 	return plan, nil
+}
+
+// checkReservedGID refuses a client two-phase commit statement whose transaction
+// identifier starts with dtx.GIDPrefix. stmt.Gid is the decoded string literal,
+// so an escaped spelling of the prefix is caught too.
+func checkReservedGID(stmt *ast.TransactionStmt) error {
+	switch stmt.Kind {
+	case ast.TRANS_STMT_PREPARE, ast.TRANS_STMT_COMMIT_PREPARED, ast.TRANS_STMT_ROLLBACK_PREPARED:
+		if dtx.IsReserved(stmt.Gid) {
+			return mterrors.NewReservedPreparedTransactionID(stmt.Gid, dtx.GIDPrefix)
+		}
+	}
+	return nil
 }
