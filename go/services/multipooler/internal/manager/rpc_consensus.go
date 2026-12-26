@@ -30,6 +30,7 @@ import (
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
+	"github.com/multigres/multigres/go/services/multipooler/internal/servingstate"
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
@@ -144,10 +145,11 @@ func (pm *MultipoolerManager) ResignLeadership(ctx context.Context, req *multipo
 	}
 
 	// Step 1: transition to DRAINING so new queries are rejected while we drain.
+	// This is the planned path, so it names the hold: refusals during the drain
+	// say a planned failover is in progress. A forced demotion drains without
+	// one and says only that the pooler is draining.
 	if err := pm.stateManager.Mutate(ctx, func(s *servingStateMutation) {
-		if s.ServingStatus == clustermetadatapb.PoolerServingStatus_SERVING {
-			s.ServingStatus = clustermetadatapb.PoolerServingStatus_DRAINING
-		}
+		s.applyHold(servingstate.HoldPlannedFailover)
 	}); err != nil {
 		return nil, mterrors.Wrap(err, "failed to transition to DRAINING")
 	}

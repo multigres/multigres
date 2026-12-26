@@ -308,13 +308,20 @@ var (
 		Description: "The request was evicted because the gateway is shutting down.",
 	}
 
-	// MTF01 is returned by multipooler when a planned failover is in progress
-	// (servingStatus == SERVING_RDONLY). The gateway's classifyError uses this
-	// code to trigger failover buffering for PRIMARY queries.
+	// MTF01 is returned by multipooler when it refuses a new request because it
+	// is not serving. A planned failover is only one of the reasons: a
+	// suspected-divergence hold, an importing migration, a restarting postgres
+	// and a disabled pooler all refuse through this same code. Build it with
+	// NewNotServing so the message names which one, rather than leaving the
+	// reader to assume a failover. The gateway's classifyError uses the code,
+	// not the message, to trigger failover buffering for PRIMARY queries. Only
+	// those are buffered and retried: a replica returning MTF01 for a
+	// MODE_INCONSISTENT query is returned to the client as it is, so the
+	// description promises no retry.
 	MTF01 = &MTError{
 		ID: "MTF01", Severity: "ERROR",
-		Format:      "planned failover in progress",
-		Description: "The pooler is transitioning during a planned failover. The query will be retried automatically.",
+		Format:      "not accepting new queries",
+		Description: "The pooler is not serving. The message names what is holding it; if this error reaches the client, retry the query.",
 	}
 
 	// MTF02 is returned by multipooler when its target is fenced: an operation
@@ -348,6 +355,24 @@ var (
 		Description: "The statement was planned before a change to the sharding catalog that the pooler has already seen. The query is retried automatically once the gateway sees the change; if this error reaches the client, retry the query.",
 	}
 )
+
+// NewNotServing builds the MTF01 a multipooler query gate returns when it
+// refuses a new request, with reason naming what is refusing it: a planned
+// failover, a suspected-divergence hold, an importing migration, a restarting
+// postgres. An empty reason leaves the bare message.
+//
+// The reason is for people reading logs and errors; nothing parses it, and the
+// code alone decides whether the gateway buffers and retries. It exists because
+// the gate fires for any non-serving status while the message used to assert a
+// planned failover, which sent at least one investigation after a failover that
+// never happened.
+func NewNotServing(reason string) *PgDiagnostic {
+	d := MTF01.New()
+	if reason != "" {
+		d.Message += ": " + reason
+	}
+	return d
+}
 
 // NewPgError creates a *PgDiagnostic with a real PostgreSQL SQLSTATE code.
 // Use this for errors that should present as native PostgreSQL errors to clients

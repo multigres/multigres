@@ -31,6 +31,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
+	"github.com/multigres/multigres/go/services/multipooler/internal/servingstate"
 	"github.com/multigres/multigres/go/tools/telemetry"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -1352,7 +1353,7 @@ func (pm *MultipoolerManager) markSuspectedDivergence(ctx context.Context) error
 		return nil
 	}
 	return pm.stateManager.Mutate(ctx, func(s *servingStateMutation) {
-		s.ServingStatus = reconciledServingStatus(s.ServingStatus, true)
+		s.applyHold(servingstate.HoldSuspectedDivergence)
 	})
 }
 
@@ -1548,7 +1549,7 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 		if pm.stateManager != nil {
 			if err := pm.stateManager.Mutate(ctx, func(s *servingStateMutation) {
 				s.PostgresMode = pgmode.Unknown
-				s.ServingStatus = reconciledServingStatus(s.ServingStatus, true)
+				s.applyHold(servingstate.HoldPostgresRestart)
 			}); err != nil {
 				pm.logger.WarnContext(ctx, "MonitorPostgres: failed to retract writable role before restart", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			}

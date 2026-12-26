@@ -36,8 +36,8 @@ import (
 // planned failover for longer than the pooler's connection-drain grace period,
 // the old primary force-closes the reserved connection (rolling the transaction
 // back) and then demotes to REPLICA. A subsequent statement on that transaction
-// used to surface MTF01 ("planned failover in progress, will be retried
-// automatically") — which is wrong on two counts: the transaction no longer
+// used to surface MTF01, the pooler refusing new queries because it is no
+// longer the primary — which is wrong on two counts: the transaction no longer
 // exists, and nothing retries it.
 //
 // After the fix the pooler admits the in-flight reserved-connection operation
