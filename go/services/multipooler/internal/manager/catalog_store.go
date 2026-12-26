@@ -21,10 +21,8 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
-	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
-	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/tools/pgutil"
 	"github.com/multigres/multigres/go/tools/retry"
@@ -48,7 +46,7 @@ import (
 // a gateway that routed on a rule) is not corrected by reading the next
 // leader's catalog.
 //
-// The store keeps two WAL positions:
+// The store keeps:
 //
 //   - written is at or after the commit of every catalog write that a read on
 //     this primary can see. It is taken from PostgreSQL after each transaction
@@ -56,25 +54,26 @@ import (
 //     failed: a write that failed at its commit is the one that may be visible
 //     and not durable. A transaction that rolled back, or wrote nothing,
 //     leaves it where it was.
-//   - durable is the highest position the cohort is known to hold durably
-//     (commonconsensus.MinDurablePosition). That function is the only
-//     definition of durability used here. It works from the cohort's consensus
-//     statuses alone and is written in terms of the rule's durability policy,
-//     so a new policy needs no change in this file.
+//   - durable is whether written has been shown to be durable: this primary's
+//     pg_stat_replication shows that standbys which satisfy the policy its
+//     writes must satisfy have flushed the WAL up to it (RuleStorer.CheckFlushed).
+//     That needs only the local PostgreSQL, so catalog reads work after a
+//     failover while the topology server is down.
 //
-// Both are positions, a rule and an LSN, not bare LSNs: an LSN means something
-// only on the timeline of its term, so whether one covers the other is asked
-// of commonconsensus.HoldsWAL, which answers no across terms.
+// written is a bare LSN. It is only compared with what standbys have flushed of
+// this same PostgreSQL's WAL, and forgotten when the pooler becomes the serving
+// primary again, which is the only way that WAL can have been rewound.
 //
-// A read is durable when durable holds written, and awaitDurable
-// returns at once. Catalog writes are rare, so this is the case for every read
-// but those that arrive just after a write.
+// Once written is durable, awaitDurable returns at once. Catalog writes are
+// rare, so this is the case for every read but those that arrive just after a
+// write.
 //
-// After a write, and only then, the store asks the cohort for their consensus
-// statuses until durable holds written, then stops. An idle catalog costs
-// nothing. A cohort that has lost its quorum still answers reads of the
-// catalog as it stood before the quorum was lost, as long as nothing has tried
-// to write since.
+// written stays where it is while other WAL is written, so a busy leader's
+// followers only move further past it. After a catalog write, and only then,
+// the store looks at pg_stat_replication until it shows written to be durable,
+// then stops. An idle catalog costs nothing. A primary that has lost its quorum
+// still answers reads of the catalog as it stood before the quorum was lost, as
+// long as nothing has tried to write since.
 //
 // written is unknown when a pooler starts, each time it becomes the serving
 // primary, and after a write whose end position could not be read. The next
@@ -107,10 +106,10 @@ type catalogStore struct {
 	mu sync.Mutex
 	// writing counts the catalog writes that have begun and not ended.
 	writing int
-	// written is nil while it is unknown. durable is nil until the cohort has
-	// shown a position durable.
-	written *clustermetadatapb.PoolerPosition
-	durable *clustermetadatapb.PoolerPosition
+	// written is 0 while it is unknown. durable is about written, so
+	// setWrittenLocked changes both.
+	written pgutil.LSN
+	durable bool
 	// polling is whether the goroutine that asks the cohort is running.
 	polling bool
 	// changed is closed and replaced whenever a field above changes, to wake
@@ -123,10 +122,10 @@ type catalogStore struct {
 	// one.
 	generation catalogGeneration
 
-	// selfStatus reads this pooler's consensus status and memberStatus asks
-	// another member of its cohort for its own. Tests replace them.
+	// selfStatus reads this pooler's consensus status, and checkFlushed is
+	// RuleStorer.CheckFlushed. Tests replace them.
 	selfStatus   func(ctx context.Context) (*clustermetadatapb.ConsensusStatus, error)
-	memberStatus func(ctx context.Context, id *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error)
+	checkFlushed func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
 }
 
 // catalogGeneration numbers this pooler's tenures as serving primary: forget
@@ -137,7 +136,9 @@ type catalogGeneration int
 func newCatalogStore(pm *MultipoolerManager) *catalogStore {
 	c := &catalogStore{pm: pm}
 	c.selfStatus = c.readSelfStatus
-	c.memberStatus = c.askMember
+	c.checkFlushed = func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+		return pm.consensusMgr.Rules().CheckFlushed(ctx, policy, lsn)
+	}
 	return c
 }
 
@@ -176,15 +177,21 @@ func (c *catalogStore) waitLocked() <-chan struct{} {
 	return c.changed
 }
 
+// setWrittenLocked sets written, 0 for unknown. Nothing has shown it to be
+// durable yet. Caller holds c.mu.
+func (c *catalogStore) setWrittenLocked(lsn pgutil.LSN) {
+	c.written, c.durable = lsn, false
+	c.wakeLocked()
+}
+
 // forget drops everything known about this primary's WAL. It is called each
 // time the pooler becomes the serving primary: its WAL may have been rewound
 // since it last was, and writes of the leader before it are now readable.
 func (c *catalogStore) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.written, c.durable = nil, nil
+	c.setWrittenLocked(0)
 	c.generation++
-	c.wakeLocked()
 }
 
 // beginWrite records that a catalog write is starting, and returns the
@@ -203,7 +210,7 @@ func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed boo
 	generation := c.generation
 	c.mu.Unlock()
 	return func(ctx context.Context, committed bool, unconfirmed uint32) {
-		var position *clustermetadatapb.PoolerPosition
+		var lsn pgutil.LSN
 		if committed {
 			// The write's own context may be the reason it ended.
 			ctx = context.WithoutCancel(ctx)
@@ -213,7 +220,7 @@ func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed boo
 			c.positionMu.Lock()
 			defer c.positionMu.Unlock()
 			// A position that cannot be read leaves written unknown.
-			position, _ = c.position(ctx)
+			lsn, _ = c.position(ctx)
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -226,9 +233,9 @@ func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed boo
 		// generation's to keep. Its commit may still have landed, so written
 		// goes back to unknown, and the next read takes it.
 		if generation != c.generation {
-			position = nil
+			lsn = 0
 		}
-		c.written = position
+		c.setWrittenLocked(lsn)
 		c.startPollLocked()
 	}
 }
@@ -454,13 +461,13 @@ func (c *catalogStore) awaitDurable(ctx context.Context, generation catalogGener
 			return nil, mterrors.New(mtrpcpb.Code_ABORTED,
 				"this pooler became the catalog primary again during the catalog read; retry")
 		case c.writing > 0:
-		case c.written == nil:
+		case c.written == 0:
 			c.mu.Unlock()
 			if err := c.takeWritten(ctx, generation); err != nil {
 				return nil, mterrors.WithCode(mterrors.Wrap(err, "the catalog read is not known to be durable"), mtrpcpb.Code_UNAVAILABLE)
 			}
 			continue
-		case commonconsensus.HoldsWAL(c.durable, c.written):
+		case c.durable:
 			c.mu.Unlock()
 			return c.stillPrimary(ctx)
 		default:
@@ -495,14 +502,14 @@ func (c *catalogStore) stillPrimary(ctx context.Context) (*clustermetadatapb.Rul
 func (c *catalogStore) takeWritten(ctx context.Context, generation catalogGeneration) error {
 	c.positionMu.Lock()
 	defer c.positionMu.Unlock()
-	position, err := c.position(ctx)
+	lsn, err := c.position(ctx)
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.generation == generation && c.writing == 0 && c.written == nil {
-		c.written = position
+	if c.generation == generation && c.writing == 0 && c.written == 0 {
+		c.setWrittenLocked(lsn)
 	}
 	return nil
 }
@@ -517,37 +524,42 @@ func (c *catalogStore) startPollLocked() {
 	go c.poll(telemetry.WithTask(c.pm.shutdownCtx, "catalog-durability"))
 }
 
-// poll asks the cohort for its durable position until it holds written,
-// and then ends. It also ends when written is unknown and no write is
-// running (the next read takes the position and starts it again), and when
-// this pooler no longer leads.
+// poll asks the cohort until it shows written to be durable, and then ends. It
+// also ends when written is unknown (the next read takes the position and
+// starts it again), and when this pooler no longer leads.
 func (c *catalogStore) poll(ctx context.Context) {
 	backoff := retry.NewExponentialBackoff(catalogCohortRetryBase, catalogCohortRetryMax)
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.polling = false
+	}()
 	for {
 		c.mu.Lock()
-		generation, written := c.generation, c.written
+		generation, written, done := c.generation, c.written, c.written == 0 || c.durable
 		c.mu.Unlock()
-		durable, err := c.cohortDurable(ctx, written)
-		c.mu.Lock()
-		if err == nil && generation == c.generation &&
-			(c.durable == nil || commonconsensus.CompareWALProgress(durable, c.durable) > 0) {
-			c.durable = durable
-			c.wakeLocked()
+		if done {
+			return
+		}
+		err := c.checkDurable(ctx, written)
+		if err == nil {
+			c.mu.Lock()
+			// The answer is about the position asked about, not one stored since, and
+			// about this tenure's WAL: the next one's may hold something else there.
+			if c.generation == generation && c.written == written {
+				c.durable = true
+				c.wakeLocked()
+			}
+			c.mu.Unlock()
+			continue
 		}
 		// A pooler that no longer leads has no cohort to ask; a read that
 		// still reaches it starts the poll again and fails at its deadline.
-		deposed := mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION
-		if deposed || (c.writing == 0 && (c.written == nil || commonconsensus.HoldsWAL(c.durable, c.written))) {
-			c.polling = false
-			c.mu.Unlock()
+		if mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION {
 			return
 		}
-		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			c.mu.Lock()
-			c.polling = false
-			c.mu.Unlock()
 			return
 		case <-time.After(backoff.NextDelay()):
 		}
@@ -570,87 +582,38 @@ func (c *catalogStore) status(ctx context.Context) (*clustermetadatapb.Consensus
 	return c.selfStatus(ctx)
 }
 
-// position returns this pooler's current position: the rules its WAL records
-// and its LSN.
-func (c *catalogStore) position(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
+// position returns where this pooler's WAL ends.
+func (c *catalogStore) position(ctx context.Context) (pgutil.LSN, error) {
 	self, err := c.status(ctx)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to read this pooler's WAL position")
+		return 0, mterrors.Wrap(err, "failed to read this pooler's WAL position")
 	}
-	position := self.GetCurrentPosition()
-	if _, err := pgutil.ParseLSN(position.GetLsn()); err != nil {
-		return nil, mterrors.Wrap(err, "this pooler reported no WAL position")
+	lsn, err := pgutil.ParseLSN(self.GetCurrentPosition().GetLsn())
+	if err != nil {
+		return 0, mterrors.Wrap(err, "this pooler reported no WAL position")
 	}
-	return position, nil
+	return lsn, nil
 }
 
-// cohortDurable asks the cohort this pooler leads for their consensus
-// statuses and returns the position they show to be durable. It returns as
-// soon as the members that have answered hold target, without waiting for the
-// rest: a member that is slow or unreachable does not delay an answer the
-// others are enough for. Otherwise it waits for every member, each for at most
-// the topology's remote operation timeout, and returns the best position the
-// answers give.
-func (c *catalogStore) cohortDurable(ctx context.Context, target *clustermetadatapb.PoolerPosition) (*clustermetadatapb.PoolerPosition, error) {
+// checkDurable returns nil if this pooler's standbys are seen holding its WAL up
+// to written, under the policy its writes must satisfy now. A rule change since
+// written does not matter: a leader's later rules extend the same WAL.
+func (c *catalogStore) checkDurable(ctx context.Context, written pgutil.LSN) error {
 	self, err := c.status(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	transition := commonconsensus.NewRuleTransition(self.GetCurrentPosition().GetPosition())
 	if !commonconsensus.RuleNamesLeader(transition.PossiblyUndecidedRule(), self.GetId()) {
-		return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "this pooler is not the leader under its rule %s", transition)
+		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "this pooler is not the leader under its rule %s", transition)
 	}
-
-	// Cancelling on return releases the members still being asked.
-	ctx, cancel := context.WithTimeout(ctx, c.pm.topoClient.GetRemoteOperationTimeout())
-	defer cancel()
-	// The members of the decided rule and, while a rule change is in flight,
-	// of the proposal: a write then has to reach both cohorts.
-	members := map[string]*clustermetadatapb.ID{}
-	for _, rule := range []*clustermetadatapb.ShardRule{transition.Decision(), transition.Proposal()} {
-		for _, id := range rule.GetCohortMembers() {
-			members[topoclient.ClusterIDString(id)] = id
-		}
-	}
-	delete(members, topoclient.ClusterIDString(self.GetId()))
-	// Buffered for every member, so that none blocks once this returns.
-	answers := make(chan *clustermetadatapb.ConsensusStatus, len(members))
-	for _, id := range members {
-		go func() {
-			// A member that cannot be found or does not answer holds nothing.
-			status, _ := c.memberStatus(ctx, id)
-			answers <- status
-		}()
-	}
-
-	statuses := []*clustermetadatapb.ConsensusStatus{self}
-	durable, err := commonconsensus.MinDurablePosition(statuses)
-	for asked := len(members); asked > 0 && (err != nil || !commonconsensus.HoldsWAL(durable, target)); asked-- {
-		if status := <-answers; status != nil {
-			statuses = append(statuses, status)
-			durable, err = commonconsensus.MinDurablePosition(statuses)
-		}
-	}
-	return durable, err
-}
-
-// askMember is memberStatus: it finds cohort member id in the topology and
-// asks it for its consensus status.
-func (c *catalogStore) askMember(ctx context.Context, id *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error) {
-	pm := c.pm
-	if pm.config == nil || pm.config.ManagerClient == nil {
-		return nil, mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler has no client to ask its cohort with")
-	}
-	member, err := pm.topoClient.GetMultipooler(ctx, id)
+	policy, err := transition.WritePolicy()
 	if err != nil {
-		return nil, err
+		return mterrors.WithCode(mterrors.Wrap(err, "cannot tell which policy a catalog write must satisfy"), mtrpcpb.Code_UNAVAILABLE)
 	}
-	resp, err := pm.config.ManagerClient.Status(ctx, member.Multipooler, &multipoolermanagerdatapb.StatusRequest{})
-	if err != nil {
-		return nil, err
+	if err := c.checkFlushed(ctx, policy, written); err != nil {
+		// Not FAILED_PRECONDITION, which would say that this pooler no longer leads.
+		return mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
 	}
-	if resp.GetConsensusStatus() == nil {
-		return nil, mterrors.New(mtrpcpb.Code_UNAVAILABLE, "the member reported no consensus status")
-	}
-	return resp.GetConsensusStatus(), nil
+	return nil
 }

@@ -81,6 +81,10 @@ type RuleStorer interface {
 	// Requires the action lock, and that this primary leads the proposed rule.
 	DecideStuckProposal(ctx context.Context) error
 
+	// CheckFlushed is SyncStandbyManager.CheckFlushed. Only meaningful on a primary.
+	// Safe to call without the action lock.
+	CheckFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error
+
 	// ClearSyncStandby clears synchronous_standby_names via SyncStandbyManager so
 	// the manager's cache stays coherent (it is the sole writer). Used when a node
 	// is demoted to a read-only standby. Requires the action lock and that postgres
@@ -269,6 +273,11 @@ func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermeta
 		proposal.GetRuleNumber().GetCoordinatorTerm(), proposal.GetRuleNumber().GetLeaderSubterm(),
 		topoclient.ClusterIDString(proposal.GetCoordinatorId()), proposal.GetCreationTime().AsTime(),
 		policy, proof)
+}
+
+// CheckFlushed implements RuleStorer.
+func (rs *ruleStore) CheckFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	return rs.syncStandby.CheckFlushed(ctx, policy, lsn)
 }
 
 // ClearSyncStandby clears synchronous_standby_names via SyncStandbyManager so the

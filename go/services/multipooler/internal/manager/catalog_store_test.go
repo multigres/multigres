@@ -25,15 +25,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/multigres/multigres/go/common/constants"
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
-	"github.com/multigres/multigres/go/common/rpcclient"
-	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/tools/pgutil"
+	"github.com/multigres/multigres/go/tools/testpoll"
 )
 
 // catalogTestStatus is the consensus status of pooler id at lsn, under a rule
@@ -72,6 +72,7 @@ func holdOwnCatalogDurably(pm *MultipoolerManager) {
 	pm.catalog.selfStatus = func(context.Context) (*clustermetadatapb.ConsensusStatus, error) {
 		return catalogTestStatus(pm.serviceID, 1, "0/100"), nil
 	}
+	pm.catalog.checkFlushed = func(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error { return nil }
 }
 
 var catalogTestStandby = &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell1", Name: "standby"}
@@ -85,31 +86,42 @@ type catalogStoreTest struct {
 
 	mu      sync.Mutex
 	leader  string // the leader's WAL position; "" makes reading it fail
-	standby string // the standby's; "" leaves it unreachable
-	asked   int    // times a member was asked
+	standby string // the standby's; "" when it is not streaming
+	asked   int    // times the store looked at what is flushed
+	// streaming is the standby connected to the leader.
+	streaming *clustermetadatapb.ID
+	// self, when set, gives the leader's status instead.
+	self func() *clustermetadatapb.ConsensusStatus
 }
 
 func newCatalogStoreTest(t *testing.T) *catalogStoreTest {
 	t.Helper()
 	env := newCatalogTestEnv(t)
 	env.expectPrimary() // a read is answered only by the catalog primary
-	st := &catalogStoreTest{env: env, store: env.pm.catalog, leader: "0/100"}
+	st := &catalogStoreTest{env: env, store: env.pm.catalog, leader: "0/100", streaming: catalogTestStandby}
 	st.store.selfStatus = func(context.Context) (*clustermetadatapb.ConsensusStatus, error) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
+		if st.self != nil {
+			return st.self(), nil
+		}
 		if st.leader == "" {
 			return nil, errors.New("postgres is not reachable")
 		}
 		return catalogTestStatus(testPoolerID, 2, st.leader), nil
 	}
-	st.store.memberStatus = func(context.Context, *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error) {
+	st.store.checkFlushed = func(_ context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		st.asked++
-		if st.standby == "" {
-			return nil, errors.New("the standby is not reachable")
+		holders := []*clustermetadatapb.ID{testPoolerID}
+		if held, err := pgutil.ParseLSN(st.standby); err == nil && held >= lsn {
+			holders = append(holders, st.streaming)
 		}
-		return catalogTestStatus(catalogTestStandby, 2, st.standby), nil
+		if err := policy.SatisfiedBy(holders); err != nil {
+			return mterrors.Wrap(mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, err.Error()), "no quorum")
+		}
+		return nil
 	}
 	return st
 }
@@ -202,6 +214,50 @@ func TestCatalogStore_ReadWaitsForTheCohortAfterAWrite(t *testing.T) {
 		t.Fatal("the read was not released when the standby reached the write")
 	}
 	st.idle(t)
+}
+
+// Other WAL keeps the leader ahead of its standby at all times. A read waits only
+// for the last catalog write, not for the standby to catch up.
+func TestCatalogStore_ABusyLeaderDoesNotHoldReadsBack(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.set("0/100", "0/100")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+
+	st.write(t, "0/200")
+	st.set("0/900", "0/250")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+}
+
+// The cohort's answer is about the write it was asked about. It does not show a
+// write that ended in the meantime to be durable.
+func TestCatalogStore_AnAnswerDoesNotCoverALaterWrite(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.set("0/100", "0/100")
+	asking, release := make(chan struct{}), make(chan struct{})
+	ask := st.store.checkFlushed
+	st.store.checkFlushed = func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+		err := ask(ctx, policy, lsn)
+		select {
+		case asking <- struct{}{}:
+			<-release
+		default:
+		}
+		return err
+	}
+	read := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		_, err := st.store.awaitDurable(ctx, st.store.beginRead())
+		read <- err
+	}()
+
+	<-asking // a round holds the answer that 0/100 is durable
+	st.write(t, "0/200")
+	close(release)
+	err := <-read
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 }
 
 // With no quorum, the catalog as it stood before is still readable until
@@ -301,7 +357,7 @@ func TestCatalogStore_WaitsForAnUnconfirmedCommitToBeRecorded(t *testing.T) {
 	end(t.Context(), true, 4242)
 
 	st.store.mu.Lock()
-	written := st.store.written.GetLsn()
+	written := st.store.written.String()
 	st.store.mu.Unlock()
 	assert.Equal(t, "0/200", written)
 }
@@ -321,7 +377,7 @@ func TestCatalogStore_AWriteOfAnEarlierGenerationStoresNothing(t *testing.T) {
 	st.store.mu.Lock()
 	written := st.store.written
 	st.store.mu.Unlock()
-	assert.Nil(t, written)
+	assert.Zero(t, written)
 	st.set("0/300", "0/300")
 	st.requireDurable(t, t.Context(), st.store.beginRead())
 }
@@ -360,15 +416,15 @@ func TestCatalogStore_ForgetDiscardsACohortAnswerInFlight(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/500", "0/500")
 	asking, release := make(chan struct{}), make(chan struct{})
-	ask := st.store.memberStatus
-	st.store.memberStatus = func(ctx context.Context, id *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error) {
-		status, err := ask(ctx, id)
+	ask := st.store.checkFlushed
+	st.store.checkFlushed = func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+		err := ask(ctx, policy, lsn)
 		select {
 		case asking <- struct{}{}:
 			<-release
 		default:
 		}
-		return status, err
+		return err
 	}
 	done := make(chan struct{})
 	go func() {
@@ -381,12 +437,16 @@ func TestCatalogStore_ForgetDiscardsACohortAnswerInFlight(t *testing.T) {
 	<-asking // a round holds the answer 0/500
 	st.store.forget()
 	st.set("0/500", "") // no later round can reach 0/500
+	// The new tenure's WAL ends at the same LSN, but may hold something else there.
+	require.NoError(t, st.store.takeWritten(t.Context(), st.store.beginRead()))
 	close(release)
 	<-done
 
-	st.store.mu.Lock()
-	defer st.store.mu.Unlock()
-	assert.NotEqual(t, "0/500", st.store.durable.String(), "the answer from before forget was stored")
+	testpoll.Never(t, func() bool {
+		st.store.mu.Lock()
+		defer st.store.mu.Unlock()
+		return st.store.durable
+	}, 100*time.Millisecond, time.Millisecond, "the answer from before forget was stored")
 }
 
 // A read that began before the pooler became primary again is not finished
@@ -406,30 +466,31 @@ func TestCatalogStore_ReadFromAnEarlierGenerationIsAborted(t *testing.T) {
 	st.requireDurable(t, t.Context(), st.store.beginRead(), "a read of the new tenure is answered")
 }
 
-// A leader that has been deposed does not take the new term's WAL for its
-// own: the standby's position is ahead in LSN, but on another timeline.
-func TestCatalogStore_ALaterTermDoesNotHoldThisLeadersWrite(t *testing.T) {
+// The cohort changed after the write, and the standby that has not acknowledged it is
+// gone for good. The new cohort can still show the write to be durable.
+func TestCatalogStore_ARuleChangeAsksTheNewCohort(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
 	st.requireDurable(t, t.Context(), st.store.beginRead())
-	st.idle(t)
-
 	st.write(t, "0/200")
-	// The standby was recruited for term 2 and now records the new leader's
-	// rule, at an LSN past this leader's write.
-	st.store.memberStatus = func(context.Context, *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error) {
-		status := catalogTestStatus(catalogTestStandby, 2, "0/900")
-		position := status.GetCurrentPosition().GetPosition()
-		next := proto.Clone(position.GetDecision()).(*clustermetadatapb.ShardRule)
-		next.RuleNumber = &clustermetadatapb.RuleNumber{CoordinatorTerm: position.GetDecision().GetRuleNumber().GetCoordinatorTerm() + 1}
-		next.LeaderId = catalogTestStandby
-		position.Proposal = next
-		status.TermRevocation = &clustermetadatapb.TermRevocation{
-			RevokedBelowTerm: next.GetRuleNumber().GetCoordinatorTerm(), OutgoingRule: position.GetDecision().GetRuleNumber(),
-		}
-		return status, nil
-	}
+	st.set("0/200", "")
 	st.readFails(t)
+
+	replacement := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell1", Name: "replacement"}
+	st.mu.Lock() // the store calls these from its own goroutine
+	st.self = func() *clustermetadatapb.ConsensusStatus {
+		status := catalogTestStatus(testPoolerID, 2, "0/300")
+		rule := status.GetCurrentPosition().GetPosition().GetDecision()
+		rule.RuleNumber = proto.Clone(rule.RuleNumber).(*clustermetadatapb.RuleNumber)
+		rule.RuleNumber.LeaderSubterm++
+		rule.CohortMembers = []*clustermetadatapb.ID{testPoolerID, replacement}
+		return status
+	}
+	st.streaming, st.standby = replacement, "0/300"
+	st.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	st.requireDurable(t, ctx, st.store.beginRead())
 }
 
 func TestCatalogStore_StaticLeaderTracksNothing(t *testing.T) {
@@ -460,62 +521,4 @@ func TestGetShardingCatalog_AnswersOnlyWithDurableState(t *testing.T) {
 	resp, err := st.env.pm.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(7), resp.GetRoutingVersion())
-}
-
-// A member is asked through the topology and the manager client; one that
-// errors, or is not registered, gives no status.
-func TestCatalogStore_AskMember(t *testing.T) {
-	env := newCatalogTestEnv(t)
-	client := rpcclient.NewFakeClient()
-	env.pm.config.ManagerClient = client
-	member := func(name string) *clustermetadatapb.ID {
-		return &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell1", Name: name}
-	}
-	for _, name := range []string{"answers", "unreachable"} {
-		env.addPooler(t, "cell1", name, constants.DefaultTableGroup, constants.DefaultShard, 0,
-			clustermetadatapb.RoutingRole_ROUTING_ROLE_UNKNOWN, clustermetadatapb.PoolerServingStatus_SERVING, clustermetadatapb.PoolerLifecycleStatus_LIFECYCLE_ACTIVE)
-	}
-	client.SetStatusResponse(topoclient.ComponentIDString(member("answers")),
-		&multipoolermanagerdatapb.StatusResponse{ConsensusStatus: &clustermetadatapb.ConsensusStatus{Id: member("answers")}})
-	client.Errors[topoclient.ComponentIDString(member("unreachable"))] = errors.New("unreachable")
-
-	status, err := env.pm.catalog.askMember(t.Context(), member("answers"))
-	require.NoError(t, err)
-	assert.Equal(t, "answers", status.GetId().GetName())
-
-	for _, name := range []string{"unreachable", "unregistered"} {
-		_, err := env.pm.catalog.askMember(t.Context(), member(name))
-		require.Error(t, err, name)
-	}
-}
-
-// A member that does not answer does not delay a read the members that did
-// answer are enough for.
-func TestCatalogStore_DoesNotWaitForAMemberItDoesNotNeed(t *testing.T) {
-	st := newCatalogStoreTest(t)
-	third := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell1", Name: "third"}
-	cohort := func(status *clustermetadatapb.ConsensusStatus) *clustermetadatapb.ConsensusStatus {
-		rule := status.GetCurrentPosition().GetPosition().GetDecision()
-		rule.CohortMembers = append(rule.CohortMembers, third)
-		return status
-	}
-	st.store.selfStatus = func(context.Context) (*clustermetadatapb.ConsensusStatus, error) {
-		return cohort(catalogTestStatus(testPoolerID, 2, "0/100")), nil
-	}
-	hung := make(chan struct{})
-	defer close(hung)
-	st.store.memberStatus = func(ctx context.Context, id *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error) {
-		if id.GetName() == third.GetName() {
-			select {
-			case <-hung:
-			case <-ctx.Done():
-			}
-			return nil, errors.New("no answer")
-		}
-		return cohort(catalogTestStatus(catalogTestStandby, 2, "0/100")), nil
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	st.requireDurable(t, ctx, st.store.beginRead())
 }

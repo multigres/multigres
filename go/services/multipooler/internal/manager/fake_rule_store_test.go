@@ -188,6 +188,10 @@ func (f *fakeRuleStore) StuckProposalHasQuorum(_ context.Context) bool {
 	return f.stuckProposalHasQuorum
 }
 
+func (f *fakeRuleStore) CheckFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
+	return nil
+}
+
 func (f *fakeRuleStore) DecideStuckProposal(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
