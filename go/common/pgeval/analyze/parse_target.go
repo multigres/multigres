@@ -153,7 +153,10 @@ func (p *ParseState) resolveTargetListUnknowns(targetlist []*ast.TargetEntry) {
 
 // FigureColname chooses the output column name for an unaliased target
 // list expression - parse_target.c:1704. It inspects the raw (unanalyzed)
-// expression, so call it before TransformExpr consumes the tree.
+// expression. transformTargetEntry calls it after transforming that
+// expression, as upstream does: analysis rewrites raw nodes in place only
+// for the arguments of NamedArgExpr, NullTest and BooleanTest, and
+// FigureColname reads none of those nodes.
 func FigureColname(node ast.Node) string {
 	name := ""
 	figureColnameInternal(node, &name)
