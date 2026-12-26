@@ -33,6 +33,11 @@ import (
 // bare SIGKILL lets the monitor restart it before recruitment; it can then be
 // elected again (especially mid-copy, when it holds the most WAL), so waiting
 // for a different primary would test a scenario we never actually arranged.
+//
+// It kills every postgres process at once (CrashPostgres), not only the
+// postmaster. With the postmaster gone first, the apply worker can confirm a
+// commit to the source that no standby has, and the source then never sends it
+// to the new primary.
 func crashTargetPrimary(t *testing.T, setup *shardsetup.ShardSetup, name string) {
 	t.Helper()
 	inst := setup.GetMultipoolerInstance(name)
@@ -43,7 +48,7 @@ func crashTargetPrimary(t *testing.T, setup *shardsetup.ShardSetup, name string)
 	_, err = mp.Manager.SetPostgresRestartsEnabled(utils.WithShortDeadline(t),
 		&multipoolermanagerdatapb.SetPostgresRestartsEnabledRequest{Enabled: false})
 	require.NoError(t, err)
-	setup.KillPostgres(t, name)
+	setup.CrashPostgres(t, name)
 }
 
 // TestTargetFailoverDuringMigration proves the core failover requirement: with a

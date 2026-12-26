@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1983,18 +1984,7 @@ func (s *ShardSetup) KillPostgres(t *testing.T, name string) {
 func killPostgres(t *testing.T, inst *MultipoolerInstance) {
 	t.Helper()
 	name := inst.Name
-
-	// Read the PID from postmaster.pid file
-	pgDataDir := filepath.Join(inst.Pgctld.PoolerDir, "pg_data")
-	pidFile := filepath.Join(pgDataDir, "postmaster.pid")
-
-	pidBytes, err := os.ReadFile(pidFile)
-	require.NoError(t, err, "Failed to read postmaster.pid for %s", name)
-
-	// The first line of postmaster.pid contains the PID
-	pidStr := strings.TrimSpace(strings.Split(string(pidBytes), "\n")[0])
-	pid, err := strconv.Atoi(pidStr)
-	require.NoError(t, err, "Failed to parse PID from postmaster.pid for %s", name)
+	pid := postmasterPID(t, inst)
 
 	t.Logf("Killing postgres on node %s (PID: %d) using SIGKILL", name, pid)
 
@@ -2005,6 +1995,47 @@ func killPostgres(t *testing.T, inst *MultipoolerInstance) {
 	require.True(t, killed, "Failed to kill postgres process %d for %s", pid, name)
 
 	t.Logf("Postgres killed with SIGKILL on %s - multipooler should detect failure", name)
+}
+
+// postmasterPID reads inst's postmaster PID from postmaster.pid.
+func postmasterPID(t *testing.T, inst *MultipoolerInstance) int {
+	t.Helper()
+	pidFile := filepath.Join(inst.Pgctld.PoolerDir, "pg_data", "postmaster.pid")
+	pidBytes, err := os.ReadFile(pidFile)
+	require.NoError(t, err, "Failed to read postmaster.pid for %s", inst.Name)
+	// The first line of postmaster.pid contains the PID
+	pidStr := strings.TrimSpace(strings.Split(string(pidBytes), "\n")[0])
+	pid, err := strconv.Atoi(pidStr)
+	require.NoError(t, err, "Failed to parse PID from postmaster.pid for %s", inst.Name)
+	return pid
+}
+
+// CrashPostgres SIGKILLs every process of postgres on the named node at once,
+// as a container or host crash does. pg_ctl starts the postmaster as a process
+// group leader, so its group is postgres and nothing else.
+//
+// KillPostgres kills only the postmaster. Its children notice on their own,
+// and in that window PostgreSQL treats a commit waiting on synchronous
+// replication as done: the waiting process stops waiting when the postmaster
+// dies. A logical replication apply worker then reports the commit as flushed
+// to its publisher, which moves the slot past a transaction no standby has.
+// Use this helper when a test needs a failover to keep what the standbys
+// acknowledged, and nothing else.
+func (s *ShardSetup) CrashPostgres(t *testing.T, name string) {
+	t.Helper()
+	inst := s.GetMultipoolerInstance(name)
+	require.NotNil(t, inst, "node %s not found", name)
+	pid := postmasterPID(t, inst)
+	pgid, err := syscall.Getpgid(pid)
+	require.NoError(t, err, "Failed to read the process group of postgres on %s", name)
+	require.Equal(t, pid, pgid, "postgres on %s does not lead its process group", name)
+
+	t.Logf("Crashing postgres on node %s (process group %d) using SIGKILL", name, pgid)
+	require.NoError(t, syscall.Kill(-pgid, syscall.SIGKILL), "Failed to kill postgres on %s", name)
+	killCtx, killCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer killCancel()
+	_, killed := executil.KillPID(killCtx, pid)
+	require.True(t, killed, "postgres on %s did not exit", name)
 }
 
 // StopPostgres disables automatic postgres restarts on the named node, then stops postgres
