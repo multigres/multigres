@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,6 +31,7 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/keyrange"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -410,6 +412,14 @@ func createTableGroupTx(ctx context.Context, tx executor.InternalTx, c *tableGro
 	if err := executor.ScanSingleRow(res, &id); err != nil {
 		return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read new tablegroup id")
 	}
+	// Checked only for a new managed tablegroup: joining a creation already
+	// recorded, or IF NOT EXISTS of an existing tablegroup, creates nothing.
+	// A refusal rolls back the name claimed above.
+	if !c.foreign() {
+		if err := checkNoUnfinishedImport(ctx, tx, c.name); err != nil {
+			return nil, catalogNoSnapshotChange, err
+		}
+	}
 	for _, kr := range c.ranges {
 		// Bounds travel as hex text and are decoded in SQL: query parameters
 		// are sent in text format, so raw bytes cannot be bound to a bytea.
@@ -432,6 +442,77 @@ func createTableGroupTx(ctx context.Context, tx executor.InternalTx, c *tableGro
 		return nil, catalogNoSnapshotChange, err
 	}
 	return &tableGroupCreated{operationID: opID, id: id}, catalogRoutingChange, nil
+}
+
+// lockForeignTableGroupConnectionsSQL locks the connection row of every
+// foreign tablegroup until the transaction ends.
+const lockForeignTableGroupConnectionsSQL = "SELECT c.connection_id FROM multigres.connections c " +
+	"JOIN multigres.foreign_tablegroup f ON f.connection_id = c.connection_id FOR UPDATE OF c"
+
+// selectUnfinishedImportSQL reads the first unfinished import's name (empty
+// when it has none) and id, and how many there are.
+const selectUnfinishedImportSQL = "SELECT coalesce(m.migration_name, ''), m.migration_id, count(*) OVER () " +
+	"FROM multigres.migration m JOIN multigres.foreign_tablegroup f ON f.connection_id = m.connection_id " +
+	"ORDER BY m.migration_id LIMIT 1"
+
+// checkNoUnfinishedImport refuses to create a managed tablegroup while an
+// import is unfinished, with object_not_in_prerequisite_state and a hint to
+// finish or cancel the import. The import's first PHASE IMPORT copies the
+// source's schemas into the default tablegroup only, so a tablegroup created
+// during the import would be set up without them. A tablegroup created before
+// the import is not refused, and a foreign tablegroup is never refused.
+//
+// An import is a migration from a foreign tablegroup: one that reads through
+// a foreign tablegroup's connection. It is unfinished until it is completed or
+// cancelled, which deletes its multigres.migration row; a failed import keeps
+// its row and counts.
+//
+// The foreign tablegroups' connection rows are locked FOR UPDATE first. A
+// migration insert holds a key-share lock on its connection's row (its foreign
+// key into multigres.connections), so an import being created commits or
+// rolls back before the migrations are read, and the read, a new statement,
+// sees it. An import created after this transaction commits is not refused:
+// the tablegroup was created first.
+func checkNoUnfinishedImport(ctx context.Context, tx executor.InternalTx, name string) error {
+	res, err := tx.QueryArgs(ctx, lockForeignTableGroupConnectionsSQL)
+	if err != nil {
+		return mterrors.Wrap(err, "failed to lock the foreign tablegroups' connections")
+	}
+	if len(res.Rows) == 0 {
+		return nil // no foreign tablegroup, so no import
+	}
+	res, err = tx.QueryArgs(ctx, selectUnfinishedImportSQL)
+	if err != nil {
+		return mterrors.Wrap(err, "failed to look up unfinished imports")
+	}
+	if len(res.Rows) == 0 {
+		return nil
+	}
+	var first string
+	var id, count int64
+	if err := executor.ScanRow(res.Rows[0], &first, &id, &count); err != nil {
+		return mterrors.Wrap(err, "failed to read unfinished imports")
+	}
+	// A migration created through SQL always has a name. One created without
+	// (through the migrator's API) is named by its id, which DROP MIGRATION
+	// does not take, so the hint names no statement for it.
+	label := fmt.Sprintf("%q", first)
+	hint := fmt.Sprintf("Finish the import with DROP MIGRATION %[1]s, or cancel it with DROP MIGRATION %[1]s FORCE, then create the tablegroup.",
+		ast.QuoteIdentifier(first))
+	if first == "" {
+		label = strconv.FormatInt(id, 10)
+		hint = "Finish or cancel the import, then create the tablegroup."
+	}
+	imports := "import " + label + " is"
+	if count > 1 {
+		imports = fmt.Sprintf("import %s and %d other import(s) are", label, count-1)
+		hint = "Finish or cancel every import, then create the tablegroup."
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("cannot create tablegroup %q while %s unfinished", name, imports), "")
+	diag.Detail = "An import copies the source's schemas into the default tablegroup only."
+	diag.Hint = hint
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 
 // createTableGroupExisting resolves a CREATE for a name that already has a
