@@ -724,7 +724,7 @@ func (pm *MultipoolerManager) GetOperation(ctx context.Context, operationID stri
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read operation")
 	}
-	if err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
+	if _, err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
 		return nil, err
 	}
 	if len(res.Rows) == 0 {
@@ -1043,7 +1043,7 @@ func (pm *MultipoolerManager) ListTableGroups(ctx context.Context) ([]*multipool
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to list tablegroups")
 	}
-	if err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
+	if _, err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
 		return nil, err
 	}
 	groups := []*multipoolermanagerdatapb.TableGroup{}

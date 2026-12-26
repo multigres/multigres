@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -32,6 +33,7 @@ import (
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
+	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 )
 
 // catalogTestStatus is the consensus status of pooler id at lsn, under a rule
@@ -90,6 +92,7 @@ type catalogStoreTest struct {
 func newCatalogStoreTest(t *testing.T) *catalogStoreTest {
 	t.Helper()
 	env := newCatalogTestEnv(t)
+	env.expectPrimary() // a read is answered only by the catalog primary
 	st := &catalogStoreTest{env: env, store: env.pm.catalog, leader: "0/100"}
 	st.store.selfStatus = func(context.Context) (*clustermetadatapb.ConsensusStatus, error) {
 		st.mu.Lock()
@@ -130,7 +133,14 @@ func (st *catalogStoreTest) write(t *testing.T, lsn string) {
 	st.mu.Lock()
 	st.leader = lsn
 	st.mu.Unlock()
-	end(t.Context(), true)
+	end(t.Context(), true, 0)
+}
+
+// requireDurable requires that a read begun in generation is found durable.
+func (st *catalogStoreTest) requireDurable(t *testing.T, ctx context.Context, generation catalogGeneration, msgAndArgs ...any) {
+	t.Helper()
+	_, err := st.store.awaitDurable(ctx, generation)
+	require.NoError(t, err, msgAndArgs...)
 }
 
 // readFails asserts that a read is refused as not durable.
@@ -138,7 +148,7 @@ func (st *catalogStoreTest) readFails(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	err := st.store.awaitDurable(ctx, st.store.beginRead())
+	_, err := st.store.awaitDurable(ctx, st.store.beginRead())
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 }
@@ -158,13 +168,13 @@ func (st *catalogStoreTest) idle(t *testing.T) {
 func TestCatalogStore_ReadIsDurableOnceTheCohortHoldsTheLastWrite(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()), "the first read takes the position and waits for the cohort")
+	st.requireDurable(t, t.Context(), st.store.beginRead(), "the first read takes the position and waits for the cohort")
 	st.idle(t)
 
 	asked := st.rounds()
 	st.set("0/900", "0/100") // WAL that is not the catalog's moves on
 	for range 3 {
-		require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+		st.requireDurable(t, t.Context(), st.store.beginRead())
 	}
 	assert.Equal(t, asked, st.rounds(), "an idle catalog asks nobody")
 }
@@ -174,13 +184,16 @@ func TestCatalogStore_ReadIsDurableOnceTheCohortHoldsTheLastWrite(t *testing.T) 
 func TestCatalogStore_ReadWaitsForTheCohortAfterAWrite(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 
 	st.write(t, "0/200")
 	st.readFails(t)
 
 	done := make(chan error, 1)
-	go func() { done <- st.store.awaitDurable(t.Context(), st.store.beginRead()) }()
+	go func() {
+		_, err := st.store.awaitDurable(t.Context(), st.store.beginRead())
+		done <- err
+	}()
 	st.set("0/200", "0/200")
 	select {
 	case err := <-done:
@@ -196,11 +209,11 @@ func TestCatalogStore_ReadWaitsForTheCohortAfterAWrite(t *testing.T) {
 func TestCatalogStore_WithoutQuorumReadsLastUntilAWrite(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 	st.idle(t)
 
 	st.set("0/100", "") // the standby is gone
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 
 	st.write(t, "0/200")
 	st.readFails(t)
@@ -211,14 +224,14 @@ func TestCatalogStore_WithoutQuorumReadsLastUntilAWrite(t *testing.T) {
 func TestCatalogStore_ReadWaitsForARunningWrite(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 
 	end := st.store.beginWrite()
 	st.readFails(t)
 
 	st.set("0/200", "0/200")
-	end(t.Context(), true)
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	end(t.Context(), true, 0)
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 }
 
 // A transaction that rolled back, or wrote nothing, gives the cohort nothing
@@ -226,15 +239,15 @@ func TestCatalogStore_ReadWaitsForARunningWrite(t *testing.T) {
 func TestCatalogStore_ATransactionThatWroteNothingChangesNothing(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 	st.idle(t)
 	asked := st.rounds()
 
 	end := st.store.beginWrite()
 	st.set("0/200", "0/100") // the leader's WAL moved on; the standby is behind
-	end(t.Context(), false)
+	end(t.Context(), false, 0)
 
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 	assert.Equal(t, asked, st.rounds())
 }
 
@@ -245,7 +258,7 @@ func TestCatalogStoreWrite_AsksTheCohortOnlyAfterAWrite(t *testing.T) {
 	st.env.expectLock()
 	st.env.expectCommit()
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 	st.idle(t)
 	asked := st.rounds()
 	write := func(change catalogChange, err error) error {
@@ -266,12 +279,59 @@ func TestCatalogStoreWrite_AsksTheCohortOnlyAfterAWrite(t *testing.T) {
 	assert.Greater(t, st.rounds(), asked, "rows outside the snapshot are still a write")
 }
 
+// A commit that did not report its outcome may still be running on its
+// backend. The store takes the WAL position only once that backend has
+// written its commit record, so that the position is not short of the commit.
+func TestCatalogStore_WaitsForAnUnconfirmedCommitToBeRecorded(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.set("0/100", "0/100")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+	st.idle(t)
+
+	// The backend is still running COMMIT at the first look, and has written
+	// its commit record, moving the WAL to 0/200, by the second.
+	running := mock.MakeQueryResult([]string{"?column?"}, [][]any{{int64(1)}})
+	st.env.qs.AddQueryPatternOnce("FROM pg_stat_activity", running)
+	st.env.qs.AddQueryPatternWithCallback("FROM pg_stat_activity", mock.MakeQueryResult(nil, nil), func(string) {
+		st.set("0/200", "0/100")
+	})
+
+	end := st.store.beginWrite()
+	st.set("0/150", "0/100") // the position before the commit record
+	end(t.Context(), true, 4242)
+
+	st.store.mu.Lock()
+	written := st.store.written.GetLsn()
+	st.store.mu.Unlock()
+	assert.Equal(t, "0/200", written)
+}
+
+// A write that began before the pooler became primary again does not store
+// its position in the new generation: the next read takes it.
+func TestCatalogStore_AWriteOfAnEarlierGenerationStoresNothing(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.set("0/500", "0/500")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+	st.idle(t)
+
+	end := st.store.beginWrite()
+	st.store.forget()
+	end(t.Context(), true, 0)
+
+	st.store.mu.Lock()
+	written := st.store.written
+	st.store.mu.Unlock()
+	assert.Nil(t, written)
+	st.set("0/300", "0/300")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+}
+
 // A write whose end position could not be read leaves the position unknown;
 // the next read takes it.
 func TestCatalogStore_UnreadableWritePositionIsTakenByTheNextRead(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 
 	st.write(t, "") // postgres went away with the write
 	st.readFails(t)
@@ -279,14 +339,14 @@ func TestCatalogStore_UnreadableWritePositionIsTakenByTheNextRead(t *testing.T) 
 	st.set("0/300", "0/200")
 	st.readFails(t)
 	st.set("0/300", "0/300")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 }
 
 // Becoming the serving primary forgets what was known about the WAL.
 func TestCatalogStore_ForgetsOnBecomingPrimary(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/500", "0/500")
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 	st.idle(t)
 
 	st.store.forget()
@@ -315,7 +375,7 @@ func TestCatalogStore_ForgetDiscardsACohortAnswerInFlight(t *testing.T) {
 		defer close(done)
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer cancel()
-		_ = st.store.awaitDurable(ctx, st.store.beginRead())
+		_, _ = st.store.awaitDurable(ctx, st.store.beginRead())
 	}()
 
 	<-asking // a round holds the answer 0/500
@@ -335,23 +395,49 @@ func TestCatalogStore_ReadFromAnEarlierGenerationIsAborted(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/500", "0/500")
 	generation := st.store.beginRead()
-	require.NoError(t, st.store.awaitDurable(t.Context(), generation))
+	st.requireDurable(t, t.Context(), generation)
 
 	st.store.forget()
 	st.set("0/300", "0/300") // rewound; the new tenure's WAL is durable
 
-	err := st.store.awaitDurable(t.Context(), generation)
+	_, err := st.store.awaitDurable(t.Context(), generation)
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_ABORTED, mterrors.Code(err))
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()), "a read of the new tenure is answered")
+	st.requireDurable(t, t.Context(), st.store.beginRead(), "a read of the new tenure is answered")
+}
+
+// A leader that has been deposed does not take the new term's WAL for its
+// own: the standby's position is ahead in LSN, but on another timeline.
+func TestCatalogStore_ALaterTermDoesNotHoldThisLeadersWrite(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.set("0/100", "0/100")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+	st.idle(t)
+
+	st.write(t, "0/200")
+	// The standby was recruited for term 2 and now records the new leader's
+	// rule, at an LSN past this leader's write.
+	st.store.memberStatus = func(context.Context, *clustermetadatapb.ID) (*clustermetadatapb.ConsensusStatus, error) {
+		status := catalogTestStatus(catalogTestStandby, 2, "0/900")
+		position := status.GetCurrentPosition().GetPosition()
+		next := proto.Clone(position.GetDecision()).(*clustermetadatapb.ShardRule)
+		next.RuleNumber = &clustermetadatapb.RuleNumber{CoordinatorTerm: position.GetDecision().GetRuleNumber().GetCoordinatorTerm() + 1}
+		next.LeaderId = catalogTestStandby
+		position.Proposal = next
+		status.TermRevocation = &clustermetadatapb.TermRevocation{
+			RevokedBelowTerm: next.GetRuleNumber().GetCoordinatorTerm(), OutgoingRule: position.GetDecision().GetRuleNumber(),
+		}
+		return status, nil
+	}
+	st.readFails(t)
 }
 
 func TestCatalogStore_StaticLeaderTracksNothing(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.store.pm.config.StaticLeader = true
 	st.set("", "")
-	st.store.beginWrite()(t.Context(), true)
-	require.NoError(t, st.store.awaitDurable(t.Context(), st.store.beginRead()))
+	st.store.beginWrite()(t.Context(), true, 0)
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 	assert.Zero(t, st.rounds())
 }
 
@@ -431,5 +517,5 @@ func TestCatalogStore_DoesNotWaitForAMemberItDoesNotNeed(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	require.NoError(t, st.store.awaitDurable(ctx, st.store.beginRead()))
+	st.requireDurable(t, ctx, st.store.beginRead())
 }

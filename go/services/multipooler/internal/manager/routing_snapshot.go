@@ -283,16 +283,14 @@ func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multi
 	// Answer only with durable state (see catalogStore). The read is done, so
 	// end the transaction rather than hold its connection through the wait.
 	_ = tx.Rollback(ctx)
-	if err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
-		return nil, err
-	}
-	// The answer is labelled with the rule checked before the read. Check
-	// again: a pooler that is no longer the primary fails as it would have
-	// before the read, and one that is the primary under another rule may have
-	// read state belonging to neither, so the caller asks again.
-	after, err := pm.catalogPrimaryRule(ctx)
+	// It also says which rule this pooler is the primary under now. The answer
+	// is labelled with the rule checked before the read: a pooler that is no
+	// longer the primary fails as it would have before the read, and one that
+	// is the primary under another rule may have read state belonging to
+	// neither, so the caller asks again.
+	after, err := pm.catalog.awaitDurable(execCtx, generation)
 	if err != nil {
-		return nil, mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
+		return nil, err
 	}
 	if commonconsensus.CompareRuleNumbers(after, rule) != 0 {
 		return nil, mterrors.Errorf(mtrpcpb.Code_ABORTED,

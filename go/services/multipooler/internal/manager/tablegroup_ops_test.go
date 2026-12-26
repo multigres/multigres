@@ -1018,7 +1018,9 @@ func TestListTableGroups(t *testing.T) {
 		assert.Equal(t, []string{"0-inf"}, groups[1].Shards)
 		assert.Empty(t, groups[0].Connection, "a managed tablegroup has no connection")
 		assert.Equal(t, "src", groups[1].Connection)
-		require.Len(t, env.queries, 2)
+		// The primary check, the read, and the primary check again once the
+		// read is known durable.
+		require.Len(t, env.queries, 3)
 		assert.Contains(t, env.queries[1], "WHERE t.name <> $1 ORDER BY", "every state is listed")
 		// A retired shard is not listed; a foreign tablegroup's connection comes from its
 		// foreign_tablegroup row.
