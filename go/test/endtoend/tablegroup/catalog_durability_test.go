@@ -89,6 +89,15 @@ func TestCatalogReadsAreDurable(t *testing.T) {
 	// run crash recovery, after which the commit, which is in the WAL, is
 	// visible.
 	crash := func(t *testing.T, _ *sql.DB, pid int) {
+		// The monitor could take postgres for stopped during the recovery, and start it
+		// as a standby. Nothing here would promote it again.
+		restarts := func(enabled bool) {
+			_, err := manager.SetPostgresRestartsEnabled(context.WithoutCancel(t.Context()),
+				&multipoolermanagerdatapb.SetPostgresRestartsEnabledRequest{Enabled: enabled})
+			require.NoError(t, err)
+		}
+		restarts(false)
+		t.Cleanup(func() { restarts(true) })
 		require.NoError(t, syscall.Kill(pid, syscall.SIGKILL))
 	}
 
