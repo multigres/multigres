@@ -469,9 +469,10 @@ func TestFindPoolerForMigration_ExcludesShutDownPooler(t *testing.T) {
 	require.ErrorContains(t, err, "serving leader pooler not found", "a shut-down pooler's stale record must never be selected as the leader")
 }
 
-// TestFindPoolerForMigration_StaticLeaderElsewhereDoesNotBreakWildcardSearch: a
-// static-leader shard elsewhere doesn't break a wildcard search.
-func TestFindPoolerForMigration_StaticLeaderElsewhereDoesNotBreakWildcardSearch(t *testing.T) {
+// TestFindPoolerForMigration_StaticLeaderOnAnotherShard: a static-leader shard
+// elsewhere in the tablegroup neither breaks the search for the catalog shard
+// nor is chosen by it.
+func TestFindPoolerForMigration_StaticLeaderOnAnotherShard(t *testing.T) {
 	ctx := t.Context()
 	server := newTestServer(t, "cell1")
 	defer server.Stop()
@@ -486,10 +487,9 @@ func TestFindPoolerForMigration_StaticLeaderElsewhereDoesNotBreakWildcardSearch(
 	ordinary := makeRoutedPooler("cell1", "ordinary-primary", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY)
 	require.NoError(t, server.ts.CreateMultipooler(ctx, ordinary))
 
-	// target=nil is the match-any-pooler wildcard used by ref-addressed migration
-	// RPCs (GetMigration, DropMigration, etc.).
-	_, err := server.findPoolerForMigration(ctx, nil)
-	require.NoError(t, err, "a static leader on an unrelated shard must not break an unscoped wildcard search")
+	got, err := server.findPoolerForMigration(ctx, &clustermetadatapb.ShardRef{Database: "db1", TableGroup: "default", Shard: "0-inf"})
+	require.NoError(t, err, "a static leader on another shard must not break the search")
+	require.Equal(t, "ordinary-primary", got.GetId().GetName())
 }
 
 func TestBackup_ForcePrimary(t *testing.T) {

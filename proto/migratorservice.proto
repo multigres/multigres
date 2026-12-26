@@ -95,12 +95,12 @@ message MigrationRecord {
   // reference, not a one-time copy: altering the named connection takes
   // effect on the migration's very next action, not just at create time.
   string connection_name = 3;
-  // target identifies the destination shard (database, table_group, shard).
-  // Reuses clustermetadata.ShardRef so the shard-identity vocabulary is the
-  // same across the topology and routing layers (see query.Target, which
-  // reuses it for the same reason) — a database can have multiple
-  // tablegroups, each with its own shard namespace, so database+shard alone
-  // do not uniquely identify a shard.
+  // target is where the migration imports into. A CreateMigrationRequest
+  // names the database and the tablegroup (empty means the default
+  // tablegroup, the only one supported) and leaves shard empty: the
+  // migration's shards come from the tablegroup, and a request that names a
+  // shard is refused with INVALID_ARGUMENT. The migration records the
+  // tablegroup and its shard, and reports them here.
   clustermetadata.ShardRef target = 4;
   SelectionObject objects = 6;
   // sequence_margin is added past each sequence's max at a direction switch.
@@ -223,6 +223,11 @@ message GetMigrationJournalRequest {
   // identity to set it from; the check is skipped in that case, unchanged
   // from before this field existed.
   string caller_role = 3;
+  // database is the database whose migrations the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 4;
 }
 message GetMigrationJournalResponse {
   // entries are the migration's journal entries, oldest first.
@@ -314,6 +319,11 @@ message SetMigrationDirectionRequest {
   // identity to set it from; both checks are skipped in that case, unchanged
   // from before this field existed.
   string caller_role = 5;
+  // database is the database whose migrations the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 6;
 }
 message SetMigrationDirectionResponse {
   MigrationRecord migration = 1;
@@ -335,6 +345,11 @@ message GetMigrationRequest {
   // set it from; the check is skipped in that case, unchanged from before
   // this field existed.
   string caller_role = 2;
+  // database is the database whose migrations the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 3;
 }
 message GetMigrationResponse {
   MigrationRecord migration = 1;
@@ -356,6 +371,11 @@ message ListMigrationsRequest {
   // SQL-authenticated identity to set it from; every id is then returned
   // unfiltered, unchanged from before this field existed.
   string caller_role = 1;
+  // database is the database whose migrations the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 2;
 }
 message ListMigrationsResponse {
   repeated int64 ids = 1;
@@ -385,6 +405,11 @@ message DropMigrationRequest {
   // from; the check is skipped in that case, unchanged from before this
   // field existed.
   string caller_role = 5;
+  // database is the database whose migrations the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 6;
 }
 message DropMigrationResponse {
   MigrationRecord migration = 1;
@@ -399,6 +424,11 @@ message DropMigrationResponse {
 // correctness-preserving recovery once the old slot's position is gone.
 message ReseedReverseLinkRequest {
   MigrationRef ref = 1;
+  // database is the database whose migrations the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 2;
 }
 message ReseedReverseLinkResponse {
   MigrationRecord migration = 1;
@@ -464,6 +494,11 @@ message CreateConnectionRequest {
   // ownership check is skipped for every migration that later uses it,
   // unchanged from before this field existed.
   string caller_role = 2;
+  // database is the database whose connections the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 3;
 }
 message CreateConnectionResponse {
   Connection connection = 1;
@@ -485,6 +520,11 @@ message GetConnectionRequest {
   // identity to set it from; the check is skipped in that case, unchanged
   // from before this field existed.
   string caller_role = 2;
+  // database is the database whose connections the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 3;
 }
 message GetConnectionResponse {
   Connection connection = 1;
@@ -504,6 +544,11 @@ message ListConnectionsRequest {
   // no SQL-authenticated identity to set it from; every connection is then
   // returned unfiltered, unchanged from before this field existed.
   string caller_role = 1;
+  // database is the database whose connections the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 2;
 }
 message ListConnectionsResponse {
   repeated Connection connections = 1;
@@ -529,6 +574,11 @@ message DropConnectionRequest {
   // from; the check is skipped in that case, unchanged from before this field
   // existed.
   string caller_role = 3;
+  // database is the database whose connections the call addresses. multiadmin
+  // forwards the call to that database's catalog shard, the leader of its
+  // default tablegroup; empty means the cluster's only database. The
+  // Migrator ignores it.
+  string database = 4;
 }
 message DropConnectionResponse {
 }

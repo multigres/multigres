@@ -16,8 +16,8 @@ This document describes _Multigres Migrator_: a shard-scoped coordinator, runnin
 process, that drives a single logical-replication stream per migration. It connects to the source using a plain DSN,
 so it can connect to any Postgres source reachable by a standard connection string.
 
-Multiadmin is a thin front door that resolves the target shard's current primary multipooler and forwards the
-operator's commands to its migration RPCs. The workflow runs through catch-up and a symmetric direction switch (a
+Multiadmin is a thin front door. It forwards the operator's commands to the migration RPCs on the current primary
+multipooler of the database's catalog shard, where the database's connections and migrations live. The workflow runs through catch-up and a symmetric direction switch (a
 data-consistency barrier plus a reverse stream that flips whichever direction is active, so re-running it is the
 undo).
 
@@ -123,8 +123,8 @@ barrier, and never on saving and restoring slot state.
    Its state is persisted in the target's Postgres, so a primary failover inside the shard does not strand a migration:
    the new primary's coordinator picks it up.
 2. **Multigres Migrator drives the target through that primary multipooler's migration RPCs.** Callers reach it through
-   multiadmin, which finds the shard's current leader pooler from topology (`findPoolerForMigration`), or through the
-   gateway's SQL statements. It reuses multipooler's connection management, replication-connection primitive, and
+   multiadmin, which routes each call to the database's catalog shard and finds that shard's current leader pooler
+   from topology (`findPoolerForMigration`), or through the gateway's SQL statements. It reuses multipooler's connection management, replication-connection primitive, and
    leader-election signals rather than pinning to a backend.
 3. **The source is always reached by a DSN, stored in a separate, named Connection.** A `Connection`
    (`multigres.connections` on the catalog shard — created with `CREATE CONNECTION <name> ...` over gateway SQL, or
@@ -139,8 +139,9 @@ barrier, and never on saving and restoring slot state.
    SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
    (`pg_has_role(..., 'USAGE')`) may use the connection in a migration. `SHOW CONNECTION[S]`, `DROP CONNECTION` and
    `multigres.stat_migration` do not check ownership yet. The gRPC path carries no SQL role and is not checked.
-4. **multiadmin is a thin user-facing front door** that forwards operator operations to the owning (target-shard)
-   Multigres Migrator; it holds no workflow state and runs no phase engine.
+4. **multiadmin is a thin user-facing front door** that forwards operator operations to the Multigres Migrator on
+   the database's catalog shard; it holds no workflow state and runs no phase engine. A migration's target is that
+   catalog shard today, so it is the same pooler that runs the migration.
 5. **Scope = stream + observe + a symmetric direction switch that gates serving**: quiesce → drain-to-lag-zero → journal
    handoff LSNs → `setval` sequences on the new source → tear down the current path → establish the reverse path
    (`copy_data=false`) → flip serving. One operator verb, `set-migration-direction` (EXPORT = go live, IMPORT = roll
@@ -841,7 +842,7 @@ consistent snapshot, so the gateway must not transaction-pool that session — s
 ```mermaid
 flowchart TD
     op[Operator or API client] -->|workflow ops| MA[multiadmin front door]
-    MA -->|resolve current primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
+    MA -->|resolve catalog shard primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
     MPt -->|owns and persists| ROW[(multigres.migration row<br/>on target Postgres)]
     MPt -->|manages connection| PGT[(target Postgres)]
     MPt -.->|source SQL via DSN — pg_dump, publication, quiesce, LSN| MGS[source multigateway]
@@ -856,7 +857,7 @@ straight to that source Postgres. Nothing is installed on the source host.
 ```mermaid
 flowchart TD
     op[Operator or API client] -->|workflow ops| MA[multiadmin front door]
-    MA -->|resolve current primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
+    MA -->|resolve catalog shard primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
     MPt -->|owns and persists| ROW[(multigres.migration row<br/>on target Postgres)]
     MPt -->|manages connection| PGT[(target Postgres)]
     MPt -.->|direct DSN incl TLS — publication lag quiesce pg_dump| PGS[(on-prem source Postgres)]
@@ -882,8 +883,8 @@ flowchart TD
   Either way the coordinator opens a libpq connection (incl. TLS) for `CREATE PUBLICATION`, lag, quiesce, sequence-max,
   and `pg_dump`, and the target subscription's `CONNECTION` uses the same source endpoint. Everything target-side is
   unchanged.
-- **multiadmin** stays a thin front door: it resolves the target shard's current primary multipooler and forwards the
-  migration RPC to its `Migrator` client; multiadmin itself holds no migration state
+- **multiadmin** stays a thin front door: it resolves the current primary multipooler of the database's catalog
+  shard and forwards the migration RPC to its `Migrator` client; multiadmin itself holds no migration state
   (`go/services/multiadmin/migration.go`).
 
 ### Deployment and call paths
@@ -1126,7 +1127,8 @@ switch](#failover-during-a-direction-switch-crash-safe-switch)_ for the crash-sa
   source from; create one first with gateway SQL `CREATE CONNECTION <name> ...` (there is no CLI command for this
   yet). Whether that DSN targets a multigres shard's gateway or a plain on-prem/standalone Postgres directly is just
   a property of the DSN string itself — the coordinator does not distinguish the two.
-- `--target-database <name>`, `--target-table-group <name>` (optional), `--target-shard <name>` (optional)
+- `--target-database <name>`, `--target-table-group <name>` (optional; only the default tablegroup). There is no shard
+  flag: the migration takes its shard from the tablegroup.
 - `--name <name>` — optional, unique per target database; addresses the migration in place of the generated id.
 - `--tables <list>` — `*` for all owned tables, `schema.*` for all owned tables in a schema, or a comma-separated list
   of qualified table names; whole-table/whole-schema selection only today, no row or column filtering (Roadmap).
@@ -1140,9 +1142,9 @@ multiadmin is the operator entry point. Command names follow the verb-first keba
 create and the first direction-set are split — create records config only; setting IMPORT begins moving data.
 
 **Where migration objects are persisted:** as rows in `multigres.migration`/`multigres.migration_journal`/
-`multigres.connections` on the target Postgres itself, written and owned by the coordinator running inside the
-target shard's current primary multipooler. multiadmin stores nothing — `GetMigration`/`ListMigrations` are forwards
-to the target shard's current primary, which reads its own local rows.
+`multigres.connections` on the Postgres of the database's catalog shard, written and owned by the coordinator running
+inside that shard's current primary multipooler. multiadmin stores nothing — `GetMigration`/`ListMigrations` are
+forwards to the catalog shard's current primary, which reads its own local rows.
 
 ### CLI commands
 
@@ -1181,9 +1183,10 @@ multiadmin is `ExpireBackups`/`expire-backups` — no `Delete`/`Drop`/`Remove` p
 
 ### RPCs
 
-`proto/multiadminservice.proto` (Connect plus Vanguard). Each is a thin forwarder: resolve the target shard's Multigres
-Migrator (the shard's leader pooler, found by `findPoolerForMigration` in `go/services/multiadmin/backup.go`), forward,
-and return the same response message the Multigres Migrator RPC itself returns —
+`proto/multiadminservice.proto` (Connect plus Vanguard). Each is a thin forwarder: resolve the Multigres Migrator on
+the database's catalog shard (the shard's leader pooler, found by `findPoolerForMigration` in
+`go/services/multiadmin/backup.go`), forward, and return the same response message the Multigres Migrator RPC itself
+returns —
 multiadmin's forwarders mirror `migratorservice.proto` (`proto/migratorservice.proto`) one-to-one, they do not define
 their own request/response shapes:
 
@@ -1208,6 +1211,14 @@ GetConnectionResponse`, `ListConnections(ListConnectionsRequest) → ListConnect
   table selection, `sequence_margin`) and its live `MigrationStatus` (phase, `active_direction`, lag, `caught_up`,
   per-table copy progress, `last_error`); `serving` is not itself a field — it follows `active_direction`/phase (see
   _[Serving gate](#serving-gate)_) and `SetMigrationDirection` is the one operator verb that drives it.
+
+**Which shard multiadmin forwards to.** A database's connections and migrations live on its catalog shard: the single
+shard of its default tablegroup. multiadmin forwards every RPC there. `CreateMigration` takes the database from its
+target (`target.database`); every other request carries a `database` field, which only multiadmin reads. An empty
+database means the cluster's only database. With several databases the request must name one, or it fails with
+`INVALID_ARGUMENT`. A named database that does not exist is `NOT_FOUND`, so clients do not retry a misspelled name.
+The CLI sets the field from `--database` on every command except `create-migration`, which uses
+`--target-database`.
 
 ## Multipooler changes
 

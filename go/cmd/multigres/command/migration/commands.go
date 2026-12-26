@@ -110,7 +110,6 @@ func AddCreateMigrationCommand() *cobra.Command {
 			f := cmd.Flags()
 			connection, _ := f.GetString("connection")
 			targetDB, _ := f.GetString("target-database")
-			targetShard, _ := f.GetString("target-shard")
 			targetTableGroup, _ := f.GetString("target-table-group")
 			name, _ := f.GetString("name")
 			tables, _ := f.GetStringSlice("tables")
@@ -132,7 +131,6 @@ func AddCreateMigrationCommand() *cobra.Command {
 					Target: &clustermetadatapb.ShardRef{
 						Database:   targetDB,
 						TableGroup: targetTableGroup,
-						Shard:      targetShard,
 					},
 					Name:           name,
 					ConnectionName: connection,
@@ -159,8 +157,7 @@ func AddCreateMigrationCommand() *cobra.Command {
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
 	cmd.Flags().String("connection", "", "name of a stored Connection to read the source from (create one first via gateway SQL CREATE CONNECTION)")
 	cmd.Flags().String("target-database", "", "target multigres database")
-	cmd.Flags().String("target-table-group", "", "target table group (optional)")
-	cmd.Flags().String("target-shard", "", "target shard (optional)")
+	cmd.Flags().String("target-table-group", "", "target table group (optional; only the default tablegroup is supported). The migration takes its shard from it")
 	cmd.Flags().String("name", "", "optional migration name, unique per target database (addresses the migration in place of its id)")
 	cmd.Flags().StringSlice("tables", nil, "tables to migrate (comma-separated); use '*' for all owned tables or 'schema.*' for all owned tables in a schema")
 	cmd.Flags().Bool("copy-data", true, "run the initial COPY at subscription setup (false subscribes without a copy; target seeded out-of-band)")
@@ -180,6 +177,7 @@ func AddSetMigrationDirectionCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f := cmd.Flags()
 			id, _ := f.GetString("id")
+			database, _ := f.GetString("database")
 			direction, _ := f.GetString("direction")
 			var dir migratorpb.MigrationDirection
 			switch strings.ToLower(direction) {
@@ -212,6 +210,7 @@ func AddSetMigrationDirectionCommand() *cobra.Command {
 				Direction:          dir,
 				MaxLagBytes:        &maxLagBytes,
 				WaitTimeoutSeconds: &waitTimeout,
+				Database:           database,
 			})
 			if err != nil {
 				return fmt.Errorf("failed to set migration direction: %w", err)
@@ -220,6 +219,7 @@ func AddSetMigrationDirectionCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
+	cmd.Flags().String("database", "", "database the migration belongs to (empty = the cluster's only database)")
 	cmd.Flags().String("id", "", "migration id or name")
 	cmd.Flags().String("direction", "", "direction to set: \"import\" or \"export\"")
 	cmd.Flags().String("max-lag-bytes", "", "readiness threshold for a cutover to export: wait until replication lag is at or below this size before cutting over, so the cutover fits the gateway buffer window. Accepts a byte count or a size literal like '8 MiB' (empty = server default; ignored for --direction=import)")
@@ -243,14 +243,16 @@ func AddListMigrationsCommand() *cobra.Command {
 			}
 			defer client.Close()
 
-			list, err := client.ListMigrations(cmd.Context(), &migratorpb.ListMigrationsRequest{})
+			database, _ := cmd.Flags().GetString("database")
+			list, err := client.ListMigrations(cmd.Context(), &migratorpb.ListMigrationsRequest{Database: database})
 			if err != nil {
 				return fmt.Errorf("failed to list migrations: %w", err)
 			}
 			migrations := make([]*migratorpb.GetMigrationResponse, 0, len(list.GetIds()))
 			for _, id := range list.GetIds() {
 				resp, err := client.GetMigration(cmd.Context(), &migratorpb.GetMigrationRequest{
-					Ref: &migratorpb.MigrationRef{Ref: &migratorpb.MigrationRef_Id{Id: id}},
+					Ref:      &migratorpb.MigrationRef{Ref: &migratorpb.MigrationRef_Id{Id: id}},
+					Database: database,
 				})
 				if err != nil {
 					return fmt.Errorf("failed to get migration %d: %w", id, err)
@@ -269,6 +271,7 @@ func AddListMigrationsCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
+	cmd.Flags().String("database", "", "database whose migrations to list (empty = the cluster's only database)")
 	return cmd
 }
 
@@ -286,7 +289,8 @@ func AddGetMigrationCommand() *cobra.Command {
 			defer client.Close()
 
 			refID, refName := splitRef(id)
-			req := &migratorpb.GetMigrationRequest{Ref: toRef(refID, refName)}
+			database, _ := cmd.Flags().GetString("database")
+			req := &migratorpb.GetMigrationRequest{Ref: toRef(refID, refName), Database: database}
 			resp, err := client.GetMigration(cmd.Context(), req)
 			if err != nil {
 				return fmt.Errorf("failed to get migration: %w", err)
@@ -295,6 +299,7 @@ func AddGetMigrationCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
+	cmd.Flags().String("database", "", "database the migration belongs to (empty = the cluster's only database)")
 	cmd.Flags().String("id", "", "migration id or name")
 	_ = cmd.MarkFlagRequired("id")
 	return cmd
@@ -311,6 +316,7 @@ func AddDropMigrationCommand() *cobra.Command {
 			wait, _ := f.GetBool("wait")
 			waitTimeout, _ := f.GetInt64("wait-timeout")
 			force, _ := f.GetBool("force")
+			database, _ := f.GetString("database")
 			if wait && force {
 				return errors.New("--wait and --force are mutually exclusive")
 			}
@@ -326,6 +332,7 @@ func AddDropMigrationCommand() *cobra.Command {
 				Wait:               wait,
 				WaitTimeoutSeconds: waitTimeout,
 				Force:              force,
+				Database:           database,
 			}
 			resp, err := client.DropMigration(cmd.Context(), req)
 			if err != nil {
@@ -335,6 +342,7 @@ func AddDropMigrationCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
+	cmd.Flags().String("database", "", "database the migration belongs to (empty = the cluster's only database)")
 	cmd.Flags().String("id", "", "migration id or name")
 	_ = cmd.MarkFlagRequired("id")
 	cmd.Flags().Bool("wait", false, "block until the migration is caught up, then drain and tear down (for scripts)")
@@ -360,7 +368,8 @@ func AddReseedReverseLinkCommand() *cobra.Command {
 			defer client.Close()
 
 			refID, refName := splitRef(id)
-			req := &migratorpb.ReseedReverseLinkRequest{Ref: toRef(refID, refName)}
+			database, _ := cmd.Flags().GetString("database")
+			req := &migratorpb.ReseedReverseLinkRequest{Ref: toRef(refID, refName), Database: database}
 			resp, err := client.ReseedReverseLink(cmd.Context(), req)
 			if err != nil {
 				return fmt.Errorf("failed to reseed reverse link: %w", err)
@@ -369,6 +378,7 @@ func AddReseedReverseLinkCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("admin-server", "", "Address of the multiadmin server (overrides config)")
+	cmd.Flags().String("database", "", "database the migration belongs to (empty = the cluster's only database)")
 	cmd.Flags().String("id", "", "migration id or name")
 	_ = cmd.MarkFlagRequired("id")
 	return cmd

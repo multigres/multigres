@@ -24,7 +24,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -129,9 +131,19 @@ func startFakeMigrator(t *testing.T) (func(context.Context, string) (*grpc.Clien
 	return dialer, fake
 }
 
-// registerPrimaryPooler adds a PRIMARY-routed pooler for the forwarders to resolve.
+// registerDatabase records database in the global topology, so a forwarder
+// called without a database resolves to it.
+func registerDatabase(t *testing.T, s *MultiadminServer, database string) {
+	t.Helper()
+	require.NoError(t, s.ts.CreateDatabase(t.Context(), database, &clustermetadatapb.Database{Name: database}))
+}
+
+// registerPrimaryPooler records database db1 and adds a PRIMARY-routed pooler
+// on its catalog shard (db1/default/0-inf, per makePooler) for the forwarders
+// to resolve.
 func registerPrimaryPooler(t *testing.T, s *MultiadminServer) {
 	t.Helper()
+	registerDatabase(t, s, "db1")
 	p := makeRoutedPooler("cell1", "leader", clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY)
 	require.NoError(t, s.ts.CreateMultipooler(t.Context(), p))
 }
@@ -210,10 +222,10 @@ func TestMultiadminMigrationForwarders(t *testing.T) {
 	})
 }
 
-// TestCreateMigration_RoutesByTarget covers CreateMigration's shard-key
-// routing: it must resolve the pooler owning the migration's own target
-// shard, not just any registered pooler, and fail when no pooler serves that
-// shard even though one serves a different one.
+// TestCreateMigration_RoutesByTarget covers CreateMigration's routing: it
+// must resolve the catalog shard of the migration's target database, not just
+// any registered pooler, and fail when that database has no pooler even
+// though another database does.
 func TestCreateMigration_RoutesByTarget(t *testing.T) {
 	ctx := t.Context()
 	server := newTestServer(t, "cell1")
@@ -231,6 +243,7 @@ func TestCreateMigration_RoutesByTarget(t *testing.T) {
 		require.NotNil(t, fake.create)
 	})
 	t.Run("mismatched target finds no pooler", func(t *testing.T) {
+		registerDatabase(t, server, "other-db")
 		req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{
 			Name:   "m2",
 			Target: &clustermetadatapb.ShardRef{Database: "other-db", TableGroup: "default", Shard: "0-inf"},
@@ -238,6 +251,27 @@ func TestCreateMigration_RoutesByTarget(t *testing.T) {
 		_, err := server.CreateMigration(ctx, req)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no leader pooler")
+	})
+	t.Run("an unknown target database is not found", func(t *testing.T) {
+		req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{
+			Name:   "m2",
+			Target: &clustermetadatapb.ShardRef{Database: "no-such-db", TableGroup: "default", Shard: "0-inf"},
+		}}
+		_, err := server.CreateMigration(ctx, req)
+		require.Error(t, err)
+		assert.Equal(t, codes.NotFound, status.Code(err))
+		assert.Contains(t, err.Error(), `database "no-such-db" does not exist`)
+	})
+	t.Run("the rest of the target is the Migrator's to check", func(t *testing.T) {
+		// The catalog shard's Migrator refuses another tablegroup and any shard;
+		// multiadmin routes by the database alone and forwards the target as is.
+		target := &clustermetadatapb.ShardRef{Database: "db1", TableGroup: "orders", Shard: "0-80"}
+		fake.create = nil
+		req := &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m3", Target: target}}
+		_, err := server.CreateMigration(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, fake.create)
+		assert.Equal(t, "orders", fake.create.GetMigration().GetTarget().GetTableGroup())
 	})
 }
 
@@ -286,22 +320,32 @@ func connIDRef(id int64) *migratorpb.ConnectionRef {
 	return &migratorpb.ConnectionRef{Ref: &migratorpb.ConnectionRef_Id{Id: id}}
 }
 
-// callAllForwarders invokes every migration and connection forwarder and
-// returns the errors, so a shared failure mode can be asserted across all of
-// them.
+// callAllForwarders invokes every migration and connection forwarder without
+// naming a database and returns the errors, so a shared failure mode can be
+// asserted across all of them.
 func callAllForwarders(ctx context.Context, s *MultiadminServer) []error {
+	return callAllForwardersFor(ctx, s, "")
+}
+
+// callAllForwardersFor is callAllForwarders with every request naming
+// database (CreateMigration through its target).
+func callAllForwardersFor(ctx context.Context, s *MultiadminServer, database string) []error {
+	var target *clustermetadatapb.ShardRef
+	if database != "" {
+		target = &clustermetadatapb.ShardRef{Database: database, TableGroup: "default", Shard: "0-inf"}
+	}
 	return []error{
-		firstErr(s.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m1"}})),
-		firstErr(s.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(1), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT})),
-		firstErr(s.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(1)})),
-		firstErr(s.GetMigrationJournal(ctx, &migratorpb.GetMigrationJournalRequest{Id: 1})),
-		firstErr(s.ListMigrations(ctx, &migratorpb.ListMigrationsRequest{})),
-		firstErr(s.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(1)})),
-		firstErr(s.ReseedReverseLink(ctx, &migratorpb.ReseedReverseLinkRequest{Ref: idRef(1)})),
-		firstErr(s.CreateConnection(ctx, &migratorpb.CreateConnectionRequest{Connection: &migratorpb.Connection{Name: "c1"}})),
-		firstErr(s.GetConnection(ctx, &migratorpb.GetConnectionRequest{Ref: connIDRef(1)})),
-		firstErr(s.ListConnections(ctx, &migratorpb.ListConnectionsRequest{})),
-		firstErr(s.DropConnection(ctx, &migratorpb.DropConnectionRequest{Ref: connIDRef(1)})),
+		firstErr(s.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m1", Target: target}})),
+		firstErr(s.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(1), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT, Database: database})),
+		firstErr(s.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(1), Database: database})),
+		firstErr(s.GetMigrationJournal(ctx, &migratorpb.GetMigrationJournalRequest{Id: 1, Database: database})),
+		firstErr(s.ListMigrations(ctx, &migratorpb.ListMigrationsRequest{Database: database})),
+		firstErr(s.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(1), Database: database})),
+		firstErr(s.ReseedReverseLink(ctx, &migratorpb.ReseedReverseLinkRequest{Ref: idRef(1), Database: database})),
+		firstErr(s.CreateConnection(ctx, &migratorpb.CreateConnectionRequest{Connection: &migratorpb.Connection{Name: "c1"}, Database: database})),
+		firstErr(s.GetConnection(ctx, &migratorpb.GetConnectionRequest{Ref: connIDRef(1), Database: database})),
+		firstErr(s.ListConnections(ctx, &migratorpb.ListConnectionsRequest{Database: database})),
+		firstErr(s.DropConnection(ctx, &migratorpb.DropConnectionRequest{Ref: connIDRef(1), Database: database})),
 	}
 }
 
@@ -309,10 +353,11 @@ func callAllForwarders(ctx context.Context, s *MultiadminServer) []error {
 func firstErr[T any](_ T, err error) error { return err }
 
 // TestMultiadminMigrationNoLeader covers the error path shared by every
-// forwarder: when no leader pooler is registered, leaderMigrationClient
-// fails and each RPC returns Unavailable.
+// forwarder: when the database's catalog shard has no leader pooler,
+// leaderMigrationClient fails and each RPC returns Unavailable.
 func TestMultiadminMigrationNoLeader(t *testing.T) {
 	server := newTestServer(t, "cell1")
+	registerDatabase(t, server, "db1")
 	for _, err := range callAllForwarders(t.Context(), server) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no leader pooler")
@@ -331,4 +376,95 @@ func TestMultiadminMigrationDialError(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "dial pooler")
 	}
+}
+
+// TestMultiadminMigrationNoDatabase: with no database named and none in the
+// cluster, every forwarder refuses before looking for a pooler.
+func TestMultiadminMigrationNoDatabase(t *testing.T) {
+	server := newTestServer(t, "cell1")
+	for _, err := range callAllForwarders(t.Context(), server) {
+		require.Error(t, err)
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+		assert.Contains(t, err.Error(), "the cluster has no database")
+	}
+}
+
+// TestMultiadminMigration_RoutesToCatalogShard: every forwarder reaches the
+// leader of the database's catalog shard (its default tablegroup), never the
+// primary of another tablegroup or a foreign tablegroup's unmanaged pooler,
+// whatever their consensus rules. A request that names no database is routed
+// to the cluster's only database, and refused once there are several.
+func TestMultiadminMigration_RoutesToCatalogShard(t *testing.T) {
+	ctx := t.Context()
+	server := newTestServer(t, "cell1")
+	registerDatabase(t, server, "db1")
+
+	withRule := func(name, tableGroup string, port, term int32) *clustermetadatapb.Multipooler {
+		p := makeRoutedPooler("cell1", name, clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY)
+		p.ShardRef.TableGroup = tableGroup
+		p.PortMap["grpc"] = port
+		p.RoutingState.Rule = &clustermetadatapb.RuleNumber{CoordinatorTerm: int64(term)}
+		return p
+	}
+	catalog := withRule("catalog", "default", 9001, 1)
+	orders := withRule("orders", "orders", 9002, 7)
+	foreign := withRule("foreign", "legacy", 9003, 9)
+	foreign.LeadershipMode = clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED
+	for _, p := range []*clustermetadatapb.Multipooler{catalog, orders, foreign} {
+		require.NoError(t, server.ts.CreateMultipooler(ctx, p))
+	}
+
+	dial, _ := startFakeMigrator(t)
+	var dialed []string
+	server.migrationDialer = func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+		dialed = append(dialed, addr)
+		return dial(ctx, addr)
+	}
+	catalogAddr := "localhost:9001"
+
+	t.Run("named database", func(t *testing.T) {
+		dialed = nil
+		for _, err := range callAllForwardersFor(ctx, server, "db1") {
+			require.NoError(t, err)
+		}
+		require.Len(t, dialed, 11)
+		for _, addr := range dialed {
+			assert.Equal(t, catalogAddr, addr)
+		}
+	})
+	t.Run("an unknown database is not found", func(t *testing.T) {
+		dialed = nil
+		for _, err := range callAllForwardersFor(ctx, server, "dbx") {
+			require.Error(t, err)
+			assert.Equal(t, codes.NotFound, status.Code(err))
+			assert.Contains(t, err.Error(), `database "dbx" does not exist`)
+		}
+		assert.Empty(t, dialed)
+	})
+	t.Run("the only database", func(t *testing.T) {
+		dialed = nil
+		for _, err := range callAllForwarders(ctx, server) {
+			require.NoError(t, err)
+		}
+		require.Len(t, dialed, 11)
+		for _, addr := range dialed {
+			assert.Equal(t, catalogAddr, addr)
+		}
+	})
+	t.Run("several databases need a name", func(t *testing.T) {
+		registerDatabase(t, server, "db2")
+		dialed = nil
+		for _, err := range callAllForwarders(ctx, server) {
+			require.Error(t, err)
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			assert.Contains(t, err.Error(), "database is required: the cluster has 2 databases")
+		}
+		assert.Empty(t, dialed)
+		// CreateMigration names its own field, the target's database.
+		_, err := server.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{Name: "m"}})
+		assert.Contains(t, err.Error(), "target database is required: the cluster has 2 databases")
+		for _, err := range callAllForwardersFor(ctx, server, "db1") {
+			require.NoError(t, err)
+		}
+	})
 }

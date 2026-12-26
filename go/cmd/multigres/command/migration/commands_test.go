@@ -84,7 +84,7 @@ func TestCommandConstruction(t *testing.T) {
 			name:  "create",
 			cmd:   AddCreateMigrationCommand(),
 			use:   "create-migration",
-			flags: []string{"admin-server", "connection", "target-database", "target-table-group", "target-shard", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
+			flags: []string{"admin-server", "connection", "target-database", "target-table-group", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
 		},
 		{
 			name:     "set-direction",
@@ -525,4 +525,57 @@ func TestCommandSuccessPaths(t *testing.T) {
 		_, err := runEOut(AddReseedReverseLinkCommand(), "--admin-server", addr, "--id", "4")
 		require.ErrorContains(t, err, "failed to reseed reverse link")
 	})
+}
+
+// TestCommandDatabaseFlag: --database reaches every request that multiadmin
+// routes by database, and an unset flag leaves it empty.
+func TestCommandDatabaseFlag(t *testing.T) {
+	got := map[string]string{}
+	addr := startFakeAdminServer(t, &fakeMultiadminServer{
+		setMigrationDirection: func(_ context.Context, req *migratorpb.SetMigrationDirectionRequest) (*migratorpb.SetMigrationDirectionResponse, error) {
+			got["set-migration-direction"] = req.GetDatabase()
+			return &migratorpb.SetMigrationDirectionResponse{}, nil
+		},
+		listMigrations: func(_ context.Context, req *migratorpb.ListMigrationsRequest) (*migratorpb.ListMigrationsResponse, error) {
+			got["list-migrations"] = req.GetDatabase()
+			return &migratorpb.ListMigrationsResponse{Ids: []int64{1}}, nil
+		},
+		getMigration: func(_ context.Context, req *migratorpb.GetMigrationRequest) (*migratorpb.GetMigrationResponse, error) {
+			got["get-migration"] = req.GetDatabase()
+			return &migratorpb.GetMigrationResponse{}, nil
+		},
+		dropMigration: func(_ context.Context, req *migratorpb.DropMigrationRequest) (*migratorpb.DropMigrationResponse, error) {
+			got["drop-migration"] = req.GetDatabase()
+			return &migratorpb.DropMigrationResponse{}, nil
+		},
+		reseedReverseLink: func(_ context.Context, req *migratorpb.ReseedReverseLinkRequest) (*migratorpb.ReseedReverseLinkResponse, error) {
+			got["reseed-reverse-link"] = req.GetDatabase()
+			return &migratorpb.ReseedReverseLinkResponse{}, nil
+		},
+	})
+	commands := []struct {
+		cmd  func() *cobra.Command
+		args []string
+	}{
+		{AddSetMigrationDirectionCommand, []string{"--id", "1", "--direction", "import"}},
+		{AddListMigrationsCommand, nil},
+		// After list-migrations, so get-migration's own call is the one recorded.
+		{AddGetMigrationCommand, []string{"--id", "1"}},
+		{AddDropMigrationCommand, []string{"--id", "1"}},
+		{AddReseedReverseLinkCommand, []string{"--id", "1"}},
+	}
+	for _, database := range []string{"db2", ""} {
+		clear(got)
+		for _, c := range commands {
+			args := append([]string{"--admin-server", addr}, c.args...)
+			if database != "" {
+				args = append(args, "--database", database)
+			}
+			_, err := runEOut(c.cmd(), args...)
+			require.NoError(t, err)
+		}
+		for _, name := range []string{"set-migration-direction", "list-migrations", "get-migration", "drop-migration", "reseed-reverse-link"} {
+			assert.Equal(t, database, got[name], name)
+		}
+	}
 }

@@ -412,12 +412,12 @@ export class MigrationRecord extends Message<MigrationRecord> {
   connectionName = "";
 
   /**
-   * target identifies the destination shard (database, table_group, shard).
-   * Reuses clustermetadata.ShardRef so the shard-identity vocabulary is the
-   * same across the topology and routing layers (see query.Target, which
-   * reuses it for the same reason) — a database can have multiple
-   * tablegroups, each with its own shard namespace, so database+shard alone
-   * do not uniquely identify a shard.
+   * target is where the migration imports into. A CreateMigrationRequest
+   * names the database and the tablegroup (empty means the default
+   * tablegroup, the only one supported) and leaves shard empty: the
+   * migration's shards come from the tablegroup, and a request that names a
+   * shard is refused with INVALID_ARGUMENT. The migration records the
+   * tablegroup and its shard, and reports them here.
    *
    * @generated from field: clustermetadata.ShardRef target = 4;
    */
@@ -818,6 +818,16 @@ export class GetMigrationJournalRequest extends Message<GetMigrationJournalReque
    */
   callerRole = "";
 
+  /**
+   * database is the database whose migrations the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 4;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<GetMigrationJournalRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -829,6 +839,7 @@ export class GetMigrationJournalRequest extends Message<GetMigrationJournalReque
     { no: 1, name: "id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 2, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 3, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetMigrationJournalRequest {
@@ -1131,6 +1142,16 @@ export class SetMigrationDirectionRequest extends Message<SetMigrationDirectionR
    */
   callerRole = "";
 
+  /**
+   * database is the database whose migrations the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 6;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<SetMigrationDirectionRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1144,6 +1165,7 @@ export class SetMigrationDirectionRequest extends Message<SetMigrationDirectionR
     { no: 3, name: "max_lag_bytes", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
     { no: 4, name: "wait_timeout_seconds", kind: "scalar", T: 3 /* ScalarType.INT64 */, opt: true },
     { no: 5, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 6, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SetMigrationDirectionRequest {
@@ -1234,6 +1256,16 @@ export class GetMigrationRequest extends Message<GetMigrationRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose migrations the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 3;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<GetMigrationRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1244,6 +1276,7 @@ export class GetMigrationRequest extends Message<GetMigrationRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "ref", kind: "message", T: MigrationRef },
     { no: 2, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetMigrationRequest {
@@ -1330,6 +1363,16 @@ export class ListMigrationsRequest extends Message<ListMigrationsRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose migrations the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 2;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<ListMigrationsRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1339,6 +1382,7 @@ export class ListMigrationsRequest extends Message<ListMigrationsRequest> {
   static readonly typeName = "migrator.ListMigrationsRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListMigrationsRequest {
@@ -1447,6 +1491,16 @@ export class DropMigrationRequest extends Message<DropMigrationRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose migrations the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 6;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<DropMigrationRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1460,6 +1514,7 @@ export class DropMigrationRequest extends Message<DropMigrationRequest> {
     { no: 3, name: "wait_timeout_seconds", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 4, name: "force", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 5, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 6, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): DropMigrationRequest {
@@ -1538,6 +1593,16 @@ export class ReseedReverseLinkRequest extends Message<ReseedReverseLinkRequest> 
    */
   ref?: MigrationRef;
 
+  /**
+   * database is the database whose migrations the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 2;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<ReseedReverseLinkRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1547,6 +1612,7 @@ export class ReseedReverseLinkRequest extends Message<ReseedReverseLinkRequest> 
   static readonly typeName = "migrator.ReseedReverseLinkRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "ref", kind: "message", T: MigrationRef },
+    { no: 2, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ReseedReverseLinkRequest {
@@ -1781,6 +1847,16 @@ export class CreateConnectionRequest extends Message<CreateConnectionRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose connections the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 3;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<CreateConnectionRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1791,6 +1867,7 @@ export class CreateConnectionRequest extends Message<CreateConnectionRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "connection", kind: "message", T: Connection },
     { no: 2, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CreateConnectionRequest {
@@ -1876,6 +1953,16 @@ export class GetConnectionRequest extends Message<GetConnectionRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose connections the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 3;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<GetConnectionRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1886,6 +1973,7 @@ export class GetConnectionRequest extends Message<GetConnectionRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "ref", kind: "message", T: ConnectionRef },
     { no: 2, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetConnectionRequest {
@@ -1965,6 +2053,16 @@ export class ListConnectionsRequest extends Message<ListConnectionsRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose connections the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 2;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<ListConnectionsRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1974,6 +2072,7 @@ export class ListConnectionsRequest extends Message<ListConnectionsRequest> {
   static readonly typeName = "migrator.ListConnectionsRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListConnectionsRequest {
@@ -2067,6 +2166,16 @@ export class DropConnectionRequest extends Message<DropConnectionRequest> {
    */
   callerRole = "";
 
+  /**
+   * database is the database whose connections the call addresses. multiadmin
+   * forwards the call to that database's catalog shard, the leader of its
+   * default tablegroup; empty means the cluster's only database. The
+   * Migrator ignores it.
+   *
+   * @generated from field: string database = 4;
+   */
+  database = "";
+
   constructor(data?: PartialMessage<DropConnectionRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -2078,6 +2187,7 @@ export class DropConnectionRequest extends Message<DropConnectionRequest> {
     { no: 1, name: "ref", kind: "message", T: ConnectionRef },
     { no: 2, name: "if_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 3, name: "caller_role", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "database", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): DropConnectionRequest {
