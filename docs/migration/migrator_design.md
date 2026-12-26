@@ -137,8 +137,10 @@ barrier, and never on saving and restoring slot state.
    instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
    failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The connection records an `owner_role` (the gateway
    SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
-   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration. `SHOW CONNECTION[S]`, `DROP CONNECTION` and
-   `multigres.stat_migration` do not check ownership yet. The gRPC path carries no SQL role and is not checked.
+   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration, list it with `SHOW CONNECTION[S]` or drop it
+   with `DROP CONNECTION`. Any other connection is reported as not existing. `multigres.stat_migration` lists only
+   the migrations whose connection the role may use. A connection stored without an owner is open to every role. The
+   gRPC path carries no SQL role and is not checked.
 4. **multiadmin is a thin user-facing front door** that forwards operator operations to the owning (target-shard)
    Multigres Migrator; it holds no workflow state and runs no phase engine.
 5. **Scope = stream + observe + a symmetric direction switch that gates serving**: quiesce → drain-to-lag-zero → journal

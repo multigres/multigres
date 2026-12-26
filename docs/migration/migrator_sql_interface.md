@@ -187,7 +187,7 @@ FROM multigres.stat_migration
 [ WHERE migration_name = 'name' | WHERE migration_id = id ]
 ```
 
-A column-list projection (or bare `*`) against this one view, with at most one equality filter on `migration_name` or `migration_id`, no joins, no aggregation. Omitting the `WHERE` lists every migration; filtering on `migration_name` or `migration_id` returns the single matching row.
+A column-list projection (or bare `*`) against this one view, with at most one equality filter on `migration_name` or `migration_id`, no joins, no aggregation. Omitting the `WHERE` lists every migration whose connection the caller may use (see `SHOW CONNECTION[S]`); filtering on `migration_name` or `migration_id` returns the single matching row, and one whose connection the caller may not use is reported as not existing.
 
 As mentioned above, this form is bypassing the serving gate the same way `CREATE`/`ALTER`/`DROP MIGRATION` already do so that migration status is visible even while the target is `NOT_SERVING`. A query that is not recognized by the gateway falls back to forwarding it as an ordinary query against the real view, which means it can be blocked if the pooler is `NOT_SERVING`.
 
@@ -220,6 +220,8 @@ The RPC on the gateway will always report accurately since the coordinator can r
 ### `SHOW CONNECTION[S]` columns
 
 `SHOW CONNECTIONS` returns one row per connection; `SHOW CONNECTION <name>` returns the single matching row. The password is never included.
+
+A caller sees only the connections it may use: those whose owner it has `USAGE` on (`pg_has_role`), which includes its own, and those stored without an owner. `DROP CONNECTION` applies the same rule and reports any other connection as not existing, so `DROP CONNECTION IF EXISTS` skips it.
 
 | Column  | Type | Description                         |
 | ------- | ---- | ----------------------------------- |

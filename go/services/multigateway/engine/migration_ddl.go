@@ -230,14 +230,15 @@ func (m *MigrationDDL) execute(ctx context.Context, includeFields bool, callerRo
 			return nil, err
 		}
 		for _, name := range nameList(s.Names) {
-			if _, err := client.DropConnection(ctx, &migratorpb.DropConnectionRequest{Ref: connByName(name), IfExists: s.IfExists}); err != nil {
+			req := &migratorpb.DropConnectionRequest{Ref: connByName(name), IfExists: s.IfExists, CallerRole: callerRole}
+			if _, err := client.DropConnection(ctx, req); err != nil {
 				return nil, fmt.Errorf("connection %q: %w", name, err)
 			}
 		}
 		return commandTag("DROP CONNECTION"), nil
 
 	case *ast.ShowConnectionsStmt:
-		return m.showConnections(ctx, s, includeFields)
+		return m.showConnections(ctx, s, includeFields, callerRole)
 
 	case *ast.CreateMigrationStmt:
 		return m.createMigration(ctx, s, callerRole)
@@ -249,7 +250,7 @@ func (m *MigrationDDL) execute(ctx context.Context, includeFields bool, callerRo
 		return m.dropMigration(ctx, s, callerRole)
 
 	case *ast.SelectStmt:
-		return m.statMigration(ctx, s, includeFields)
+		return m.statMigration(ctx, s, includeFields, callerRole)
 
 	default:
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSInternalError,
@@ -391,22 +392,23 @@ func (m *MigrationDDL) dropMigration(ctx context.Context, s *ast.DropMigrationSt
 
 // fetchMigrations fetches either the one migration addressed by ref, or every
 // migration when ref is nil, listing ids via ListMigrations and then fetching
-// each one's full info via GetMigration.
-func fetchMigrations(ctx context.Context, client migratorpb.MigratorClient, ref *migratorpb.MigrationRef) ([]*migratorpb.GetMigrationResponse, error) {
+// each one's full info via GetMigration. Both carry callerRole, so the
+// coordinator returns only the migrations whose connection the caller may use.
+func fetchMigrations(ctx context.Context, client migratorpb.MigratorClient, ref *migratorpb.MigrationRef, callerRole string) ([]*migratorpb.GetMigrationResponse, error) {
 	if ref != nil {
-		resp, err := client.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: ref})
+		resp, err := client.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: ref, CallerRole: callerRole})
 		if err != nil {
 			return nil, err
 		}
 		return []*migratorpb.GetMigrationResponse{resp}, nil
 	}
-	list, err := client.ListMigrations(ctx, &migratorpb.ListMigrationsRequest{})
+	list, err := client.ListMigrations(ctx, &migratorpb.ListMigrationsRequest{CallerRole: callerRole})
 	if err != nil {
 		return nil, err
 	}
 	out := make([]*migratorpb.GetMigrationResponse, 0, len(list.GetIds()))
 	for _, id := range list.GetIds() {
-		resp, err := client.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: refByID(id)})
+		resp, err := client.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: refByID(id), CallerRole: callerRole})
 		if err != nil {
 			return nil, err
 		}
@@ -646,7 +648,7 @@ func columnAndLiteral(lhs, rhs ast.Node) (col string, lit ast.Value, ok bool) {
 // statMigration answers a recognized pseudo-view query directly via the
 // migrator RPC. ok is always true here since the planner only routes a
 // *ast.SelectStmt to this primitive after confirming that itself.
-func (m *MigrationDDL) statMigration(ctx context.Context, ss *ast.SelectStmt, includeFields bool) (*sqltypes.Result, error) {
+func (m *MigrationDDL) statMigration(ctx context.Context, ss *ast.SelectStmt, includeFields bool, callerRole string) (*sqltypes.Result, error) {
 	ref, columns, ok := recognizeStatMigrationSelect(ss)
 	if !ok {
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSInternalError,
@@ -656,7 +658,7 @@ func (m *MigrationDDL) statMigration(ctx context.Context, ss *ast.SelectStmt, in
 	if err != nil {
 		return nil, err
 	}
-	migrations, err := fetchMigrations(ctx, client, ref)
+	migrations, err := fetchMigrations(ctx, client, ref, callerRole)
 	if err != nil {
 		return nil, err
 	}
@@ -837,12 +839,14 @@ func quoteCompositeField(s string) string {
 	return b.String()
 }
 
-func (m *MigrationDDL) showConnections(ctx context.Context, s *ast.ShowConnectionsStmt, includeFields bool) (*sqltypes.Result, error) {
+// showConnections lists the connections callerRole may use: the coordinator
+// leaves out those whose owner the caller has no USAGE on.
+func (m *MigrationDDL) showConnections(ctx context.Context, s *ast.ShowConnectionsStmt, includeFields bool, callerRole string) (*sqltypes.Result, error) {
 	client, err := m.backend.client()
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.ListConnections(ctx, &migratorpb.ListConnectionsRequest{})
+	resp, err := client.ListConnections(ctx, &migratorpb.ListConnectionsRequest{CallerRole: callerRole})
 	if err != nil {
 		return nil, err
 	}
