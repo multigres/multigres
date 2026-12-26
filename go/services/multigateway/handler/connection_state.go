@@ -17,6 +17,7 @@ package handler
 import (
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/multigres/multigres/go/common/preparedstatement"
 	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/sqltypes"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/query"
 )
 
@@ -34,6 +36,9 @@ type pendingListenAction struct {
 	actionType int    // pendingListen, pendingUnlisten, or pendingUnlistenAll
 	channel    string // empty for pendingUnlistenAll
 }
+
+// searchPathGUC is search_path as CanonicalGUCName spells it.
+const searchPathGUC = "search_path"
 
 const (
 	pendingListen      = iota // LISTEN channel
@@ -89,6 +94,13 @@ type MultigatewayConnectionState struct {
 	// pooled connection (with matching settings) is reused.
 	// Map keys are variable names, values are the string representation.
 	SessionSettings map[string]string
+
+	// searchPathSetLocally is set when the current transaction set search_path
+	// with SET LOCAL or set_config(..., true), which the gateway forwards
+	// without tracking the value, and cleared when the transaction ends. While
+	// it is set, the gateway does not know the session's search_path (see
+	// SearchPathSetting). Guarded by mu.
+	searchPathSetLocally bool
 
 	// PendingBeginQuery stores the original BEGIN/START TRANSACTION statement text
 	// (e.g., "BEGIN ISOLATION LEVEL SERIALIZABLE") when a transaction is started
@@ -824,6 +836,7 @@ func (m *MultigatewayConnectionState) CommitTransaction() {
 	defer m.mu.Unlock()
 	m.markNotificationTransactionEndedLocked()
 	clear(m.reparsePending)
+	m.searchPathSetLocally = false
 	m.savepoints = nil
 	for _, gmv := range m.gatewayManagedVariablesLocked() {
 		gmv.ClearSnapshots()
@@ -840,6 +853,7 @@ func (m *MultigatewayConnectionState) RollbackTransaction() {
 	defer m.mu.Unlock()
 	m.markNotificationTransactionEndedLocked()
 	clear(m.reparsePending)
+	m.searchPathSetLocally = false
 	if len(m.savepoints) == 0 {
 		for _, gmv := range m.gatewayManagedVariablesLocked() {
 			gmv.ResetLocal()
@@ -1106,6 +1120,63 @@ func (m *MultigatewayConnectionState) GetSessionVariable(name string) (string, b
 	defer m.mu.Unlock()
 	value, exists := m.SessionSettings[pgsettings.CanonicalGUCName(name)]
 	return value, exists
+}
+
+// MarkSearchPathSetLocally records that the current transaction set
+// search_path for its own duration (SET LOCAL, set_config(..., true)). The
+// gateway forwards such a statement without tracking its value, so until the
+// transaction ends it does not know the session's search_path. It may be
+// called for a statement that then fails, or that a ROLLBACK TO SAVEPOINT
+// undoes: the mark stays until the transaction ends, which only makes name
+// resolution more careful than it needs to be.
+func (m *MultigatewayConnectionState) MarkSearchPathSetLocally() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.searchPathSetLocally = true
+}
+
+// SearchPathSetting returns the session's search_path as the gateway tracks
+// it: the value a SET or set_config(..., false) recorded, else the startup
+// parameter. set is false when neither set one, and the session then has the
+// backend's default. exact is false when the tracked value is not what the
+// backend has: the transaction set search_path locally (see
+// MarkSearchPathSetLocally), or the startup packet's options, which the gateway
+// forwards without reading, mention search_path.
+func (m *MultigatewayConnectionState) SearchPathSetting() (value string, set, exact bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.searchPathSetLocally {
+		return "", false, false
+	}
+	if v, ok := m.SessionSettings[searchPathGUC]; ok {
+		return v, true, true
+	}
+	for k, v := range m.StartupParams {
+		switch pgsettings.CanonicalGUCName(k) {
+		case searchPathGUC:
+			value, set = v, true
+		case "options":
+			if strings.Contains(strings.ToLower(v), searchPathGUC) {
+				return "", false, false
+			}
+		}
+	}
+	return value, set, true
+}
+
+// TransactionShard returns the shard the session's transaction runs on: the
+// one it holds a reserved connection on for the transaction. It returns nil
+// when it holds none, which in a transaction means no statement of it has
+// reached a pooler yet (BEGIN is deferred).
+func (m *MultigatewayConnectionState) TransactionShard() *clustermetadatapb.ShardRef {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ss := range m.ShardStates {
+		if ss.ReservedState.GetReservedConnectionId() != 0 && protoutil.HasTransactionReason(ss.ReservedState.GetReservationReasons()) {
+			return ss.Target.GetShardRef()
+		}
+	}
+	return nil
 }
 
 // HasTempTableReservation returns true if any shard state has a reserved

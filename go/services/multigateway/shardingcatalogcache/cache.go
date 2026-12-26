@@ -103,10 +103,11 @@ type database struct {
 	// whose InstallFunc has returned (notifyInstalled), 0 before the first.
 	// It trails current by the InstallFunc's run, in which the executor
 	// invalidates its plan cache for a new plan_epoch, and it is what
-	// WaitForPlanEpoch checks: a statement that waits for a newer plan_epoch
-	// then plans again against an invalidated plan cache, and never reuses a
-	// plan of the older one. WaitForUnfenced needs no such wait and reads
-	// current.
+	// a wait for a newer plan_epoch checks (WaitForPlanEpoch, and
+	// WaitForUnfenced's plannedEpoch): a statement that waits for a newer
+	// plan_epoch then plans again against an invalidated plan cache, and never
+	// reuses a plan of the older one. Whether a target is unfenced needs no
+	// such wait and is read from current.
 	notifiedPlanEpoch atomic.Int64
 }
 
@@ -204,26 +205,44 @@ func (c *Cache) database(name string) *database {
 	return db
 }
 
-// WaitForUnfenced returns once the database's installed snapshot has no
-// admission fence on shard of tableGroup, or with ctx's error when ctx ends
-// first. A tablegroup or shard the snapshot does not know counts as unfenced.
+// WaitForUnfenced returns once either of these holds, or with ctx's error
+// when ctx ends first:
+//
+//   - the database's installed snapshot has no admission fence on shard of
+//     tableGroup. A tablegroup or shard the snapshot does not know counts as
+//     unfenced;
+//   - plannedEpoch is not 0, and the installed snapshot's plan_epoch is past
+//     it and the InstallFunc has returned for it, as WaitForPlanEpoch waits
+//     for plannedEpoch+1.
+//
+// plannedEpoch is the plan_epoch the refused call claimed, that of the
+// snapshot its statement was planned on, 0 when it claimed none. A snapshot
+// past it changed a plan-time input, so the statement planned again on it may
+// go elsewhere: an operation that moved the rows leaves the shards it moved
+// them from fenced, and its snapshot routes to the shards it moved them to.
+// So the wait ends on such a snapshot even while the target stays fenced. A
+// snapshot of the same plan_epoch plans the statement the same way and does
+// not end the wait, and neither does any snapshot for a call that claimed no
+// plan_epoch.
 //
 // It always triggers a fetch, rather than wait for the next health update or
 // poll, because the caller was just refused as fenced: either the cached
 // snapshot does not show the fence yet, or it already shows the fence lifted
 // and the pooler that refused has not caught up. It does not wait for that
-// fetch: whenever the installed snapshot shows the target unfenced, it returns
-// at once, in both cases, and the caller retries with backoff (see
-// executor.runFenced). In the first case those retries go to the fenced
-// pooler, and are refused, until the fetch installs a snapshot that shows the
-// fence, after which the wait holds them. A database the cache has not seen
-// is treated as ObserveCatalogShard treats one: its fetch loop starts, and the
-// wait lasts until its first snapshot that does not fence the target is
-// installed. Any number of callers may wait on one database.
-func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard string) error {
+// fetch: whenever one of the two already holds, it returns at once, and the
+// caller retries with backoff (see executor.runFenced). A caller whose
+// snapshot does not show the fence yet is refused again on each retry until
+// the fetch installs a snapshot that shows it, after which the wait holds
+// them. A database the cache has not seen is treated as ObserveCatalogShard
+// treats one: its fetch loop starts, and the wait lasts until its first
+// snapshot is installed that does not fence the target or is past
+// plannedEpoch. Any number of callers may wait on one database.
+func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard string, plannedEpoch int64) error {
 	return c.waitFor(ctx, name, func(db *database) bool {
-		cur := db.current.Load()
-		return cur != nil && !fenced(cur.snapshot, tableGroup, shard)
+		if cur := db.current.Load(); cur != nil && !fenced(cur.snapshot, tableGroup, shard) {
+			return true
+		}
+		return plannedEpoch != 0 && db.notifiedPlanEpoch.Load() > plannedEpoch
 	})
 }
 

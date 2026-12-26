@@ -43,6 +43,17 @@ type Snapshot struct {
 	tableGroupsByID   map[int64]*TableGroup
 	tableGroupsByName map[string]*TableGroup
 	tables            map[tableName]*Table
+	// tablesByName is every table by its unqualified name, each list ordered
+	// by table id.
+	tablesByName map[string][]*Table
+	// tableSchemas is the schemas that hold at least one table.
+	tableSchemas map[string]struct{}
+	// home is the home tablegroup (see Home), and catalog the tablegroup
+	// that hosts the catalog itself, which is the default one.
+	home, catalog *TableGroup
+	// singleDestination is whether every table is served by the home
+	// tablegroup (see SingleDestination).
+	singleDestination bool
 	// fences is every admission fence, ordered by id.
 	fences     []*Fence
 	fencesByID map[int64]*Fence
@@ -151,6 +162,8 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 		tableGroupsByID:   make(map[int64]*TableGroup, len(pb.GetTablegroups())),
 		tableGroupsByName: make(map[string]*TableGroup, len(pb.GetTablegroups())),
 		tables:            make(map[tableName]*Table, len(pb.GetTables())),
+		tablesByName:      make(map[string][]*Table, len(pb.GetTables())),
+		tableSchemas:      make(map[string]struct{}),
 	}
 
 	for _, tg := range pb.GetTablegroups() {
@@ -179,6 +192,12 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 		return nil, err
 	}
 
+	// The home tablegroup is the default one. This is the one place that says
+	// so: every reader takes it from Home.
+	s.catalog = s.tableGroupsByName[constants.DefaultTableGroup]
+	s.home = s.catalog
+	s.singleDestination = s.home == s.catalog
+
 	tablesByID := make(map[int64]*Table, len(pb.GetTables()))
 	for _, t := range pb.GetTables() {
 		if _, dup := tablesByID[t.GetTableId()]; dup {
@@ -195,6 +214,14 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 		table := &Table{id: t.GetTableId(), schema: key.schema, name: key.name, tableGroup: g}
 		tablesByID[table.id] = table
 		s.tables[key] = table
+		s.tablesByName[key.name] = append(s.tablesByName[key.name], table)
+		s.tableSchemas[key.schema] = struct{}{}
+		if g != s.home {
+			s.singleDestination = false
+		}
+	}
+	for _, named := range s.tablesByName {
+		slices.SortFunc(named, func(a, b *Table) int { return cmp.Compare(a.id, b.id) })
 	}
 
 	indexes := make(map[int64]*ShardIndex, len(pb.GetShardIndices()))
@@ -425,6 +452,42 @@ func (s *Snapshot) Table(schema, name string) (*Table, bool) {
 	t, ok := s.tables[tableName{schema: schema, name: name}]
 	return t, ok
 }
+
+// TablesNamed returns the tables with the given name, in every schema, ordered
+// by table id. Names are matched exactly, as stored in the catalog.
+func (s *Snapshot) TablesNamed(name string) []*Table { return s.tablesByName[name] }
+
+// HasTablesInSchema reports whether the catalog places at least one table of
+// the given schema. Names are matched exactly, as stored in the catalog.
+func (s *Snapshot) HasTablesInSchema(schema string) bool {
+	_, ok := s.tableSchemas[schema]
+	return ok
+}
+
+// Home returns the home tablegroup: the one that serves every statement
+// nothing sends elsewhere, which is a statement that names no table, and a
+// table the catalog does not place. It is the default tablegroup.
+func (s *Snapshot) Home() *TableGroup { return s.home }
+
+// TableGroupOf returns the tablegroup that serves the table with the given
+// schema and name: the default tablegroup for a table in the multigres schema,
+// where the catalog itself lives, whatever the catalog says of it; else the
+// tablegroup the catalog places the table in; else the home tablegroup. Names
+// are matched exactly, as stored in the catalog.
+func (s *Snapshot) TableGroupOf(schema, name string) *TableGroup {
+	if schema == constants.MultigresSchema {
+		return s.catalog
+	}
+	if t, ok := s.tables[tableName{schema: schema, name: name}]; ok {
+		return t.tableGroup
+	}
+	return s.home
+}
+
+// SingleDestination reports whether every statement is served by the home
+// tablegroup, whatever it names: the catalog places no table outside it, and
+// it hosts the catalog. A reader then has no table to look up.
+func (s *Snapshot) SingleDestination() bool { return s.singleDestination }
 
 // ID is the tablegroup's catalog id.
 func (g *TableGroup) ID() int64 { return g.id }

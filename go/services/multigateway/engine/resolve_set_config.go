@@ -327,6 +327,7 @@ func (s *ResolveTrackSetConfig) prepareTrackActions(conn *server.Conn, state *ha
 			}
 			local := isLocal.IsTrue()
 			if local && !handler.IsGatewayManagedVariable(nameStr) {
+				noteUntrackedLocalSetting(conn, state, resolvedSetConfig{name: nameStr, isLocal: true})
 				continue
 			}
 			// PostgreSQL treats SET LOCAL outside an explicit transaction as a no-op

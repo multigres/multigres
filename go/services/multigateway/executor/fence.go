@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
+	"github.com/multigres/multigres/go/services/multigateway/planner"
 	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 )
 
@@ -37,8 +38,14 @@ import (
 // unfence): the catalog the statement was planned against may have changed
 // under it. So the executor
 // does not wait for a new leader, which a fenced shard never gets: it waits
-// until the catalog snapshot no longer fences the target that refused it,
-// plans the statement again, and runs it again. A statement in a transaction
+// until the catalog snapshot no longer fences the target that refused it, or
+// until its plan_epoch is past the one the statement was planned under, plans
+// the statement again, and runs it again. The second ends the wait of a
+// statement whose target stays fenced: an operation that moved the rows away
+// leaves the shards it moved them from fenced, so that a gateway behind its
+// snapshot reaches only poolers that refuse it, and the snapshot that gateway
+// installs next routes the statement to the shards the rows moved to. A
+// statement in a transaction
 // is retried only while nothing of the transaction has reached a pooler;
 // otherwise the client gets the MTF02, which tells it to retry.
 //
@@ -59,9 +66,10 @@ import (
 // only part of the way is refused again, and the next wait is for one past it.
 
 // Catalog is what the executor reads of the sharding catalog: each
-// database's current DatabaseSchema, whose snapshot a plan records the
-// plan_epoch of, the waits of a refused statement, and when a plan_epoch
-// changes. It is the gateway's schema catalog cache (schemacache.Cache).
+// database's current DatabaseSchema, whose snapshot a statement is routed
+// against and a plan records the plan_epoch of, the waits of a refused
+// statement, and when a plan_epoch changes. It is the gateway's schema catalog
+// cache (schemacache.Cache).
 type Catalog interface {
 	// Database returns the database's current schema and sharding catalog
 	// snapshot. It fetches nothing, and fails while the database's snapshot
@@ -69,9 +77,11 @@ type Catalog interface {
 	Database(name string) (*schemacache.DatabaseSchema, error)
 
 	// WaitForUnfenced fetches the database's snapshot and returns once the
-	// installed one has no admission fence on shard of tableGroup, or with
-	// ctx's error when ctx ends first.
-	WaitForUnfenced(ctx context.Context, database, tableGroup, shard string) error
+	// installed one has no admission fence on shard of tableGroup, or once
+	// plannedEpoch is not 0 and WaitForPlanEpoch would return for
+	// plannedEpoch+1, or with ctx's error when ctx ends first. plannedEpoch is
+	// the plan_epoch the refused call claimed.
+	WaitForUnfenced(ctx context.Context, database, tableGroup, shard string, plannedEpoch int64) error
 
 	// WaitForPlanEpoch fetches the database's snapshot and returns once the
 	// installed one's plan_epoch is planEpoch or higher and the plan cache has
@@ -84,18 +94,28 @@ type Catalog interface {
 	OnPlanEpochChange(f func())
 }
 
-// currentPlanEpoch is the plan_epoch a plan of a statement on database built
-// now records: that of the database's current DatabaseSchema, 0 (no claim)
-// when it is not loaded yet or the executor has no catalog (minigres).
-func (e *Executor) currentPlanEpoch(database string) int64 {
+// routing is what a statement of the session is routed against now: the
+// sharding catalog snapshot of the database's current DatabaseSchema, read
+// once here so that the tables the statement names, the plan cache and the
+// plan_epoch its pooler calls claim all come from the same snapshot, and the
+// session's search path. Without a catalog (a single-pooler gateway,
+// minigres), or before the database's snapshot is loaded, there is no
+// snapshot: every statement goes to the default tablegroup and plans record
+// plan_epoch 0 (no claim).
+func (e *Executor) routing(conn *server.Conn, state *handler.MultigatewayConnectionState) planner.Routing {
 	if e.catalog == nil {
-		return 0
+		return planner.Routing{}
 	}
-	schema, err := e.catalog.Database(database)
+	schema, err := e.catalog.Database(conn.Database())
 	if err != nil {
-		return 0
+		return planner.Routing{}
 	}
-	return schema.Version().PlanEpoch
+	routing := planner.Routing{Snapshot: schema.Sharding()}
+	if !routing.SingleDestination() {
+		// Otherwise no name is resolved, and the search path is not worked out.
+		routing.SearchPath = planner.EffectiveSearchPath(conn.User(), state)
+	}
+	return routing
 }
 
 // refusedBeforeRunning reports whether err is a pooler's refusal of a call
@@ -106,11 +126,13 @@ func refusedBeforeRunning(err error) bool {
 }
 
 // Backoff between the runs of a fenced statement. The first retry runs as
-// soon as the snapshot shows the fence lifted; a pooler refusing again has not
-// caught up with that snapshot (it has not read its fences since it started,
-// or has not been refreshed since the unfence), and each later retry waits
-// twice as long, up to the cap, so a pooler that is behind is not spun on. The
-// fence window bounds the total.
+// soon as the snapshot shows the fence lifted, or has a newer plan_epoch. A
+// pooler refusing again has not caught up with the snapshot that shows the
+// fence lifted (it has not read its fences since it started, or has not been
+// refreshed since the unfence), or the plan of the newer plan_epoch still
+// sends the statement to the fenced target. Each later retry waits twice as
+// long, up to the cap, so neither is spun on. The fence window bounds the
+// total.
 var (
 	fenceRetryBaseDelay = 10 * time.Millisecond
 	fenceRetryMaxDelay  = 250 * time.Millisecond
@@ -143,13 +165,17 @@ const (
 // without forwarding its rows (resolve_set_config's resolve), or sent output
 // the gateway produced itself, before a later step was refused.
 //
-// Each retry waits until the snapshot no longer fences the target that
-// refused the last attempt (MTF02), or until its plan_epoch is past the one
-// the refused call claimed (MTF03), then runs, the first one at once and each later
-// one after a growing backoff (fenceRetryBaseDelay, doubling up to
-// fenceRetryMaxDelay). A snapshot that still fences the target is not worth a
-// retry; one that does not can still meet a pooler that has not caught up
-// with it, which the backoff waits out. The waits share one fence window,
+// Each retry waits until the snapshot's plan_epoch is past the one the
+// refused call claimed (MTF02 and MTF03), or, for MTF02, until the snapshot
+// no longer fences the target that refused the last attempt, then runs, the
+// first one at once and each later one after a growing backoff
+// (fenceRetryBaseDelay, doubling up to fenceRetryMaxDelay). A snapshot of the
+// plan_epoch the statement was planned under that still fences the target is
+// not worth a retry: the statement would be planned the same way. One of a
+// newer plan_epoch is, fenced or not: the plan built on it may have other
+// targets. A retry can still meet a pooler that has not caught up with a
+// lifted fence, or the fenced target again, which the backoff waits out. The
+// waits share one fence window,
 // which is the only bound. When the window runs out the last refusal (MTF02
 // or MTF03) is returned, which tells the client to retry. Without a catalog
 // (see SetCatalog) the statement runs once.
@@ -210,9 +236,9 @@ func (e *Executor) runFenced(
 				"database", database, "tablegroup", guard.refusedTableGroup, "shard", guard.refusedShard, "plan_epoch", guard.refusedPlanEpoch)
 			werr = catalog.WaitForPlanEpoch(waitCtx, database, guard.refusedPlanEpoch+1)
 		} else {
-			e.logger.DebugContext(ctx, "statement was fenced; waiting for the fence to lift",
-				"database", database, "tablegroup", guard.refusedTableGroup, "shard", guard.refusedShard)
-			werr = catalog.WaitForUnfenced(waitCtx, database, guard.refusedTableGroup, guard.refusedShard)
+			e.logger.DebugContext(ctx, "statement was fenced; waiting for the fence to lift or a newer plan_epoch",
+				"database", database, "tablegroup", guard.refusedTableGroup, "shard", guard.refusedShard, "plan_epoch", guard.refusedPlanEpoch)
+			werr = catalog.WaitForUnfenced(waitCtx, database, guard.refusedTableGroup, guard.refusedShard, guard.refusedPlanEpoch)
 		}
 		if werr != nil {
 			return waitEnded(werr)

@@ -17,12 +17,14 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -132,8 +134,13 @@ type fakeCatalog struct {
 	// planEpochs is each database's installed plan_epoch; a database
 	// missing from it has no snapshot.
 	planEpochs map[string]int64
+	// catalogs is, for each database setCatalog was called for, what its
+	// snapshots hold besides the default tablegroup (id 1, shard id 1).
+	catalogs map[string]*shardingcatalogpb.Snapshot
 	// epochWaits records the plan_epoch of each WaitForPlanEpoch call.
 	epochWaits []int64
+	// plannedEpochs records the plannedEpoch of each WaitForUnfenced call.
+	plannedEpochs []int64
 	// deadlines records the deadline of every wait's context.
 	deadlines []time.Time
 	// afterDatabase, when set, runs after each Database read.
@@ -165,6 +172,18 @@ func (r *fakeCatalog) setPlanEpoch(database string, epoch int64) {
 	r.changed = make(chan struct{})
 }
 
+// setCatalog sets what database's snapshots hold besides the default
+// tablegroup, and installs one at plan_epoch epoch.
+func (r *fakeCatalog) setCatalog(database string, epoch int64, pb *shardingcatalogpb.Snapshot) {
+	r.mu.Lock()
+	if r.catalogs == nil {
+		r.catalogs = map[string]*shardingcatalogpb.Snapshot{}
+	}
+	r.catalogs[database] = pb
+	r.mu.Unlock()
+	r.setPlanEpoch(database, epoch)
+}
+
 func (r *fakeCatalog) OnPlanEpochChange(f func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -174,6 +193,7 @@ func (r *fakeCatalog) OnPlanEpochChange(f func()) {
 func (r *fakeCatalog) Database(name string) (*schemacache.DatabaseSchema, error) {
 	r.mu.Lock()
 	epoch, ok := r.planEpochs[name]
+	pb := proto.CloneOf(r.catalogs[name])
 	after := r.afterDatabase
 	r.mu.Unlock()
 	if after != nil {
@@ -182,13 +202,17 @@ func (r *fakeCatalog) Database(name string) (*schemacache.DatabaseSchema, error)
 	if !ok {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "the sharding catalog of database %q is not loaded yet", name)
 	}
-	snap, err := shardingcatalog.New(&shardingcatalogpb.Snapshot{
-		PlanEpoch:   epoch,
-		Tablegroups: []*shardingcatalogpb.TableGroup{{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE}},
-		Shards: []*shardingcatalogpb.Shard{{
-			ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
-		}},
+	if pb == nil {
+		pb = &shardingcatalogpb.Snapshot{}
+	}
+	pb.PlanEpoch = epoch
+	pb.Tablegroups = append(pb.Tablegroups, &shardingcatalogpb.TableGroup{
+		TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE,
 	})
+	pb.Shards = append(pb.Shards, &shardingcatalogpb.Shard{
+		ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
+	})
+	snap, err := shardingcatalog.New(pb)
 	if err != nil {
 		return nil, err
 	}
@@ -243,17 +267,22 @@ func (r *fakeCatalog) set(fenced bool) {
 	r.changed = make(chan struct{})
 }
 
-func (r *fakeCatalog) WaitForUnfenced(ctx context.Context, _, tableGroup, shard string) error {
+// WaitForUnfenced waits as the sharding catalog cache does: for a snapshot
+// that does not fence the target, or, when plannedEpoch is not 0, for one of
+// the database with a plan_epoch past it.
+func (r *fakeCatalog) WaitForUnfenced(ctx context.Context, database, tableGroup, shard string, plannedEpoch int64) error {
 	r.mu.Lock()
 	r.targets = append(r.targets, tableGroup+"/"+shard)
+	r.plannedEpochs = append(r.plannedEpochs, plannedEpoch)
 	deadline, _ := ctx.Deadline()
 	r.deadlines = append(r.deadlines, deadline)
 	r.mu.Unlock()
 	for {
 		r.mu.Lock()
 		fenced, changed := r.fenced, r.changed
+		epoch := r.planEpochs[database]
 		r.mu.Unlock()
-		if !fenced {
+		if !fenced || (plannedEpoch != 0 && epoch > plannedEpoch) {
 			return nil
 		}
 		select {
@@ -268,6 +297,13 @@ func (r *fakeCatalog) waitTargets() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.targets...)
+}
+
+// waitedFrom returns the plannedEpoch of each WaitForUnfenced call.
+func (r *fakeCatalog) waitedFrom() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int64(nil), r.plannedEpochs...)
 }
 
 // waits counts the waits the statement made.
@@ -404,6 +440,132 @@ func TestFence_WaitsForTheRefusingTargetsFenceToLift(t *testing.T) {
 	snapshots.lift()
 	require.NoError(t, <-done)
 	assert.Equal(t, 2, exec.calls())
+}
+
+// newFencedRoutedExecutor is newRoutedExecutor with legacy fenced: the
+// snapshot fences it and its primary refuses every call. public.orders is in
+// legacy, at plan_epoch 5.
+func newFencedRoutedExecutor(t *testing.T, window time.Duration) (*Executor, *routedExec, *fakeCatalog) {
+	t.Helper()
+	e, exec, snapshots := newRoutedExecutor(t)
+	e.fenceWaitWindow = window
+	exec.fenced = "legacy"
+	snapshots.fence()
+	return e, exec, snapshots
+}
+
+func runOrdersSelect(ctx context.Context, t *testing.T, e *Executor) error {
+	const sql = "SELECT * FROM orders WHERE id = 1"
+	_, err := e.StreamExecute(ctx, testConnWithDB(routedDB), handler.NewMultigatewayConnectionState(), sql, parseOne(t, sql), noopCallback)
+	return err
+}
+
+// A snapshot with a plan_epoch past the one the statement was planned under
+// ends the wait while the target stays fenced: the shard an operation moved
+// the rows away from stays fenced, and the statement, planned again on the
+// snapshot that moved them, is served by the target they moved to.
+func TestFence_RunsAgainOnANewerPlanEpochWhileTheTargetStaysFenced(t *testing.T) {
+	e, exec, snapshots := newFencedRoutedExecutor(t, 10*time.Second)
+
+	done := make(chan error, 1)
+	go func() { done <- runOrdersSelect(t.Context(), t, e) }()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, []string{"execute legacy/0-inf@5"}, exec.sent(), "no retry on the snapshot it was planned on")
+
+	// public.orders moves to billing; legacy stays fenced.
+	snapshots.setCatalog(routedDB, 6, routedCatalog(2))
+	require.NoError(t, <-done)
+	assert.Equal(t, []string{"execute legacy/0-inf@5", "execute billing/0-inf@6"}, exec.take())
+	assert.Equal(t, []string{"legacy/0-inf"}, snapshots.waitTargets())
+	assert.Equal(t, []int64{5}, snapshots.waitedFrom(), "the wait is from the plan_epoch the refused call claimed")
+}
+
+// The portal path wakes the same way.
+func TestFence_PortalRunsAgainOnANewerPlanEpoch(t *testing.T) {
+	e, exec, snapshots := newFencedRoutedExecutor(t, 10*time.Second)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.PortalStreamExecute(t.Context(), testConnWithDB(routedDB), handler.NewMultigatewayConnectionState(),
+			makePortalInfo(t, "SELECT * FROM orders WHERE id = $1"), 0, false, noopCallback)
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	snapshots.setCatalog(routedDB, 6, routedCatalog(2))
+	require.NoError(t, <-done)
+	assert.Equal(t, []string{"portal legacy/0-inf@5", "portal billing/0-inf@6"}, exec.take())
+}
+
+// A snapshot that is not of a newer plan_epoch does not end the wait: the
+// statement would be planned the same way. The window still bounds the wait.
+func TestFence_ASnapshotOfTheSamePlanEpochDoesNotEndTheWait(t *testing.T) {
+	e, exec, snapshots := newFencedRoutedExecutor(t, 300*time.Millisecond)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- runOrdersSelect(t.Context(), t, e) }()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	snapshots.fence()                   // a newer snapshot that changes no plan-time input
+	snapshots.setPlanEpoch(routedDB, 5) // and another
+	snapshots.setPlanEpoch("other", 99) // a newer plan_epoch of another database
+
+	err := <-done
+	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
+	assert.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond, "waited out the window")
+	assert.Equal(t, []string{"execute legacy/0-inf@5"}, exec.take())
+}
+
+// A statement refused before its database had a snapshot claimed no
+// plan_epoch, and waits for the fence to lift only: no snapshot is newer than
+// none.
+func TestFence_NoPlanEpochClaimedWaitsForTheFenceToLift(t *testing.T) {
+	exec := newFencedExec(mterrors.MTF02.New())
+	snapshots := newFakeCatalog(true)
+	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
+
+	done := make(chan error, 1)
+	go func() { done <- runSelect(t.Context(), t, e, testConnWithDB(epochDB), noopCallback) }()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	snapshots.setPlanEpoch(epochDB, 7)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 1, exec.calls(), "not run again while fenced")
+	assert.Equal(t, []int64{0}, snapshots.waitedFrom())
+
+	snapshots.lift()
+	require.NoError(t, <-done)
+	assert.Equal(t, 2, exec.calls())
+}
+
+// The window still bounds a statement that every newer plan_epoch sends to
+// the fenced target again: each retry is planned on the newest snapshot,
+// waits from its plan_epoch, and backs off, and the statement fails with the
+// MTF02 when the window runs out.
+func TestFence_NewerPlanEpochsStopAtTheWaitWindow(t *testing.T) {
+	e, exec, snapshots := newFencedRoutedExecutor(t, 300*time.Millisecond)
+	epoch := int64(5)
+	exec.onRefuse = func() {
+		epoch++
+		snapshots.setCatalog(routedDB, epoch, routedCatalog(3)) // orders stays in legacy
+	}
+
+	start := time.Now()
+	err := runOrdersSelect(t.Context(), t, e)
+	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "got %v", err)
+	assert.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+	calls := exec.take()
+	// 0 + 10 + 20 + 40 + 80 + 160ms fits in 300ms; the next waits 250ms.
+	assert.LessOrEqual(t, len(calls), 8)
+	assert.GreaterOrEqual(t, len(calls), 5)
+	from := snapshots.waitedFrom()
+	require.Len(t, from, len(calls))
+	for i, c := range calls {
+		assert.Equal(t, fmt.Sprintf("execute legacy/0-inf@%d", 5+i), c)
+		assert.Equal(t, int64(5+i), from[i], "each wait is from the plan_epoch its attempt was planned under")
+	}
+	for _, deadline := range snapshots.waitDeadlines()[1:] {
+		assert.Equal(t, snapshots.waitDeadlines()[0], deadline, "every wait shares the one window")
+	}
 }
 
 // The total wait is bounded by the window; the statement then fails with the
