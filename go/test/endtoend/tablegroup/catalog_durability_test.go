@@ -164,6 +164,24 @@ func writeWithoutStandbys(t *testing.T, setup *shardsetup.ShardSetup, manager mu
 	w := &undurableWrite{manager: manager, name: name, before: getShardingCatalog(t, manager, nil, nil)}
 	require.NotContains(t, snapshotTableGroups(w.before), name)
 
+	// Every standby holds everything the primary has before any is stopped.
+	// A standby that restarts with no leader to stream from reports the start
+	// of its WAL segment as its position, so a failover among standbys that
+	// hold different amounts of WAL can pick the one that holds less. That is
+	// a property of leader selection, not of what this test checks, so the
+	// test does not leave the standbys apart.
+	catchUp := connectToCatalog(t, setup)
+	standbys := len(setup.GetStandbys())
+	var reached string
+	require.NoError(t, catchUp.QueryRowContext(t.Context(), "SELECT pg_current_wal_lsn()::text").Scan(&reached))
+	require.Eventually(t, func() bool {
+		var caughtUp int
+		err := catchUp.QueryRowContext(t.Context(),
+			"SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND flush_lsn >= $1::pg_lsn AND replay_lsn >= $1::pg_lsn", reached).Scan(&caughtUp)
+		return err == nil && caughtUp == standbys
+	}, utils.ScaleTimeout(120*time.Second), 200*time.Millisecond, "the standbys never caught up with the primary")
+	require.NoError(t, catchUp.Close())
+
 	var resume []func()
 	for _, standby := range setup.GetStandbys() {
 		resume = append(resume, setup.StopPostgres(t, standby.Name, "fast"))
