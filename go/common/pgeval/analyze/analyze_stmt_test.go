@@ -235,6 +235,28 @@ func TestPgAnalyzeAndRewriteVarparams(t *testing.T) {
 	}
 }
 
+// TestAnalyzeModifiesItsInput pins upstream's contract that analysis
+// scribbles on the raw tree, so a caller analyzing a shared tree copies it
+// first (plancache.c:709).
+func TestAnalyzeModifiesItsInput(t *testing.T) {
+	t.Parallel()
+	stmt := parseStmt(t, "SELECT 1 INTO t").(*ast.SelectStmt)
+	require.NotNil(t, stmt.IntoClause)
+	clean := ast.CloneRefOfSelectStmt(stmt)
+
+	// SELECT INTO becomes CREATE TABLE AS, which is not supported, but the
+	// INTO clause is cleared from the raw tree on the way.
+	_, err := analyze.ParseAnalyzeFixedparams(stmt, nil)
+	diag := diagnostic(t, "SELECT 1 INTO t", err)
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, diag.Code)
+	assert.Nil(t, stmt.IntoClause)
+
+	// Analyzing a copy leaves the original intact.
+	_, err = analyze.ParseAnalyzeFixedparams(ast.CloneRefOfSelectStmt(clean), nil)
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, diagnostic(t, "SELECT 1 INTO t", err).Code)
+	assert.NotNil(t, clean.IntoClause)
+}
+
 func TestAnalyzeUtilityStatement(t *testing.T) {
 	t.Parallel()
 	stmt := parseStmt(t, "CREATE TABLE t (a int)")

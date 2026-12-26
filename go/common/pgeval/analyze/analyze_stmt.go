@@ -42,11 +42,20 @@ import (
 // cursor positions, which the Go grammar does not record) and a query
 // environment (ephemeral named relations), compute the query id and call
 // post_parse_analyze_hook. None of those exist here.
+//
+// As upstream, analysis scribbles on the raw parse tree it is given:
+// transformOptionalSelectInto clears a SELECT's INTO clause, and the
+// transforms of NamedArgExpr, NullTest and BooleanTest store their analyzed
+// arguments in the raw node. Upstream's plan cache therefore analyzes a
+// copy of the tree it keeps (plancache.c:709). A caller analyzing a tree it
+// shares, such as a PreparedStatementInfo's, copies it first the same way;
+// a tree parsed for one analysis, as exec_simple_query's, needs no copy.
 
 // ParseAnalyzeFixedparams analyzes a raw parse tree and transforms it to
 // Query form - analyze.c:104 (parse_analyze_fixedparams). Optionally,
 // information about $n parameter types can be supplied. References to $n
-// indexes not defined by paramTypes are disallowed.
+// indexes not defined by paramTypes are disallowed. parseTree is modified;
+// see the file comment.
 func ParseAnalyzeFixedparams(parseTree ast.Stmt, paramTypes []Oid) (*ast.Query, error) {
 	pstate := NewParseState()
 	var query *ast.Query
@@ -69,9 +78,9 @@ func ParseAnalyzeFixedparams(parseTree ast.Stmt, paramTypes []Oid) (*ast.Query, 
 // Query form - analyze.c:144 (parse_analyze_varparams). This variant is
 // used when it's okay to deduce information about $n symbol datatypes:
 // paramTypes may be extended and completed, and the result holds the final
-// parameter types. A type can still be undetermined afterwards (a $1 used
-// only under IS NULL); [PgAnalyzeAndRewriteVarparams] rejects that, as
-// upstream's caller does.
+// parameter types. parseTree is modified; see the file comment. A type can
+// still be undetermined afterwards (a $1 used only under IS NULL);
+// [PgAnalyzeAndRewriteVarparams] rejects that, as upstream's caller does.
 func ParseAnalyzeVarparams(parseTree ast.Stmt, paramTypes []Oid) (*ast.Query, []Oid, error) {
 	pstate := NewParseState()
 	var query *ast.Query
