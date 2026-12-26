@@ -49,6 +49,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	adminserver "github.com/multigres/multigres/go/services/multiadmin"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -229,7 +230,9 @@ func TestApplyCertifiedRuleChange_FromStuckProposal(t *testing.T) {
 
 	statusResp, err = primaryClient.Manager.Status(ctx, &multipoolermanagerdatapb.StatusRequest{})
 	require.NoError(t, err)
-	require.NotNil(t, statusResp.GetConsensusStatus().GetCurrentPosition().GetPosition().GetProposal(),
+	// The primary's monitor may already have decided it.
+	seeded := commonconsensus.PossiblyUndecidedRule(statusResp.GetConsensusStatus().GetCurrentPosition().GetPosition())
+	require.Equal(t, stuckTerm, seeded.GetRuleNumber().GetCoordinatorTerm(),
 		"the seeded proposal must be observable before we try to recover from it")
 
 	// Kill the old primary now, matching the scenario this whole feature is
@@ -395,7 +398,9 @@ func TestStuckProposalAutoRecovers(t *testing.T) {
 
 	statusResp, err = primaryClient.Manager.Status(ctx, &multipoolermanagerdatapb.StatusRequest{})
 	require.NoError(t, err)
-	require.NotNil(t, statusResp.GetConsensusStatus().GetCurrentPosition().GetPosition().GetProposal(),
+	// The primary's monitor may already have decided it.
+	seeded := commonconsensus.PossiblyUndecidedRule(statusResp.GetConsensusStatus().GetCurrentPosition().GetPosition())
+	require.Equal(t, stuckTerm, seeded.GetRuleNumber().GetCoordinatorTerm(),
 		"the seeded proposal must be observable before we try to recover from it")
 
 	// Kill postgres (not the multipooler process) on the old primary: the
@@ -448,6 +453,44 @@ func TestStuckProposalAutoRecovers(t *testing.T) {
 	assert.Greater(t, newPos.GetDecision().GetRuleNumber().GetCoordinatorTerm(), stuckTerm,
 		"the stuck proposal is superseded by a fresh decided rule at a higher term")
 	assert.Nil(t, newPos.GetProposal(), "the new leader's own write is fully decided, not stuck")
+}
+
+// TestStuckProposalDecidedByItsLeader: a live leader decides its own stuck proposal
+// once a quorum holds it, with no coordinator running and no change of leader.
+func TestStuckProposalDecidedByItsLeader(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping TestStuckProposalDecidedByItsLeader test in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("Skipping end-to-end stuck proposal test (short mode or no postgres binaries)")
+	}
+
+	setup, cleanup := shardsetup.NewIsolated(t,
+		shardsetup.WithMultipoolerCount(3),
+		shardsetup.WithMultiorchCount(1),
+		shardsetup.WithDatabase("postgres"),
+		shardsetup.WithCellName("test-cell"),
+	)
+	defer cleanup()
+
+	client := setup.NewPrimaryClient(t)
+	defer client.Close()
+	ctx := t.Context()
+	position := func() *clustermetadatapb.RulePosition {
+		resp, err := client.Manager.Status(ctx, &multipoolermanagerdatapb.StatusRequest{})
+		require.NoError(t, err)
+		return resp.GetConsensusStatus().GetCurrentPosition().GetPosition()
+	}
+
+	before := position().GetDecision()
+	stuckTerm := before.GetRuleNumber().GetCoordinatorTerm() + 1
+	seedStuckProposal(ctx, t, client, stuckTerm)
+
+	require.Eventually(t, func() bool {
+		pos := position()
+		return commonconsensus.IsRuleDecided(pos) && pos.GetDecision().GetRuleNumber().GetCoordinatorTerm() == stuckTerm
+	}, utils.ScaleTimeout(20*time.Second), 200*time.Millisecond, "the leader's monitor should decide the proposal")
+	assert.Equal(t, before.GetLeaderId().GetName(), position().GetDecision().GetLeaderId().GetName())
 }
 
 // seedStuckProposal writes a stuck proposal at stuckTerm with raw SQL, as a

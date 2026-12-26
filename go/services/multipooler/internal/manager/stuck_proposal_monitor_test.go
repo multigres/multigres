@@ -1,0 +1,103 @@
+// Copyright 2026 Supabase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package manager
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
+	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus/consensustest"
+	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
+)
+
+// newStuckProposalTestManager returns a manager for the primary self, which has promised
+// the term promised unless that is 0.
+func newStuckProposalTestManager(t *testing.T, self *clustermetadatapb.ID, rules *fakeRuleStore, promised int64) *MultipoolerManager {
+	t.Helper()
+	dir := t.TempDir()
+	promises := consensus.NewConsensusPromises(dir, self)
+	if promised != 0 {
+		consensustest.SeedTerm(t, dir, &clustermetadatapb.TermRevocation{
+			RevokedBelowTerm: promised,
+			OutgoingRule:     &clustermetadatapb.RuleNumber{CoordinatorTerm: 5},
+		})
+		_, err := promises.Load()
+		require.NoError(t, err)
+	}
+	return newTestManager(t, withServiceID(self), withPromises(promises), withRuleStore(rules),
+		withRecord(newRecordFromProto(&clustermetadatapb.Multipooler{
+			Id: self, Type: clustermetadatapb.PoolerType_PRIMARY,
+			RoutingState: &clustermetadatapb.RoutingState{Role: clustermetadatapb.RoutingRole_ROUTING_ROLE_PRIMARY},
+		})))
+}
+
+// TestDetermineRemedialAction_DecideStuckProposal: only the unrevoked leader that is
+// running as a primary finishes a stuck proposal, and only once a quorum holds it.
+func TestDetermineRemedialAction_DecideStuckProposal(t *testing.T) {
+	self := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
+	other := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "other-pooler"}
+	rule := func(term, subterm int64, leader *clustermetadatapb.ID) *clustermetadatapb.ShardRule {
+		return &clustermetadatapb.ShardRule{
+			RuleNumber:    &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: subterm},
+			LeaderId:      leader,
+			CohortMembers: []*clustermetadatapb.ID{self, other},
+		}
+	}
+	tests := []struct {
+		name      string
+		leader    *clustermetadatapb.ID
+		mode      pgmode.Mode
+		promised  int64
+		hasQuorum bool
+		want      bool
+	}{
+		{name: "leader whose proposal has a quorum", leader: self, mode: pgmode.Primary, hasQuorum: true, want: true},
+		{name: "no quorum holds it yet", leader: self, mode: pgmode.Primary},
+		{name: "the proposal names another leader", leader: other, mode: pgmode.Primary, hasQuorum: true},
+		{name: "postgres is a standby", leader: self, mode: pgmode.InRecovery, hasQuorum: true},
+		{name: "a later term was promised", leader: self, mode: pgmode.Primary, promised: 6, hasQuorum: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pos := &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+				Decision: rule(5, 0, self), Proposal: rule(5, 1, tt.leader),
+			}}
+			frs := &fakeRuleStore{pos: pos, stuckProposalHasQuorum: tt.hasQuorum}
+			pm := newStuckProposalTestManager(t, self, frs, tt.promised)
+			got := pm.determineRemedialAction(t.Context(), postgresState{pgctldAvailable: true, postgresRunning: true, pgMode: tt.mode})
+			if tt.want {
+				assert.Equal(t, remedialActionDecideStuckProposal, got)
+			} else {
+				assert.NotEqual(t, remedialActionDecideStuckProposal, got)
+			}
+		})
+	}
+}
+
+func TestTakeRemedialAction_DecideStuckProposal(t *testing.T) {
+	self := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
+	frs := &fakeRuleStore{}
+	pm := newStuckProposalTestManager(t, self, frs, 0)
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+
+	_ = pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary})
+	assert.True(t, frs.decideStuckProposalCalled)
+}

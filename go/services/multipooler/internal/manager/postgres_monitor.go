@@ -337,6 +337,12 @@ const (
 	// rewind_sentinel.go.
 	remedialActionQuarantineTaintedRewind
 
+	// remedialActionDecideStuckProposal means the rule this primary leads is still a
+	// proposal although a quorum holds it: whoever wrote it stopped before recording
+	// the decision, for instance because its commit's wait was cancelled. Until it is
+	// decided, no other rule change can be made without a promotion.
+	remedialActionDecideStuckProposal
+
 	// numRemedialActions must stay last; tests use it to cover every action.
 	numRemedialActions
 )
@@ -376,6 +382,8 @@ func (a remedialAction) String() string {
 		return "mark-rewind-interrupted"
 	case remedialActionQuarantineTaintedRewind:
 		return "quarantine-tainted-rewind"
+	case remedialActionDecideStuckProposal:
+		return "decide-stuck-proposal"
 	default:
 		return fmt.Sprintf("unknown-%d", int(a))
 	}
@@ -1216,6 +1224,9 @@ func (pm *MultipoolerManager) determineRemedialAction(ctx context.Context, curre
 		if action := pm.determineReplicationSettingsAction(ctx, currentState); action != remedialActionNone {
 			return action
 		}
+		if pm.shouldDecideStuckProposal(ctx, currentState, role) {
+			return remedialActionDecideStuckProposal
+		}
 		if pm.shouldMarkRewindReady(currentState, role) {
 			return remedialActionMarkRewindReady
 		}
@@ -1225,6 +1236,21 @@ func (pm *MultipoolerManager) determineRemedialAction(ctx context.Context, curre
 	// Postgres is not running: start it, rewind-then-start (on suspected
 	// divergence), restore from backup, or bootstrap.
 	return pm.determinePostgresNotRunningAction(currentState)
+}
+
+// shouldDecideStuckProposal reports whether this pooler leads a rule that is still a
+// proposal although a quorum holds it.
+func (pm *MultipoolerManager) shouldDecideStuckProposal(ctx context.Context, state postgresState, role commonconsensus.ConsensusRole) bool {
+	if role != commonconsensus.ConsensusRoleLeader || !state.pgMode.OutOfRecovery() {
+		return false
+	}
+	// A crash during Recruit can leave a primary that has already promised a later term.
+	// It must not write under the rule it gave up.
+	status := pm.consensusMgr.CachedConsensusStatus()
+	if commonconsensus.IsRuleRevoked(status.GetCurrentPosition().GetPosition(), status.GetTermRevocation()) {
+		return false
+	}
+	return pm.consensusMgr.Rules().StuckProposalHasQuorum(ctx)
 }
 
 // standbyStuckDiverged reports whether this up standby has been unable to stream
@@ -1682,6 +1708,13 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 		pm.logger.InfoContext(ctx, "MonitorPostgres: re-applying stale GUC") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		if err := pm.consensusMgr.Rules().ReconcileGUC(ctx, !state.pgMode.OutOfRecovery()); err != nil {
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: GUC reconciliation failed", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		}
+
+	case remedialActionDecideStuckProposal:
+		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
+		pm.logger.InfoContext(ctx, "MonitorPostgres: deciding a stuck rule proposal that a quorum holds") //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		if err := pm.consensusMgr.Rules().DecideStuckProposal(ctx); err != nil {
+			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide the stuck rule proposal, will retry", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
 
 	case remedialActionMarkRewindReady:
