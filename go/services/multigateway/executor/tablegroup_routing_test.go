@@ -42,6 +42,32 @@ type routedExec struct {
 
 	mu    sync.Mutex
 	calls []string
+	// fenced, when set, is the tablegroup whose calls are refused with MTF02,
+	// as its fenced primary refuses them; onRefuse then runs at each refusal.
+	fenced   string
+	onRefuse func()
+}
+
+// refuse returns the MTF02 of a call to a fenced tablegroup, nil for any
+// other.
+func (r *routedExec) refuse(tableGroup string) error {
+	r.mu.Lock()
+	fenced, onRefuse := r.fenced, r.onRefuse
+	r.mu.Unlock()
+	if fenced == "" || tableGroup != fenced {
+		return nil
+	}
+	if onRefuse != nil {
+		onRefuse()
+	}
+	return mterrors.MTF02.New()
+}
+
+// sent returns the calls recorded since the last take, without taking them.
+func (r *routedExec) sent() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.calls...)
 }
 
 // errCopyStarted ends a COPY once its first call has been recorded.
@@ -68,11 +94,17 @@ func (r *routedExec) StreamExecute(ctx context.Context, _ *server.Conn, tableGro
 		method = "parse"
 	}
 	r.record(method, tableGroup, shard, info.PlanEpoch)
+	if err := r.refuse(tableGroup); err != nil {
+		return err
+	}
 	return callback(ctx, &sqltypes.Result{})
 }
 
 func (r *routedExec) PortalStreamExecute(ctx context.Context, tableGroup, shard string, _ *server.Conn, _ *handler.MultigatewayConnectionState, _ *preparedstatement.PortalInfo, _ int32, _ bool, info engine.PlanExecInfo, _ bool, callback func(context.Context, *sqltypes.Result) error) error {
 	r.record("portal", tableGroup, shard, info.PlanEpoch)
+	if err := r.refuse(tableGroup); err != nil {
+		return err
+	}
 	return callback(ctx, &sqltypes.Result{})
 }
 

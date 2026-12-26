@@ -392,9 +392,11 @@ func (c *Cache) OnPlanEpochChange(f func()) {
 }
 
 // WaitForUnfenced is the sharding catalog cache's
-// (shardingcatalogcache.Cache.WaitForUnfenced).
-func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard string) error {
-	return c.sharding.WaitForUnfenced(ctx, name, tableGroup, shard)
+// (shardingcatalogcache.Cache.WaitForUnfenced). When it returns for a
+// plan_epoch past plannedEpoch, the snapshot with it has been pushed to this
+// cache, and OnPlanEpochChange's hook has returned for it.
+func (c *Cache) WaitForUnfenced(ctx context.Context, name, tableGroup, shard string, plannedEpoch int64) error {
+	return c.sharding.WaitForUnfenced(ctx, name, tableGroup, shard, plannedEpoch)
 }
 
 // WaitForPlanEpoch is the sharding catalog cache's
