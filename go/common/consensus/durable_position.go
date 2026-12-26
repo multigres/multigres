@@ -157,14 +157,14 @@ func checkLeaderAgrees(view outgoingView, statuses []*clustermetadatapb.Consensu
 }
 
 // HoldsWAL reports whether a pooler at have holds the WAL up to want: both end
-// in a rule of the same term, have's rule is want's or a later one, and have's
-// LSN has reached want's.
+// in a rule of the same term, the rule of have is the rule of want or a later
+// one, and the LSN of have has reached the LSN of want.
 //
 // LSNs of different terms are on different timelines and say nothing about
 // each other, so a position of a later term does not hold one of an earlier
 // term. Within a term, a position that ends in an earlier rule than want was
 // worked out under that earlier rule's policy, which says nothing about WAL
-// written under want's rule. A missing position, or an LSN that cannot be
+// written under the rule of want. A missing position, or an LSN that cannot be
 // parsed, holds nothing and is held by nothing.
 //
 // An equal term is taken to mean the same timeline. Two poolers can for a
@@ -181,7 +181,7 @@ func HoldsWAL(have, want *clustermetadatapb.PoolerPosition) bool {
 	}
 	haveRule := RuleNumberPositionOf(have.GetPosition()).LatestWALRule()
 	wantRule := RuleNumberPositionOf(want.GetPosition()).LatestWALRule()
-	// The same term, and within it have's rule is want's or a later one.
+	// The same term, and within it the rule of have is not behind that of want.
 	if haveRule.GetCoordinatorTerm() != wantRule.GetCoordinatorTerm() || haveRule.GetLeaderSubterm() < wantRule.GetLeaderSubterm() {
 		return false
 	}
