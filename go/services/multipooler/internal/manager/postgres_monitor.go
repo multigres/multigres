@@ -1309,6 +1309,25 @@ func (pm *MultipoolerManager) standbyStuckDiverged(ctx context.Context, state po
 	return time.Duration(now-since) >= pm.stuckDivergenceThreshold()
 }
 
+// resetStandbyStuckDebounce restarts the diverged-standby debounce window.
+//
+// standbyStuckSince measures one continuous stretch of being unable to stream
+// from the recorded leader. Replacing or restarting the postgres instance ends
+// that stretch: the new instance has to find the leader from scratch, and time
+// charged against the old one says nothing about whether this node's WAL
+// diverged. Left running, the clock bills a restore or a restart for a wait
+// that predates it, so the first tick after the node comes back can cross the
+// threshold and mark divergence on a standby that was never given the chance to
+// stream.
+//
+// Resetting never brings a verdict on, only postpones one, so every path that
+// brings postgres up calls it. A node brought up again and again within the
+// threshold therefore never reaches a verdict this way; the crash-recovery
+// check in startPostgres is what marks divergence on that node.
+func (pm *MultipoolerManager) resetStandbyStuckDebounce() {
+	pm.standbyStuckSince.Store(0)
+}
+
 // stuckDivergenceThreshold returns the configured divergence-debounce window,
 // falling back to the built-in default when unset.
 func (pm *MultipoolerManager) stuckDivergenceThreshold() time.Duration {
@@ -1821,6 +1840,9 @@ func (pm *MultipoolerManager) startPostgres(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("MonitorPostgres: failed to start PostgreSQL: %w", err)
 	}
+
+	// This is a different postgres instance; the stuck-standby clock starts over.
+	pm.resetStandbyStuckDebounce()
 
 	// If pgctld had to force crash recovery, this standby was not cleanly shut
 	// down. When a *different* node is the known consensus leader, the recovered
