@@ -215,13 +215,13 @@ type ListenerConfig struct {
 	// plaintext (matches libpq behavior). Requires TLSConfig != nil.
 	RequireTLS bool
 
-	// TrustedProxyCIDRs restricts PROXY protocol v2 headers to these immediate
-	// TCP peers. Empty accepts headers from any TCP peer and relies on network
-	// access controls for trust. Headerless clients remain supported.
+	// TrustedProxyCIDRs lists the immediate TCP peers allowed to send PROXY
+	// protocol v2 headers. Empty trusts no peer, and a connection that starts
+	// with a header is rejected. Headerless clients remain supported.
 	TrustedProxyCIDRs []string
 
 	// TLSOffload permits direct TLS without ALPN after a trusted PROXY v2
-	// header supplies a client address. Requires TLS. TrustedProxyCIDRs is optional.
+	// header supplies a client address. Requires TLS and TrustedProxyCIDRs.
 	// Use only behind a proxy that performs PostgreSQL SSL negotiation.
 	TLSOffload bool
 
@@ -277,6 +277,9 @@ func NewListener(config ListenerConfig) (*Listener, error) {
 	}
 	if config.TLSOffload && config.TLSConfig == nil {
 		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "TLSOffload requires TLSConfig")
+	}
+	if config.TLSOffload && len(trustedProxyCIDRs) == 0 {
+		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "TLSOffload requires TrustedProxyCIDRs")
 	}
 
 	netListener, err := net.Listen("tcp", config.Address)
