@@ -206,52 +206,52 @@ func TestConnectAdapterGetDatabaseNames(t *testing.T) {
 }
 
 // TestConnectAdapterConnectionForwarders covers the Connect-protocol wrappers
-// for the Connection RPCs: with no leader pooler registered, each forwards to
-// MultiadminServer and surfaces its Unavailable error unchanged.
+// for the Connection RPCs: with no database in the cluster, each forwards to
+// MultiadminServer and surfaces its FailedPrecondition error unchanged.
 func TestConnectAdapterConnectionForwarders(t *testing.T) {
 	adapter := newTestAdapter(t)
 	ctx := t.Context()
 
 	_, err := adapter.CreateConnection(ctx, connect.NewRequest(&migratorpb.CreateConnectionRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.GetConnection(ctx, connect.NewRequest(&migratorpb.GetConnectionRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.ListConnections(ctx, connect.NewRequest(&migratorpb.ListConnectionsRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.DropConnection(ctx, connect.NewRequest(&migratorpb.DropConnectionRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 }
 
 // TestConnectAdapterMigrationForwarders covers the Connect-protocol wrappers
-// for the Migration RPCs: with no leader pooler registered, each forwards to
-// MultiadminServer and surfaces its Unavailable error unchanged.
+// for the Migration RPCs: with no database in the cluster, each forwards to
+// MultiadminServer and surfaces its FailedPrecondition error unchanged.
 func TestConnectAdapterMigrationForwarders(t *testing.T) {
 	adapter := newTestAdapter(t)
 	ctx := t.Context()
 
 	_, err := adapter.CreateMigration(ctx, connect.NewRequest(&migratorpb.CreateMigrationRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.SetMigrationDirection(ctx, connect.NewRequest(&migratorpb.SetMigrationDirectionRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.GetMigration(ctx, connect.NewRequest(&migratorpb.GetMigrationRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.GetMigrationJournal(ctx, connect.NewRequest(&migratorpb.GetMigrationJournalRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.ListMigrations(ctx, connect.NewRequest(&migratorpb.ListMigrationsRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.DropMigration(ctx, connect.NewRequest(&migratorpb.DropMigrationRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 
 	_, err = adapter.ReseedReverseLink(ctx, connect.NewRequest(&migratorpb.ReseedReverseLinkRequest{}))
-	assert.ErrorContains(t, err, "no leader pooler")
+	assert.ErrorContains(t, err, "the cluster has no database")
 }
 
 // TestConnectAdapterListDesiredTableGroups covers the Connect-protocol wrapper
