@@ -50,6 +50,10 @@ func (f *fakeCohortRuleStore) HasInconsistentGUC(context.Context) bool { return 
 
 func (f *fakeCohortRuleStore) ReconcileGUC(context.Context, bool) error { return nil }
 
+func (f *fakeCohortRuleStore) StuckProposalHasQuorum(context.Context) bool { return false }
+
+func (f *fakeCohortRuleStore) DecideStuckProposal(context.Context) error { return nil }
+
 func (f *fakeCohortRuleStore) ClearSyncStandby(context.Context) error { return nil }
 
 func idAt(name string) *clustermetadatapb.ID {

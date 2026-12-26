@@ -27,9 +27,11 @@ import (
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/timeouts"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
+	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
 // SyncStandbyManager owns all writes to the synchronous_standby_names GUC.
@@ -58,6 +60,15 @@ type SyncStandbyManager interface {
 	// postgres value to catch external GUC changes (e.g. manual ALTER SYSTEM).
 	// Safe to call without holding the action lock.
 	NeedsApply(ctx context.Context, pc commonconsensus.PolicyWithCohort) (bool, error)
+
+	// CheckFlushed returns nil if enough of pc's cohort to satisfy its policy has
+	// flushed this primary's WAL up to lsn, and a FAILED_PRECONDITION error if not.
+	// It asks which standbys hold the WAL, not whether a COMMIT returned: COMMIT also
+	// succeeds when its wait was cancelled, or ran under an older standby list.
+	//
+	// It trusts what synchronous replication trusts: that application_name identifies
+	// a standby, and that a standby stops replicating before it promises a new term.
+	CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
 }
 
 // postgresqlSyncStandbyManager implements SyncStandbyManager against a live
@@ -225,6 +236,38 @@ func (s *postgresqlSyncStandbyManager) NeedsApply(ctx context.Context, pc common
 		"synchronous_standby_names_want", g.wantStandby,
 	)
 	return true, nil
+}
+
+// flushedStandbysSQL lists the standbys that have flushed WAL up to $1. The states
+// are the ones whose acknowledgements synchronous replication itself accepts.
+const flushedStandbysSQL = `SELECT application_name FROM pg_stat_replication
+WHERE flush_lsn >= $1::pg_lsn AND state IN ('streaming', 'stopping')`
+
+// CheckFlushed implements SyncStandbyManager.
+func (s *postgresqlSyncStandbyManager) CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	queryCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	result, err := s.qs.QueryAdminArgs(queryCtx, flushedStandbysSQL, lsn.String())
+	if err != nil {
+		return mterrors.Wrap(err, "failed to query which standbys flushed the WAL")
+	}
+
+	// The primary holds its own WAL.
+	holders := []*clustermetadatapb.ID{s.localID}
+	for _, row := range result.StructuredRows() {
+		appName, err := executor.GetString(row, 0)
+		if err != nil {
+			return mterrors.Wrap(err, "failed to read a standby's application_name")
+		}
+		// Other replication clients, such as backups, have names that don't parse.
+		if standby, err := ParseApplicationName(appName); err == nil {
+			holders = append(holders, standby)
+		}
+	}
+	if err := pc.SatisfiedBy(holders); err != nil {
+		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "WAL up to %s has not reached a quorum: %v", lsn, err)
+	}
+	return nil
 }
 
 // SetPolicy computes the Postgres GUC configuration for the given durability policy and applies it.
