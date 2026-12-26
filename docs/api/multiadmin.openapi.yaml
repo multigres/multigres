@@ -308,6 +308,16 @@ paths:
           schema:
             title: caller_role
             type: string
+        - description: |-
+            database is the database whose connections the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
+            type: string
       responses:
         "200":
           content:
@@ -394,6 +404,16 @@ paths:
           schema:
             title: caller_role
             type: string
+        - description: |-
+            database is the database whose connections the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
+            type: string
       responses:
         "200":
           content:
@@ -445,6 +465,16 @@ paths:
           name: callerRole
           schema:
             title: caller_role
+            type: string
+        - description: |-
+            database is the database whose connections the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
             type: string
       responses:
         "200":
@@ -992,6 +1022,16 @@ paths:
           schema:
             title: caller_role
             type: string
+        - description: |-
+            database is the database whose migrations the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
+            type: string
       responses:
         "200":
           content:
@@ -1076,6 +1116,16 @@ paths:
           schema:
             title: caller_role
             type: string
+        - description: |-
+            database is the database whose migrations the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
+            type: string
       responses:
         "200":
           content:
@@ -1151,6 +1201,16 @@ paths:
           schema:
             title: caller_role
             type: string
+        - description: |-
+            database is the database whose migrations the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
+            type: string
       responses:
         "200":
           content:
@@ -1201,6 +1261,16 @@ paths:
           name: callerRole
           schema:
             title: caller_role
+            type: string
+        - description: |-
+            database is the database whose migrations the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          in: query
+          name: database
+          schema:
+            title: database
             type: string
       responses:
         "200":
@@ -1271,6 +1341,14 @@ paths:
                      identity to set it from; both checks are skipped in that case, unchanged
                      from before this field existed.
                   title: caller_role
+                  type: string
+                database:
+                  description: |-
+                    database is the database whose migrations the call addresses. multiadmin
+                     forwards the call to that database's catalog shard, the leader of its
+                     default tablegroup; empty means the cluster's only database. The
+                     Migrator ignores it.
+                  title: database
                   type: string
                 direction:
                   $ref: '#/components/schemas/migrator.MigrationDirection'
@@ -1351,6 +1429,14 @@ paths:
                  slot fresh, and resubscribes with a full copy — the only
                  correctness-preserving recovery once the old slot's position is gone.
               properties:
+                database:
+                  description: |-
+                    database is the database whose migrations the call addresses. multiadmin
+                     forwards the call to that database's catalog shard, the leader of its
+                     default tablegroup; empty means the cluster's only database. The
+                     Migrator ignores it.
+                  title: database
+                  type: string
                 ref:
                   $ref: '#/components/schemas/migrator.MigrationRef'
                   title: ref
@@ -3034,6 +3120,14 @@ components:
         connection:
           $ref: '#/components/schemas/migrator.Connection'
           title: connection
+        database:
+          description: |-
+            database is the database whose connections the call addresses. multiadmin
+             forwards the call to that database's catalog shard, the leader of its
+             default tablegroup; empty means the cluster's only database. The
+             Migrator ignores it.
+          title: database
+          type: string
       title: CreateConnectionRequest
       type: object
     migrator.CreateConnectionResponse:
@@ -3316,12 +3410,12 @@ components:
         target:
           $ref: '#/components/schemas/clustermetadata.ShardRef'
           description: |-
-            target identifies the destination shard (database, table_group, shard).
-             Reuses clustermetadata.ShardRef so the shard-identity vocabulary is the
-             same across the topology and routing layers (see query.Target, which
-             reuses it for the same reason) — a database can have multiple
-             tablegroups, each with its own shard namespace, so database+shard alone
-             do not uniquely identify a shard.
+            target is where the migration imports into. A CreateMigrationRequest
+             names the database and the tablegroup (empty means the default
+             tablegroup, the only one supported) and leaves shard empty: the
+             migration's shards come from the tablegroup, and a request that names a
+             shard is refused with INVALID_ARGUMENT. The migration records the
+             tablegroup and its shard, and reports them here.
           title: target
       title: MigrationRecord
       type: object

@@ -16,6 +16,7 @@ package multiadmin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -24,6 +25,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	"github.com/multigres/multigres/go/tools/netutil"
@@ -33,6 +36,11 @@ import (
 // multipooler, so multiadmin resolves the shard's current leader multipooler
 // and forwards the migration RPC to its Migrator service. multiadmin holds no
 // migration state.
+//
+// A database's connections and the migrations that use them live on its
+// catalog shard, the default tablegroup's single shard. Every RPC is routed
+// there (catalogShardOf): CreateMigration by its target's database, the
+// others by the request's database.
 
 // leaderMigrationClient dials the Migrator service on target's leader pooler.
 func (s *MultiadminServer) leaderMigrationClient(ctx context.Context, target *clustermetadatapb.ShardRef) (migratorpb.MigratorClient, func(), error) {
@@ -48,70 +56,124 @@ func (s *MultiadminServer) leaderMigrationClient(ctx context.Context, target *cl
 	return migratorpb.NewMigratorClient(conn), func() { _ = conn.Close() }, nil
 }
 
-// forwardMigration forwards one RPC to target's leader Migrator. A nil target
-// matches any pooler in the cluster.
+// catalogShardOf returns the catalog shard of database: the single shard of
+// its default tablegroup. An empty database means the cluster's only
+// database; with none or several, the caller must name one. field names the
+// request's database field in that error. A named database that does not
+// exist is NOT_FOUND, so a misspelled name is not retried as unavailable.
+func (s *MultiadminServer) catalogShardOf(ctx context.Context, database, field string) (*clustermetadatapb.ShardRef, error) {
+	if database == "" {
+		names, err := s.ts.GetDatabaseNames(ctx)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "list databases: %v", err)
+		}
+		switch len(names) {
+		case 0:
+			return nil, status.Error(codes.FailedPrecondition, "the cluster has no database")
+		case 1:
+			database = names[0]
+		default:
+			return nil, status.Errorf(codes.InvalidArgument, "%s is required: the cluster has %d databases", field, len(names))
+		}
+	} else if _, err := s.ts.GetDatabase(ctx, database); err != nil {
+		if errors.Is(err, &topoclient.TopoError{Code: topoclient.NoNode}) {
+			return nil, status.Errorf(codes.NotFound, "database %q does not exist", database)
+		}
+		return nil, status.Errorf(codes.Unavailable, "get database %q: %v", database, err)
+	}
+	return &clustermetadatapb.ShardRef{
+		Database:   database,
+		TableGroup: constants.DefaultTableGroup,
+		Shard:      constants.DefaultShard,
+	}, nil
+}
+
+// forwardMigration forwards one RPC to the leader Migrator of database's
+// catalog shard (see catalogShardOf).
 func forwardMigration[Req, Resp any](
+	ctx context.Context,
+	s *MultiadminServer,
+	call func(migratorpb.MigratorClient, context.Context, Req, ...grpc.CallOption) (Resp, error),
+	req Req,
+	database string,
+) (Resp, error) {
+	target, err := s.catalogShardOf(ctx, database, "database")
+	if err != nil {
+		var zero Resp
+		return zero, err
+	}
+	return forwardMigrationTo(ctx, s, call, req, target)
+}
+
+// forwardMigrationTo forwards one RPC to the leader Migrator of target.
+func forwardMigrationTo[Req, Resp any](
 	ctx context.Context,
 	s *MultiadminServer,
 	call func(migratorpb.MigratorClient, context.Context, Req, ...grpc.CallOption) (Resp, error),
 	req Req,
 	target *clustermetadatapb.ShardRef,
 ) (Resp, error) {
+	var zero Resp
 	c, closer, err := s.leaderMigrationClient(ctx, target)
 	if err != nil {
-		var zero Resp
 		return zero, err
 	}
 	defer closer()
 	return call(c, ctx, req)
 }
 
-// CreateMigration forwards to Multigres Migrator, routed by the migration's
-// target shard ref.
+// CreateMigration forwards to Multigres Migrator on the catalog shard of the
+// migration's target database, where its connection is. The Migrator checks
+// the rest of the target: the tablegroup must be the default one, and the
+// shard comes from it.
 func (s *MultiadminServer) CreateMigration(ctx context.Context, req *migratorpb.CreateMigrationRequest) (*migratorpb.CreateMigrationResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.CreateMigration, req, req.GetMigration().GetTarget())
+	catalog, err := s.catalogShardOf(ctx, req.GetMigration().GetTarget().GetDatabase(), "target database")
+	if err != nil {
+		return nil, err
+	}
+	return forwardMigrationTo(ctx, s, migratorpb.MigratorClient.CreateMigration, req, catalog)
 }
 
 // SetMigrationDirection forwards to the leader multipooler.
 func (s *MultiadminServer) SetMigrationDirection(ctx context.Context, req *migratorpb.SetMigrationDirectionRequest) (*migratorpb.SetMigrationDirectionResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.SetMigrationDirection, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.SetMigrationDirection, req, req.GetDatabase())
 }
 
 // GetMigration forwards to Multigres Migrator.
 func (s *MultiadminServer) GetMigration(ctx context.Context, req *migratorpb.GetMigrationRequest) (*migratorpb.GetMigrationResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.GetMigration, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.GetMigration, req, req.GetDatabase())
 }
 
 // GetMigrationJournal forwards to Multigres Migrator.
 func (s *MultiadminServer) GetMigrationJournal(ctx context.Context, req *migratorpb.GetMigrationJournalRequest) (*migratorpb.GetMigrationJournalResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.GetMigrationJournal, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.GetMigrationJournal, req, req.GetDatabase())
 }
 
 // ListMigrations forwards to Multigres Migrator.
 func (s *MultiadminServer) ListMigrations(ctx context.Context, req *migratorpb.ListMigrationsRequest) (*migratorpb.ListMigrationsResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.ListMigrations, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.ListMigrations, req, req.GetDatabase())
 }
 
 // DropMigration forwards to Multigres Migrator.
 func (s *MultiadminServer) DropMigration(ctx context.Context, req *migratorpb.DropMigrationRequest) (*migratorpb.DropMigrationResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.DropMigration, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.DropMigration, req, req.GetDatabase())
 }
 
 // ReseedReverseLink forwards to Multigres Migrator.
 func (s *MultiadminServer) ReseedReverseLink(ctx context.Context, req *migratorpb.ReseedReverseLinkRequest) (*migratorpb.ReseedReverseLinkResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.ReseedReverseLink, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.ReseedReverseLink, req, req.GetDatabase())
 }
 
 // CreateConnection forwards to Multigres Migrator.
 func (s *MultiadminServer) CreateConnection(ctx context.Context, req *migratorpb.CreateConnectionRequest) (*migratorpb.CreateConnectionResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.CreateConnection, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.CreateConnection, req, req.GetDatabase())
 }
 
 // GetConnection forwards to Multigres Migrator and redacts the password:
 // multiadmin's gRPC surface is unauthenticated. The Migrator can't redact
 // itself because SHOW CONNECTION needs the full DSN.
 func (s *MultiadminServer) GetConnection(ctx context.Context, req *migratorpb.GetConnectionRequest) (*migratorpb.GetConnectionResponse, error) {
-	resp, err := forwardMigration(ctx, s, migratorpb.MigratorClient.GetConnection, req, nil)
+	resp, err := forwardMigration(ctx, s, migratorpb.MigratorClient.GetConnection, req, req.GetDatabase())
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +184,7 @@ func (s *MultiadminServer) GetConnection(ctx context.Context, req *migratorpb.Ge
 // ListConnections forwards to Multigres Migrator, then redacts every returned
 // connection's password.
 func (s *MultiadminServer) ListConnections(ctx context.Context, req *migratorpb.ListConnectionsRequest) (*migratorpb.ListConnectionsResponse, error) {
-	resp, err := forwardMigration(ctx, s, migratorpb.MigratorClient.ListConnections, req, nil)
+	resp, err := forwardMigration(ctx, s, migratorpb.MigratorClient.ListConnections, req, req.GetDatabase())
 	if err != nil {
 		return nil, err
 	}
@@ -148,5 +210,5 @@ func redactConnectionDSN(c *migratorpb.Connection) {
 
 // DropConnection forwards to Multigres Migrator.
 func (s *MultiadminServer) DropConnection(ctx context.Context, req *migratorpb.DropConnectionRequest) (*migratorpb.DropConnectionResponse, error) {
-	return forwardMigration(ctx, s, migratorpb.MigratorClient.DropConnection, req, nil)
+	return forwardMigration(ctx, s, migratorpb.MigratorClient.DropConnection, req, req.GetDatabase())
 }

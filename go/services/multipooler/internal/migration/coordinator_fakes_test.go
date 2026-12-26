@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 )
 
@@ -50,6 +51,10 @@ type fakeStore struct {
 	insertJournalErr error
 	// connErr, when set, is what GetConnectionByRef returns.
 	connErr error
+	// shards maps a tablegroup to its active shards. When nil, the default
+	// tablegroup has the single shard 0-inf, as bootstrap creates it.
+	shards    map[string][]string
+	shardsErr error
 
 	updates int
 	deletes []int64
@@ -96,6 +101,19 @@ func (f *fakeStore) ListConnections(context.Context) ([]*Connection, error) {
 		out = append(out, c)
 	}
 	return out, nil
+}
+
+func (f *fakeStore) TableGroupShards(_ context.Context, tableGroup string) ([]string, error) {
+	if f.shardsErr != nil {
+		return nil, f.shardsErr
+	}
+	if f.shards == nil {
+		if tableGroup == constants.DefaultTableGroup {
+			return []string{constants.DefaultShard}, nil
+		}
+		return nil, nil
+	}
+	return f.shards[tableGroup], nil
 }
 
 func (f *fakeStore) EnsureSchemaForTenure(context.Context) error { return f.ensureErr }
