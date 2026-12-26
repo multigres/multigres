@@ -43,7 +43,9 @@
 // exactly as upstream.
 //
 // [ParseAnalyzeFixedparams] and [ParseAnalyzeVarparams] are statement-level
-// analysis (analyze.c:104, :144): they turn a raw statement into a Query. Today that covers a SELECT without
+// analysis (analyze.c:104, :144): they turn a raw statement into a Query,
+// and [PgAnalyzeAndRewriteVarparams] (postgres.c:714) adds the check that
+// every parameter type got determined. Today that covers a SELECT without
 // FROM, whose target list and WHERE clause are analyzed as above and whose
 // unknown-type output columns resolve to text (parse_target.c:288), and a
 // utility statement, which is wrapped in a CMD_UTILITY Query untransformed.

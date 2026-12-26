@@ -263,24 +263,14 @@ func compareExpression(t *testing.T, ctx context.Context, conn *pgx.Conn, tc exp
 		}
 	}
 	// Analyze the whole statement as the server's Parse message does
-	// (parse_analyze_varparams): that applies the statement-level rules (an
-	// unknown-type output column resolves to text) and the
-	// variable-parameter check.
+	// (pg_analyze_and_rewrite_varparams): that applies the statement-level
+	// rules (an unknown-type output column resolves to text), the
+	// variable-parameter check, and the check that every parameter type got
+	// determined, including ones the expression never referenced.
 	var tree ast.Node
-	qry, localParams, localErr := analyze.ParseAnalyzeVarparams(stmts[0], tc.params)
+	qry, localParams, localErr := analyze.PgAnalyzeAndRewriteVarparams(stmts[0], tc.params)
 	if localErr == nil {
 		tree = qry.TargetList[0].Expr
-	}
-	if localErr == nil {
-		// exec_parse_message's check that every declared parameter got a
-		// type, including ones the expression never referenced.
-		for i, typ := range localParams {
-			if typ == pgoid.InvalidOid || typ == pgoid.UNKNOWNOID {
-				localErr = mterrors.NewPgError("ERROR", mterrors.PgSSIndeterminateDatatype,
-					fmt.Sprintf("could not determine data type of parameter $%d", i+1), "")
-				break
-			}
-		}
 	}
 
 	var localDiag *mterrors.PgDiagnostic

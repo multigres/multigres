@@ -206,6 +206,35 @@ func TestAnalyzeParameters(t *testing.T) {
 	})
 }
 
+// TestPgAnalyzeAndRewriteVarparams covers the check after analysis that
+// every parameter type got determined (postgres.c:714).
+func TestPgAnalyzeAndRewriteVarparams(t *testing.T) {
+	t.Parallel()
+
+	t.Run("determined parameter", func(t *testing.T) {
+		qry, paramTypes, err := analyze.PgAnalyzeAndRewriteVarparams(parseStmt(t, "SELECT $1 + 1"), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []pgoid.Oid{pgoid.INT4OID}, paramTypes)
+		assert.Equal(t, pgoid.INT4OID, analyze.ExprType(qry.TargetList[0].Expr))
+	})
+
+	for _, tc := range []struct{ name, sql string }{
+		// $2 extends the parameter list, leaving $1 never referenced.
+		{"unreferenced parameter", "SELECT $2::int4"},
+		// IS NULL does not coerce its argument, so $1 stays unknown.
+		{"parameter left unknown", "SELECT $1 IS NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qry, paramTypes, err := analyze.PgAnalyzeAndRewriteVarparams(parseStmt(t, tc.sql), nil)
+			assert.Nil(t, qry)
+			assert.Nil(t, paramTypes)
+			diag := diagnostic(t, tc.sql, err)
+			assert.Equal(t, mterrors.PgSSIndeterminateDatatype, diag.Code)
+			assert.Equal(t, "could not determine data type of parameter $1", diag.Message)
+		})
+	}
+}
+
 func TestAnalyzeUtilityStatement(t *testing.T) {
 	t.Parallel()
 	stmt := parseStmt(t, "CREATE TABLE t (a int)")

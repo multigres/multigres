@@ -69,7 +69,9 @@ func ParseAnalyzeFixedparams(parseTree ast.Stmt, paramTypes []Oid) (*ast.Query, 
 // Query form - analyze.c:144 (parse_analyze_varparams). This variant is
 // used when it's okay to deduce information about $n symbol datatypes:
 // paramTypes may be extended and completed, and the result holds the final
-// parameter types.
+// parameter types. A type can still be undetermined afterwards (a $1 used
+// only under IS NULL); [PgAnalyzeAndRewriteVarparams] rejects that, as
+// upstream's caller does.
 func ParseAnalyzeVarparams(parseTree ast.Stmt, paramTypes []Oid) (*ast.Query, []Oid, error) {
 	pstate := NewParseState()
 	var query *ast.Query

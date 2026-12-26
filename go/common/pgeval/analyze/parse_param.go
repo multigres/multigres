@@ -170,8 +170,8 @@ func (p *ParseState) coerceParamHook(param *ast.Param, targetTypeId Oid, _ int32
 // deduces int4.
 //
 // As upstream notes, this intentionally does not check that every
-// parameter got a non-UNKNOWN type; the Parse-message handler does that
-// over [ParseState.ParamTypes] (postgres.c exec_parse_message).
+// parameter got a non-UNKNOWN type; [PgAnalyzeAndRewriteVarparams] does
+// that after analysis (postgres.c:714).
 func (p *ParseState) CheckVariableParameters(expr ast.Node) error {
 	return recoverErr(func() {
 		// If numParams is zero then no Params were generated, so no work
