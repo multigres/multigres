@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -54,11 +53,10 @@ import (
 //     failed: a write that failed at its commit is the one that may be visible
 //     and not durable. A transaction that rolled back, or wrote nothing,
 //     leaves it where it was.
-//   - durable is whether written has been shown to be durable: this primary's
-//     pg_stat_replication shows that standbys which satisfy the policy its
-//     writes must satisfy have flushed the WAL up to it (RuleStorer.CheckFlushed).
-//     That needs only the local PostgreSQL, so catalog reads work after a
-//     failover while the topology server is down.
+//   - durable is whether written has been shown to be durable. The store knows
+//     nothing of rules or policies: it asks ConsensusManager.CheckDurable, which
+//     needs only the local PostgreSQL, so catalog reads work after a failover
+//     while the topology server is down.
 //
 // written is a bare LSN. It is only compared with what standbys have flushed of
 // this same PostgreSQL's WAL, and forgotten when the pooler becomes the serving
@@ -70,7 +68,7 @@ import (
 //
 // written stays where it is while other WAL is written, so a busy leader's
 // followers only move further past it. After a catalog write, and only then,
-// the store looks at pg_stat_replication until it shows written to be durable,
+// the store keeps asking until written is shown to be durable,
 // then stops. An idle catalog costs nothing. A primary that has lost its quorum
 // still answers reads of the catalog as it stood before the quorum was lost, as
 // long as nothing has tried to write since.
@@ -122,10 +120,10 @@ type catalogStore struct {
 	// one.
 	generation catalogGeneration
 
-	// selfStatus reads this pooler's consensus status, and checkFlushed is
-	// RuleStorer.CheckFlushed. Tests replace them.
-	selfStatus   func(ctx context.Context) (*clustermetadatapb.ConsensusStatus, error)
-	checkFlushed func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
+	// walPosition reads where this pooler's WAL ends, and checkDurable is
+	// ConsensusManager.CheckDurable. Tests replace them.
+	walPosition  func(ctx context.Context) (pgutil.LSN, error)
+	checkDurable func(ctx context.Context, lsn pgutil.LSN) error
 }
 
 // catalogGeneration numbers this pooler's tenures as serving primary: forget
@@ -135,16 +133,28 @@ type catalogGeneration int
 // newCatalogStore returns the catalog store of pm.
 func newCatalogStore(pm *MultipoolerManager) *catalogStore {
 	c := &catalogStore{pm: pm}
-	c.selfStatus = c.readSelfStatus
-	c.checkFlushed = func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
-		return pm.consensusMgr.Rules().CheckFlushed(ctx, policy, lsn)
+	c.walPosition = func(ctx context.Context) (pgutil.LSN, error) {
+		if pm.consensusMgr == nil {
+			return 0, errNoConsensusState
+		}
+		pos, err := pm.consensusMgr.Rules().ObservePosition(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return pgutil.ParseLSN(pos.GetLsn())
+	}
+	c.checkDurable = func(ctx context.Context, lsn pgutil.LSN) error {
+		if pm.consensusMgr == nil {
+			return errNoConsensusState
+		}
+		return pm.consensusMgr.CheckDurable(ctx, lsn)
 	}
 	return c
 }
 
-// catalogPositionTimeout bounds reading this pooler's own consensus status.
-// It is a query on the local PostgreSQL, not a network call; asking another
-// member is bounded by the topology's remote operation timeout instead.
+var errNoConsensusState = mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler has no consensus state")
+
+// catalogPositionTimeout bounds reading where this pooler's own WAL ends.
 const catalogPositionTimeout = 2 * time.Second
 
 // Backoff between rounds of asking the cohort. A standby that is streaming
@@ -566,54 +576,13 @@ func (c *catalogStore) poll(ctx context.Context) {
 	}
 }
 
-// readSelfStatus is selfStatus: this pooler's consensus status, read from
-// PostgreSQL.
-func (c *catalogStore) readSelfStatus(ctx context.Context) (*clustermetadatapb.ConsensusStatus, error) {
-	if c.pm.consensusMgr == nil {
-		return nil, mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler has no consensus state")
-	}
-	return c.pm.consensusMgr.InconsistentConsensusStatus(ctx)
-}
-
-// status returns this pooler's consensus status.
-func (c *catalogStore) status(ctx context.Context) (*clustermetadatapb.ConsensusStatus, error) {
-	ctx, cancel := context.WithTimeout(ctx, catalogPositionTimeout)
-	defer cancel()
-	return c.selfStatus(ctx)
-}
-
 // position returns where this pooler's WAL ends.
 func (c *catalogStore) position(ctx context.Context) (pgutil.LSN, error) {
-	self, err := c.status(ctx)
+	ctx, cancel := context.WithTimeout(ctx, catalogPositionTimeout)
+	defer cancel()
+	lsn, err := c.walPosition(ctx)
 	if err != nil {
 		return 0, mterrors.Wrap(err, "failed to read this pooler's WAL position")
 	}
-	lsn, err := pgutil.ParseLSN(self.GetCurrentPosition().GetLsn())
-	if err != nil {
-		return 0, mterrors.Wrap(err, "this pooler reported no WAL position")
-	}
 	return lsn, nil
-}
-
-// checkDurable returns nil if this pooler's standbys are seen holding its WAL up
-// to written, under the policy its writes must satisfy now. A rule change since
-// written does not matter: a leader's later rules extend the same WAL.
-func (c *catalogStore) checkDurable(ctx context.Context, written pgutil.LSN) error {
-	self, err := c.status(ctx)
-	if err != nil {
-		return err
-	}
-	transition := commonconsensus.NewRuleTransition(self.GetCurrentPosition().GetPosition())
-	if !commonconsensus.RuleNamesLeader(transition.PossiblyUndecidedRule(), self.GetId()) {
-		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "this pooler is not the leader under its rule %s", transition)
-	}
-	policy, err := transition.WritePolicy()
-	if err != nil {
-		return mterrors.WithCode(mterrors.Wrap(err, "cannot tell which policy a catalog write must satisfy"), mtrpcpb.Code_UNAVAILABLE)
-	}
-	if err := c.checkFlushed(ctx, policy, written); err != nil {
-		// Not FAILED_PRECONDITION, which would say that this pooler no longer leads.
-		return mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
-	}
-	return nil
 }

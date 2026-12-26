@@ -23,11 +23,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -36,50 +33,16 @@ import (
 	"github.com/multigres/multigres/go/tools/testpoll"
 )
 
-// catalogTestStatus is the consensus status of pooler id at lsn, under a rule
-// whose cohort is its leader and catalogTestStandby and which needs required
-// of them to hold a write. The leader is id, unless id is the standby.
-func catalogTestStatus(id *clustermetadatapb.ID, required int32, lsn string) *clustermetadatapb.ConsensusStatus {
-	return &clustermetadatapb.ConsensusStatus{
-		Id: id,
-		CurrentPosition: &clustermetadatapb.PoolerPosition{
-			Lsn: lsn,
-			Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
-				RuleNumber:    testLeaderRule,
-				LeaderId:      catalogTestLeader(id),
-				CohortMembers: []*clustermetadatapb.ID{catalogTestLeader(id), catalogTestStandby},
-				DurabilityPolicy: &clustermetadatapb.DurabilityPolicy{
-					QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_AT_LEAST_N, RequiredCount: required,
-				},
-			}},
-		},
-	}
-}
-
-// catalogTestLeader is the leader of the rule in id's catalogTestStatus.
-func catalogTestLeader(id *clustermetadatapb.ID) *clustermetadatapb.ID {
-	if id == catalogTestStandby {
-		return testPoolerID
-	}
-	return id
-}
-
-// holdOwnCatalogDurably gives pm, a manager built by hand, its catalog store,
-// with a cohort in which it alone holds a write durably, so that every catalog read is durable at once, and the store's
-// position read after a write reaches no mock.
+// holdOwnCatalogDurably gives pm, a manager built by hand, its catalog store, in which
+// every catalog read is durable at once and reading the position reaches no mock.
 func holdOwnCatalogDurably(pm *MultipoolerManager) {
 	pm.catalog = newCatalogStore(pm)
-	pm.catalog.selfStatus = func(context.Context) (*clustermetadatapb.ConsensusStatus, error) {
-		return catalogTestStatus(pm.serviceID, 1, "0/100"), nil
-	}
-	pm.catalog.checkFlushed = func(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error { return nil }
+	pm.catalog.walPosition = func(context.Context) (pgutil.LSN, error) { return 0x100, nil }
+	pm.catalog.checkDurable = func(context.Context, pgutil.LSN) error { return nil }
 }
 
-var catalogTestStandby = &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell1", Name: "standby"}
-
-// catalogStoreTest drives a catalogStore whose cohort is the leader and one
-// standby, both of which must hold a write. The test sets where each one's
-// WAL is.
+// catalogStoreTest drives a catalogStore whose WAL is durable once one standby
+// holds it. The test sets where the leader's and the standby's WAL are.
 type catalogStoreTest struct {
 	env   *tableGroupTestEnv
 	store *catalogStore
@@ -87,39 +50,28 @@ type catalogStoreTest struct {
 	mu      sync.Mutex
 	leader  string // the leader's WAL position; "" makes reading it fail
 	standby string // the standby's; "" when it is not streaming
-	asked   int    // times the store looked at what is flushed
-	// streaming is the standby connected to the leader.
-	streaming *clustermetadatapb.ID
-	// self, when set, gives the leader's status instead.
-	self func() *clustermetadatapb.ConsensusStatus
+	asked   int    // how often the store asked whether its WAL is durable
 }
 
 func newCatalogStoreTest(t *testing.T) *catalogStoreTest {
 	t.Helper()
 	env := newCatalogTestEnv(t)
 	env.expectPrimary() // a read is answered only by the catalog primary
-	st := &catalogStoreTest{env: env, store: env.pm.catalog, leader: "0/100", streaming: catalogTestStandby}
-	st.store.selfStatus = func(context.Context) (*clustermetadatapb.ConsensusStatus, error) {
+	st := &catalogStoreTest{env: env, store: env.pm.catalog, leader: "0/100"}
+	st.store.walPosition = func(context.Context) (pgutil.LSN, error) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if st.self != nil {
-			return st.self(), nil
-		}
 		if st.leader == "" {
-			return nil, errors.New("postgres is not reachable")
+			return 0, errors.New("postgres is not reachable")
 		}
-		return catalogTestStatus(testPoolerID, 2, st.leader), nil
+		return pgutil.ParseLSN(st.leader)
 	}
-	st.store.checkFlushed = func(_ context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	st.store.checkDurable = func(_ context.Context, lsn pgutil.LSN) error {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		st.asked++
-		holders := []*clustermetadatapb.ID{testPoolerID}
-		if held, err := pgutil.ParseLSN(st.standby); err == nil && held >= lsn {
-			holders = append(holders, st.streaming)
-		}
-		if err := policy.SatisfiedBy(holders); err != nil {
-			return mterrors.Wrap(mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, err.Error()), "no quorum")
+		if held, err := pgutil.ParseLSN(st.standby); err != nil || held < lsn {
+			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "no quorum")
 		}
 		return nil
 	}
@@ -234,9 +186,9 @@ func TestCatalogStore_AnAnswerDoesNotCoverALaterWrite(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/100", "0/100")
 	asking, release := make(chan struct{}), make(chan struct{})
-	ask := st.store.checkFlushed
-	st.store.checkFlushed = func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
-		err := ask(ctx, policy, lsn)
+	ask := st.store.checkDurable
+	st.store.checkDurable = func(ctx context.Context, lsn pgutil.LSN) error {
+		err := ask(ctx, lsn)
 		select {
 		case asking <- struct{}{}:
 			<-release
@@ -416,9 +368,9 @@ func TestCatalogStore_ForgetDiscardsACohortAnswerInFlight(t *testing.T) {
 	st := newCatalogStoreTest(t)
 	st.set("0/500", "0/500")
 	asking, release := make(chan struct{}), make(chan struct{})
-	ask := st.store.checkFlushed
-	st.store.checkFlushed = func(ctx context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
-		err := ask(ctx, policy, lsn)
+	ask := st.store.checkDurable
+	st.store.checkDurable = func(ctx context.Context, lsn pgutil.LSN) error {
+		err := ask(ctx, lsn)
 		select {
 		case asking <- struct{}{}:
 			<-release
@@ -464,33 +416,6 @@ func TestCatalogStore_ReadFromAnEarlierGenerationIsAborted(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_ABORTED, mterrors.Code(err))
 	st.requireDurable(t, t.Context(), st.store.beginRead(), "a read of the new tenure is answered")
-}
-
-// The cohort changed after the write, and the standby that has not acknowledged it is
-// gone for good. The new cohort can still show the write to be durable.
-func TestCatalogStore_ARuleChangeAsksTheNewCohort(t *testing.T) {
-	st := newCatalogStoreTest(t)
-	st.set("0/100", "0/100")
-	st.requireDurable(t, t.Context(), st.store.beginRead())
-	st.write(t, "0/200")
-	st.set("0/200", "")
-	st.readFails(t)
-
-	replacement := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "cell1", Name: "replacement"}
-	st.mu.Lock() // the store calls these from its own goroutine
-	st.self = func() *clustermetadatapb.ConsensusStatus {
-		status := catalogTestStatus(testPoolerID, 2, "0/300")
-		rule := status.GetCurrentPosition().GetPosition().GetDecision()
-		rule.RuleNumber = proto.Clone(rule.RuleNumber).(*clustermetadatapb.RuleNumber)
-		rule.RuleNumber.LeaderSubterm++
-		rule.CohortMembers = []*clustermetadatapb.ID{testPoolerID, replacement}
-		return status
-	}
-	st.streaming, st.standby = replacement, "0/300"
-	st.mu.Unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	st.requireDurable(t, ctx, st.store.beginRead())
 }
 
 func TestCatalogStore_StaticLeaderTracksNothing(t *testing.T) {
