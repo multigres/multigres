@@ -46,6 +46,10 @@ var ErrLoginDisabled = errors.New("role is not permitted to log in")
 // (SQLSTATE 28P01), indistinguishable from a wrong password at the wire.
 var ErrPasswordExpired = errors.New("role password has expired")
 
+// ErrUnexpectedResultShape is returned when pg_authid returns a row with fewer
+// columns than expected.
+var ErrUnexpectedResultShape = errors.New("unexpected pg_authid result shape")
+
 // Conn wraps a client.Conn for administrative operations.
 // It implements connpool.Connection with no settings support.
 //
@@ -168,7 +172,7 @@ func (c *Conn) GetRolAuthInfo(ctx context.Context, username string) (*RolAuthInf
 
 	row := results[0].StructuredRows()[0].Values
 	if len(row) < 5 {
-		return nil, fmt.Errorf("unexpected pg_authid result shape: %d columns", len(row))
+		return nil, fmt.Errorf("%w: %d columns", ErrUnexpectedResultShape, len(row))
 	}
 
 	// rolcanlogin takes precedence — PG rejects NOLOGIN roles before looking at

@@ -544,6 +544,34 @@ func TestConn_GetRolAuthInfo_SQLInjection(t *testing.T) {
 	server.VerifyAllPatternsUsedOrFail()
 }
 
+func TestConn_GetRolAuthInfo_UnexpectedResultShape(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+
+	server.AddQueryPattern(
+		fmt.Sprintf(getRolPasswordQueryPattern, "badshape"),
+		fakepgserver.MakeResult(
+			[]string{"rolpassword"},
+			[][]any{{"SCRAM-SHA-256$4096:salt$hash"}},
+		),
+	)
+
+	pool := newTestPool(t, server)
+	defer pool.Close()
+
+	ctx := context.Background()
+
+	pooled, err := pool.Get(ctx)
+	require.NoError(t, err)
+	defer pooled.Recycle()
+
+	_, err = pooled.Conn.GetRolAuthInfo(ctx, "badshape")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnexpectedResultShape)
+
+	server.VerifyAllPatternsUsedOrFail()
+}
+
 // --- StatelessQuery tests ---
 
 // newTestDirectConn creates an admin.Conn directly (bypassing the pool)
