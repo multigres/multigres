@@ -15,6 +15,9 @@
 package consensus
 
 import (
+	"errors"
+	"fmt"
+
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 )
 
@@ -75,6 +78,41 @@ func (t RuleTransition) Proposal() *clustermetadatapb.ShardRule {
 // confirmed decided yet.
 func (t RuleTransition) PossiblyUndecidedRule() *clustermetadatapb.ShardRule {
 	return PossiblyUndecidedRule(t.pos)
+}
+
+// WritePolicy is the policy, with its cohort, that a write made under this
+// transition must satisfy to be acknowledged: the decision's alone when no
+// proposal is outstanding, or the one that satisfies both the decision's and
+// the proposal's (PolicyTransition.Both) while a rule change is in flight. It
+// fails when the decision carries no policy, when an outstanding proposal
+// carries none (a well-formed proposal always has full ShardRule content, so
+// that is corrupt state rather than "no proposal"), or when the change from
+// one to the other is not one BuildPolicyTransition supports.
+func (t RuleTransition) WritePolicy() (PolicyWithCohort, error) {
+	decision := t.Decision()
+	if decision.GetDurabilityPolicy() == nil {
+		return PolicyWithCohort{}, errors.New("no decision durability policy")
+	}
+	outgoing, err := NewPolicyWithCohort(decision.GetCohortMembers(), decision.GetDurabilityPolicy())
+	if err != nil {
+		return PolicyWithCohort{}, fmt.Errorf("invalid decision durability policy: %w", err)
+	}
+	if t.IsDecided() {
+		return outgoing, nil
+	}
+	proposal := t.Proposal()
+	if proposal.GetDurabilityPolicy() == nil {
+		return PolicyWithCohort{}, errors.New("no proposal durability policy")
+	}
+	incoming, err := NewPolicyWithCohort(proposal.GetCohortMembers(), proposal.GetDurabilityPolicy())
+	if err != nil {
+		return PolicyWithCohort{}, fmt.Errorf("invalid proposal durability policy: %w", err)
+	}
+	transition, err := BuildPolicyTransition(outgoing, incoming)
+	if err != nil {
+		return PolicyWithCohort{}, fmt.Errorf("computing decision->proposal transition: %w", err)
+	}
+	return transition.Both, nil
 }
 
 // IntendedLeaderID is the leader the shard is heading to: the one the proposal

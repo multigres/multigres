@@ -150,39 +150,12 @@ func (rs *ruleStore) CachedPosition() *clustermetadatapb.PoolerPosition {
 }
 
 // expectedSyncStandbyPolicy returns the PolicyWithCohort that should currently
-// be applied for position: the decision's policy alone when there is no
-// outstanding proposal, or the "Both" policy from the decision→proposal
-// transition (satisfying both simultaneously) when there is — the same Both
-// policy the two-phase UpdateRule write applies before its own WAL write.
-// Returns an error when position carries no decision policy at all, or when
-// a real outstanding proposal (see IsRuleDecided) carries no policy of its
-// own — a well-formed proposal always has full ShardRule content, so a
-// missing policy there signals corrupt state rather than "no proposal".
+// be applied for position: the policy a write under it must satisfy (see
+// consensus.RuleTransition.WritePolicy), which is the Both policy the
+// two-phase UpdateRule write applies before its own WAL write while a
+// proposal is outstanding.
 func expectedSyncStandbyPolicy(position *clustermetadatapb.RulePosition) (consensus.PolicyWithCohort, error) {
-	decision := position.GetDecision()
-	if decision.GetDurabilityPolicy() == nil {
-		return consensus.PolicyWithCohort{}, errors.New("no decision durability policy")
-	}
-	outgoing, err := consensus.NewPolicyWithCohort(decision.GetCohortMembers(), decision.GetDurabilityPolicy())
-	if err != nil {
-		return consensus.PolicyWithCohort{}, fmt.Errorf("invalid decision durability policy: %w", err)
-	}
-	if consensus.IsRuleDecided(position) {
-		return outgoing, nil
-	}
-	proposal := position.GetProposal()
-	if proposal.GetDurabilityPolicy() == nil {
-		return consensus.PolicyWithCohort{}, errors.New("no proposal durability policy")
-	}
-	incoming, err := consensus.NewPolicyWithCohort(proposal.GetCohortMembers(), proposal.GetDurabilityPolicy())
-	if err != nil {
-		return consensus.PolicyWithCohort{}, fmt.Errorf("invalid proposal durability policy: %w", err)
-	}
-	transition, err := consensus.BuildPolicyTransition(outgoing, incoming)
-	if err != nil {
-		return consensus.PolicyWithCohort{}, fmt.Errorf("computing decision->proposal transition: %w", err)
-	}
-	return transition.Both, nil
+	return consensus.NewRuleTransition(position).WritePolicy()
 }
 
 // HasInconsistentGUC returns true if the cached position's expected policy
