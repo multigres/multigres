@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/schemadiff"
+	"github.com/multigres/multigres/go/common/shardindex"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -151,6 +152,16 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogInvalidatesPlans,
 	},
+	{
+		// Format 4 is the built-in hash shard index (seedHashShardIndexSQL),
+		// which a PRIMARY SHARD KEY uses unless it names another. The seed
+		// inserts the row, in the same ensure, into a catalog created before
+		// the seed had it. Shard indexes are in the snapshot and the seed
+		// advances no version, so the format has no statements of its own
+		// and exists to declare the change.
+		version: 4,
+		change:  catalogRoutingChange,
+	},
 	// multigres.routing_rule is no longer declared, but no migration drops
 	// it: binaries from before routing rules were removed read it to load the
 	// catalog, so a catalog without it would leave them unable to serve as
@@ -158,6 +169,14 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 	// and such a binary, at the same format, creates it where it does not.
 	// Drop it in a later format, once no such binary can become the primary.
 }
+
+// seedHashShardIndexSQL inserts the built-in hash shard index under the name
+// of its type. It is the shard index of a primary shard key that names none
+// (docs/sharding/ddl.md).
+const seedHashShardIndexSQL = `INSERT INTO multigres.shard_index (name, type, state)
+	SELECT '` + shardindex.HashType + `', '` + shardindex.HashType + `', 'active'
+	WHERE NOT EXISTS (SELECT 1 FROM multigres.shard_index WHERE name = '` + shardindex.HashType + `')
+	ON CONFLICT (name) DO NOTHING`
 
 // catalogScratchSchema is the schema the convergence runs catalogDeclaration
 // into, inside the ensure's transaction, to introspect what it declares. It is
@@ -200,6 +219,7 @@ var catalogSeed = []string{
 	WHERE tg.name = 'default'
 	  AND NOT EXISTS (SELECT 1 FROM multigres.shard s WHERE s.tablegroup_id = tg.tablegroup_id AND s.shard_name = '0-inf')
 	ON CONFLICT (tablegroup_id, shard_name) DO NOTHING`,
+	seedHashShardIndexSQL,
 }
 
 // latestCatalogFormat returns the newest catalog format this binary knows.

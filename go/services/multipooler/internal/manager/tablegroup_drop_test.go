@@ -31,8 +31,9 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 )
 
-// dropLookup answers DropTableGroup's name lookup with one row, or none, and
-// the read of the tablegroup's kind with a managed tablegroup.
+// dropLookup answers DropTableGroup's name lookup with one row, or none, the
+// read of the tablegroup's kind with a managed tablegroup, and the row lock
+// an active tablegroup's drop takes with nobody holding the tablegroup.
 func (env *tableGroupTestEnv) dropLookup(rows ...[]any) {
 	env.dropLookupOn("", rows...)
 }
@@ -40,7 +41,8 @@ func (env *tableGroupTestEnv) dropLookup(rows ...[]any) {
 // dropLookupOn is dropLookup for a tablegroup served by the named connection:
 // a foreign tablegroup, or a managed one when empty.
 func (env *tableGroupTestEnv) dropLookupOn(connection string, rows ...[]any) {
-	env.expect("FROM multigres.tablegroup WHERE name = \\$1 FOR UPDATE", []string{"tablegroup_id", "state"}, rows)
+	env.expect("^"+regexp.QuoteMeta(selectTableGroupForDropSQL)+"$", []string{"tablegroup_id", "state"}, rows)
+	env.expect("^"+regexp.QuoteMeta(lockTableGroupForDropSQL)+"$", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
 	var served [][]any
 	if connection != "" {
 		served = [][]any{{connection}}
@@ -78,8 +80,9 @@ func TestDropTableGroup_ActiveRecordsADrop(t *testing.T) {
 		"SELECT pg_is_in_recovery()",
 		"SELECT pg_is_in_recovery()",
 		"SELECT routing_version, plan_epoch FROM multigres.catalog_state FOR UPDATE",
-		"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR UPDATE",
+		"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1",
 		selectTableGroupConnectionSQL,
+		"SELECT tablegroup_id FROM multigres.tablegroup WHERE tablegroup_id = $1 FOR UPDATE NOWAIT",
 		"SELECT count(*) FROM multigres.tablegroup_table WHERE tablegroup_id = $1",
 		"UPDATE multigres.tablegroup SET state = $2 WHERE tablegroup_id = $1 AND state = $3",
 		"INSERT INTO multigres.operation (operation_id, kind, state, request) VALUES ($1, $2, $3, $4::jsonb)",
@@ -105,6 +108,97 @@ func TestDropTableGroup_ActiveWithTablesIsRefused(t *testing.T) {
 	assert.Contains(t, err.Error(), "contains 3 table(s)")
 	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
 	assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
+}
+
+// A transaction that is creating or dropping a table in the tablegroup holds
+// its row until it ends. The drop holds the catalog_state lock, so it does
+// not wait for that transaction: it is refused at once.
+func TestDropTableGroup_HeldByAnOpenTransactionIsRefused(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.holdTableGroup()
+	env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
+
+	_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+	assert.Equal(t, mterrors.PgSSObjectInUse, mterrors.ExtractSQLSTATE(err))
+	assert.Contains(t, err.Error(), `tablegroup "commerce" is being used by an open transaction`)
+	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
+	assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
+}
+
+// holdTableGroup makes the row lock of an active tablegroup's drop fail as it
+// does while a transaction holds the tablegroup. It goes before dropLookup,
+// whose answer to the same statement the mock would otherwise give.
+func (env *tableGroupTestEnv) holdTableGroup() {
+	env.qs.AddQueryPatternWithError("^"+regexp.QuoteMeta(lockTableGroupForDropSQL)+"$",
+		mterrors.NewPgError("ERROR", mterrors.PgSSLockNotAvailable, `could not obtain lock on row in relation "tablegroup"`, ""))
+}
+
+// A drop that is refused, or does something else than drop an active
+// tablegroup, is answered the same whether or not a transaction holds the
+// tablegroup: only the drop of an active tablegroup asks for the row lock.
+func TestDropTableGroup_HeldChangesNoOtherAnswer(t *testing.T) {
+	t.Run("the wrong kind of tablegroup", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectLock()
+		env.holdTableGroup()
+		env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
+
+		_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+		require.Error(t, err)
+		assert.Equal(t, mterrors.PgSSWrongObjectType, mterrors.ExtractSQLSTATE(err))
+	})
+	t.Run("another incarnation than the one the caller pinned", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectLock()
+		env.holdTableGroup()
+		env.dropLookup([]any{testTableGroupID + 1, tableGroupStateActive})
+
+		resp, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{
+			Name: "commerce", IfExists: true, TablegroupId: testTableGroupID,
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.NotFound)
+	})
+	t.Run("a tablegroup that is already dropping", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectLock()
+		env.holdTableGroup()
+		env.dropLookup([]any{testTableGroupID, tableGroupStateDropping})
+		env.expect("SELECT operation_id FROM multigres.operation", []string{"operation_id"}, [][]any{{testOpID}})
+
+		_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+		require.NoError(t, err)
+		assert.Empty(t, env.queriesMatching("FOR UPDATE NOWAIT"))
+	})
+}
+
+// Any other failure of the lookup, or of the lock, is not mistaken for a held
+// tablegroup.
+func TestDropTableGroup_LookupFailure(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.qs.AddQueryPatternWithError("^"+regexp.QuoteMeta(selectTableGroupForDropSQL)+"$", errors.New("connection reset"))
+
+	_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+	require.Error(t, err)
+	assert.NotEqual(t, mterrors.PgSSObjectInUse, mterrors.ExtractSQLSTATE(err))
+	assert.Contains(t, err.Error(), "failed to look up tablegroup")
+}
+
+func TestDropTableGroup_LockFailure(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.qs.AddQueryPatternWithError("^"+regexp.QuoteMeta(lockTableGroupForDropSQL)+"$", errors.New("connection reset"))
+	env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
+
+	_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+	require.Error(t, err)
+	assert.NotEqual(t, mterrors.PgSSObjectInUse, mterrors.ExtractSQLSTATE(err))
+	assert.Contains(t, err.Error(), "failed to lock tablegroup")
+	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
 }
 
 func TestDropTableGroup_CreatingCancelsTheCreation(t *testing.T) {

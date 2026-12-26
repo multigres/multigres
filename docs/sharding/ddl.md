@@ -106,7 +106,10 @@ special cases.
 no-op with a notice instead of an error.
 
 `DROP TABLEGROUP` defaults to `RESTRICT`, requiring the tablegroup to be
-empty. `CASCADE` drops its contained objects and recursively follows their
+empty. It is refused with `object_in_use` while an open transaction is
+creating or dropping a table in the tablegroup, rather than waiting for that
+transaction (see
+[tablegroup-operations.md](tablegroup-operations.md#tablegroups-held-by-a-transaction)). `CASCADE` drops its contained objects and recursively follows their
 dependencies, using PostgreSQL dependency semantics; the gateway rejects it
 with `feature_not_supported`. All applicable privilege and protected-object
 checks must pass before execution. Dropping a tablegroup that is still being
