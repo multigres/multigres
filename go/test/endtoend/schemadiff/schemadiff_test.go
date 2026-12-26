@@ -385,6 +385,72 @@ func TestDiffConverges(t *testing.T) {
 				"ALTER TABLE c ADD CONSTRAINT c_p_fkey FOREIGN KEY (p) REFERENCES p(id)",
 			},
 		},
+		{
+			name: "NOT VALID foreign key added, and validated one made NOT VALID",
+			have: `CREATE TABLE p (id integer PRIMARY KEY);
+				CREATE TABLE added (p integer);
+				CREATE TABLE loosened (p integer REFERENCES p);
+				CREATE TABLE same (p integer);
+				ALTER TABLE same ADD CONSTRAINT same_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID;
+				INSERT INTO added VALUES (7)`,
+			want: `CREATE TABLE p (id integer PRIMARY KEY);
+				CREATE TABLE added (p integer);
+				ALTER TABLE added ADD CONSTRAINT added_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID;
+				CREATE TABLE loosened (p integer);
+				ALTER TABLE loosened ADD CONSTRAINT loosened_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID;
+				CREATE TABLE same (p integer);
+				ALTER TABLE same ADD CONSTRAINT same_p_fkey FOREIGN KEY (p) REFERENCES p (id) NOT VALID`,
+			// The row of added references no row of p: NOT VALID adds the key
+			// without checking it.
+			changes: []string{
+				"ALTER TABLE loosened DROP CONSTRAINT loosened_p_fkey",
+				"ALTER TABLE added ADD CONSTRAINT added_p_fkey FOREIGN KEY (p) REFERENCES p(id) NOT VALID",
+				"ALTER TABLE loosened ADD CONSTRAINT loosened_p_fkey FOREIGN KEY (p) REFERENCES p(id) NOT VALID",
+			},
+		},
+		{
+			name: "PUBLIC privileges other than SELECT granted and revoked",
+			have: `CREATE TABLE narrowed (id integer);
+				GRANT ALL ON narrowed TO PUBLIC;
+				CREATE TABLE swapped (id integer);
+				GRANT SELECT, INSERT ON swapped TO PUBLIC`,
+			want: `CREATE TABLE narrowed (id integer);
+				REVOKE ALL PRIVILEGES ON TABLE narrowed FROM PUBLIC;
+				GRANT SELECT ON TABLE narrowed TO PUBLIC;
+				CREATE TABLE swapped (id integer);
+				GRANT SELECT, UPDATE ON swapped TO PUBLIC;
+				CREATE TABLE created (id integer);
+				GRANT INSERT, SELECT ON created TO PUBLIC`,
+			changes: []string{
+				"CREATE TABLE created (\n\tid integer\n)",
+				"GRANT INSERT, SELECT ON created TO PUBLIC",
+				"REVOKE DELETE, INSERT, MAINTAIN, REFERENCES, TRIGGER, TRUNCATE, UPDATE ON narrowed FROM PUBLIC",
+				"REVOKE INSERT ON swapped FROM PUBLIC",
+				"GRANT UPDATE ON swapped TO PUBLIC",
+			},
+		},
+		{
+			name: "storage options created, set and reset",
+			have: `CREATE TABLE tuned (id integer);
+				CREATE TABLE adjusted (id integer) WITH (fillfactor = 70, autovacuum_enabled = false);
+				CREATE TABLE plain (id integer) WITH (fillfactor = 70);
+				CREATE TABLE respelled (id integer) WITH (autovacuum_vacuum_scale_factor = 0)`,
+			want: `CREATE TABLE tuned (id integer) WITH (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 100);
+				CREATE TABLE adjusted (id integer) WITH (fillfactor = 80, autovacuum_analyze_threshold = 100);
+				CREATE TABLE plain (id integer);
+				CREATE TABLE respelled (id integer) WITH (autovacuum_vacuum_scale_factor = 0.0);
+				CREATE UNLOGGED TABLE created (id integer) WITH (fillfactor = 50, autovacuum_enabled = off)`,
+			// PostgreSQL stores an option's value as written, so 0 and 0.0
+			// are two values.
+			changes: []string{
+				"CREATE UNLOGGED TABLE created (\n\tid integer\n) WITH (autovacuum_enabled = 'off', fillfactor = '50')",
+				"ALTER TABLE adjusted SET (autovacuum_analyze_threshold = '100', fillfactor = '80')",
+				"ALTER TABLE adjusted RESET (autovacuum_enabled)",
+				"ALTER TABLE plain RESET (fillfactor)",
+				"ALTER TABLE respelled SET (autovacuum_vacuum_scale_factor = '0.0')",
+				"ALTER TABLE tuned SET (autovacuum_vacuum_scale_factor = '0', autovacuum_vacuum_threshold = '100')",
+			},
+		},
 	}
 
 	ctx := t.Context()
@@ -801,8 +867,8 @@ func TestDiffRefusesATypeOfARowType(t *testing.T) {
 	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
 }
 
-// TestIntrospectReadsPersistenceAndPublicSelect checks Table.Unlogged and
-// the PublicSelect of tables and views.
+// TestIntrospectReadsPersistenceAndPublicSelect checks Table.Unlogged,
+// Table.PublicPrivileges, Table.Options and the PublicSelect of views.
 func TestIntrospectReadsPersistenceAndPublicSelect(t *testing.T) {
 	ctx := t.Context()
 	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
@@ -813,7 +879,9 @@ func TestIntrospectReadsPersistenceAndPublicSelect(t *testing.T) {
 		CREATE TABLE p (id integer);
 		GRANT SELECT ON u TO PUBLIC;
 		CREATE TABLE inserts (id integer);
-		GRANT INSERT ON inserts TO PUBLIC;
+		GRANT INSERT, UPDATE ON inserts TO PUBLIC;
+		CREATE TABLE tuned (id integer) WITH (fillfactor = 70);
+		ALTER TABLE tuned SET (autovacuum_vacuum_scale_factor = 0);
 		CREATE VIEW v AS SELECT 1 AS one;
 		GRANT SELECT ON v TO PUBLIC;
 		CREATE VIEW private AS SELECT 1 AS one;
@@ -822,10 +890,12 @@ func TestIntrospectReadsPersistenceAndPublicSelect(t *testing.T) {
 	s, err := schemadiff.Introspect(ctx, c, "s")
 	require.NoError(t, err)
 	assert.True(t, s.Tables["u"].Unlogged)
-	assert.True(t, s.Tables["u"].PublicSelect)
+	assert.Equal(t, []string{"SELECT"}, s.Tables["u"].PublicPrivileges)
+	assert.Empty(t, s.Tables["u"].Options)
 	assert.False(t, s.Tables["p"].Unlogged)
-	assert.False(t, s.Tables["p"].PublicSelect)
-	assert.False(t, s.Tables["inserts"].PublicSelect, "only SELECT counts")
+	assert.Empty(t, s.Tables["p"].PublicPrivileges)
+	assert.Equal(t, []string{"INSERT", "UPDATE"}, s.Tables["inserts"].PublicPrivileges)
+	assert.Equal(t, map[string]string{"fillfactor": "70", "autovacuum_vacuum_scale_factor": "0"}, s.Tables["tuned"].Options)
 	assert.True(t, s.Views["v"].PublicSelect)
 	assert.False(t, s.Views["private"].PublicSelect)
 }

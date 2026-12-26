@@ -40,10 +40,15 @@ import (
 //
 // It takes only the statements whose every name it rewrites: CREATE TABLE,
 // CREATE INDEX, CREATE VIEW, CREATE FUNCTION or PROCEDURE, CREATE TYPE ... AS
-// (...) of a composite type, and GRANT or REVOKE on tables, sequences,
-// functions and procedures. Any other statement fails, rather than keep a
-// name in from that it does not know about, such as that of another CREATE
-// TYPE or the function a CREATE TRIGGER executes.
+// (...) of a composite type, ALTER TABLE whose every action is ADD
+// CONSTRAINT, and GRANT or REVOKE on tables, sequences, functions and
+// procedures. Any other statement fails, rather than keep a name in from that
+// it does not know about, such as that of another CREATE TYPE or the function
+// a CREATE TRIGGER executes.
+//
+// ALTER TABLE ... ADD CONSTRAINT is how a script declares what CREATE TABLE
+// cannot: a NOT VALID constraint, and a foreign key to a table the script
+// creates after the one that holds the key.
 func Requalify(script, from, to string) ([]string, error) {
 	stmts, err := parser.ParseSQL(script)
 	if err != nil {
@@ -122,6 +127,22 @@ func Requalify(script, from, to string) ([]string, error) {
 func requalifies(stmt ast.Stmt) bool {
 	switch n := stmt.(type) {
 	case *ast.CreateStmt, *ast.IndexStmt, *ast.ViewStmt, *ast.CreateFunctionStmt, *ast.CompositeTypeStmt:
+		return true
+	case *ast.AlterTableStmt:
+		// A constraint's names are those of a CREATE TABLE's. Another
+		// action can carry a name of another kind, such as SET SCHEMA.
+		if n.Objtype != ast.OBJECT_TABLE || n.Cmds == nil || len(n.Cmds.Items) == 0 {
+			return false
+		}
+		for _, item := range n.Cmds.Items {
+			cmd, ok := item.(*ast.AlterTableCmd)
+			if !ok || cmd.Subtype != ast.AT_AddConstraint {
+				return false
+			}
+			if _, ok := cmd.Def.(*ast.Constraint); !ok {
+				return false
+			}
+		}
 		return true
 	case *ast.GrantStmt:
 		// Objects are RangeVars or ObjectWithArgs for these; for a schema, a

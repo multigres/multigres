@@ -123,7 +123,7 @@ func TestIntrospect_RowsOutOfOrder(t *testing.T) {
 // composite type, its attributes, and its uses.
 func TestIntrospect_TypeRows(t *testing.T) {
 	s, err := Introspect(t.Context(), schemaRows([][]string{
-		catalogRow(rowTable, "t", "", "r", "u", "true"),
+		catalogRow(rowTable, "t", "", "r", "u", "SELECT,INSERT,SELECT", "false", "fillfactor=70\nautovacuum_enabled=false"),
 		catalogRow(rowType, "pair", ""),
 		catalogRow(rowType, "r", ""),
 		catalogRow(rowAttribute, "pair", "a", "r"),
@@ -138,7 +138,8 @@ func TestIntrospect_TypeRows(t *testing.T) {
 		"r":    {Name: "r", Attributes: []*Attribute{{Name: "x", Type: "text"}, {Name: "y", Type: `text COLLATE "C"`}}},
 	}, s.Types)
 	assert.True(t, s.Tables["t"].Unlogged)
-	assert.True(t, s.Tables["t"].PublicSelect)
+	assert.Equal(t, []string{"INSERT", "SELECT"}, s.Tables["t"].PublicPrivileges)
+	assert.Equal(t, map[string]string{"fillfactor": "70", "autovacuum_enabled": "false"}, s.Tables["t"].Options)
 	assert.Equal(t, []Use{{Kind: UseType, Name: "pair"}}, s.Tables["t"].Uses)
 }
 
@@ -158,7 +159,7 @@ func TestIntrospect_TypeDependingOnAConstraint(t *testing.T) {
 // ALTER TYPE ... CASCADE and change the table's columns with it.
 func TestIntrospect_RefusesTypedTables(t *testing.T) {
 	_, err := Introspect(t.Context(), schemaRows([][]string{
-		catalogRow(rowTable, "t", "", "r", "p", "false", "true"),
+		catalogRow(rowTable, "t", "", "r", "p", "", "true"),
 	}), "s")
 	require.ErrorContains(t, err, "table s.t is a typed table")
 	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err))
@@ -168,7 +169,7 @@ func TestIntrospect_RefusesTypedTables(t *testing.T) {
 // view's row type is recorded, so that Diff can refuse it.
 func TestIntrospect_TypeUsingARowType(t *testing.T) {
 	s, err := Introspect(t.Context(), schemaRows([][]string{
-		catalogRow(rowTable, "t", "", "r", "p", "false", "false"),
+		catalogRow(rowTable, "t", "", "r", "p", "", "false"),
 		catalogRow(rowType, "holder", ""),
 		catalogRow(rowUse, "y:holder", "t:t"),
 		catalogRow(rowUse, "y:holder", "v:v"),

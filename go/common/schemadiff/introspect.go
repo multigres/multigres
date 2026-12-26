@@ -16,6 +16,7 @@ package schemadiff
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -49,9 +50,10 @@ type Querier interface {
 // definition; Introspect assumes no such DDL.
 // Each row is (kind, table, ordinal, name, v1..v6), all text:
 //
-//   - kind 0, a table: v1..v4 are relkind, relpersistence, whether PUBLIC
-//     may SELECT from it, and whether it is a typed table (CREATE TABLE ...
-//     OF a type).
+//   - kind 0, a table: v1..v5 are relkind, relpersistence, the privileges
+//     PUBLIC holds on it, separated by commas, whether it is a typed table
+//     (CREATE TABLE ... OF a type), and its storage options
+//     (pg_class.reloptions), each as name=value, separated by newlines.
 //   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
 //     collation when not the type's default), NOT NULL, attidentity,
 //     attgenerated, the default expression, and whether the column owns a
@@ -95,9 +97,11 @@ type Querier interface {
 const selectSchemaSQL = `SELECT kind::text, tbl, ord::text, name, v1, v2, v3, v4, v5, v6 FROM (
 SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text AS v1,
 	c.relpersistence::text AS v2,
-	EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
-		WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')::text AS v3,
-	(c.reloftype <> 0)::text AS v4, NULL::text AS v5, NULL::text AS v6
+	(SELECT coalesce(pg_catalog.string_agg(a.privilege_type, ','), '')
+		FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+		WHERE a.grantee = 0) AS v3,
+	(c.reloftype <> 0)::text AS v4,
+	coalesce(pg_catalog.array_to_string(c.reloptions, E'\n'), '') AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -330,13 +334,27 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 			if v[3] == "true" {
 				return nil, mterrors.Errorf(mtrpcpb.Code_UNIMPLEMENTED, "table %s.%s is a typed table (OF a composite type), which schemadiff does not support", schema, r[1])
 			}
-			s.Tables[r[1]] = &Table{
-				Name:         r[1],
-				Unlogged:     v[1] == "u",
-				PublicSelect: v[2] == "true",
-				Constraints:  map[string]*Constraint{},
-				Indexes:      map[string]string{},
+			t := &Table{
+				Name:        r[1],
+				Unlogged:    v[1] == "u",
+				Constraints: map[string]*Constraint{},
+				Indexes:     map[string]string{},
 			}
+			if v[2] != "" {
+				// PUBLIC holds a privilege once for each role that granted
+				// it.
+				t.PublicPrivileges = strings.Split(v[2], ",")
+				slices.Sort(t.PublicPrivileges)
+				t.PublicPrivileges = slices.Compact(t.PublicPrivileges)
+			}
+			if v[4] != "" {
+				t.Options = map[string]string{}
+				for option := range strings.SplitSeq(v[4], "\n") {
+					optionName, value, _ := strings.Cut(option, "=")
+					t.Options[optionName] = value
+				}
+			}
+			s.Tables[r[1]] = t
 			continue
 		}
 		// Tables sort first, and every row comes from the same snapshot, so

@@ -111,6 +111,10 @@ const (
 // references it.
 // Column order is not compared, since PostgreSQL cannot reorder columns.
 //
+// A table's storage options change with ALTER TABLE ... SET and RESET, and the
+// privileges PUBLIC holds on it with a REVOKE of those only from has and a
+// GRANT of those only to has.
+//
 // Diff fails on a change it cannot express as DDL that keeps the column: a
 // column that becomes or stops being an identity, generated or serial column,
 // changes its identity kind, or changes its generation expression, or a serial
@@ -186,8 +190,8 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 				}
 			}
 			add(phaseCreateTables, name, createTableSQL(want), false)
-			if want.PublicSelect {
-				add(phaseCreateTables, name, publicSelectSQL(name, true), false)
+			if len(want.PublicPrivileges) > 0 {
+				add(phaseCreateTables, name, publicPrivilegesSQL(name, want.PublicPrivileges, true), false)
 			}
 			for _, cname := range slices.Sorted(maps.Keys(want.Constraints)) {
 				addConstraint(add, want, want.Constraints[cname])
@@ -219,6 +223,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 			// SET LOGGED and SET UNLOGGED rewrite the table.
 			add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s SET %s", quote(name), persistence(want)), true)
 		}
+		for _, sql := range alterOptionsSQL(have, want) {
+			add(phaseColumns, name, sql, false)
+		}
 		for _, col := range have.Columns {
 			if want.column(col.Name) == nil {
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", quote(name), quote(col.Name)), true)
@@ -239,8 +246,11 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 			}
 			phases[phaseColumns] = append(phases[phaseColumns], changes...)
 		}
-		if have.PublicSelect != want.PublicSelect {
-			add(phaseColumns, name, publicSelectSQL(name, want.PublicSelect), false)
+		if revoked := without(have.PublicPrivileges, want.PublicPrivileges); len(revoked) > 0 {
+			add(phaseColumns, name, publicPrivilegesSQL(name, revoked, false), false)
+		}
+		if granted := without(want.PublicPrivileges, have.PublicPrivileges); len(granted) > 0 {
+			add(phaseColumns, name, publicPrivilegesSQL(name, granted, true), false)
 		}
 
 		for _, cname := range slices.Sorted(maps.Keys(want.Constraints)) {
@@ -425,7 +435,8 @@ func alterColumn(table string, old, col *Column) ([]Change, error) {
 	return changes, nil
 }
 
-// createTableSQL returns the CREATE TABLE of t with its columns only.
+// createTableSQL returns the CREATE TABLE of t with its columns and its
+// storage options only.
 func createTableSQL(t *Table) string {
 	cols := make([]string, len(t.Columns))
 	for i, c := range t.Columns {
@@ -435,7 +446,59 @@ func createTableSQL(t *Table) string {
 	if t.Unlogged {
 		create = "CREATE UNLOGGED TABLE"
 	}
-	return fmt.Sprintf("%s %s (\n%s\n)", create, quote(t.Name), strings.Join(cols, ",\n"))
+	sql := fmt.Sprintf("%s %s (\n%s\n)", create, quote(t.Name), strings.Join(cols, ",\n"))
+	if len(t.Options) > 0 {
+		sql += " WITH (" + optionsSQL(t.Options, slices.Sorted(maps.Keys(t.Options))) + ")"
+	}
+	return sql
+}
+
+// alterOptionsSQL returns the statements that turn the storage options of
+// have into those of want: an ALTER TABLE ... SET of the options want has
+// that have lacks or has with another value, then an ALTER TABLE ... RESET of
+// the options only have has, each in option name order.
+func alterOptionsSQL(have, want *Table) []string {
+	var set, reset []string
+	for _, option := range slices.Sorted(maps.Keys(want.Options)) {
+		if value, ok := have.Options[option]; !ok || value != want.Options[option] {
+			set = append(set, option)
+		}
+	}
+	for _, option := range slices.Sorted(maps.Keys(have.Options)) {
+		if _, ok := want.Options[option]; !ok {
+			reset = append(reset, quote(option))
+		}
+	}
+	var stmts []string
+	if len(set) > 0 {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s SET (%s)", quote(want.Name), optionsSQL(want.Options, set)))
+	}
+	if len(reset) > 0 {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s RESET (%s)", quote(want.Name), strings.Join(reset, ", ")))
+	}
+	return stmts
+}
+
+// optionsSQL returns the storage options named of options as WITH (...) and
+// SET (...) take them: name = 'value', separated by commas. Every value is
+// written as a string, which PostgreSQL accepts for an option of any type.
+func optionsSQL(options map[string]string, named []string) string {
+	parts := make([]string, len(named))
+	for i, option := range named {
+		parts[i] = quote(option) + " = " + ast.QuoteStringLiteral(options[option])
+	}
+	return strings.Join(parts, ", ")
+}
+
+// without returns the elements of a that b does not have, in a's order.
+func without(a, b []string) []string {
+	var out []string
+	for _, e := range a {
+		if !slices.Contains(b, e) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // persistence returns how ALTER TABLE ... SET names t's persistence.
@@ -450,10 +513,18 @@ func persistence(t *Table) string {
 // privilege on the table or view relation when public, and takes it away
 // otherwise.
 func publicSelectSQL(relation string, public bool) string {
-	if public {
-		return "GRANT SELECT ON " + quote(relation) + " TO PUBLIC"
+	return publicPrivilegesSQL(relation, []string{"SELECT"}, public)
+}
+
+// publicPrivilegesSQL returns the GRANT that gives PUBLIC privileges on the
+// table or view relation when grant, and the REVOKE that takes them away
+// otherwise.
+func publicPrivilegesSQL(relation string, privileges []string, grant bool) string {
+	list := strings.Join(privileges, ", ")
+	if grant {
+		return "GRANT " + list + " ON " + quote(relation) + " TO PUBLIC"
 	}
-	return "REVOKE SELECT ON " + quote(relation) + " FROM PUBLIC"
+	return "REVOKE " + list + " ON " + quote(relation) + " FROM PUBLIC"
 }
 
 // columnSQL returns the column definition of c, as CREATE TABLE and ADD
