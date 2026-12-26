@@ -19,6 +19,8 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand/v2"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -219,6 +221,14 @@ type loadBalancer struct {
 	// cache.Start with hooks that close over the LB.
 	cache *poolerwatch.PoolerCache[*poolerConnection]
 
+	// databases is the topology's database registry, consulted only after
+	// routing fails to decide whether the database exists. May be nil.
+	databases databaseRegistry
+
+	// localPoolerOnly is set when the cache holds only the in-process pooler,
+	// seeded from its record: no other database can ever be routed.
+	localPoolerOnly bool
+
 	// onLeaderServing is called when a new consensus leader is observed
 	// serving via its health stream. Used to stop failover buffering for
 	// the shard. May be nil.
@@ -269,7 +279,23 @@ type loadBalancerOpts struct {
 	// riders. Callers construct the cache without hooks, pass it here, then
 	// call cache.Start with hooks that close over the resulting LB.
 	Cache *poolerwatch.PoolerCache[*poolerConnection]
+
+	// Databases is the topology's database registry, used to report an
+	// unregistered database as 3D000 instead of 57P03. Optional.
+	Databases databaseRegistry
+
+	// LocalPoolerOnly marks a cache seeded with only the in-process pooler's
+	// record, so a database it does not serve is unknown. Optional.
+	LocalPoolerOnly bool
 }
+
+// databaseRegistry reads database records from the global topology.
+type databaseRegistry interface {
+	GetDatabase(ctx context.Context, database string) (*clustermetadatapb.Database, error)
+}
+
+// databaseLookupTimeout bounds the registry read made after routing fails.
+const databaseLookupTimeout = 2 * time.Second
 
 // newLoadBalancer creates a loadBalancer. The cache supplied via opts.Cache
 // must be started by the caller after construction (via cache.Start with
@@ -285,6 +311,8 @@ func newLoadBalancer(opts loadBalancerOpts) *loadBalancer {
 		lowReplicationLagNs:           opts.LowLag.Nanoseconds(),
 		highReplicationLagToleranceNs: opts.HighTolerance.Nanoseconds(),
 		cache:                         opts.Cache,
+		databases:                     opts.Databases,
+		localPoolerOnly:               opts.LocalPoolerOnly,
 	}
 }
 
@@ -374,6 +402,9 @@ func (lb *loadBalancer) getConnection(target *query.Target) (*poolerConnection, 
 	routesToLeader := mode == query.Mode_MODE_WRITABLE || mode == query.Mode_MODE_CONSISTENT
 	if routesToLeader {
 		if !haveLeader {
+			if lb.isUnknownDatabase(sk.GetDatabase()) {
+				return nil, newUnknownDatabaseError(sk.GetDatabase())
+			}
 			return nil, newNoWritablePrimaryError(
 				"no leader observed yet for database=%s, tablegroup=%s, shard=%s",
 				sk.GetDatabase(), sk.GetTableGroup(), sk.GetShard())
@@ -420,6 +451,9 @@ func (lb *loadBalancer) getConnection(target *query.Target) (*poolerConnection, 
 	}
 
 	if len(candidates) == 0 {
+		if lb.isUnknownDatabase(sk.GetDatabase()) {
+			return nil, newUnknownDatabaseError(sk.GetDatabase())
+		}
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
 			"no pooler found for target: database=%s, tablegroup=%s, shard=%s, mode=%s",
 			sk.GetDatabase(), sk.GetTableGroup(), sk.GetShard(), mode.String())
@@ -433,6 +467,44 @@ func (lb *loadBalancer) getConnection(target *query.Target) (*poolerConnection, 
 			target.GetShardRef().GetTableGroup(), target.GetShardRef().GetShard())
 	}
 	return selected, nil
+}
+
+// isUnknownDatabase reports whether database is absent from the global
+// topology's database registry. Pooler discovery is not authoritative: a
+// registered database whose poolers are restarting or not yet discovered must
+// keep the retryable 57P03, so only a NoNode from the registry counts. Any
+// other outcome (no registry, a pooler serving the database, a lookup error)
+// reports the database as known. The exception is a gateway that only routes
+// to its in-process pooler, which knows every database it can serve.
+func (lb *loadBalancer) isUnknownDatabase(database string) bool {
+	if lb.cache != nil {
+		entries := lb.cache.All()
+		for _, entry := range entries {
+			if entry.Pooler.GetShardRef().GetDatabase() == database {
+				return false
+			}
+		}
+		if lb.localPoolerOnly && len(entries) > 0 {
+			return true
+		}
+	}
+	if lb.databases == nil {
+		return false
+	}
+	// The name is unauthenticated input: a read that would resolve outside the
+	// registry's directory cannot find a registered database.
+	if !strings.HasPrefix(path.Join(topoclient.DatabasesPath, database), topoclient.DatabasesPath+"/") {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(lb.ctx, databaseLookupTimeout)
+	defer cancel()
+	record, err := lb.databases.GetDatabase(ctx, database)
+	if errors.Is(err, &topoclient.TopoError{Code: topoclient.NoNode}) {
+		return true
+	}
+	// The topology path normalizes the name ("db/" reads "db"), but routing
+	// matches it literally: a record registered under another name is not it.
+	return err == nil && record.GetName() != "" && record.GetName() != database
 }
 
 // getConnectionByID returns a poolerConnection for a specific pooler ID.

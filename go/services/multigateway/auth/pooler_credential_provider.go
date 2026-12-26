@@ -116,6 +116,10 @@ func (p *PoolerCredentialProvider) GetCredentials(ctx context.Context, username,
 				return nil, scram.ErrLoginDisabled
 			case mterrors.PgSSAuthFailed:
 				return nil, scram.ErrPasswordExpired
+			case mterrors.PgSSInvalidCatalogName:
+				// Unknown database: forward the diagnostic so the client sees
+				// 3D000 rather than the NotFound mapping to an opaque 28P01.
+				return nil, err
 			}
 		}
 		// User-not-found keeps the gRPC-code mapping: it's returned as a
