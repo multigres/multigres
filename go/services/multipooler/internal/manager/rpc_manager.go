@@ -115,8 +115,19 @@ func (pm *MultipoolerManager) WaitForLSN(ctx context.Context, targetLsn string) 
 	}
 }
 
-// setPrimaryConnInfoLocked sets the primary connection info for a standby server.
-// This function assumes the action lock is already held by the caller.
+// setPrimaryConnInfoEventuallyLocked points this standby's WAL receiver at host:port by
+// rewriting primary_conninfo and reloading the config. This function assumes
+// the action lock is already held by the caller.
+//
+// NOT ATOMIC: the effect is delayed. Postgres restarts the receiver
+// asynchronously after the reload, so on return the old receiver may still be
+// streaming from the old primary and the new one may not have connected yet. It
+// can also fail partway (conninfo written, reload failed). That is acceptable
+// for SetPrimary and the monitor's self-heal, where following a new leader is
+// allowed to be late. Never use it where a promise to stop replicating must hold
+// before replying, as in Recruit: use pauseReplication with
+// REPLICATION_PAUSE_MODE_RECEIVER_ONLY and wait=true, which clears
+// primary_conninfo and returns only once no receiver is running.
 //
 // Refuses with FAILED_PRECONDITION when StopReplication previously cleared
 // primary_conninfo and set the manual-stop flag — every conninfo writer
@@ -126,7 +137,7 @@ func (pm *MultipoolerManager) WaitForLSN(ctx context.Context, targetLsn string) 
 // flag before rewriting conninfo. demoteStalePrimaryLocked clears the flag itself before reaching
 // this point — a stale-primary detection is an escalated event that
 // supersedes an older admin pause.
-func (pm *MultipoolerManager) setPrimaryConnInfoLocked(ctx context.Context, host string, port int32, stopReplicationBefore, startReplicationAfter bool) error {
+func (pm *MultipoolerManager) setPrimaryConnInfoEventuallyLocked(ctx context.Context, host string, port int32) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return err
 	}
@@ -142,14 +153,6 @@ func (pm *MultipoolerManager) setPrimaryConnInfoLocked(ctx context.Context, host
 
 	if err := pm.checkReplicaGuardrails(ctx); err != nil {
 		return err
-	}
-
-	// Optionally stop replication before making changes
-	if stopReplicationBefore {
-		_, err := pm.pauseReplication(ctx, multipoolermanagerdatapb.ReplicationPauseMode_REPLICATION_PAUSE_MODE_REPLAY_ONLY, false)
-		if err != nil {
-			return err
-		}
 	}
 
 	// Assemble the expected primary_conninfo from the single authoritative
@@ -180,27 +183,9 @@ func (pm *MultipoolerManager) setPrimaryConnInfoLocked(ctx context.Context, host
 		return err
 	}
 
-	// Optionally start replication after making changes.
-	// Note: If replication was already running when setPrimaryConnInfoLocked was called,
-	// even if we don't set startReplicationAfter to true, replication will be running.
-	if startReplicationAfter {
-		// Wait for database to be available after restart
-		if err := pm.waitForDatabaseConnection(ctx); err != nil {
-			pm.logger.ErrorContext(ctx, "failed to reconnect to database after restart", "error", err)
-			return mterrors.Wrap(err, "failed to reconnect to database")
-		}
-
-		pm.logger.InfoContext(ctx, "starting replication after setting primary_conninfo")
-		if err := pm.resumeWALReplay(ctx); err != nil {
-			return err
-		}
-	}
-
 	pm.logger.InfoContext(ctx, "setPrimaryConnInfo completed successfully",
 		"host", host,
-		"port", port,
-		"stop_replication_before", stopReplicationBefore,
-		"start_replication_after", startReplicationAfter)
+		"port", port)
 
 	return nil
 }
@@ -274,7 +259,7 @@ func (pm *MultipoolerManager) StopReplication(ctx context.Context, mode multipoo
 	// does not "self-heal" the cleared conninfo back to the recorded primary,
 	// and so this pooler publishes COHORT_ELIGIBILITY_INELIGIBLE while
 	// stopped. Cleared the next time something re-establishes the primary
-	// link (SetPrimary / setPrimaryConnInfoLocked / demoteStalePrimaryLocked).
+	// link (SetPrimary / setPrimaryConnInfoEventuallyLocked / demoteStalePrimaryLocked).
 	switch mode {
 	case multipoolermanagerdatapb.ReplicationPauseMode_REPLICATION_PAUSE_MODE_RECEIVER_ONLY,
 		multipoolermanagerdatapb.ReplicationPauseMode_REPLICATION_PAUSE_MODE_REPLAY_AND_RECEIVER:
@@ -1123,7 +1108,7 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 
 	// Write primary_conninfo into postgresql.auto.conf now, while postgres is
 	// down, so the standby starts already able to stream from source. The SQL
-	// write below (setPrimaryConnInfoLocked) provides the same value but only
+	// write below (setPrimaryConnInfoEventuallyLocked) provides the same value but only
 	// once postgres accepts connections — and a standby that needs leader WAL
 	// to reach consistency never gets there: it comes up "held" (the monitor
 	// deliberately drops conninfo before a suspected-divergence start) yet can
@@ -1133,7 +1118,7 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 	// failure the SQL path below still covers nodes that can reach consistency.
 	//
 	// Skipped when replication is manually stopped — a file write here would
-	// bypass the admin pause that setPrimaryConnInfoLocked enforces (it is the
+	// bypass the admin pause that setPrimaryConnInfoEventuallyLocked enforces (it is the
 	// single check keeping StopReplication honored; see its doc comment). The
 	// SQL path below then refuses loudly, preserving pre-file-write behavior.
 	if pm.walReceiverManuallyStopped.Load() {
@@ -1144,7 +1129,7 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 		// drift check compares like against like no matter which path wrote it.
 		expected := pm.expectedPrimaryConnInfoAt(sourceHost, sourcePort)
 		if expected.GetPassfile() == "" {
-			// Same diagnosability warning as setPrimaryConnInfoLocked: without a
+			// Same diagnosability warning as setPrimaryConnInfoEventuallyLocked: without a
 			// passfile the walreceiver will fail SCRAM until the drift check
 			// self-heals the conninfo once pgpassPath is known.
 			pm.logger.WarnContext(ctx, "writing primary_conninfo without passfile (pgpassPath not set yet); standby cannot authenticate to primary until reconciled",
@@ -1195,7 +1180,7 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 	// (false, false): postgres just restarted, so there's no in-flight
 	// replication to pause, and WAL replay isn't paused — it starts
 	// automatically once postgres reads the new conninfo.
-	if err := pm.setPrimaryConnInfoLocked(ctx, sourceHost, sourcePort, false, false); err != nil {
+	if err := pm.setPrimaryConnInfoEventuallyLocked(ctx, sourceHost, sourcePort); err != nil {
 		return false, mterrors.Wrap(err, "set primary_conninfo after restart as standby")
 	}
 

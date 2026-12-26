@@ -64,7 +64,7 @@ func addDatabaseToTopo(t *testing.T, ts topoclient.Store, database string) {
 // exact poll counts. The reload-config pair is the exception: it's added via
 // AddQueryPatternOnce (this reload fires exactly once, before pg_rewind), so
 // it's fully consumed here and doesn't shadow or get consumed by a second,
-// textually-identical reload a test's own setPrimaryConnInfoLocked call runs
+// textually-identical reload a test's own setPrimaryConnInfoEventuallyLocked call runs
 // later (which needs to see its own load-time value change to detect
 // completion, not this call's).
 func expectRewindPositionFloorMocks(m *mock.QueryService) {
@@ -1259,7 +1259,7 @@ func TestRestartAsStandby_ManagerReopenedOnError(t *testing.T) {
 }
 
 // TestRestartAsStandby_RestoresPrimaryConnInfo is a regression test for the bug where
-// the rewind path did not call setPrimaryConnInfoLocked after pg_rewind. When actual
+// the rewind path did not call setPrimaryConnInfoEventuallyLocked after pg_rewind. When actual
 // pg_rewind runs it syncs postgresql.auto.conf from the source (which has no
 // primary_conninfo), wiping the value set by the earlier SetPrimary call and
 // leaving the WAL receiver with no primary to connect to.
@@ -1306,13 +1306,13 @@ func TestRestartAsStandby_RestoresPrimaryConnInfo(t *testing.T) {
 
 	mockQueryService := mock.NewQueryService()
 	// Registered first so its one-shot reload patterns are consumed by this
-	// test's earlier (rewind-path) reload, not the later setPrimaryConnInfoLocked
+	// test's earlier (rewind-path) reload, not the later setPrimaryConnInfoEventuallyLocked
 	// one below — see expectRewindPositionFloorMocks's doc comment.
 	expectRewindPositionFloorMocks(mockQueryService)
 	// SELECT 1 for waitForDatabaseConnection
 	mockQueryService.AddQueryPattern("SELECT 1",
 		mock.MakeQueryResult([]string{"?column?"}, [][]any{{1}}))
-	// pg_is_in_recovery check inside setPrimaryConnInfoLocked
+	// pg_is_in_recovery check inside setPrimaryConnInfoEventuallyLocked
 	mockQueryService.AddQueryPattern("SELECT pg_is_in_recovery",
 		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{true}}))
 	// Record that ALTER SYSTEM SET primary_conninfo was called
@@ -1452,7 +1452,7 @@ func TestRestartAsStandby_NoDivergence_StillSetsPrimaryConnInfo(t *testing.T) {
 
 	mockQueryService := mock.NewQueryService()
 	// Registered first so its one-shot reload patterns are consumed by this
-	// test's earlier (rewind-path) reload, not the later setPrimaryConnInfoLocked
+	// test's earlier (rewind-path) reload, not the later setPrimaryConnInfoEventuallyLocked
 	// one below — see expectRewindPositionFloorMocks's doc comment.
 	expectRewindPositionFloorMocks(mockQueryService)
 	mockQueryService.AddQueryPattern("SELECT 1",
