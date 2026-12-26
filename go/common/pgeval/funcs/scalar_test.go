@@ -53,6 +53,7 @@ func TestScalarRegistrations(t *testing.T) {
 		"int4gcd", "int8gcd", "int4lcm", "int8lcm", "boolin", "boolout", "booltext",
 		"booleq", "boolne", "boollt", "boolle", "boolgt", "boolge", "int4_bool", "bool_int4",
 		"booland_statefunc", "boolor_statefunc", "btboolcmp", "boolsend", "boolrecv",
+		"textin", "textout",
 		"in_range_int2_int2", "in_range_int2_int4", "in_range_int2_int8",
 		"in_range_int4_int2", "in_range_int4_int4", "in_range_int4_int8", "in_range_int8_int8")
 	for _, typ := range []string{"int2", "int4", "int8", "char"} {

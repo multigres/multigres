@@ -29,6 +29,8 @@ package analyze
 import (
 	"math"
 
+	"github.com/multigres/multigres/go/common/constants"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/parser/datum"
 	"github.com/multigres/multigres/go/common/parser/pgoid"
@@ -37,10 +39,78 @@ import (
 	"github.com/multigres/multigres/go/common/pgeval/pgerror"
 )
 
-// This file ports make_const (parse_node.c:347), the node constructors from
-// makefuncs.c that analysis uses, and the input-function call that turns a
-// literal's text into a Datum (parse_type.c:654 stringTypeDatum, fmgr.c:1534
-// InputFunctionCall).
+// This file ports ParseExprKind (parse_node.h:38), free_parsestate
+// (parse_node.c:72), make_const (parse_node.c:347), the node constructors
+// from makefuncs.c that analysis uses, and the input-function call that
+// turns a literal's text into a Datum (parse_type.c:654 stringTypeDatum,
+// fmgr.c:1530 InputFunctionCall).
+
+// ParseExprKind identifies the kind of expression being parsed -
+// parse_node.h:38. Analysis records it in ParseState.exprKind, and
+// construct-specific checks consult it to reject a construct where it is
+// not allowed.
+type ParseExprKind int
+
+const (
+	EXPR_KIND_NONE                 ParseExprKind = iota // "not in an expression"
+	EXPR_KIND_OTHER                                     // reserved for extensions
+	EXPR_KIND_JOIN_ON                                   // JOIN ON
+	EXPR_KIND_JOIN_USING                                // JOIN USING
+	EXPR_KIND_FROM_SUBSELECT                            // sub-SELECT in FROM clause
+	EXPR_KIND_FROM_FUNCTION                             // function in FROM clause
+	EXPR_KIND_WHERE                                     // WHERE
+	EXPR_KIND_HAVING                                    // HAVING
+	EXPR_KIND_FILTER                                    // FILTER
+	EXPR_KIND_WINDOW_PARTITION                          // window definition PARTITION BY
+	EXPR_KIND_WINDOW_ORDER                              // window definition ORDER BY
+	EXPR_KIND_WINDOW_FRAME_RANGE                        // window frame clause with RANGE
+	EXPR_KIND_WINDOW_FRAME_ROWS                         // window frame clause with ROWS
+	EXPR_KIND_WINDOW_FRAME_GROUPS                       // window frame clause with GROUPS
+	EXPR_KIND_SELECT_TARGET                             // SELECT target list item
+	EXPR_KIND_INSERT_TARGET                             // INSERT target list item
+	EXPR_KIND_UPDATE_SOURCE                             // UPDATE assignment source item
+	EXPR_KIND_UPDATE_TARGET                             // UPDATE assignment target item
+	EXPR_KIND_MERGE_WHEN                                // MERGE WHEN [NOT] MATCHED condition
+	EXPR_KIND_GROUP_BY                                  // GROUP BY
+	EXPR_KIND_ORDER_BY                                  // ORDER BY
+	EXPR_KIND_DISTINCT_ON                               // DISTINCT ON
+	EXPR_KIND_LIMIT                                     // LIMIT
+	EXPR_KIND_OFFSET                                    // OFFSET
+	EXPR_KIND_RETURNING                                 // RETURNING in INSERT/UPDATE/DELETE
+	EXPR_KIND_MERGE_RETURNING                           // RETURNING in MERGE
+	EXPR_KIND_VALUES                                    // VALUES
+	EXPR_KIND_VALUES_SINGLE                             // single-row VALUES (in INSERT only)
+	EXPR_KIND_CHECK_CONSTRAINT                          // CHECK constraint for a table
+	EXPR_KIND_DOMAIN_CHECK                              // CHECK constraint for a domain
+	EXPR_KIND_COLUMN_DEFAULT                            // default value for a table column
+	EXPR_KIND_FUNCTION_DEFAULT                          // default parameter value for function
+	EXPR_KIND_INDEX_EXPRESSION                          // index expression
+	EXPR_KIND_INDEX_PREDICATE                           // index predicate
+	EXPR_KIND_STATS_EXPRESSION                          // extended statistics expression
+	EXPR_KIND_ALTER_COL_TRANSFORM                       // transform expr in ALTER COLUMN TYPE
+	EXPR_KIND_EXECUTE_PARAMETER                         // parameter value in EXECUTE
+	EXPR_KIND_TRIGGER_WHEN                              // WHEN condition in CREATE TRIGGER
+	EXPR_KIND_POLICY                                    // USING or WITH CHECK expr in policy
+	EXPR_KIND_PARTITION_BOUND                           // partition bound expression
+	EXPR_KIND_PARTITION_EXPRESSION                      // PARTITION BY expression
+	EXPR_KIND_CALL_ARGUMENT                             // procedure argument in CALL
+	EXPR_KIND_COPY_WHERE                                // WHERE condition in COPY FROM
+	EXPR_KIND_GENERATED_COLUMN                          // generation expression for a column
+	EXPR_KIND_CYCLE_MARK                                // cycle mark value
+)
+
+// freeParsestate releases a ParseState - parse_node.c:72 (free_parsestate).
+// Nothing needs releasing; what remains is upstream's check that we did
+// not produce too many resnos. At the very least we cannot allow more than
+// 2^16, since that would exceed the range of a AttrNumber. It seems safest
+// to use MaxTupleAttributeNumber. (Upstream also closes
+// p_target_relation, which is not ported.)
+func (p *ParseState) freeParsestate() {
+	if p.nextResno-1 > constants.PgMaxTupleAttributeNumber {
+		ereport(mterrors.PgSSTooManyColumns,
+			"target lists can have at most %d entries", constants.PgMaxTupleAttributeNumber)
+	}
+}
 
 // makeConst builds a Const node - makefuncs.c:343. The gateway never sees a
 // toasted value, so the detoast step is moot.
@@ -154,7 +224,7 @@ func pgStrtoint64Safe(s string) (int64, bool) {
 
 // stringTypeDatum converts a literal's text to a Datum of the given type
 // through the type's input function - parse_type.c:654, calling
-// OidInputFunctionCall (fmgr.c:1680) and InputFunctionCall (fmgr.c:1534).
+// OidInputFunctionCall (fmgr.c:1754) and InputFunctionCall (fmgr.c:1530).
 // A nil str is the NULL input upstream passes for a NULL literal.
 func stringTypeDatum(tp *pgcatalog.Type, str *string, atttypmod int32) datum.Datum {
 	flinfo, err := fmgr.FmgrInfoFor(tp.Input)
@@ -184,6 +254,22 @@ func stringTypeDatum(tp *pgcatalog.Type, str *string, atttypmod int32) datum.Dat
 		pgerror.Elogf("input function %d returned NULL", flinfo.FnOid)
 	}
 	return result
+}
+
+// makeTargetEntry builds a TargetEntry node - makefuncs.c:287.
+func makeTargetEntry(expr ast.Node, resno ast.AttrNumber, resname string, resjunk bool) *ast.TargetEntry {
+	tle := ast.NewTargetEntry(expression(expr), resno, resname)
+	tle.Resjunk = resjunk
+	return tle
+}
+
+// makeFromExpr builds a FromExpr node - makefuncs.c:334.
+func makeFromExpr(fromlist *ast.NodeList, quals ast.Node) *ast.FromExpr {
+	var q ast.Expression
+	if quals != nil {
+		q = expression(quals)
+	}
+	return ast.NewFromExpr(fromlist, q)
 }
 
 // makeRelabelType builds a RelabelType node - makefuncs.c:430.
