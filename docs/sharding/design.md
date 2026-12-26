@@ -28,12 +28,15 @@ This document is the design. Only part of it is implemented:
   creating a tablegroup with a shard layout
   ([tablegroup-operations.md](tablegroup-operations.md)), and the bookkeeping
   for admission fences ([admission_fences.md](admission_fences.md)).
-- **Not implemented:** placing a table in a tablegroup, sharding functions
-  (hash, range, lookup, multicol, reference), resolving a query to a shard,
-  scatter, and resharding. The catalog has tables for table membership, shard
-  indexes and shard keys, and the snapshot carries them, but nothing writes
-  them. The gateway caches the catalog snapshot, but its planner does not read
-  it: every statement is routed to the `default` tablegroup's `0-inf` shard.
+- **Implemented:** routing a statement to the tablegroup that holds the
+  tables it names, between tablegroups with one shard each (see
+  [Routing between tablegroups](#routing-between-tablegroups)).
+- **Not implemented:** DDL that places a table in a tablegroup, sharding
+  functions (hash, range, lookup, multicol, reference), resolving a query to a
+  shard of a tablegroup with several, scatter, and resharding. The catalog has
+  tables for table membership, shard indexes and shard keys, and the snapshot
+  carries them, but no DDL writes them: tests place tables by writing
+  `multigres.tablegroup_table` directly.
 
 The [Proto](#proto) section below is the design sketch, not the committed
 schema; see the note there.
@@ -364,6 +367,152 @@ flowchart TD
   end
   tg3 --> s5["Shard 0-inf (pooler cohort)"]
 ```
+
+## Routing between tablegroups
+
+The gateway sends each statement to the tablegroup that holds the tables it
+names. This is routing between tablegroups only: every tablegroup it routes to
+has exactly one active shard.
+
+A gateway without a catalog (a single pooler, minigres), a database whose
+snapshot hasn't been fetched yet, and a catalog that places no table outside
+`default` all behave the same: every statement goes to `default`/`0-inf`, and
+nothing below applies.
+
+### The rule
+
+1. **Collect** the tables the statement names from the raw parse tree: every
+   relation name in it. That covers FROM and JOIN, subqueries, CTE bodies, the
+   target and USING of INSERT, UPDATE, DELETE and MERGE, COPY (the table or
+   the query), the statement inside EXPLAIN, PREPARE, CREATE TABLE AS and
+   DECLARE CURSOR, the relations DDL names (ALTER TABLE, CREATE INDEX,
+   TRUNCATE, DROP TABLE), and, for EXECUTE, the body of the session's prepared
+   statement. A name that refers to a CTE in scope isn't a table.
+2. **Resolve** each name to a schema. A qualified name is used as written. An
+   unqualified name is looked up in each schema of the session's search path,
+   in order, and the first schema in which the catalog places a table of that
+   name decides.
+3. **Look up** each table in one catalog snapshot, read once for the
+   statement. A table in the `multigres` schema belongs to `default`, where
+   the catalog lives. A table the catalog doesn't place belongs to the
+   catalog's **home tablegroup**, which is `default`.
+4. **Route:**
+
+   | The statement names                               | It goes to                |
+   | ------------------------------------------------- | ------------------------- |
+   | no table                                          | the home tablegroup       |
+   | tables of one tablegroup with one active shard    | that tablegroup's shard   |
+   | tables of more than one tablegroup                | refused, SQLSTATE `0A000` |
+   | a table of a tablegroup without exactly one shard | refused, SQLSTATE `0A000` |
+
+   A placed table and an unplaced one are in two tablegroups unless the placed
+   one is in the home tablegroup.
+
+The catalog snapshot, not the planner, says where things go
+(`go/common/shardingcatalog`): `Home` is the home tablegroup, `TableGroupOf`
+is the tablegroup that serves a table, and `SingleDestination` is true when
+every statement goes to the home tablegroup whatever it names, so the gateway
+skips the lookup. The home tablegroup is `default` everywhere below; `Home` is
+the one place that says so.
+
+The same rule applies on every path that reaches a shard: a simple query;
+Parse (inside a transaction, where it is sent to a backend at once), Describe
+and Bind/Execute of the extended protocol; SQL `PREPARE` and `EXECUTE`; and
+`COPY`. A statement Execute would refuse is refused at Describe and Parse too.
+
+Only names in the parse tree count. A view, function or trigger in one
+tablegroup that reads a table of another isn't detected: the statement goes
+where its own names say, and the shard there answers as PostgreSQL does for a
+relation it doesn't have. The gateway never returns rows from a tablegroup
+the statement's names didn't select.
+
+### Statements that keep their own path
+
+| Statement                                 | Path                                                                                                              |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Authentication                            | the `default` tablegroup                                                                                          |
+| `SET`, `RESET`, `SHOW`                    | answered by the gateway, or validated on `default`; the pooler applies settings on each shard a statement reaches |
+| `BEGIN`, `COMMIT`, `ROLLBACK`, savepoints | the reserved connections of the transaction (see [Transactions](#transactions))                                   |
+| `LISTEN`, `UNLISTEN`                      | served by the gateway                                                                                             |
+| `NOTIFY`                                  | `default`, which the gateway listens on                                                                           |
+| `DISCARD`, `DEALLOCATE`, `CLOSE`          | session state, which lives on `default`                                                                           |
+| Tablegroup DDL, migration DDL             | executed by the gateway against the catalog shard                                                                 |
+| Replication connections                   | `default`                                                                                                         |
+
+### Search path
+
+The gateway resolves unqualified names with the search path it tracks for the
+session: the value a `SET search_path` or `set_config('search_path', ...,
+false)` recorded (inside a transaction too; a rollback restores the tracked
+value), else the `search_path` startup parameter, else PostgreSQL's built-in
+`"$user", public`.
+
+It doesn't see every source of `search_path`:
+
+- A default set with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET`, or in
+  `postgresql.conf`, isn't read. The built-in default is used instead, so a
+  database that relies on such a default must qualify the names of tables
+  placed outside `default`, or set `search_path` in the session.
+- `$user` is the login user; `SET ROLE` and `SET SESSION AUTHORIZATION` don't
+  change it.
+- The catalog knows only placed tables. A table it doesn't place doesn't
+  shadow a placed table of the same name later in the path, and neither does
+  a temporary table or a `pg_catalog` relation.
+- A function's own `SET search_path`, and a `search_path` set inside a
+  function or `DO` block, aren't seen.
+
+When the transaction set `search_path` with `SET LOCAL` or `set_config(...,
+true)`, which the gateway forwards without tracking the value, or the startup
+packet's `options` mention `search_path`, the gateway doesn't guess. Until the
+transaction ends, an unqualified name goes to `default` when no schema places
+a table of that name outside `default`, and is refused with `0A000` otherwise.
+Qualified names are routed as always.
+
+### Transactions
+
+A transaction runs on one shard: the one its first statement to reach a pooler
+opened it on (`BEGIN` is deferred until then). A reserved connection on a
+second shard would be a second PostgreSQL transaction, started with a plain
+`BEGIN` rather than the client's and committed separately; nothing would make
+the two atomic. So inside a transaction:
+
+- a statement whose tables are in another tablegroup is refused with `0A000`;
+- a statement that names no table (`SAVEPOINT`, `SET LOCAL`, `SELECT 1`, a
+  statement the gateway synthesizes) runs on the transaction's shard, not on
+  `default`.
+
+A transaction whose first statement names no table opens on `default`, and
+stays there. The implicit transaction of a multi-statement simple query or of
+an extended-protocol pipeline follows the same rule.
+
+Session state lives on `default`: temporary tables, `WITH HOLD` cursors,
+session advisory locks, replication slots and `setseed`. A statement that
+creates a temporary table from, or declares a `WITH HOLD` cursor over, tables
+of another tablegroup is refused with `0A000`, because the statements that
+later use it name no table of that tablegroup and would go to `default`. A
+statement naming only a temporary table goes to `default`, where the
+session's reserved connection holds it.
+
+### Plan cache
+
+A cached plan depends on where the catalog places its tables. Three things
+keep a plan from being served under another placement:
+
+- Every write that adds, removes or moves a row of
+  `multigres.tablegroup_table` advances `plan_epoch`.
+- A plan records the `plan_epoch` of the snapshot it was built against, and a
+  cached plan is served only to a statement routed against a snapshot of the
+  same `plan_epoch`. Installing a snapshot with a new `plan_epoch` also
+  empties the cache.
+- Every pooler request a plan makes carries its `plan_epoch`, and a pooler
+  that has read a newer one refuses it with `MTF03` (see
+  [admission_fences.md](admission_fences.md)).
+
+The plan cache key holds the database, the normalized statement, and the
+schemas of the session's search path that hold placed tables, so two sessions
+whose paths resolve a name to different tablegroups don't share a plan. While
+the catalog places nothing outside `default`, the key is the database and the
+statement alone.
 
 ## Out of scope
 

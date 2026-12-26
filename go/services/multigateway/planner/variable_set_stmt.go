@@ -112,6 +112,14 @@ func (p *Planner) planVariableSetStmt(
 	if stmt.IsLocal {
 		p.logger.Debug("SET LOCAL detected, passing through",
 			"variable", stmt.Name)
+		// The gateway does not track the value, so from here to the end of
+		// the transaction it does not know the search_path unqualified table
+		// names resolve with (see EffectiveSearchPath). Marked at plan time:
+		// VariableSetStmt is never cached, and marking a statement that then
+		// fails only makes name resolution more careful.
+		if state != nil && conn != nil && conn.IsInTransaction() && strings.EqualFold(stmt.Name, "search_path") {
+			state.MarkSearchPathSetLocally()
+		}
 		return p.planDefault(sql, stmt, conn, PlanOptions{})
 	}
 
@@ -292,8 +300,11 @@ func (p *Planner) planVariableSetStmt(
 // Known gap, not closed here: with a reservation on a DIFFERENT shard, a
 // tracked map change has no propagation path onto that pinned backend — the
 // per-statement re-apply that used to carry it is gone. Multi-shard session
-// settings need their own design; today every plan routes to the default
-// tablegroup/shard, so the situation is unreachable.
+// settings need their own design. Outside a transaction a session holds a
+// reservation only on the default tablegroup, where session state lives (see
+// boundToTarget), so the situation is reachable only on an unsafe connection,
+// which reserves a backend on every shard it reaches. Inside a transaction a
+// SET runs on the transaction's shard (see ScatterConn's transactionTarget).
 func sessionPinned(conn *server.Conn, state *handler.MultigatewayConnectionState, tableGroup, shard string) bool {
 	return engine.SessionPinned(conn, state, tableGroup, shard)
 }
