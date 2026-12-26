@@ -240,8 +240,11 @@ func (s *postgresqlSyncStandbyManager) NeedsApply(ctx context.Context, pc common
 
 // flushedStandbysSQL lists the standbys that have flushed WAL up to $1. The states
 // are the ones whose acknowledgements synchronous replication itself accepts.
+//
+// A standby whose WAL diverged before this primary's timeline began can still connect,
+// and reports the end of its own WAL as flushed. What it was sent stops at the fork.
 const flushedStandbysSQL = `SELECT application_name FROM pg_stat_replication
-WHERE flush_lsn >= $1::pg_lsn AND state IN ('streaming', 'stopping')`
+WHERE LEAST(sent_lsn, flush_lsn) >= $1::pg_lsn AND state IN ('streaming', 'stopping')`
 
 // CheckFlushed implements SyncStandbyManager.
 func (s *postgresqlSyncStandbyManager) CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
