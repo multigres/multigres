@@ -29,7 +29,6 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/schemadiff"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
-	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 )
@@ -85,7 +84,7 @@ const catalogSchemaLockTimeout = "1s"
 // which is at the top of pg_catalog_declared.sql.
 //
 // change declares what the migration does to the rows a routing snapshot
-// contains, as a writeCatalog writer does: a migration that rewrites or
+// contains, as a catalogStore.write writer does: a migration that rewrites or
 // backfills them must say catalogRoutingChange (or catalogInvalidatesPlans),
 // so gateways holding a snapshot at the old routing_version refetch. The zero
 // value, catalogNoSnapshotChange, advances nothing.
@@ -349,7 +348,7 @@ func (pm *MultipoolerManager) catalogDefinitionCurrent(ctx context.Context) (boo
 // It runs under a transaction-scoped advisory lock, so concurrent callers
 // serialize and the loser sees the winner's format once it acquires the lock.
 // On an existing catalog it also locks the catalog_state row before anything
-// else, keeping writeCatalog's lock order (catalog_state, then the other
+// else, keeping catalogStore.write's lock order (catalog_state, then the other
 // catalog tables, which the DDL of a migration or the convergence locks), and
 // advances the versions as the applied migrations declare. A fresh or
 // legacy catalog has no snapshot to invalidate, so it advances nothing.
@@ -359,103 +358,99 @@ func (pm *MultipoolerManager) catalogDefinitionCurrent(ctx context.Context) (boo
 // StateManager because the serving transition that runs this has not yet made
 // this pooler the primary there.
 func (pm *MultipoolerManager) ensureCatalogSchema(ctx context.Context, rule *clustermetadatapb.RuleNumber) error {
-	queryService := pm.internalQueryService()
-	if queryService == nil {
-		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "internal query service unavailable for catalog schema")
-	}
-
-	execCtx, cancel := context.WithTimeout(ctx, catalogSchemaTimeout)
-	defer cancel()
-
-	tx, err := queryService.BeginAdmin(execCtx)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to begin catalog schema transaction")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.QueryArgs(execCtx, "SELECT pg_advisory_xact_lock($1)", catalogSchemaLockKey); err != nil {
-		return mterrors.Wrap(err, "failed to lock catalog schema")
-	}
-	// Set after the advisory lock, whose wait (for another ensure) blocks no
-	// reader and is bounded by catalogSchemaTimeout instead.
-	if _, err := tx.Query(execCtx, "SET LOCAL lock_timeout = '"+catalogSchemaLockTimeout+"'"); err != nil {
-		return mterrors.Wrap(err, "failed to set the catalog schema lock timeout")
-	}
-
-	current, existed, err := readCatalogFormat(execCtx, tx)
-	if err != nil {
-		return err
-	}
-
 	latest := latestCatalogFormat()
-	if current > latest {
-		pm.logger.WarnContext(ctx, "catalog format is newer than this binary knows; leaving it unchanged",
-			"format_version", current, "latest_known_format_version", latest)
-		return nil
-	}
-
-	// change is the strongest effect any applied migration declares; the
-	// catalogChange values are ordered by strength.
-	change := catalogNoSnapshotChange
-	if current < latest {
-		pm.logger.InfoContext(ctx, "upgrading catalog schema",
-			"from_format_version", current, "to_format_version", latest)
-		for _, m := range catalogMigrations[current:] {
-			for _, stmt := range m.statements {
-				if _, err := tx.Query(execCtx, stmt); err != nil {
-					return mterrors.Wrap(err, fmt.Sprintf("failed to apply catalog format %d migration", m.version))
-				}
-			}
-			change = max(change, m.change)
+	var (
+		current  int
+		changes  []schemadiff.Change
+		versions catalogVersions
+	)
+	ensure := func(execCtx context.Context, tx executor.InternalTx) error {
+		if _, err := tx.QueryArgs(execCtx, "SELECT pg_advisory_xact_lock($1)", catalogSchemaLockKey); err != nil {
+			return mterrors.Wrap(err, "failed to lock catalog schema")
 		}
-	}
-
-	changes, err := convergeCatalog(execCtx, tx)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to converge the catalog to its declaration")
-	}
-	if len(changes) > 0 {
-		objects := make([]string, len(changes))
-		for i, c := range changes {
-			objects[i] = c.Object
+		// Set after the advisory lock, whose wait (for another ensure) blocks no
+		// reader and is bounded by catalogSchemaTimeout instead.
+		if _, err := tx.Query(execCtx, "SET LOCAL lock_timeout = '"+catalogSchemaLockTimeout+"'"); err != nil {
+			return mterrors.Wrap(err, "failed to set the catalog schema lock timeout")
 		}
-		pm.logger.InfoContext(ctx, "converged the catalog to its declaration",
-			"statements", len(changes), "objects", slices.Compact(objects))
-	}
-	for _, stmt := range catalogSeed {
-		if _, err := tx.Query(execCtx, stmt); err != nil {
-			return mterrors.Wrap(err, "failed to seed catalog")
-		}
-	}
-	if current < latest {
-		for _, m := range catalogMigrations[current:] {
-			for _, stmt := range m.postStatements {
-				if _, err := tx.Query(execCtx, stmt); err != nil {
-					return mterrors.Wrap(err, fmt.Sprintf("failed to apply catalog format %d data migration", m.version))
-				}
-			}
-		}
-	}
-	if err := fillConnInfo(execCtx, tx, pm.logger); err != nil {
-		return err
-	}
 
-	// Skip the write when the format is already current, so an ensure at the
-	// current format does not rewrite the catalog_state row.
-	if _, err := tx.QueryArgs(execCtx,
-		"UPDATE multigres.catalog_state SET format_version = $1 WHERE format_version IS DISTINCT FROM $1", latest); err != nil {
-		return mterrors.Wrap(err, "failed to record catalog format version")
-	}
-
-	var versions catalogVersions
-	if existed && change != catalogNoSnapshotChange {
-		if versions, err = advanceCatalogVersions(execCtx, tx, change == catalogInvalidatesPlans); err != nil {
+		var existed bool
+		var err error
+		if current, existed, err = readCatalogFormat(execCtx, tx); err != nil {
 			return err
 		}
-	}
+		if current > latest {
+			pm.logger.WarnContext(ctx, "catalog format is newer than this binary knows; leaving it unchanged",
+				"format_version", current, "latest_known_format_version", latest)
+			return errCatalogNothingToCommit
+		}
 
-	if err := tx.Commit(execCtx); err != nil {
-		return mterrors.Wrap(err, "failed to commit catalog schema")
+		// change is the strongest effect any applied migration declares; the
+		// catalogChange values are ordered by strength.
+		change := catalogNoSnapshotChange
+		if current < latest {
+			pm.logger.InfoContext(ctx, "upgrading catalog schema",
+				"from_format_version", current, "to_format_version", latest)
+			for _, m := range catalogMigrations[current:] {
+				for _, stmt := range m.statements {
+					if _, err := tx.Query(execCtx, stmt); err != nil {
+						return mterrors.Wrap(err, fmt.Sprintf("failed to apply catalog format %d migration", m.version))
+					}
+				}
+				change = max(change, m.change)
+			}
+		}
+
+		if changes, err = convergeCatalog(execCtx, tx); err != nil {
+			return mterrors.Wrap(err, "failed to converge the catalog to its declaration")
+		}
+		if len(changes) > 0 {
+			objects := make([]string, len(changes))
+			for i, c := range changes {
+				objects[i] = c.Object
+			}
+			pm.logger.InfoContext(ctx, "converged the catalog to its declaration",
+				"statements", len(changes), "objects", slices.Compact(objects))
+		}
+		for _, stmt := range catalogSeed {
+			if _, err := tx.Query(execCtx, stmt); err != nil {
+				return mterrors.Wrap(err, "failed to seed catalog")
+			}
+		}
+		if current < latest {
+			for _, m := range catalogMigrations[current:] {
+				for _, stmt := range m.postStatements {
+					if _, err := tx.Query(execCtx, stmt); err != nil {
+						return mterrors.Wrap(err, fmt.Sprintf("failed to apply catalog format %d data migration", m.version))
+					}
+				}
+			}
+		}
+		if err := fillConnInfo(execCtx, tx, pm.logger); err != nil {
+			return err
+		}
+
+		// Skip the write when the format is already current, so an ensure at the
+		// current format does not rewrite the catalog_state row.
+		if _, err := tx.QueryArgs(execCtx,
+			"UPDATE multigres.catalog_state SET format_version = $1 WHERE format_version IS DISTINCT FROM $1", latest); err != nil {
+			return mterrors.Wrap(err, "failed to record catalog format version")
+		}
+
+		if existed && change != catalogNoSnapshotChange {
+			if versions, err = advanceCatalogVersions(execCtx, tx, change == catalogInvalidatesPlans); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// The convergence and the seed write only what is missing, and nothing
+	// here counts what they wrote, so an ensure reports that it wrote.
+	err := pm.catalog.transact(ctx, catalogSchemaTimeout, "catalog schema", func(execCtx context.Context, tx executor.InternalTx) (bool, error) {
+		return true, ensure(execCtx, tx)
+	})
+	if err != nil {
+		return err
 	}
 	pm.reportBreakingCatalogChanges(ctx, changes)
 	// During a serving transition the health streamer does not yet advertise

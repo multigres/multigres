@@ -343,6 +343,17 @@ type genericTx struct {
 	finished bool
 }
 
+// BackendPID returns the process ID of the PostgreSQL backend the transaction
+// runs on, 0 when its connection does not say. It is not part of InternalTx:
+// a caller that needs it, to find a backend whose commit it could not see end,
+// asks for it by this method.
+func (tx *genericTx) BackendPID() uint32 {
+	if conn, ok := tx.conn.(interface{ ProcessID() uint32 }); ok {
+		return conn.ProcessID()
+	}
+	return 0
+}
+
 // Query implements InternalTx.
 func (tx *genericTx) Query(ctx context.Context, queryStr string) (*sqltypes.Result, error) {
 	if tx.finished {

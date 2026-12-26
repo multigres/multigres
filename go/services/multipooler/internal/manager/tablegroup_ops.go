@@ -61,7 +61,7 @@ import (
 //     releases the claim after removing everything, and a drop completes,
 //     deleting the rows, only once the id has no claim and no pooler record.
 //
-// Every catalog write runs through writeCatalog (routing_snapshot.go), which
+// Every catalog write runs through catalogStore.write (catalog_store.go), which
 // locks multigres.catalog_state first and advances its routing_version when
 // the write changes a snapshot's contents. A CREATE that finds the name taken
 // changes nothing and leaves the version alone, as does a write that touches
@@ -344,7 +344,7 @@ type tableGroupCreated struct {
 func (pm *MultipoolerManager) createTableGroup(ctx context.Context, c *tableGroupCreation) (*tableGroupCreated, error) {
 	var created *tableGroupCreated
 	var change catalogChange
-	versions, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		// Resolved under the catalog lock, so a refused connection writes nothing.
 		var connectionID int64
 		if c.foreign() {
@@ -377,7 +377,7 @@ func (pm *MultipoolerManager) createTableGroup(ctx context.Context, c *tableGrou
 // connectionID is the resolved connection of a foreign tablegroup, which
 // serves its one shard.
 func createTableGroupTx(ctx context.Context, tx executor.InternalTx, c *tableGroupCreation, connectionID int64) (*tableGroupCreated, catalogChange, error) {
-	// Claim the name. writeCatalog's catalog_state lock already serializes
+	// Claim the name. catalogStore.write's catalog_state lock already serializes
 	// catalog writers, so a concurrent CREATE of the same name waits for this
 	// transaction to end; if it committed, nothing is inserted there and the
 	// name resolves against this row instead.
@@ -718,10 +718,14 @@ func (pm *MultipoolerManager) GetOperation(ctx context.Context, operationID stri
 	}
 	execCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
 	defer cancel()
+	generation := pm.catalog.beginRead()
 	res, err := qs.QueryAdminArgs(execCtx,
 		"SELECT "+operationColumns+" FROM multigres.operation WHERE operation_id = $1", operationID)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read operation")
+	}
+	if _, err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
+		return nil, err
 	}
 	if len(res.Rows) == 0 {
 		return nil, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "operation %s not found", operationID)
@@ -828,7 +832,7 @@ func (pm *MultipoolerManager) dropTableGroup(ctx context.Context, req *multipool
 		return nil, mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "the default tablegroup cannot be dropped")
 	}
 	var resp *multipoolermanagerdatapb.DropTableGroupResponse
-	versions, err := pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		var change catalogChange
 		var err error
 		resp, change, err = dropTableGroupTx(ctx, tx, req, foreign)
@@ -868,7 +872,7 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 	// tablegroup the caller means is gone.
 	if len(res.Rows) == 0 || (req.GetTablegroupId() != 0 && id != req.GetTablegroupId()) {
 		if req.GetIfExists() {
-			return &multipoolermanagerdatapb.DropTableGroupResponse{NotFound: true}, catalogNoSnapshotChange, nil
+			return &multipoolermanagerdatapb.DropTableGroupResponse{NotFound: true}, catalogNothingWritten, nil
 		}
 		return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %q does not exist", req.GetName())
 	}
@@ -945,7 +949,7 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 			if err := executor.ScanRow(res.Rows[0], &opID); err != nil {
 				return nil, catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read tablegroup operation")
 			}
-			return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id}, catalogNoSnapshotChange, nil
+			return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id}, catalogNothingWritten, nil
 		default:
 			return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "tablegroup %q is dropping with %d pending operations, want 1", req.GetName(), len(res.Rows))
 		}
@@ -1026,6 +1030,7 @@ func (pm *MultipoolerManager) ListTableGroups(ctx context.Context) ([]*multipool
 	}
 	execCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
 	defer cancel()
+	generation := pm.catalog.beginRead()
 	// One statement, so the tablegroups and their shards come from the same
 	// snapshot: a tablegroup is listed with its whole layout or not at all.
 	res, err := qs.QueryAdminArgs(execCtx,
@@ -1037,6 +1042,9 @@ func (pm *MultipoolerManager) ListTableGroups(ctx context.Context) ([]*multipool
 		constants.DefaultTableGroup, shardStateRetired)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to list tablegroups")
+	}
+	if _, err := pm.catalog.awaitDurable(execCtx, generation); err != nil {
+		return nil, err
 	}
 	groups := []*multipoolermanagerdatapb.TableGroup{}
 	for _, row := range res.Rows {

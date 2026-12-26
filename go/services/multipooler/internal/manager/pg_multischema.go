@@ -181,6 +181,8 @@ func (pm *MultipoolerManager) ensureSidecarSchemas(ctx context.Context, rule *cl
 // unmanaged pooler fronts an external postgres whose schema is not ours to
 // keep, so it does nothing there.
 func (pm *MultipoolerManager) beforeServingPrimary(ctx context.Context, target servingstate.State) error {
+	// This primary's WAL is not the one the catalog store last knew.
+	pm.catalog.forget()
 	if pm.IsUnmanaged() {
 		return nil
 	}

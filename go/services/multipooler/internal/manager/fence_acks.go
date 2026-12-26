@@ -180,26 +180,14 @@ func (st fenceAckState) counts(fenceID, shardID int64) bool {
 // ack of a fence that no longer exists is skipped. An ack whose shard is not
 // in its fence's scope fails the whole call with FAILED_PRECONDITION.
 func (pm *MultipoolerManager) recordFenceAcks(ctx context.Context, acks []*multipoolermanagerdatapb.FenceAck) error {
-	qs, err := pm.catalogQueryService()
-	if err != nil {
-		return err
-	}
-	execCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
-	defer cancel()
-	tx, err := qs.BeginAdmin(execCtx)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to begin fence ack transaction")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	for _, a := range acks {
-		if err := pm.recordFenceAck(execCtx, tx, a); err != nil {
-			return err
+	return pm.catalog.transact(ctx, tableGroupOpTimeout, "fence ack", func(ctx context.Context, tx executor.InternalTx) (bool, error) {
+		for _, a := range acks {
+			if err := pm.recordFenceAck(ctx, tx, a); err != nil {
+				return false, err
+			}
 		}
-	}
-	if err := tx.Commit(execCtx); err != nil {
-		return mterrors.Wrap(err, "failed to commit fence acks")
-	}
-	return nil
+		return true, nil
+	})
 }
 
 // recordFenceAck records one ack in tx.

@@ -72,7 +72,7 @@ func commerceShard(shard string) *clustermetadatapb.ShardRef {
 	return &clustermetadatapb.ShardRef{Database: testTableGroupDB, TableGroup: "commerce", Shard: shard}
 }
 
-// expectRoutingChange registers what writeCatalog does around a writer that
+// expectRoutingChange registers what catalogStore.write does around a writer that
 // reports a routing change: the primary check and catalog_state lock before,
 // the snapshot validation read and the version advance after.
 func (env *tableGroupTestEnv) expectRoutingChange() {
@@ -115,7 +115,7 @@ func TestReconcileTableGroups_CompletesACreation(t *testing.T) {
 	pending, err := env.pm.reconcileTableGroups(t.Context())
 	require.NoError(t, err)
 	assert.Zero(t, pending)
-	// The write runs under writeCatalog: the catalog_state lock first, then the
+	// The write runs under catalogStore.write: the catalog_state lock first, then the
 	// rows, then the snapshot check and one version advance, in one commit.
 	// The finished operation's fences are deleted in the same transaction,
 	// which therefore advances routing_version.

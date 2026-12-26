@@ -131,7 +131,7 @@
 //     tablegroup/creation_test.go asserts its name instead of
 //     ProvisionerName.
 //
-// One known difference from the product: writeCatalog validates the routing
+// One known difference from the product: catalogStore.write validates the routing
 // snapshot inside its transaction and refuses a write that would leave it
 // invalid, but RegisterShardedTable's direct write commits first and validates
 // after. A registration that breaks a catalog rule therefore commits an invalid

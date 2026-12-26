@@ -537,7 +537,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectCommit()
 
 		var gotNext int64
-		v, err := env.pm.writeCatalog(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, next int64) (catalogChange, error) {
+		v, err := env.pm.catalog.write(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, next int64) (catalogChange, error) {
 			gotNext = next
 			return catalogRoutingChange, writeRow(ctx, tx)
 		})
@@ -565,7 +565,7 @@ func TestWriteCatalog(t *testing.T) {
 			[]string{"routing_version", "plan_epoch"}, [][]any{{int64(5), int64(3)}})
 		env.expectCommit()
 
-		v, err := env.pm.writeCatalog(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+		v, err := env.pm.catalog.write(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 			return catalogInvalidatesPlans, writeRow(ctx, tx)
 		})
 		require.NoError(t, err)
@@ -579,7 +579,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectLock()
 		env.expectCatalogRows()
 		env.expectAdvance(5)
-		_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 			return catalogRoutingChange, nil
 		})
 		require.NoError(t, err)
@@ -594,7 +594,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectCommit()
 
 		var got catalogVersions
-		v, err := env.pm.writeCatalog(t.Context(), func(ctx context.Context, tx executor.InternalTx, current catalogVersions, _ int64) (catalogChange, error) {
+		v, err := env.pm.catalog.write(t.Context(), func(ctx context.Context, tx executor.InternalTx, current catalogVersions, _ int64) (catalogChange, error) {
 			got = current
 			_, err := tx.Query(ctx, "UPDATE multigres.operation SET last_error = 'x'")
 			return catalogNoSnapshotChange, err
@@ -631,7 +631,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expect("^"+regexp.QuoteMeta(selectFencesSQL)+"$", nil, nil)
 		env.expectCommit()
 
-		_, err := env.pm.writeCatalog(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 			_, err := tx.Query(ctx, "INSERT INTO multigres.shard VALUES (2)")
 			return catalogRoutingChange, err
 		})
@@ -648,7 +648,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectLock()
 		env.expectCommit()
 
-		_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 			return catalogRoutingChange, errors.New("boom")
 		})
 		require.ErrorContains(t, err, "boom")
@@ -660,7 +660,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectLock()
 		env.expectCommit()
 
-		_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 			return catalogChange(99), nil
 		})
 		require.Error(t, err)
@@ -672,7 +672,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectPrimary()
 		env.qs.AddQueryPatternWithError("FROM multigres.catalog_state FOR UPDATE", errors.New("lock timeout"))
 		ran := false
-		_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 			ran = true
 			return catalogRoutingChange, nil
 		})
@@ -685,7 +685,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectCatalogRows()
 		env.expectAdvance(7)
 		env.expectCommit()
-		_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 			return catalogRoutingChange, nil
 		})
 		require.Error(t, err)
@@ -693,7 +693,7 @@ func TestWriteCatalog(t *testing.T) {
 		assert.Contains(t, err.Error(), "advanced to 7, not the 5 the writer was given")
 		assert.Empty(t, env.queriesMatching("COMMIT"))
 	})
-	// writeCatalog checks for the catalog primary itself, so a writer cannot
+	// catalogStore.write checks for the catalog primary itself, so a writer cannot
 	// skip it.
 	for _, tc := range []struct {
 		name  string
@@ -713,7 +713,7 @@ func TestWriteCatalog(t *testing.T) {
 			env := newCatalogTestEnv(t)
 			tc.setup(env)
 			ran := false
-			_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+			_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 				ran = true
 				return catalogRoutingChange, nil
 			})
@@ -727,7 +727,7 @@ func TestWriteCatalog(t *testing.T) {
 	t.Run("refused off the catalog shard", func(t *testing.T) {
 		env := newTableGroupTestEnv(t, "commerce", "0-80")
 		ran := false
-		_, err := env.pm.writeCatalog(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
+		_, err := env.pm.catalog.write(t.Context(), func(context.Context, executor.InternalTx, catalogVersions, int64) (catalogChange, error) {
 			ran = true
 			return catalogRoutingChange, nil
 		})

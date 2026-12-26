@@ -26,7 +26,7 @@ import (
 
 // The rows of the sharding catalog that catalog writes validate against
 // (admission_fences.go), read on the catalog shard's primary. Every catalog
-// write is a writeCatalog writer (routing_snapshot.go), so it loads them with
+// write is a catalogStore.write writer (catalog_store.go), so it loads them with
 // the catalog_state row already locked: the validation sees a catalog no other
 // writer is changing.
 

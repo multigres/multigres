@@ -322,6 +322,11 @@ func (tc *TxConn) Commit(ctx context.Context) error {
 	return err
 }
 
+// ProcessID returns the process ID of the backend the transaction runs on.
+func (tc *TxConn) ProcessID() uint32 {
+	return tc.conn.conn.ProcessID()
+}
+
 // Rollback sends ROLLBACK.
 func (tc *TxConn) Rollback(ctx context.Context) error {
 	_, err := tc.conn.queryNoReconnect(ctx, "ROLLBACK")

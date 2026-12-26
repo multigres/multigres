@@ -339,7 +339,7 @@ latency is invisible next to provisioning. Only the elected primary runs a
 pass; any other pooler skips it.
 
 When the rule holds, one catalog write finishes the change. Like every
-catalog write it runs through `writeCatalog` (`routing_snapshot.go`), which
+catalog write it runs through `catalogStore.write` (`catalog_store.go`), which
 locks `catalog_state` first, checks the snapshot the write would leave,
 advances `catalog_state.routing_version`, commits, and publishes the new
 version on the primary's health stream so gateways refetch their cached
