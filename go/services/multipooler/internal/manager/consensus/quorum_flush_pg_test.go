@@ -28,6 +28,7 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/tools/executil"
@@ -369,6 +370,71 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	time.Sleep(3 * rs.proposalFlushTimeout)
 	standby.resume()
 	require.NoError(t, <-decided)
+	pos, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+}
+
+// hangUpQueryService runs each query on its own connection and drops that connection if the
+// context ends first, as the admin pool does. Postgres doesn't notice, so a COMMIT that is
+// waiting for standbys keeps waiting, and keeps its row locks.
+type hangUpQueryService struct {
+	*connQueryService
+}
+
+func (s *hangUpQueryService) QueryAdminArgs(ctx context.Context, query string, args ...any) (*sqltypes.Result, error) {
+	conn, err := pgTestFixture.newClientConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.ForceClose() })
+	defer stop()
+	return (&connQueryService{conn: conn}).QueryAdminArgs(ctx, query, args...)
+}
+
+// TestRuleStorePG_LagLongerThanTheProofRefresh: a rule that was stuck for a while has an old
+// quorum proof. If the standbys lag too much to get a newer one, the rule must still be
+// decided, with the old proof.
+func TestRuleStorePG_LagLongerThanTheProofRefresh(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	leader := testPoolerID(t, "zone1", "leader")
+	cohort := []*clustermetadatapb.ID{leader, testPoolerID(t, "zone1", "standby-1")}
+	noStandbys, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	_, err := noStandbys.UpdateRule(ctx, NewRuleUpdate(1, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "bootstrap", time.Now()).
+		WithLeader(leader).WithCohort(cohort).WithSkipOutgoingQuorum())
+	require.NoError(t, err)
+
+	standby := startWALReceiver(t, "zone1_standby-1")
+	t.Cleanup(func() { resetGUCSettings(t) }) // before the receiver stops
+	seedStuckProposal(ctx, t, conn, 4, leader, cohort, testBootstrapPolicy())
+
+	rsConn, err := pgTestFixture.newClientConn(ctx)
+	require.NoError(t, err)
+	defer rsConn.Close()
+	_, ssm := newTestRuleStoreWithRealSSM(t, leader)
+	rs := NewRuleStore(slog.New(slog.DiscardHandler), &hangUpQueryService{&connQueryService{conn: rsConn}}, ssm)
+	rs.proofRefreshAfter = time.Nanosecond
+	rs.proofRefreshTimeout = 200 * time.Millisecond
+	var proofs []pgutil.LSN
+	rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, _ time.Time) { proofs = append(proofs, lsn) }
+
+	// The standby gets the proposal, then falls behind the leader's newer WAL.
+	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
+	checked := rs.pastProposal.position.lsn
+	standby.pause()
+	writeWAL(t)
+
+	decided := make(chan error, 1)
+	go func() { decided <- rs.DecideStuckProposal(ctx) }()
+	time.Sleep(3 * rs.proofRefreshTimeout) // longer than the refresh waits
+	standby.resume()
+	require.NoError(t, <-decided)
+	assert.Equal(t, []pgutil.LSN{checked}, proofs, "the old proof stands")
 	pos, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))

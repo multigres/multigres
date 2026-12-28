@@ -159,7 +159,7 @@ func TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat(t *testing.T) {
 }
 
 // confirmWriteCounter counts, and can fail, the no-op writes that confirm a proposal's
-// quorum (propagation's own, and the proof refresh).
+// quorum.
 type confirmWriteCounter struct {
 	*connQueryService
 	confirms int
@@ -204,20 +204,16 @@ func propagate(ctx context.Context, t *testing.T, proofRefreshAfter time.Duratio
 	return counter.confirms, err
 }
 
-// TestRuleStorePG_PropagationRefreshesAnOldProofBeforeEachDecision: propagation always
-// confirms the stuck proposal once; when proofs count as old, each of the two decisions
-// (the stuck proposal's and the new rule's) is also preceded by a refresh write.
-func TestRuleStorePG_PropagationRefreshesAnOldProofBeforeEachDecision(t *testing.T) {
+// TestRuleStorePG_PropagationWritesOnceToAwaitTheStandbys: refreshing an old proof reads a
+// newer position, so it adds no write.
+func TestRuleStorePG_PropagationWritesOnceToAwaitTheStandbys(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
-
-	confirms, err := propagate(ctx, t, time.Hour, nil)
-	require.NoError(t, err)
-	assert.Equal(t, 1, confirms, "recent proofs are not refreshed")
-
-	confirms, err = propagate(ctx, t, time.Nanosecond, nil)
-	require.NoError(t, err)
-	assert.Equal(t, 3, confirms, "the confirm, then one refresh before each decision")
+	for _, refreshAfter := range []time.Duration{time.Hour, time.Nanosecond} {
+		writes, err := propagate(ctx, t, refreshAfter, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, writes)
+	}
 }
 
 // TestRuleStorePG_PropagationStopsWhenTheConfirmWriteFails: a stuck proposal whose quorum
@@ -227,7 +223,7 @@ func TestRuleStorePG_PropagationStopsWhenTheConfirmWriteFails(t *testing.T) {
 	ctx := withTestActionLock(t)
 
 	confirms, err := propagate(ctx, t, time.Hour, errors.New("standby gone"))
-	require.ErrorContains(t, err, "failed to confirm stuck proposal quorum")
+	require.ErrorContains(t, err, "the no-op write to the proposal failed")
 	require.ErrorContains(t, err, "standby gone")
 	assert.Equal(t, 1, confirms)
 }
