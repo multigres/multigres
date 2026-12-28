@@ -17,23 +17,22 @@ package planner
 import (
 	"errors"
 
-	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
-	"github.com/multigres/multigres/go/services/multigateway/handler"
 )
 
 // planPrepareStmt creates a plan for PREPARE name [(types)] AS query.
 // Delegates to conn.Handler().HandleParse at execution time.
-func (p *Planner) planPrepareStmt(sql string, stmt *ast.PrepareStmt) (*engine.Plan, error) {
+func (p *Planner) planPrepareStmt(sql string, stmt *ast.PrepareStmt, opts PlanOptions) (*engine.Plan, error) {
 	innerQuery := engine.ExtractInnerQuery(stmt)
 	if innerQuery == "" {
 		return nil, errors.New("PREPARE: inner query is empty")
 	}
 
 	paramTypes := engine.ExtractParamTypeOids(stmt)
-	prim := engine.NewPreparePrimitive(p.defaultTableGroup, stmt.Name, innerQuery, paramTypes)
+	// The statement is described on the tablegroup of the tables it names.
+	prim := engine.NewPreparePrimitive(p.target(opts).tableGroup, stmt.Name, innerQuery, paramTypes)
 	plan := engine.NewPlan(sql, prim)
 
 	p.logger.Debug("created prepare plan", "name", stmt.Name, "inner_query", innerQuery)
@@ -49,7 +48,12 @@ func (p *Planner) planPrepareStmt(sql string, stmt *ast.PrepareStmt) (*engine.Pl
 // every execution — the pinned/unpinned decision below is therefore safe to
 // bake into the plan (unlike the cacheable SELECT set_config path, which
 // defers it to a SessionStateBranch at execute time).
-func (p *Planner) planExecuteStmt(sql string, stmt *ast.ExecuteStmt, conn *server.Conn, state *handler.MultigatewayConnectionState) (*engine.Plan, error) {
+//
+// It runs on the tablegroup of the tables the prepared body names, which Plan
+// resolved through the session's prepared statement (see targetFor).
+func (p *Planner) planExecuteStmt(sql string, stmt *ast.ExecuteStmt, conn *server.Conn, opts PlanOptions) (*engine.Plan, error) {
+	state := opts.State
+	target := p.target(opts)
 	var execInfo engine.PlanExecInfo
 	var setConfigs []engine.SQLPreparedSetConfig
 	var bodyOverride ast.Stmt
@@ -75,14 +79,14 @@ func (p *Planner) planExecuteStmt(sql string, stmt *ast.ExecuteStmt, conn *serve
 		// value: the wrapped-EXECUTE unwrapper's Route has no session-state
 		// channel, so it refuses such a body outright rather than reverting a
 		// value it cannot track (see tryUnwrapWrappedExecute).
-		pinned := sessionPinned(conn, state, p.defaultTableGroup, constants.DefaultShard) ||
+		pinned := sessionPinned(conn, state, target.tableGroup, target.shard) ||
 			engine.StatementReservesBackend(execInfo)
 		if !pinned {
 			bodyOverride = rewriteSetConfigToRevert(psi.AstStmt())
 		}
 	}
 
-	prim := engine.NewExecutePrimitive(p.defaultTableGroup, stmt, setConfigs, bodyOverride)
+	prim := engine.NewExecutePrimitive(target.tableGroup, stmt, setConfigs, bodyOverride)
 	plan := engine.NewPlan(sql, prim)
 	plan.ExecInfo = execInfo
 

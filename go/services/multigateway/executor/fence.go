@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
+	"github.com/multigres/multigres/go/services/multigateway/planner"
 	"github.com/multigres/multigres/go/services/multigateway/schemacache"
 )
 
@@ -59,9 +60,10 @@ import (
 // only part of the way is refused again, and the next wait is for one past it.
 
 // Catalog is what the executor reads of the sharding catalog: each
-// database's current DatabaseSchema, whose snapshot a plan records the
-// plan_epoch of, the waits of a refused statement, and when a plan_epoch
-// changes. It is the gateway's schema catalog cache (schemacache.Cache).
+// database's current DatabaseSchema, whose snapshot a statement is routed
+// against and a plan records the plan_epoch of, the waits of a refused
+// statement, and when a plan_epoch changes. It is the gateway's schema catalog
+// cache (schemacache.Cache).
 type Catalog interface {
 	// Database returns the database's current schema and sharding catalog
 	// snapshot. It fetches nothing, and fails while the database's snapshot
@@ -84,18 +86,59 @@ type Catalog interface {
 	OnPlanEpochChange(f func())
 }
 
-// currentPlanEpoch is the plan_epoch a plan of a statement on database built
-// now records: that of the database's current DatabaseSchema, 0 (no claim)
-// when it is not loaded yet or the executor has no catalog (minigres).
-func (e *Executor) currentPlanEpoch(database string) int64 {
+// routing is what a statement of the session is routed against now: the
+// sharding catalog snapshot of the database's current DatabaseSchema, read
+// once here so that the tables the statement names, the plan cache and the
+// plan_epoch its pooler calls claim all come from the same snapshot, and the
+// session's search path.
+//
+// A gateway without a catalog (a single pooler, minigres) has one tablegroup:
+// there is no snapshot, every statement goes to it, and plans record
+// plan_epoch 0 (no claim).
+//
+// A gateway with a catalog does not route a statement before it has the
+// database's first snapshot: until then it cannot tell where the statement's
+// tables are, and a guess of the default tablegroup would run a statement for
+// a table placed elsewhere on the wrong shard, with no plan_epoch for the
+// pooler to refuse. The statement waits for the snapshot, for at most the
+// fence window, and is refused with MTF04 when it does not arrive.
+func (e *Executor) routing(ctx context.Context, conn *server.Conn, state *handler.MultigatewayConnectionState) (planner.Routing, error) {
 	if e.catalog == nil {
-		return 0
+		return planner.Routing{}, nil
+	}
+	database := conn.Database()
+	schema, err := e.catalog.Database(database)
+	if err != nil {
+		if schema, err = e.waitForFirstSnapshot(ctx, database); err != nil {
+			return planner.Routing{}, err
+		}
+	}
+	routing := planner.Routing{Snapshot: schema.Sharding()}
+	if !routing.SingleDestination() {
+		// Otherwise no name is resolved, and the search path is not worked out.
+		routing.SearchPath = planner.EffectiveSearchPath(conn.User(), state)
+	}
+	return routing, nil
+}
+
+// waitForFirstSnapshot waits until the catalog has loaded database's first
+// snapshot, for at most the fence window, and returns the database's schema.
+// It returns MTF04 when the window ends first, and ctx's error when ctx does.
+func (e *Executor) waitForFirstSnapshot(ctx context.Context, database string) (*schemacache.DatabaseSchema, error) {
+	if e.fenceWaitWindow > 0 {
+		waitCtx, cancel := context.WithTimeout(ctx, e.fenceWaitWindow)
+		defer cancel()
+		// A catalog's plan_epoch starts at 1, so this is its first snapshot.
+		werr := e.catalog.WaitForPlanEpoch(waitCtx, database, 1)
+		if ctx.Err() != nil {
+			return nil, mterrors.FromContext(ctx, werr)
+		}
 	}
 	schema, err := e.catalog.Database(database)
 	if err != nil {
-		return 0
+		return nil, mterrors.MTF04.New(database)
 	}
-	return schema.Version().PlanEpoch
+	return schema, nil
 }
 
 // refusedBeforeRunning reports whether err is a pooler's refusal of a call

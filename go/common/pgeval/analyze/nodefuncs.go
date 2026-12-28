@@ -359,9 +359,87 @@ func walkExpr(node ast.Node, fn func(ast.Node) bool) bool {
 		return walkExpr(n.Arg, fn)
 	case *ast.CoerceToDomain:
 		return walkExpr(n.Arg, fn)
+	case *ast.TargetEntry: // nodeFuncs.c:2388
+		return walkExpr(n.Expr, fn)
+	case *ast.FromExpr: // nodeFuncs.c:2528
+		return list(n.Fromlist) && walkExpr(n.Quals, fn)
 	}
 	pgerror.Elogf("unrecognized node type: %s", nodeTypeName(node))
 	return false
+}
+
+// queryTreeWalker walks the expression trees of a Query -
+// nodeFuncs.c:2686 (query_tree_walker_impl), with the flags (QTW_*) all
+// clear, the only way analysis calls it. It follows this package's walker
+// convention rather than upstream's: walker returns false to stop the walk,
+// and queryTreeWalker returns false when it was stopped.
+//
+// We don't walk any utilityStmt here.
+func queryTreeWalker(query *ast.Query, walker func(ast.Node) bool) bool {
+	walkList := func(l *ast.NodeList) bool {
+		if l == nil {
+			return true
+		}
+		for _, item := range l.Items {
+			if !walkExpr(item, walker) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, tle := range query.TargetList {
+		if !walkExpr(tle, walker) {
+			return false
+		}
+	}
+	if !walkList(query.WithCheckOptions) {
+		return false
+	}
+	if query.OnConflict != nil && !walkExpr(query.OnConflict, walker) {
+		return false
+	}
+	if !walkList(query.MergeActionList) {
+		return false
+	}
+	if !walkExpr(query.MergeJoinCondition, walker) {
+		return false
+	}
+	for _, tle := range query.ReturningList {
+		if !walkExpr(tle, walker) {
+			return false
+		}
+	}
+	if query.Jointree != nil && !walkExpr(query.Jointree, walker) {
+		return false
+	}
+	if !walkExpr(query.SetOperations, walker) ||
+		!walkExpr(query.HavingQual, walker) ||
+		!walkExpr(query.LimitOffset, walker) ||
+		!walkExpr(query.LimitCount, walker) {
+		return false
+	}
+
+	// Without QTW_EXAMINE_SORTGROUP the SortGroupClause lists are not
+	// walked, but we need to walk the expressions under WindowClause nodes
+	// even if we're not interested in SortGroupClause nodes.
+	for _, wc := range query.WindowClause {
+		if !walkExpr(wc.StartOffset, walker) || !walkExpr(wc.EndOffset, walker) {
+			return false
+		}
+	}
+
+	// groupingSets and rowMarks are not walked: they hold only
+	// ressortgrouprefs and rangetable indexes.
+
+	// The CTE list and the range table are walked upstream unless
+	// QTW_IGNORE_CTE_SUBQUERIES / QTW_IGNORE_RANGE_TABLE is set; walking
+	// them (range_table_walker) is not ported, and analysis produces
+	// neither yet.
+	if len(query.CteList) > 0 || len(query.Rtable) > 0 {
+		pgerror.Elogf("query_tree_walker over a CTE list or range table is not ported")
+	}
+	return true
 }
 
 // applyRelabelType relabels arg to the given type, folding stacked
@@ -410,6 +488,15 @@ func expression(n ast.Node) ast.Expression {
 		pgerror.Elogf("unrecognized node type: %s", nodeTypeName(n))
 	}
 	return e
+}
+
+// llast returns the last item of a list - pg_list.h:198, or nil for an
+// empty list.
+func llast(l *ast.NodeList) ast.Node {
+	if l == nil || len(l.Items) == 0 {
+		return nil
+	}
+	return l.Items[len(l.Items)-1]
 }
 
 // nodeTypeName names a node kind for internal errors, e.g. "ColumnRef".
