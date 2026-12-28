@@ -15,7 +15,6 @@
 package planner
 
 import (
-	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
@@ -27,7 +26,13 @@ import (
 func (p *Planner) planCopyStmt(
 	sql string,
 	stmt *ast.CopyStmt,
+	opts PlanOptions,
 ) (*engine.Plan, error) {
+	// COPY runs on the tablegroup of the table it names, or of the tables its
+	// query names. CopyStatement takes only the tablegroup: a tablegroup a
+	// statement is routed to has one shard, which is named 0-inf.
+	target := p.target(opts)
+
 	// SECURITY: Reject COPY FROM/TO PROGRAM (arbitrary command execution)
 	if stmt.IsProgram {
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSFeatureNotSupported,
@@ -41,9 +46,9 @@ func (p *Planner) planCopyStmt(
 			// COPY FROM STDIN - requires CopyStatement primitive (streaming)
 			p.logger.Debug("planning COPY FROM STDIN command",
 				"query", sql,
-				"tablegroup", p.defaultTableGroup)
+				"tablegroup", target.tableGroup)
 
-			copyPrimitive := engine.NewCopyStatement(p.defaultTableGroup, sql, stmt)
+			copyPrimitive := engine.NewCopyStatement(target.tableGroup, sql, stmt)
 			plan := engine.NewPlan(sql, copyPrimitive)
 			p.logger.Debug("created COPY FROM STDIN plan", "plan", plan.String())
 			return plan, nil
@@ -55,9 +60,9 @@ func (p *Planner) planCopyStmt(
 			p.logger.Debug("planning COPY FROM file command (pass-through)",
 				"query", sql,
 				"file", stmt.Filename,
-				"tablegroup", p.defaultTableGroup)
+				"tablegroup", target.tableGroup)
 
-			route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, nil)
+			route := engine.NewRoute(target.tableGroup, target.shard, sql, nil)
 			plan := engine.NewPlan(sql, route)
 			p.logger.Debug("created COPY FROM file plan (pass-through)", "plan", plan.String())
 			return plan, nil
@@ -71,9 +76,9 @@ func (p *Planner) planCopyStmt(
 		// dispatches on stmt.IsFrom internally.
 		p.logger.Debug("planning COPY TO STDOUT command",
 			"query", sql,
-			"tablegroup", p.defaultTableGroup)
+			"tablegroup", target.tableGroup)
 
-		copyPrimitive := engine.NewCopyStatement(p.defaultTableGroup, sql, stmt)
+		copyPrimitive := engine.NewCopyStatement(target.tableGroup, sql, stmt)
 		plan := engine.NewPlan(sql, copyPrimitive)
 		p.logger.Debug("created COPY TO STDOUT plan", "plan", plan.String())
 		return plan, nil
@@ -85,9 +90,9 @@ func (p *Planner) planCopyStmt(
 	p.logger.Debug("planning COPY TO file command (pass-through)",
 		"query", sql,
 		"file", stmt.Filename,
-		"tablegroup", p.defaultTableGroup)
+		"tablegroup", target.tableGroup)
 
-	route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, nil)
+	route := engine.NewRoute(target.tableGroup, target.shard, sql, nil)
 	plan := engine.NewPlan(sql, route)
 	p.logger.Debug("created COPY TO file plan (pass-through)", "plan", plan.String())
 	return plan, nil

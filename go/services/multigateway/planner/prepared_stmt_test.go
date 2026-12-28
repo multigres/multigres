@@ -48,6 +48,8 @@ type mockIExecute struct {
 	// describeErr, when set, is returned by Describe — used to exercise the
 	// eager-Describe-at-PREPARE error path.
 	describeErr error
+	// describeTargets records the tablegroup of every Describe call.
+	describeTargets []string
 }
 
 // streamExecuteCall records the observable arguments of a StreamExecute call.
@@ -67,7 +69,8 @@ func (m *mockIExecute) PortalStreamExecute(ctx context.Context, _, _ string, _ *
 	return callback(ctx, &sqltypes.Result{CommandTag: "SELECT 1", Rows: []*sqltypes.Row{{Values: []sqltypes.Value{[]byte("1")}}}})
 }
 
-func (m *mockIExecute) Describe(context.Context, string, string, *server.Conn, *handler.MultigatewayConnectionState, *preparedstatement.PortalInfo, *preparedstatement.PreparedStatementInfo) (*query.StatementDescription, error) {
+func (m *mockIExecute) Describe(_ context.Context, tableGroup, _ string, _ *server.Conn, _ *handler.MultigatewayConnectionState, _ *preparedstatement.PortalInfo, _ *preparedstatement.PreparedStatementInfo) (*query.StatementDescription, error) {
+	m.describeTargets = append(m.describeTargets, tableGroup)
 	if m.describeErr != nil {
 		return nil, m.describeErr
 	}
@@ -446,7 +449,7 @@ func TestPlanExecuteStmtRechecksPreparedBody(t *testing.T) {
 	require.NoError(t, s.conn.Conn.Handler().HandleParse(context.Background(), s.conn.Conn, "bad", "SELECT pg_read_file('/tmp/x')", nil))
 
 	stmt := parseOne(t, "EXECUTE bad").(*ast.ExecuteStmt)
-	_, err := s.p.planExecuteStmt("EXECUTE bad", stmt, s.conn.Conn, nil)
+	_, err := s.p.planExecuteStmt("EXECUTE bad", stmt, s.conn.Conn, PlanOptions{})
 	require.ErrorContains(t, err, "pg_read_file is not supported")
 }
 

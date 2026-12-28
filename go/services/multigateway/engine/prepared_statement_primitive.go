@@ -27,6 +27,7 @@ import (
 	"github.com/multigres/multigres/go/common/pgsettings"
 	"github.com/multigres/multigres/go/common/preparedstatement"
 	"github.com/multigres/multigres/go/common/sqltypes"
+	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
 )
 
@@ -164,7 +165,7 @@ func (p *PreparedStatementPrimitive) StreamExecute(
 ) error {
 	switch p.kind {
 	case preparedStmtPrepare:
-		return p.executePrepare(ctx, exec, conn, state, callback)
+		return p.executePrepare(ctx, exec, conn, state, info, callback)
 	case preparedStmtExecute:
 		return p.executeExecute(ctx, exec, conn, state, nil, info, callback)
 	case preparedStmtDeallocate:
@@ -197,6 +198,7 @@ func (p *PreparedStatementPrimitive) executePrepare(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
 	if conn.Handler().GetPreparedStatementInfo(conn.ConnectionID(), p.stmtName) != nil {
@@ -215,7 +217,13 @@ func (p *PreparedStatementPrimitive) executePrepare(
 	// empty/comment-only statements, which have no body to describe.
 	psi := conn.Handler().GetPreparedStatementInfo(conn.ConnectionID(), p.stmtName)
 	if psi != nil && !psi.IsEmpty() {
-		desc, err := exec.Describe(ctx, p.tableGroup, constants.DefaultShard, conn, state, nil, psi)
+		// Inside a transaction the statement is described where the
+		// transaction runs, or refused, as its EXECUTE will be.
+		var desc *query.StatementDescription
+		tableGroup, shard, err := TransactionTarget(conn, state, p.tableGroup, constants.DefaultShard, info.BoundTarget)
+		if err == nil {
+			desc, err = exec.Describe(ctx, tableGroup, shard, conn, state, nil, psi)
+		}
 		if err != nil {
 			// PostgreSQL leaves no statement registered when PREPARE fails
 			// analysis. HandleClose 'S' silently removes the mapping we just added.
@@ -298,6 +306,7 @@ func (p *PreparedStatementPrimitive) prepareSetConfigTracking(
 			return nil, info, err
 		}
 		if !resolved.shouldTrack {
+			noteUntrackedLocalSetting(conn, state, resolved)
 			continue
 		}
 		if resolved.isReset {
@@ -349,7 +358,7 @@ func (p *PreparedStatementPrimitive) resolvePreparedSetConfig(sc SQLPreparedSetC
 	}
 
 	if isLocal && !handler.IsGatewayManagedVariable(sc.Name) {
-		return resolvedSetConfig{shouldTrack: false}, nil
+		return resolvedSetConfig{name: sc.Name, isLocal: true, shouldTrack: false}, nil
 	}
 
 	if valueIsNull {
