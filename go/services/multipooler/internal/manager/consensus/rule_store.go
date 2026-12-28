@@ -837,9 +837,10 @@ func (rs *ruleStore) maybeFinalizeStuckProposal(
 		promoted = true
 	}
 
-	// After a promotion, standbys reconnect only once they get SetPrimary. This no-op write
-	// just waits for them; decideProposalOnceDurable checks what they hold. Waiting longer in
-	// that check (awaitFlushed) might do instead, and wouldn't keep the row lock on a timeout.
+	// After a promotion, standbys reconnect only once they get SetPrimary. Writing a proposal
+	// normally waits for them, but this one is already written, so a no-op write waits instead.
+	// decideProposalOnceDurable then checks what they hold. Waiting longer in that check
+	// (awaitFlushed) might do instead, and wouldn't keep the row lock on a timeout.
 	if err := rs.writeAndAwaitQuorum(lockedCtx, stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm()); err != nil {
 		return nil, false, fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
 	}
