@@ -1743,6 +1743,9 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide the stuck rule proposal, will retry", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			return nil
 		}
+		// TODO: a promotion that timed out marked this leader as resigned, and nothing here
+		// clears that. It would go away if "prefers not to lead" were kept apart from "is not
+		// leading".
 		pm.updateSlotsForDecidedCohort(ctx)
 
 	case remedialActionMarkRewindReady:

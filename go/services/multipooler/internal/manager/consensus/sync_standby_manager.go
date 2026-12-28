@@ -71,6 +71,8 @@ type SyncStandbyManager interface {
 	//
 	// It trusts what synchronous replication trusts: that application_name identifies
 	// a standby, and that a standby stops replicating before it promises a new term.
+	// A standby whose WAL diverged doesn't count, unless it diverged on a timeline with
+	// the same number as this primary's.
 	CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
 }
 
@@ -272,7 +274,10 @@ func (w standbyWAL) shortfall() string {
 	case !w.flushed:
 		return "has flushed only up to " + *w.flushLSN
 	// flush_lsn is only a position: a standby whose WAL diverged before this primary's
-	// timeline began reports the end of its own WAL. What it was sent stops at the fork.
+	// timeline began reports the end of its own WAL. What it was sent stops at the fork,
+	// unless both servers' promotions picked the same timeline number: PostgreSQL then sees
+	// no fork, and this doesn't either.
+	// TODO: tell those apart, for example by making timeline numbers unique.
 	case !w.sent:
 		return "has flushed up to " + *w.flushLSN + " but was not sent that WAL, so its own may have diverged"
 	}

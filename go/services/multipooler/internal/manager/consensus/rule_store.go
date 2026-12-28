@@ -249,7 +249,8 @@ func (rs *ruleStore) AwaitProposalDurable(ctx context.Context) error {
 //
 // Unlike a promotion (confirmProposalQuorum), it makes no extra commit first. That would add
 // little evidence: a COMMIT trusts the same flush positions as CheckFlushed, which also
-// requires that each standby was sent the WAL, so that a diverged one doesn't count.
+// requires that each standby was sent the WAL, so that one that
+// diverged on another timeline doesn't count.
 func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
@@ -265,6 +266,9 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
+	// TODO: consider a quorum-acked heartbeat before the decision. Without a proof here, the
+	// newest one can be older than the orchestrator's staleness bound, and it could then
+	// replace this leader until the heartbeat writer catches up.
 	if _, err := rs.decideAsProposed(ctx, pos.GetPosition().GetProposal(), policy, nil); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
