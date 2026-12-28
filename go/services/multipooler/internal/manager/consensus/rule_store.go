@@ -71,11 +71,11 @@ type RuleStorer interface {
 	// action lock.
 	ReconcileGUC(ctx context.Context, inRecovery bool) error
 
-	// AwaitProposalDurable waits briefly (proposalDurableCheckTimeout) for a quorum to
-	// hold the WAL of the outstanding proposal, and fails saying what is missing if none
-	// does. If the rule is already decided it returns nil at once. Only meaningful on
-	// the primary that wrote the proposal. Safe to call without the action lock.
-	AwaitProposalDurable(ctx context.Context) error
+	// CheckProposalDurable returns nil if a quorum holds the WAL of the outstanding
+	// proposal, or if the rule is already decided, and otherwise an error saying what is
+	// missing. It looks once and does not wait. Only meaningful on the primary that wrote
+	// the proposal. Safe to call without the action lock.
+	CheckProposalDurable(ctx context.Context) error
 
 	// DecideStuckProposal decides the current proposal exactly as it stands, if a
 	// quorum holds its WAL, waiting for one for up to proposalFlushTimeout. It does
@@ -118,7 +118,7 @@ type ruleStore struct {
 	mu      sync.Mutex
 	lastPos *clustermetadatapb.PoolerPosition // updated on every ObservePosition / UpdateRule
 
-	// The proposal awaitProposalFlushed last waited for, and the position it waited for.
+	// The proposal positionPastProposal was last asked about, and what it returned.
 	awaitedProposal ruleNumber
 	awaitedLSN      pgutil.LSN
 }
@@ -222,12 +222,8 @@ func (rs *ruleStore) ReconcileGUC(ctx context.Context, inRecovery bool) error {
 	return rs.syncStandby.SetPolicy(lockedCtx, policy)
 }
 
-// proposalDurableCheckTimeout bounds AwaitProposalDurable. Standbys that are keeping up
-// reach a position within milliseconds; ones that aren't are asked again later.
-const proposalDurableCheckTimeout = 200 * time.Millisecond
-
-// AwaitProposalDurable implements RuleStorer.
-func (rs *ruleStore) AwaitProposalDurable(ctx context.Context) error {
+// CheckProposalDurable implements RuleStorer.
+func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 	pos, err := rs.ObservePosition(ctx)
 	if err != nil {
 		return err
@@ -239,10 +235,12 @@ func (rs *ruleStore) AwaitProposalDurable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, proposalDurableCheckTimeout)
-	defer cancel()
 	number := pos.GetPosition().GetProposal().GetRuleNumber()
-	return rs.awaitProposalFlushed(ctx, policy, ruleNumber{number.GetCoordinatorTerm(), number.GetLeaderSubterm()})
+	lsn, err := rs.positionPastProposal(ctx, ruleNumber{number.GetCoordinatorTerm(), number.GetLeaderSubterm()})
+	if err != nil {
+		return err
+	}
+	return rs.syncStandby.CheckFlushed(ctx, policy, lsn)
 }
 
 // DecideStuckProposal implements RuleStorer. The proposal's WAL is already written, so
@@ -1500,55 +1498,71 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 }
 
 // awaitProposalFlushed returns nil once enough standbys to satisfy policy have flushed
-// the proposal this primary has committed. The caller has seen that commit return or read
-// the proposal back, so the primary's flushed position, read here, is past it.
+// the proposal this primary has committed.
 //
-// It waits because that position can also be past other sessions' newer WAL. Later calls
-// for the same proposal wait for the same position, so standbys that lag on a busy primary
-// still get there. When the commit really was acknowledged, the wait lasts about as long
-// as one more acknowledgement.
+// It waits because the position it asks about can be past other sessions' newer WAL too.
+// When the commit really was acknowledged, the wait lasts about as long as one more
+// acknowledgement.
 //
 // TODO: also notice the warning PostgreSQL sends when a COMMIT's wait for the standbys was
 // cancelled. It arrives after the command tag, and the client's QueryArgs drops it there.
 func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.PolicyWithCohort, proposal ruleNumber) error {
 	ctx, cancel := context.WithTimeout(ctx, rs.proposalFlushTimeout)
 	defer cancel()
-	result, err := rs.queryService.QueryAdmin(ctx, "SELECT pg_current_wal_flush_lsn()::text")
+	lsn, err := rs.positionPastProposal(ctx, proposal)
 	if err != nil {
-		return mterrors.Wrap(err, "failed to read the flushed WAL position")
+		return err
 	}
-	var raw string
-	if err := executor.ScanSingleRow(result, &raw); err != nil {
-		return mterrors.Wrap(err, "failed to read the flushed WAL position")
-	}
-	lsn, err := pgutil.ParseLSN(raw)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to parse the flushed WAL position")
-	}
-	lsn = rs.earliestPositionPast(proposal, lsn)
+	var shortfall error // what the standbys last lacked
 	for {
 		err := rs.syncStandby.CheckFlushed(ctx, policy, lsn)
-		if err == nil || mterrors.Code(err) != mtrpcpb.Code_FAILED_PRECONDITION {
+		switch {
+		case err == nil:
+			return nil
+		case mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION:
+			shortfall = err
+		case shortfall != nil && ctx.Err() != nil:
+			return shortfall // time ran out during the query; say why it was waiting
+		default:
 			return err
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return shortfall
 		case <-time.After(proposalFlushCheckInterval):
 		}
 	}
 }
 
-// earliestPositionPast returns the earliest position known to be past the proposal's WAL:
-// flushed, just read, or the one an earlier call returned for the same proposal. That one
-// can be later than flushed if this server was rewound in between.
-func (rs *ruleStore) earliestPositionPast(proposal ruleNumber, flushed pgutil.LSN) pgutil.LSN {
+// positionPastProposal returns a flushed WAL position past the proposal's own WAL. The
+// caller has seen the proposal's commit return or read the proposal back, so the primary's
+// flushed position is past it.
+//
+// Later calls for the same proposal return the same position, so that standbys which lag
+// on a busy primary reach it. The flushed position can be the earlier one, if this server
+// was rewound in between.
+func (rs *ruleStore) positionPastProposal(ctx context.Context, proposal ruleNumber) (pgutil.LSN, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
+	defer cancel()
+	result, err := rs.queryService.QueryAdmin(ctx, "SELECT pg_current_wal_flush_lsn()::text")
+	if err != nil {
+		return 0, mterrors.Wrap(err, "failed to read the flushed WAL position")
+	}
+	var raw string
+	if err := executor.ScanSingleRow(result, &raw); err != nil {
+		return 0, mterrors.Wrap(err, "failed to read the flushed WAL position")
+	}
+	flushed, err := pgutil.ParseLSN(raw)
+	if err != nil {
+		return 0, mterrors.Wrap(err, "failed to parse the flushed WAL position")
+	}
+
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.awaitedProposal != proposal || flushed < rs.awaitedLSN {
 		rs.awaitedProposal, rs.awaitedLSN = proposal, flushed
 	}
-	return rs.awaitedLSN
+	return rs.awaitedLSN, nil
 }
 
 // confirmProposalQuorum performs a no-op write to the stuck proposal's own

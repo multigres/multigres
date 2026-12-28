@@ -15,6 +15,7 @@
 package manager
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -103,7 +104,7 @@ func TestShouldDecideStuckProposal_DecidedRuleCostsNothing(t *testing.T) {
 	}}
 	pm := newStuckProposalTestManager(t, self, frs, 0)
 	assert.False(t, pm.shouldDecideStuckProposal(t.Context(), postgresState{pgMode: pgmode.Primary}, commonconsensus.ConsensusRoleLeader))
-	assert.Zero(t, frs.awaitProposalDurableCalls)
+	assert.Zero(t, frs.checkProposalDurableCalls)
 }
 
 func TestTakeRemedialAction_DecideStuckProposal(t *testing.T) {
@@ -150,4 +151,60 @@ func TestTakeRemedialAction_DecideStuckProposalUpdatesSlots(t *testing.T) {
 	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary}))
 	assert.True(t, frs.decideStuckProposalCalled)
 	assert.NoError(t, m.ExpectationsWereMet())
+}
+
+// TestShouldDecideStuckProposal_LaterTermPromised: a leader that promised a later term must
+// not finish a rule it gave up, even while its role still says leader.
+func TestShouldDecideStuckProposal_LaterTermPromised(t *testing.T) {
+	self := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
+	rule := func(subterm int64) *clustermetadatapb.ShardRule {
+		return &clustermetadatapb.ShardRule{
+			RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5, LeaderSubterm: subterm},
+			LeaderId:   self, CohortMembers: []*clustermetadatapb.ID{self},
+		}
+	}
+	frs := &fakeRuleStore{stuckProposalHasQuorum: true, pos: &clustermetadatapb.PoolerPosition{
+		Position: &clustermetadatapb.RulePosition{Decision: rule(0), Proposal: rule(1)},
+	}}
+	pm := newStuckProposalTestManager(t, self, frs, 6)
+	assert.False(t, pm.shouldDecideStuckProposal(t.Context(), postgresState{pgMode: pgmode.Primary}, commonconsensus.ConsensusRoleLeader))
+	assert.Zero(t, frs.checkProposalDurableCalls)
+}
+
+// TestTakeRemedialAction_DecideStuckProposalFails: an undecided rule leaves the slots alone,
+// and the next tick tries again.
+func TestTakeRemedialAction_DecideStuckProposalFails(t *testing.T) {
+	m := mock.NewQueryService() // any slot query would fail the test
+	frs := &fakeRuleStore{decideStuckProposalErr: errors.New("no quorum")}
+	pm, _ := setupManagerWithMockDB(t, m, frs)
+	enableSlotBasedReplication(pm)
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+
+	before := m.AdminQueryCount()
+	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary}))
+	assert.True(t, frs.decideStuckProposalCalled)
+	assert.Equal(t, before, m.AdminQueryCount(), "no slot update")
+}
+
+// TestUpdateSlotsForDecidedCohort_KeepsGoing: the rule is decided whatever happens to the
+// slots, so failing to create one doesn't stop the list from being updated.
+func TestUpdateSlotsForDecidedCohort_KeepsGoing(t *testing.T) {
+	self := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
+	replica := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-a"}
+	frs := &fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+		Decision: &clustermetadatapb.ShardRule{
+			RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5}, LeaderId: self,
+			CohortMembers: []*clustermetadatapb.ID{self, replica},
+		},
+	}}}
+	m := mock.NewQueryService()
+	m.AddQueryPatternOnceWithError("SELECT EXISTS", errors.New("boom"))
+	m.AddQueryPatternOnceWithError("ALTER SYSTEM SET synchronized_standby_slots", errors.New("boom"))
+	pm, _ := setupManagerWithMockDB(t, m, frs)
+	enableSlotBasedReplication(pm)
+
+	pm.updateSlotsForDecidedCohort(t.Context())
+	assert.NoError(t, m.ExpectationsWereMet(), "both were tried")
 }

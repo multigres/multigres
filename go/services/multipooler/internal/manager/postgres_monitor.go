@@ -1255,7 +1255,7 @@ func (pm *MultipoolerManager) shouldDecideStuckProposal(ctx context.Context, sta
 	if commonconsensus.IsRuleRevoked(position, status.GetTermRevocation()) {
 		return false
 	}
-	if err := pm.consensusMgr.Rules().AwaitProposalDurable(ctx); err != nil {
+	if err := pm.consensusMgr.Rules().CheckProposalDurable(ctx); err != nil {
 		pm.logger.InfoContext(ctx, "MonitorPostgres: a rule proposal is still undecided", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		return false
 	}

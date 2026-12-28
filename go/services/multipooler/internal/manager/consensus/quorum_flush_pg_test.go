@@ -296,17 +296,17 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), pos.GetPosition().GetProposal().GetRuleNumber().GetLeaderSubterm(), "the proposal is visible")
 	assert.Equal(t, int64(1), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
-	require.ErrorContains(t, rs.AwaitProposalDurable(ctx), "zone1_standby-1 has flushed only up to")
+	require.ErrorContains(t, rs.CheckProposalDurable(ctx), "zone1_standby-1 has flushed only up to")
 	require.ErrorContains(t, rs.DecideStuckProposal(ctx), "stays undecided")
 
 	standby.resume()
-	require.Eventually(t, func() bool { return rs.AwaitProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, rs.DecideStuckProposal(ctx))
 	pos, err = rs.ObservePosition(ctx)
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
 	assert.Equal(t, int64(2), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
-	require.NoError(t, rs.AwaitProposalDurable(ctx), "nothing is outstanding")
+	require.NoError(t, rs.CheckProposalDurable(ctx), "nothing is outstanding")
 	require.NoError(t, rs.DecideStuckProposal(ctx), "deciding a decided rule does nothing")
 	require.NoError(t, update(), "the leader can change the rule again")
 }
@@ -358,17 +358,17 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 		return false
 	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
 	require.ErrorContains(t, updateErr, "stays undecided")
-	require.Error(t, rs.AwaitProposalDurable(ctx), "the standby does not hold the proposal yet")
+	require.Error(t, rs.CheckProposalDurable(ctx), "the standby does not hold the proposal yet")
 
 	// The standby receives the proposal, then falls behind again.
 	proposalFlushed := writeWAL()
 	standby.resume()
-	require.Eventually(t, func() bool { return rs.syncStandby.CheckFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return rs.CheckFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
 	standby.pause()
 	newest := writeWAL()
-	require.Error(t, rs.syncStandby.CheckFlushed(ctx, policy, newest), "the standby trails the newest WAL")
+	require.Error(t, rs.CheckFlushed(ctx, policy, newest), "the standby trails the newest WAL")
 
-	require.NoError(t, rs.AwaitProposalDurable(ctx), "the standby holds the proposal")
+	require.NoError(t, rs.CheckProposalDurable(ctx), "the standby holds the proposal")
 	decided := make(chan error, 1)
 	go func() { decided <- rs.DecideStuckProposal(ctx) }()
 	// The decision's own commit still needs the standby.

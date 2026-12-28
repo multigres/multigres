@@ -22,8 +22,10 @@ import (
 	"time"
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
+	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/tools/pgutil"
 
@@ -783,4 +785,136 @@ func TestConfirmProposalQuorum(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to parse confirmed proposal LSN")
 	})
+}
+
+// flushCheckSSM is a SyncStandbyManager whose CheckFlushed calls check.
+type flushCheckSSM struct {
+	noopSyncStandbyManager
+	check func(ctx context.Context, lsn pgutil.LSN) error
+}
+
+func (s flushCheckSSM) CheckFlushed(ctx context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	return s.check(ctx, lsn)
+}
+
+const flushedPattern = "SELECT pg_current_wal_flush_lsn"
+
+// TestStuckProposal_ReportsWhatItCannotRead: neither the check nor the decision may treat a
+// failed read as "a quorum holds it".
+func TestStuckProposal_ReportsWhatItCannotRead(t *testing.T) {
+	stuck := func() *sqltypes.Result { return mockProposeWriteResult("0/100") }
+	badPolicy := stuck()
+	// A proposal policy that the decision's can't be combined with.
+	badPolicy.Rows[0].Values[14] = []byte("QUORUM_TYPE_UNKNOWN")
+	flushed := func(rows ...[]any) *sqltypes.Result { return mock.MakeQueryResult([]string{"lsn"}, rows) }
+	tests := []struct {
+		name    string
+		prepare func(m *mock.QueryService)
+		want    string
+	}{
+		{"the rule can't be read", func(m *mock.QueryService) {
+			m.AddQueryPatternWithError(readPattern, errors.New("connection reset"))
+		}, "connection reset"},
+		{"the proposal has no usable policy", func(m *mock.QueryService) {
+			m.AddQueryPattern(readPattern, badPolicy)
+		}, "policy"},
+		{"the flushed position can't be read", func(m *mock.QueryService) {
+			m.AddQueryPattern(readPattern, stuck())
+			m.AddQueryPatternWithError(flushedPattern, errors.New("connection reset"))
+		}, "failed to read the flushed WAL position"},
+		{"no flushed position is returned", func(m *mock.QueryService) {
+			m.AddQueryPattern(readPattern, stuck())
+			m.AddQueryPattern(flushedPattern, flushed())
+		}, "failed to read the flushed WAL position"},
+		{"the flushed position is not one", func(m *mock.QueryService) {
+			m.AddQueryPattern(readPattern, stuck())
+			m.AddQueryPattern(flushedPattern, flushed([]any{"nonsense"}))
+		}, "failed to parse the flushed WAL position"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := mock.NewQueryService()
+			tt.prepare(m)
+			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
+			require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), tt.want)
+			require.ErrorContains(t, rs.DecideStuckProposal(withTestActionLock(t)), tt.want)
+		})
+	}
+}
+
+func TestDecideStuckProposal_RequiresActionLock(t *testing.T) {
+	rs := NewRuleStore(slog.New(slog.DiscardHandler), mock.NewQueryService(), noopSyncStandbyManager{})
+	require.ErrorContains(t, rs.DecideStuckProposal(t.Context()), "DecideStuckProposal")
+}
+
+// TestCheckProposalDurable_LooksOnce: the monitor calls it on every tick, so it must not wait.
+func TestCheckProposalDurable_LooksOnce(t *testing.T) {
+	m := mock.NewQueryService()
+	m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
+	m.AddQueryPattern(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
+	looks := 0
+	rs := NewRuleStore(slog.New(slog.DiscardHandler), m, flushCheckSSM{check: func(context.Context, pgutil.LSN) error {
+		looks++
+		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
+	}})
+	require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), "standby is behind")
+	assert.Equal(t, 1, looks)
+}
+
+// TestPositionPastProposal: a proposal keeps the first position, unless the server's WAL now
+// ends before it. Another proposal gets its own.
+func TestPositionPastProposal(t *testing.T) {
+	m := mock.NewQueryService()
+	rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
+	for _, step := range []struct {
+		proposal      ruleNumber
+		flushed, want string
+	}{
+		{ruleNumber{5, 1}, "0/200", "0/200"},
+		{ruleNumber{5, 1}, "0/300", "0/200"},
+		{ruleNumber{5, 1}, "0/150", "0/150"}, // rewound
+		{ruleNumber{5, 2}, "0/400", "0/400"},
+	} {
+		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{step.flushed}}))
+		got, err := rs.positionPastProposal(t.Context(), step.proposal)
+		require.NoError(t, err)
+		assert.Equal(t, step.want, got.String())
+	}
+}
+
+// TestAwaitProposalFlushed_SaysWhatWasMissing: time can run out during a query, whose own
+// error would hide why the proposal was still waiting.
+func TestAwaitProposalFlushed_SaysWhatWasMissing(t *testing.T) {
+	behind := mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
+	for _, tt := range []struct {
+		name  string
+		check func(ctx context.Context, look int) error
+		want  string
+	}{
+		{"time runs out between looks", func(context.Context, int) error { return behind }, "standby is behind"},
+		{"time runs out during a look", func(ctx context.Context, look int) error {
+			if look == 1 {
+				return behind
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}, "standby is behind"},
+		{"a look fails", func(_ context.Context, look int) error {
+			if look == 1 {
+				return behind
+			}
+			return errors.New("connection reset")
+		}, "connection reset"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			looks := 0
+			rs := newMockRuleStore(mock.NewQueryService())
+			rs.proposalFlushTimeout = 50 * time.Millisecond
+			rs.syncStandby = flushCheckSSM{check: func(ctx context.Context, _ pgutil.LSN) error {
+				looks++
+				return tt.check(ctx, looks)
+			}}
+			require.ErrorContains(t, rs.awaitProposalFlushed(t.Context(), commonconsensus.PolicyWithCohort{}, ruleNumber{5, 1}), tt.want)
+		})
+	}
 }
