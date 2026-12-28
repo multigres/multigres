@@ -73,7 +73,8 @@ type RuleStorer interface {
 
 	// CheckProposalDurable returns nil if a quorum holds the WAL of the outstanding
 	// proposal, or if the rule is already decided, and otherwise an error saying what is
-	// missing. It looks once and does not wait. Only meaningful on the primary that wrote
+	// missing. It looks once and does not wait. The first look can fail only because the
+	// standbys are a moment behind, so ask again. Only meaningful on the primary that wrote
 	// the proposal. Safe to call without the action lock.
 	CheckProposalDurable(ctx context.Context) error
 
@@ -118,9 +119,15 @@ type ruleStore struct {
 	mu      sync.Mutex
 	lastPos *clustermetadatapb.PoolerPosition // updated on every ObservePosition / UpdateRule
 
-	// The proposal positionPastProposal was last asked about, and what it returned.
-	awaitedProposal ruleNumber
-	awaitedLSN      pgutil.LSN
+	// The first position seen past an outstanding proposal; nil if none was asked for. See
+	// positionPastProposal.
+	pastProposal *proposalPosition
+}
+
+// proposalPosition is a flushed WAL position past a proposal's own WAL.
+type proposalPosition struct {
+	proposal ruleNumber
+	lsn      pgutil.LSN
 }
 
 // NewRuleStore creates a ruleStore. ssm must not be nil; tests that do not
@@ -252,8 +259,8 @@ func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 //
 // Unlike a promotion (confirmProposalQuorum), it makes no extra commit first. That would add
 // little evidence: a COMMIT trusts the same flush positions as CheckFlushed, which also
-// requires that each standby was sent the WAL, so that one that
-// diverged on another timeline doesn't count.
+// requires that each standby was sent the WAL, so that one that diverged before the
+// proposal doesn't count.
 func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
@@ -1086,6 +1093,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Started, proposeEvent)
 	proposalStartedAt := time.Now()
+	rs.forgetPositionPastProposal()
 	proposalPos, writeErr := rs.writeRuleProposal(ctx, ruleProposalWriteParams{
 		casTerm:          currentTerm,
 		casSubterm:       currentSubterm,
@@ -1500,7 +1508,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 // awaitProposalFlushed returns nil once enough standbys to satisfy policy have flushed
 // the proposal this primary has committed.
 //
-// It waits because the position it asks about can be past other sessions' newer WAL too.
+// It waits because the position it asks for can also be past other sessions' newer WAL.
 // When the commit really was acknowledged, the wait lasts about as long as one more
 // acknowledgement.
 //
@@ -1538,9 +1546,8 @@ func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.
 // caller has seen the proposal's commit return or read the proposal back, so the primary's
 // flushed position is past it.
 //
-// Later calls for the same proposal return the same position, so that standbys which lag
-// on a busy primary reach it. The flushed position can be the earlier one, if this server
-// was rewound in between.
+// Later calls for the same proposal return the same position, so that lagging standbys can
+// reach it. If this server was rewound and its WAL now ends earlier, that end replaces it.
 func (rs *ruleStore) positionPastProposal(ctx context.Context, proposal ruleNumber) (pgutil.LSN, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
 	defer cancel()
@@ -1559,10 +1566,18 @@ func (rs *ruleStore) positionPastProposal(ctx context.Context, proposal ruleNumb
 
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	if rs.awaitedProposal != proposal || flushed < rs.awaitedLSN {
-		rs.awaitedProposal, rs.awaitedLSN = proposal, flushed
+	if past := rs.pastProposal; past == nil || past.proposal != proposal || flushed < past.lsn {
+		rs.pastProposal = &proposalPosition{proposal: proposal, lsn: flushed}
 	}
-	return rs.awaitedLSN, nil
+	return rs.pastProposal.lsn, nil
+}
+
+// forgetPositionPastProposal is called before a proposal is written: a position from before
+// that write can't be past it, even if its rule number was used before.
+func (rs *ruleStore) forgetPositionPastProposal() {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.pastProposal = nil
 }
 
 // confirmProposalQuorum performs a no-op write to the stuck proposal's own

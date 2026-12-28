@@ -15,6 +15,7 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -120,8 +121,16 @@ func TestTakeRemedialAction_DecideStuckProposal(t *testing.T) {
 }
 
 // TestTakeRemedialAction_DecideStuckProposalUpdatesSlots: the cohort change that left the
-// proposal stuck never got to its slot updates, so deciding it must make them.
+// proposal stuck never got to its slot updates, so deciding it must make them. That includes
+// a decision whose write times out: it can still complete, and then nothing is stuck.
 func TestTakeRemedialAction_DecideStuckProposalUpdatesSlots(t *testing.T) {
+	for name, decideErr := range map[string]error{"decided": nil, "the decision times out": context.DeadlineExceeded} {
+		t.Run(name, func(t *testing.T) { testDecideStuckProposalUpdatesSlots(t, decideErr) })
+	}
+}
+
+func testDecideStuckProposalUpdatesSlots(t *testing.T, decideErr error) {
+	t.Helper()
 	pooler := func(name string) *clustermetadatapb.ID {
 		return &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: name}
 	}
@@ -133,7 +142,7 @@ func TestTakeRemedialAction_DecideStuckProposalUpdatesSlots(t *testing.T) {
 		}
 	}
 	// The stuck proposal removes replica-b.
-	frs := &fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+	frs := &fakeRuleStore{decideStuckProposalErr: decideErr, pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
 		Decision: rule(0, self, pooler("replica-a"), pooler("replica-b")),
 		Proposal: rule(1, self, pooler("replica-a")),
 	}}}
@@ -171,30 +180,13 @@ func TestShouldDecideStuckProposal_LaterTermPromised(t *testing.T) {
 	assert.Zero(t, frs.checkProposalDurableCalls)
 }
 
-// TestTakeRemedialAction_DecideStuckProposalFails: an undecided rule leaves the slots alone,
-// and the next tick tries again.
-func TestTakeRemedialAction_DecideStuckProposalFails(t *testing.T) {
-	m := mock.NewQueryService() // any slot query would fail the test
-	frs := &fakeRuleStore{decideStuckProposalErr: errors.New("no quorum")}
-	pm, _ := setupManagerWithMockDB(t, m, frs)
-	enableSlotBasedReplication(pm)
-	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
-	require.NoError(t, err)
-	defer pm.actionLock.Release(lockCtx)
-
-	before := m.AdminQueryCount()
-	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary}))
-	assert.True(t, frs.decideStuckProposalCalled)
-	assert.Equal(t, before, m.AdminQueryCount(), "no slot update")
-}
-
-// TestUpdateSlotsForDecidedCohort_KeepsGoing: the rule is decided whatever happens to the
-// slots, so failing to create one doesn't stop the list from being updated.
-func TestUpdateSlotsForDecidedCohort_KeepsGoing(t *testing.T) {
+// TestTakeRemedialAction_SlotFailuresDoNotStopTheDecision: slot updates are best-effort, and
+// failing to create one doesn't stop the list from being updated either.
+func TestTakeRemedialAction_SlotFailuresDoNotStopTheDecision(t *testing.T) {
 	self := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
 	replica := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-a"}
 	frs := &fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
-		Decision: &clustermetadatapb.ShardRule{
+		Proposal: &clustermetadatapb.ShardRule{
 			RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5}, LeaderId: self,
 			CohortMembers: []*clustermetadatapb.ID{self, replica},
 		},
@@ -205,6 +197,10 @@ func TestUpdateSlotsForDecidedCohort_KeepsGoing(t *testing.T) {
 	pm, _ := setupManagerWithMockDB(t, m, frs)
 	enableSlotBasedReplication(pm)
 
-	pm.updateSlotsForDecidedCohort(t.Context())
-	assert.NoError(t, m.ExpectationsWereMet(), "both were tried")
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary}))
+	assert.NoError(t, m.ExpectationsWereMet(), "both slot updates were tried")
+	assert.True(t, frs.decideStuckProposalCalled)
 }

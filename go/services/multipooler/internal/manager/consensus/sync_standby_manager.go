@@ -71,8 +71,8 @@ type SyncStandbyManager interface {
 	//
 	// It trusts what synchronous replication trusts: that application_name identifies
 	// a standby, and that a standby stops replicating before it promises a new term.
-	// A standby whose WAL diverged doesn't count, unless it diverged on a timeline with
-	// the same number as this primary's.
+	// A standby whose WAL diverged before lsn doesn't count, unless it did so on a timeline
+	// with the same number as this primary's.
 	CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
 }
 

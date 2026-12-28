@@ -333,12 +333,6 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	rs, _ := newTestRuleStoreWithRealSSM(t, leader)
 	rs.proposalFlushTimeout = 200 * time.Millisecond
 	policy := flushTestPolicy(t, 2, "leader", "standby-1")
-	writeWAL := func() pgutil.LSN {
-		queryText(t, "SELECT pg_logical_emit_message(false, 'test', 'x', true)::text")
-		lsn, err := pgutil.ParseLSN(queryText(t, "SELECT pg_current_wal_flush_lsn()::text"))
-		require.NoError(t, err)
-		return lsn
-	}
 
 	// Leave a proposal undecided: its commit's wait is cancelled while the standby is paused.
 	standby.pause()
@@ -361,11 +355,11 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	require.Error(t, rs.CheckProposalDurable(ctx), "the standby does not hold the proposal yet")
 
 	// The standby receives the proposal, then falls behind again.
-	proposalFlushed := writeWAL()
+	proposalFlushed := writeWAL(t)
 	standby.resume()
 	require.Eventually(t, func() bool { return rs.CheckFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
 	standby.pause()
-	newest := writeWAL()
+	newest := writeWAL(t)
 	require.Error(t, rs.CheckFlushed(ctx, policy, newest), "the standby trails the newest WAL")
 
 	require.NoError(t, rs.CheckProposalDurable(ctx), "the standby holds the proposal")

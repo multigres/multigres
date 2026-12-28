@@ -1256,26 +1256,30 @@ func (pm *MultipoolerManager) shouldDecideStuckProposal(ctx context.Context, sta
 		return false
 	}
 	if err := pm.consensusMgr.Rules().CheckProposalDurable(ctx); err != nil {
-		pm.logger.InfoContext(ctx, "MonitorPostgres: a rule proposal is still undecided", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		pm.logger.InfoContext(ctx, "MonitorPostgres: a rule proposal is still undecided", "rule", stuckRuleNumber(position), "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		return false
 	}
 	return true
 }
 
-// updateSlotsForDecidedCohort makes the slot updates that a timed-out cohort change skipped:
+// stuckRuleNumber formats the number of position's outstanding proposal for a log line.
+func stuckRuleNumber(position *clustermetadatapb.RulePosition) string {
+	return commonconsensus.FormatRuleNumber(position.GetProposal().GetRuleNumber())
+}
+
+// updateSlotsForStuckCohort makes the slot updates that a timed-out cohort change skipped:
 // UpdateConsensusRule makes them only after its rule write returns. Without this,
 // synchronized_standby_slots would still name a removed standby, and logical decoding would
 // wait for it. A stuck promotion set its slots before pg_promote, so this changes nothing
-// for one. Best-effort, as in UpdateConsensusRule: the rule is already decided.
-func (pm *MultipoolerManager) updateSlotsForDecidedCohort(ctx context.Context) {
-	cohort := pm.consensusMgr.Rules().CachedPosition().GetPosition().GetDecision().GetCohortMembers()
+// for one. Best-effort, as in UpdateConsensusRule: it must not hold up the decision.
+func (pm *MultipoolerManager) updateSlotsForStuckCohort(ctx context.Context, cohort []*clustermetadatapb.ID) {
 	// The slots must exist before synchronized_standby_slots names them.
 	if err := pm.ensureFollowerPhysicalSlots(ctx, cohort); err != nil {
-		pm.logger.WarnContext(ctx, "failed to create physical slots after deciding a stuck rule (non-fatal)", "error", err)
+		pm.logger.WarnContext(ctx, "failed to create physical slots for a stuck rule (non-fatal)", "error", err)
 	}
 	// A removed standby's own slot is left to multiorch, which drops it (ReconcileFollowers).
 	if err := pm.setSynchronizedStandbySlots(ctx, cohort); err != nil {
-		pm.logger.WarnContext(ctx, "failed to update synchronized_standby_slots after deciding a stuck rule (non-fatal)", "error", err)
+		pm.logger.WarnContext(ctx, "failed to update synchronized_standby_slots for a stuck rule (non-fatal)", "error", err)
 	}
 }
 
@@ -1738,15 +1742,19 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 
 	case remedialActionDecideStuckProposal:
 		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
-		pm.logger.InfoContext(ctx, "MonitorPostgres: deciding a stuck rule proposal that a quorum holds") //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		position := pm.consensusMgr.Rules().CachedPosition().GetPosition()
+		pm.logger.InfoContext(ctx, "MonitorPostgres: deciding a stuck rule proposal that a quorum holds", "rule", stuckRuleNumber(position)) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		// Before the decision: a quorum holds the proposal, so it can only be decided. If the
+		// decision's write times out here, it can still complete later, and no tick would then
+		// see a stuck rule to update the slots for.
+		pm.updateSlotsForStuckCohort(ctx, commonconsensus.PossiblyUndecidedRule(position).GetCohortMembers())
 		if err := pm.consensusMgr.Rules().DecideStuckProposal(ctx); err != nil {
-			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide the stuck rule proposal, will retry", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide the stuck rule proposal, will retry", "rule", stuckRuleNumber(position), "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 			return nil
 		}
 		// TODO: a promotion that timed out marked this leader as resigned, and nothing here
 		// clears that. It would go away if "prefers not to lead" were kept apart from "is not
 		// leading".
-		pm.updateSlotsForDecidedCohort(ctx)
 
 	case remedialActionMarkRewindReady:
 		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
