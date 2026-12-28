@@ -200,6 +200,20 @@ func truncateIdentifier(ident string, warn bool) string {
 	return ident[:cut]
 }
 
+// DowncaseIdentifier folds an unquoted identifier to lower case as the lexer
+// does: ASCII letters only, as PostgreSQL does in a multibyte encoding. It is
+// for identifiers that reach the gateway outside a statement, such as the
+// names in a search_path value.
+func DowncaseIdentifier(ident string) string {
+	return normalizeIdentifierCase(ident)
+}
+
+// TruncateIdentifier truncates an identifier to NAMEDATALEN-1 bytes at a
+// character boundary, as the lexer does.
+func TruncateIdentifier(ident string) string {
+	return truncateIdentifier(ident, false)
+}
+
 // processIdentifierChar handles character processing for delimited identifiers
 // This consolidates the duplicate line ending normalization logic
 func (l *Lexer) processIdentifierChar(b byte) {

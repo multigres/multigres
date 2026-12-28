@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -246,6 +247,10 @@ func TestSplitSearchPath(t *testing.T) {
 		{`a b`, nil, false},
 		{`"unterminated`, nil, false},
 		{`,a`, nil, false},
+		// Only ASCII letters are folded, as the parser folds an identifier.
+		{`ÜNITS, "Ünits"`, []string{"Ünits", "Ünits"}, true},
+		// Names are truncated to 63 bytes, quoted or not.
+		{strings.Repeat("X", 70) + `, "` + strings.Repeat("Y", 70) + `"`, []string{strings.Repeat("x", 63), strings.Repeat("Y", 63)}, true},
 	}
 	for _, tt := range tests {
 		got, ok := splitSearchPath(tt.value)

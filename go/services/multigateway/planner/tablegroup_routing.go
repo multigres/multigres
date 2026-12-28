@@ -22,6 +22,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/parser"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
@@ -122,9 +123,11 @@ func EffectiveSearchPath(user string, state *handler.MultigatewayConnectionState
 
 // splitSearchPath splits a search_path value into schema names as PostgreSQL
 // does (SplitIdentifierString): names are separated by commas, an unquoted
-// name is folded to lower case, and a quoted name is taken as written with ""
-// standing for one quote. It returns false for a value PostgreSQL would
-// reject. An empty value is an empty path.
+// name is folded to lower case as the parser folds an identifier (ASCII
+// letters only), a quoted name is taken as written with "" standing for one
+// quote, and every name is truncated to PostgreSQL's identifier length. It
+// returns false for a value PostgreSQL would reject. An empty value is an
+// empty path.
 func splitSearchPath(value string) ([]string, bool) {
 	var schemas []string
 	rest := strings.TrimSpace(value)
@@ -156,12 +159,12 @@ func splitSearchPath(value string) ([]string, bool) {
 			if end < 0 {
 				end = len(rest)
 			}
-			name, rest = strings.ToLower(rest[:end]), rest[end:]
+			name, rest = parser.DowncaseIdentifier(rest[:end]), rest[end:]
 		}
 		if name == "" {
 			return nil, false
 		}
-		schemas = append(schemas, name)
+		schemas = append(schemas, parser.TruncateIdentifier(name))
 		rest = strings.TrimSpace(rest)
 		if rest == "" {
 			return schemas, true
