@@ -21,7 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
 // fakeCohortRuleStore is a minimal RuleStorer that only supports CachedPosition,
@@ -49,6 +51,14 @@ func (f *fakeCohortRuleStore) CachedPosition() *clustermetadatapb.PoolerPosition
 func (f *fakeCohortRuleStore) HasInconsistentGUC(context.Context) bool { return false }
 
 func (f *fakeCohortRuleStore) ReconcileGUC(context.Context, bool) error { return nil }
+
+func (f *fakeCohortRuleStore) AwaitProposalDurable(context.Context) error { return nil }
+
+func (f *fakeCohortRuleStore) CheckFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
+	return nil
+}
+
+func (f *fakeCohortRuleStore) DecideStuckProposal(context.Context) error { return nil }
 
 func (f *fakeCohortRuleStore) ClearSyncStandby(context.Context) error { return nil }
 

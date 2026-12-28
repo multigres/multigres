@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 )
 
@@ -135,4 +136,69 @@ func TestRuleTransition_IsRevokedByMatchesIsRuleRevoked(t *testing.T) {
 		})
 	}
 	assert.False(t, NewRuleTransition(&clustermetadatapb.RulePosition{Decision: transitionRule(5, "a")}).IsRevokedBy(nil))
+}
+
+func TestRuleTransition_WritePolicy(t *testing.T) {
+	a, b, c := id("a", "zone1"), id("b", "zone1"), id("c", "zone1")
+	rule := func(term int64, policy *clustermetadatapb.DurabilityPolicy, cohort ...*clustermetadatapb.ID) *clustermetadatapb.ShardRule {
+		r := transitionRule(term, "a")
+		r.DurabilityPolicy, r.CohortMembers = policy, cohort
+		return r
+	}
+	two := topoclient.AtLeastN(2)
+	invalid := &clustermetadatapb.DurabilityPolicy{QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN}
+
+	for _, tt := range []struct {
+		name       string
+		pos        *clustermetadatapb.RulePosition
+		wantCohort []*clustermetadatapb.ID
+		wantErr    string
+	}{
+		{
+			name:       "decided: the decision's own policy",
+			pos:        &clustermetadatapb.RulePosition{Decision: rule(1, two, a, b, c)},
+			wantCohort: []*clustermetadatapb.ID{a, b, c},
+		},
+		{
+			name:       "a member being added does not count yet",
+			pos:        &clustermetadatapb.RulePosition{Decision: rule(1, two, a, b), Proposal: rule(2, two, a, b, c)},
+			wantCohort: []*clustermetadatapb.ID{a, b},
+		},
+		{
+			name:    "no rule at all",
+			pos:     nil,
+			wantErr: "no decision durability policy",
+		},
+		{
+			name:    "invalid decision policy",
+			pos:     &clustermetadatapb.RulePosition{Decision: rule(1, invalid, a, b)},
+			wantErr: "invalid decision durability policy",
+		},
+		{
+			name:    "proposal without a policy",
+			pos:     &clustermetadatapb.RulePosition{Decision: rule(1, two, a, b), Proposal: rule(2, nil, a, b)},
+			wantErr: "no proposal durability policy",
+		},
+		{
+			name:    "invalid proposal policy",
+			pos:     &clustermetadatapb.RulePosition{Decision: rule(1, two, a, b), Proposal: rule(2, invalid, a, b)},
+			wantErr: "invalid proposal durability policy",
+		},
+		{
+			name:    "unsupported change: cohorts where neither contains the other",
+			pos:     &clustermetadatapb.RulePosition{Decision: rule(1, two, a, b), Proposal: rule(2, two, a, c)},
+			wantErr: "computing decision->proposal transition",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewRuleTransition(tt.pos).WritePolicy()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, AtLeastNPolicy{N: 2}, got.Policy)
+			assert.ElementsMatch(t, clusterIDStrings(tt.wantCohort), clusterIDStrings(got.Cohort))
+		})
+	}
 }

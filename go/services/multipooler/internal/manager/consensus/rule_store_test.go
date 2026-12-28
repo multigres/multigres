@@ -35,6 +35,7 @@ import (
 // and a no-op SyncStandbyManager. Most tests don't exercise GUC reconciliation
 // directly, so the noop is sufficient.
 func newMockRuleStore(qs *mock.QueryService) *ruleStore {
+	qs.AddQueryPattern("SELECT pg_current_wal_flush_lsn", mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
 	return NewRuleStore(slog.New(slog.DiscardHandler), qs, noopSyncStandbyManager{})
 }
 

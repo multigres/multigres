@@ -212,6 +212,44 @@ func (cm *ConsensusManager) Promises() *ConsensusPromises { return cm.promises }
 // Rules returns the rule store.
 func (cm *ConsensusManager) Rules() RuleStorer { return cm.rules }
 
+// CheckDurable returns nil if this primary's WAL up to lsn is durable: enough of its
+// standbys are seen holding it. Callers need not know the current rule or its policy.
+// It asks once and does not wait. It uses only the local postgres, and needs no lock.
+//
+// Once it has returned nil for an lsn, every later leader has that WAL too, unless an
+// operator certifies a recovery that loses it.
+//
+// It fails with UNAVAILABLE if the WAL is not known to be durable yet, so ask again. It
+// fails with FAILED_PRECONDITION if this pooler is not its shard's active leader, so ask
+// the leader instead.
+//
+// lsn must have been read since this pooler last became primary. A quorum can hold older
+// WAL without the rule that made this pooler leader, and a later leader could then be
+// chosen without that WAL. The leader's own rule changes since then do not matter.
+func (cm *ConsensusManager) CheckDurable(ctx context.Context, lsn pgutil.LSN) error {
+	if cm.staticLeader {
+		return nil // it has no standbys to wait for
+	}
+	// The promise may be changing. Reading it without the lock is fine: WAL that a quorum
+	// holds stays durable after this pooler is replaced.
+	status, err := cm.InconsistentConsensusStatus(ctx)
+	if err != nil {
+		return mterrors.WithCode(mterrors.Wrap(err, "failed to read the current rule"), mtrpcpb.Code_UNAVAILABLE)
+	}
+	transition := consensus.NewRuleTransition(status.GetCurrentPosition().GetPosition())
+	if !consensus.IsActiveLeader(status) {
+		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "this pooler is not the active leader under its rule %s", transition)
+	}
+	policy, err := transition.WritePolicy()
+	if err != nil {
+		return mterrors.WithCode(mterrors.Wrap(err, "cannot tell which durability policy applies"), mtrpcpb.Code_UNAVAILABLE)
+	}
+	if err := cm.rules.CheckFlushed(ctx, policy, lsn); err != nil {
+		return mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
+	}
+	return nil
+}
+
 // ConsensusStatus builds a ConsensusStatus snapshot using a consistent disk read
 // of the term and a fresh postgres read of the current rule position. The caller
 // must hold the action lock (GetRevocation asserts it). Returns an error if
