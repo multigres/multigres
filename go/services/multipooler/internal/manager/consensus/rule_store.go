@@ -1497,6 +1497,9 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 // It waits because that position can also be past other sessions' newer WAL. The position
 // is read once, so a busy primary doesn't move the target. When the commit really was
 // acknowledged, the wait lasts about as long as one more acknowledgement.
+//
+// TODO: also notice the warning PostgreSQL returns with a COMMIT whose wait for the standbys
+// was cancelled (Result.Notices). Rule writes ignore it today, so nothing logs the cancel.
 func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.PolicyWithCohort) error {
 	ctx, cancel := context.WithTimeout(ctx, rs.proposalFlushTimeout)
 	defer cancel()
