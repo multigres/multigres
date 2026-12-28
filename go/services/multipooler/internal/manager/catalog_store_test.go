@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -446,4 +447,61 @@ func TestGetShardingCatalog_AnswersOnlyWithDurableState(t *testing.T) {
 	resp, err := st.env.pm.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(7), resp.GetRoutingVersion())
+}
+
+// TestCatalogStore_PollExitRace looks for a read left waiting although the
+// standbys hold everything.
+//
+// Two writes end one after the other while a read waits for them. The first
+// write's end starts the poller, which finds the write durable and decides to
+// exit. The poller must stop counting as running under the lock it made that
+// decision with. If it did so later, a second write that ended in between
+// would not start a new poller, and neither would the read if it looked
+// before the flag was cleared: nothing would then ask whether the second
+// write is durable, and nothing would wake the read.
+//
+// It is a stress test: a pass does not prove the absence of the race. With
+// the flag cleared late it failed within 135,000 iterations on every run.
+func TestCatalogStore_PollExitRace(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	var lsn atomic.Uint64
+	lsn.Store(0x100)
+	// The leader's WAL moves on with every look, and the standbys always hold
+	// all of it: every write is durable as soon as anyone asks.
+	st.store.walPosition = func(context.Context) (pgutil.LSN, error) {
+		return pgutil.LSN(lsn.Add(0x10)), nil
+	}
+	st.store.checkDurable = func(context.Context, pgutil.LSN) error { return nil }
+
+	const iterations = 200000
+	const readDeadline = 500 * time.Millisecond
+	sink := 0
+	for i := range iterations {
+		endA := st.store.beginWrite()
+		endB := st.store.beginWrite()
+		read := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(t.Context(), readDeadline)
+			defer cancel()
+			_, err := st.store.awaitDurable(ctx, st.store.beginRead())
+			read <- err
+		}()
+
+		endA(t.Context(), true, 0)
+		// Vary how long after the first write the second one ends.
+		for range i % 400 {
+			sink++
+		}
+		endB(t.Context(), true, 0)
+
+		if err := <-read; err != nil {
+			st.store.mu.Lock()
+			written, durable, polling, writing := st.store.written, st.store.durable, st.store.polling, st.store.writing
+			st.store.mu.Unlock()
+			t.Fatalf("iteration %d: a read waited %v and failed although the standbys hold everything: %v\nstore: written=%s durable=%v polling=%v writing=%d",
+				i, readDeadline, err, written, durable, polling, writing)
+		}
+	}
+	_ = sink
+	t.Logf("no stuck read in %d iterations", iterations)
 }

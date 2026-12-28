@@ -539,18 +539,22 @@ func (c *catalogStore) startPollLocked() {
 // starts it again), and when this pooler no longer leads.
 func (c *catalogStore) poll(ctx context.Context) {
 	backoff := retry.NewExponentialBackoff(catalogCohortRetryBase, catalogCohortRetryMax)
-	defer func() {
+	stop := func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.polling = false
-	}()
+	}
 	for {
 		c.mu.Lock()
 		generation, written, done := c.generation, c.written, c.written == 0 || c.durable
-		c.mu.Unlock()
 		if done {
+			// Cleared under the lock that made the decision: a write that ends
+			// after this sees no poller and starts one.
+			c.polling = false
+			c.mu.Unlock()
 			return
 		}
+		c.mu.Unlock()
 		err := c.checkDurable(ctx, written)
 		if err == nil {
 			c.mu.Lock()
@@ -566,10 +570,12 @@ func (c *catalogStore) poll(ctx context.Context) {
 		// A pooler that no longer leads has no cohort to ask; a read that
 		// still reaches it starts the poll again and fails at its deadline.
 		if mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION {
+			stop()
 			return
 		}
 		select {
 		case <-ctx.Done():
+			stop()
 			return
 		case <-time.After(backoff.NextDelay()):
 		}
