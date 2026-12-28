@@ -156,6 +156,7 @@ func TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
 	assert.Equal(t, int64(4), pos.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
+	assert.Equal(t, "leader-1", pos.GetPosition().GetDecision().GetCoordinatorId().GetName(), "the leader decided it, not a coordinator")
 }
 
 // confirmWriteCounter counts, and can fail, the no-op writes that confirm a proposal's

@@ -276,18 +276,20 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
 		return fmt.Errorf("DecideStuckProposal: failed to set the standby policy: %w", err)
 	}
-	if _, err := rs.decideAsProposed(ctx, pos.GetPosition().GetProposal(), policy); err != nil {
+	// This pooler leads the proposed rule, so it records itself as the one finishing it.
+	proposal := pos.GetPosition().GetProposal()
+	if _, err := rs.decideAsProposed(ctx, proposal, proposal.GetLeaderId(), policy); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
 	return nil
 }
 
-// decideAsProposed decides a stuck proposal with every field as the proposal names it:
-// this decides what was already proposed and writes nothing new.
-func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermetadatapb.ShardRule, policy consensus.PolicyWithCohort) (*clustermetadatapb.PoolerPosition, error) {
+// decideAsProposed decides a stuck proposal without changing the rule it proposes. decidedBy
+// is recorded as the decision's coordinator; rule_history still names who proposed it.
+func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermetadatapb.ShardRule, decidedBy *clustermetadatapb.ID, policy consensus.PolicyWithCohort) (*clustermetadatapb.PoolerPosition, error) {
 	return rs.decideProposalOnceDurable(ctx,
 		proposal.GetRuleNumber().GetCoordinatorTerm(), proposal.GetRuleNumber().GetLeaderSubterm(),
-		topoclient.ClusterIDString(proposal.GetCoordinatorId()), proposal.GetCreationTime().AsTime(),
+		topoclient.ClusterIDString(decidedBy), proposal.GetCreationTime().AsTime(),
 		policy)
 }
 
@@ -845,7 +847,7 @@ func (rs *ruleStore) maybeFinalizeStuckProposal(
 		return nil, false, fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
 	}
 
-	decidedPos, err := rs.decideAsProposed(ctx, stuckProposal, finalizePolicy)
+	decidedPos, err := rs.decideAsProposed(ctx, stuckProposal, update.coordinatorID, finalizePolicy)
 	if err != nil {
 		return nil, false, fmt.Errorf("propagation: failed to finish deciding stuck proposal: %w", err)
 	}
@@ -1138,10 +1140,8 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 // the finalize step of every rule write: UpdateRule calls it immediately
 // after writing the matching proposal in the propose step, passing
 // coordinatorIDStr/createdAt as that same propose write's own fields.
-// Propagation's finalize step also calls it, but to decide the stuck
-// proposal exactly as it already stands — there coordinatorIDStr/createdAt
-// (like leader/cohort/policy) come from the
-// proposal itself, not from whoever is now finalizing it.
+// decideAsProposed also calls it, for a stuck proposal: there createdAt is the
+// proposal's own, and coordinatorIDStr names whoever is now finishing it.
 //
 // policy is the one the proposal's WAL must satisfy. The proposal is not decided unless
 // the standbys are seen to hold that WAL (awaitProposalFlushed).
