@@ -108,16 +108,31 @@ func TestShouldDecideStuckProposal_DecidedRuleCostsNothing(t *testing.T) {
 	assert.Zero(t, frs.checkProposalDurableCalls)
 }
 
+// TestTakeRemedialAction_DecideStuckProposal: orchestrators hear about a decided rule at once,
+// and nothing is announced when the decision failed.
 func TestTakeRemedialAction_DecideStuckProposal(t *testing.T) {
 	self := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "test-pooler"}
-	frs := &fakeRuleStore{}
-	pm := newStuckProposalTestManager(t, self, frs, 0)
-	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
-	require.NoError(t, err)
-	defer pm.actionLock.Release(lockCtx)
+	for name, tt := range map[string]struct {
+		decideErr      error
+		wantBroadcasts int
+	}{
+		"decided":             {wantBroadcasts: 1},
+		"the decision failed": {decideErr: errors.New("boom")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			frs := &fakeRuleStore{decideStuckProposalErr: tt.decideErr}
+			pm := newStuckProposalTestManager(t, self, frs, 0)
+			pm.healthStreamer = newHealthStreamer(pm.logger, self, "default", "0-inf")
+			_, broadcasts := pm.healthStreamer.subscribe()
+			lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+			require.NoError(t, err)
+			defer pm.actionLock.Release(lockCtx)
 
-	_ = pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary})
-	assert.True(t, frs.decideStuckProposalCalled)
+			require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary}))
+			assert.True(t, frs.decideStuckProposalCalled)
+			assert.Len(t, broadcasts, tt.wantBroadcasts)
+		})
+	}
 }
 
 // TestTakeRemedialAction_DecideStuckProposalUpdatesSlots: the cohort change that left the

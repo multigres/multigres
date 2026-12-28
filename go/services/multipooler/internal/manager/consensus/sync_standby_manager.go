@@ -286,6 +286,7 @@ func (w standbyWAL) shortfall() string {
 
 // CheckFlushed implements SyncStandbyManager.
 func (s *postgresqlSyncStandbyManager) CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	// The usual limit here for a quick query to the local postgres.
 	queryCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	result, err := s.qs.QueryAdminArgs(queryCtx, standbyWALSQL, lsn.String())

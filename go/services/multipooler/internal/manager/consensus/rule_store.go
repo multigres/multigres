@@ -1532,6 +1532,8 @@ func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.
 		case shortfall != nil && ctx.Err() != nil:
 			return shortfall // time ran out during the query; say why it was waiting
 		default:
+			// Not retried, even if only the query's own limit ran out: a local query that slow
+			// means postgres is in trouble, and the monitor can finish the rule later.
 			return err
 		}
 		select {
