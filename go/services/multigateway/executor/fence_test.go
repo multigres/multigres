@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -132,6 +133,9 @@ type fakeCatalog struct {
 	// planEpochs is each database's installed plan_epoch; a database
 	// missing from it has no snapshot.
 	planEpochs map[string]int64
+	// catalogs is, for each database setCatalog was called for, what its
+	// snapshots hold besides the default tablegroup (id 1, shard id 1).
+	catalogs map[string]*shardingcatalogpb.Snapshot
 	// epochWaits records the plan_epoch of each WaitForPlanEpoch call.
 	epochWaits []int64
 	// deadlines records the deadline of every wait's context.
@@ -145,8 +149,10 @@ type fakeCatalog struct {
 	onPlanEpochChange func()
 }
 
+// newFakeCatalog returns a catalog that has loaded a snapshot, at plan_epoch
+// 1, of the database of testConn (the empty name), and of no other.
 func newFakeCatalog(fenced bool) *fakeCatalog {
-	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{}}
+	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{"": 1}}
 }
 
 // setPlanEpoch installs a snapshot of database with plan_epoch epoch.
@@ -165,6 +171,18 @@ func (r *fakeCatalog) setPlanEpoch(database string, epoch int64) {
 	r.changed = make(chan struct{})
 }
 
+// setCatalog sets what database's snapshots hold besides the default
+// tablegroup, and installs one at plan_epoch epoch.
+func (r *fakeCatalog) setCatalog(database string, epoch int64, pb *shardingcatalogpb.Snapshot) {
+	r.mu.Lock()
+	if r.catalogs == nil {
+		r.catalogs = map[string]*shardingcatalogpb.Snapshot{}
+	}
+	r.catalogs[database] = pb
+	r.mu.Unlock()
+	r.setPlanEpoch(database, epoch)
+}
+
 func (r *fakeCatalog) OnPlanEpochChange(f func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -174,6 +192,7 @@ func (r *fakeCatalog) OnPlanEpochChange(f func()) {
 func (r *fakeCatalog) Database(name string) (*schemacache.DatabaseSchema, error) {
 	r.mu.Lock()
 	epoch, ok := r.planEpochs[name]
+	pb := proto.CloneOf(r.catalogs[name])
 	after := r.afterDatabase
 	r.mu.Unlock()
 	if after != nil {
@@ -182,13 +201,17 @@ func (r *fakeCatalog) Database(name string) (*schemacache.DatabaseSchema, error)
 	if !ok {
 		return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "the sharding catalog of database %q is not loaded yet", name)
 	}
-	snap, err := shardingcatalog.New(&shardingcatalogpb.Snapshot{
-		PlanEpoch:   epoch,
-		Tablegroups: []*shardingcatalogpb.TableGroup{{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE}},
-		Shards: []*shardingcatalogpb.Shard{{
-			ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
-		}},
+	if pb == nil {
+		pb = &shardingcatalogpb.Snapshot{}
+	}
+	pb.PlanEpoch = epoch
+	pb.Tablegroups = append(pb.Tablegroups, &shardingcatalogpb.TableGroup{
+		TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE,
 	})
+	pb.Shards = append(pb.Shards, &shardingcatalogpb.Shard{
+		ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE,
+	})
+	snap, err := shardingcatalog.New(pb)
 	if err != nil {
 		return nil, err
 	}

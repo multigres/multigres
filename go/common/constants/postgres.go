@@ -131,6 +131,11 @@ const (
 	// name, and the sidecar tables the multipooler maintains.
 	MultigresSchema = "multigres"
 
+	// DefaultSearchPath is PostgreSQL's built-in value of search_path: the one
+	// a session has when no startup parameter, SET, role or database setting,
+	// or postgresql.conf gives it another.
+	DefaultSearchPath = `"$user", public`
+
 	// MultigresMarkerDirectory is the name of the directory used by pgctld to
 	// mark a PostgreSQL data directory as managed by pgctld. This is also where
 	// all marker files are stored, such as the file indicating that the cluster
