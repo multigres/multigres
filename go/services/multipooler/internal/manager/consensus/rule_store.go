@@ -246,6 +246,10 @@ func (rs *ruleStore) AwaitProposalDurable(ctx context.Context) error {
 // The row doesn't say whether the proposal was externally certified, so this asks for the
 // combined policy, which such a proposal may never meet. It then stays undecided until a
 // coordinator resolves it.
+//
+// Unlike a promotion (confirmProposalQuorum), it makes no extra commit first. That would add
+// little evidence: a COMMIT trusts the same flush positions as CheckFlushed, which also
+// requires that each standby was sent the WAL, so that a diverged one doesn't count.
 func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
