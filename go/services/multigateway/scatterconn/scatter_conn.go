@@ -197,39 +197,6 @@ func (sc *ScatterConn) applyReservedStateOnError(
 	return err
 }
 
-// transactionTarget returns the tablegroup and shard a request for
-// tableGroup/shard runs on, which inside a transaction is the shard the
-// transaction runs on.
-//
-// A transaction runs on one shard: the one its first statement to reach a
-// pooler opened it on (BEGIN is deferred until then). A reserved connection on
-// a second shard would be a second PostgreSQL transaction, started with a
-// plain BEGIN rather than the client's, and committed separately from the
-// first: nothing makes the two atomic. So a request for another shard is
-// refused with 0A000 when it is bound to its target (it names tables, or
-// session state, that are there), and is sent to the transaction's shard when
-// it is not: SAVEPOINT, SET LOCAL and other statements that name no table
-// belong to the transaction wherever it runs. The same holds for the implicit
-// transaction of a multi-statement query or an extended-protocol pipeline.
-//
-// Outside a transaction, and in one that has not reached a pooler yet, the
-// request runs on the target it names.
-func transactionTarget(conn *server.Conn, state *handler.MultigatewayConnectionState, tableGroup, shard string, bound bool) (string, string, error) {
-	if !conn.IsInTransaction() {
-		return tableGroup, shard, nil
-	}
-	txn := state.TransactionShard()
-	if txn == nil || (txn.GetTableGroup() == tableGroup && txn.GetShard() == shard) {
-		return tableGroup, shard, nil
-	}
-	if !bound {
-		return txn.GetTableGroup(), txn.GetShard(), nil
-	}
-	return "", "", mterrors.NewFeatureNotSupported(fmt.Sprintf(
-		"a transaction cannot span tablegroups: it runs on tablegroup %q (shard %s), and this statement is for tablegroup %q (shard %s)",
-		txn.GetTableGroup(), txn.GetShard(), tableGroup, shard))
-}
-
 // takeDeferredBegin moves the session's deferred BEGIN (PendingBeginQuery), if
 // any, into opts, for a request that creates the reservation the session's
 // transaction starts on. It returns the BEGIN, for giveBackDeferredBegin.
@@ -329,7 +296,7 @@ func (sc *ScatterConn) StreamExecute(
 	keepStructured bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
-	if tableGroup, shard, retErr = transactionTarget(conn, state, tableGroup, shard, info.BoundTarget); retErr != nil {
+	if tableGroup, shard, retErr = engine.TransactionTarget(conn, state, tableGroup, shard, info.BoundTarget); retErr != nil {
 		return retErr
 	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.execute",
@@ -585,7 +552,7 @@ func (sc *ScatterConn) PortalStreamExecute(
 	keepStructured bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
-	if tableGroup, shard, retErr = transactionTarget(conn, state, tableGroup, shard, info.BoundTarget); retErr != nil {
+	if tableGroup, shard, retErr = engine.TransactionTarget(conn, state, tableGroup, shard, info.BoundTarget); retErr != nil {
 		return retErr
 	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.execute",
@@ -1181,7 +1148,7 @@ func (sc *ScatterConn) CopyOutInitiate(
 	state *handler.MultigatewayConnectionState,
 ) (int16, []int16, []*mterrors.PgDiagnostic, error) {
 	// COPY names the table or query it copies, so it is bound to its target.
-	if _, _, err := transactionTarget(conn, state, tableGroup, shard, true); err != nil {
+	if _, _, err := engine.TransactionTarget(conn, state, tableGroup, shard, true); err != nil {
 		return 0, nil, nil, err
 	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.copy_out_initiate",
@@ -1344,7 +1311,7 @@ func (sc *ScatterConn) CopyInitiate(
 	callback func(ctx context.Context, result *sqltypes.Result) error,
 ) (int16, []int16, error) {
 	// COPY names the table it copies into, so it is bound to its target.
-	if _, _, err := transactionTarget(conn, state, tableGroup, shard, true); err != nil {
+	if _, _, err := engine.TransactionTarget(conn, state, tableGroup, shard, true); err != nil {
 		return 0, nil, err
 	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.copy_initiate",

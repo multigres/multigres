@@ -598,9 +598,14 @@ func (e *Executor) Describe(
 
 	// Describe goes to the tablegroup the statement's tables are in, as its
 	// Execute does, and a statement Execute would refuse is refused here.
-	// Without a statement (an empty one) that is the default tablegroup.
-	tableGroup, shard, _, err := e.planner.RouteTarget(stmt, conn, e.routing(conn, state))
+	// Without a statement (an empty one) that is the home tablegroup. Inside a
+	// transaction it is described on the transaction's shard, or refused, by
+	// the rule its Execute follows (engine.TransactionTarget).
+	tableGroup, shard, namesTables, err := e.planner.RouteTarget(stmt, conn, e.routing(conn, state))
 	if err != nil {
+		return nil, err
+	}
+	if tableGroup, shard, err = engine.TransactionTarget(conn, state, tableGroup, shard, namesTables); err != nil {
 		return nil, err
 	}
 	return e.exec.Describe(ctx, tableGroup, shard, conn, state, portalInfo, preparedStatementInfo)

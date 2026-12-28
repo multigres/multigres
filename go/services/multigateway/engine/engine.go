@@ -62,7 +62,7 @@ type PlanExecInfo struct {
 	// its first statement to reach a pooler opened it on. There a request for
 	// another shard is refused with 0A000 when it is bound to its target, and
 	// runs on the transaction's shard when it is not (see
-	// ScatterConn.transactionTarget).
+	// TransactionTarget).
 	BoundTarget bool
 
 	// TempTable requests a reserved connection with ReasonTempTable. Set by

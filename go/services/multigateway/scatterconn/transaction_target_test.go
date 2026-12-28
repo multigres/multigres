@@ -50,7 +50,7 @@ func TestTransactionTarget(t *testing.T) {
 		conn.SetTxnStatus(protocol.TxnStatusInBlock)
 		state := handler.NewMultigatewayConnectionState()
 		return state, func(tableGroup string, bound bool) (string, string, error) {
-			return transactionTarget(conn, state, tableGroup, "0-inf", bound)
+			return engine.TransactionTarget(conn, state, tableGroup, "0-inf", bound)
 		}
 	}
 
@@ -58,7 +58,7 @@ func TestTransactionTarget(t *testing.T) {
 		state := handler.NewMultigatewayConnectionState()
 		reserveOn(state, "billing", protoutil.ReasonTransaction)
 		for _, bound := range []bool{true, false} {
-			tableGroup, shard, err := transactionTarget(newTestConn(), state, "default", "0-inf", bound)
+			tableGroup, shard, err := engine.TransactionTarget(newTestConn(), state, "default", "0-inf", bound)
 			require.NoError(t, err)
 			assert.Equal(t, "default", tableGroup)
 			assert.Equal(t, "0-inf", shard)

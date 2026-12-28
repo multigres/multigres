@@ -25,8 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/preparedstatement"
+	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -390,4 +392,55 @@ func TestTableGroupRouting_SearchPathsDoNotShareAPlan(t *testing.T) {
 	public.MarkSearchPathSetLocally()
 	_, err := e.StreamExecute(t.Context(), conn, public, sql, parseOne(t, sql), noopCallback)
 	requireRefused(t, err, `cannot route unqualified table name "orders"`)
+}
+
+// inTransactionOn returns a connection in a transaction block and its state,
+// holding the transaction's reserved connection on tableGroup/0-inf.
+func inTransactionOn(tableGroup string) (*server.Conn, *handler.MultigatewayConnectionState) {
+	conn := testConnWithDB(routedDB)
+	conn.SetTxnStatus(protocol.TxnStatusInBlock)
+	state := handler.NewMultigatewayConnectionState()
+	state.SetReservedConnection(
+		&querypb.Target{ShardRef: &clustermetadatapb.ShardRef{Database: routedDB, TableGroup: tableGroup, Shard: "0-inf"}, Mode: querypb.Mode_MODE_WRITABLE},
+		&querypb.ReservedState{ReservedConnectionId: 7, ReservationReasons: protoutil.ReasonTransaction})
+	return conn, state
+}
+
+// Inside a transaction, Describe and COPY follow the rule Execute follows: a
+// statement that names no table goes to the transaction's shard, and one
+// whose tables are elsewhere is refused.
+func TestTableGroupRouting_DescribeAndCopyFollowTheTransaction(t *testing.T) {
+	const spanErr = "a transaction cannot span tablegroups"
+
+	t.Run("Describe", func(t *testing.T) {
+		e, exec, _ := newRoutedExecutor(t)
+		conn, state := inTransactionOn("billing")
+
+		_, err := e.Describe(t.Context(), conn, state, nil, makePortalInfo(t, "SELECT nextval('invoice_seq')").PreparedStatementInfo)
+		require.NoError(t, err)
+		_, err = e.Describe(t.Context(), conn, state, makePortalInfo(t, "SELECT * FROM invoices WHERE id = $1"), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"describe billing/0-inf@0", "describe billing/0-inf@0"}, exec.take())
+
+		_, err = e.Describe(t.Context(), conn, state, nil, makePortalInfo(t, "SELECT * FROM orders").PreparedStatementInfo)
+		requireRefused(t, err, spanErr)
+		_, err = e.Describe(t.Context(), conn, state, nil, makePortalInfo(t, "SELECT * FROM nowhere").PreparedStatementInfo)
+		requireRefused(t, err, spanErr)
+		assert.Empty(t, exec.take())
+	})
+
+	t.Run("COPY", func(t *testing.T) {
+		e, exec, _ := newRoutedExecutor(t)
+		conn, state := inTransactionOn("billing")
+
+		const tableless = "COPY (SELECT 1) TO STDOUT"
+		_, err := e.StreamExecute(t.Context(), conn, state, tableless, parseOne(t, tableless), noopCallback)
+		require.ErrorIs(t, err, errCopyStarted)
+		assert.Equal(t, []string{"copy-out billing/0-inf@5"}, exec.take())
+
+		const elsewhere = "COPY orders TO STDOUT"
+		_, err = e.StreamExecute(t.Context(), conn, state, elsewhere, parseOne(t, elsewhere), noopCallback)
+		requireRefused(t, err, spanErr)
+		assert.Empty(t, exec.take())
+	})
 }

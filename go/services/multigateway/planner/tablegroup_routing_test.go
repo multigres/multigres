@@ -28,9 +28,11 @@ import (
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
+	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	"github.com/multigres/multigres/go/pb/query"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
@@ -592,4 +594,33 @@ func TestPlan_SetLocalSearchPathMakesThePathUnknown(t *testing.T) {
 	_, err = planRouted(t, p, conn, "SET LOCAL search_path = app", PlanOptions{State: state})
 	require.NoError(t, err)
 	assert.True(t, EffectiveSearchPath("alice", state).Unknown)
+}
+
+// Inside a transaction, SQL PREPARE describes its statement where the
+// transaction runs when the statement names no table, and is refused when its
+// tables are elsewhere, as its EXECUTE would be.
+func TestPlan_PrepareInsideATransactionFollowsIt(t *testing.T) {
+	s := newTestSetup(t)
+	routing := Routing{Snapshot: routingSnapshot(t), SearchPath: publicPath()}
+	state := handler.NewMultigatewayConnectionState()
+	s.conn.Conn.SetConnectionState(state)
+	s.conn.Conn.SetTxnStatus(protocol.TxnStatusInBlock)
+	state.SetReservedConnection(
+		&query.Target{ShardRef: &clustermetadatapb.ShardRef{TableGroup: "billing", Shard: "0-inf"}, Mode: query.Mode_MODE_WRITABLE},
+		&query.ReservedState{ReservedConnectionId: 7, ReservationReasons: protoutil.ReasonTransaction})
+
+	prepare := func(sql string) error {
+		plan, err := s.p.Plan(sql, parseOne(t, sql), s.conn.Conn, PlanOptions{State: state, Routing: routing})
+		require.NoError(t, err, sql)
+		return plan.StreamExecute(context.Background(), s.exec, s.conn.Conn, state, nil, func(context.Context, *sqltypes.Result) error { return nil })
+	}
+	require.NoError(t, prepare("PREPARE nothing AS SELECT 1"))
+	require.NoError(t, prepare("PREPARE inv AS SELECT * FROM invoices"))
+	assert.Equal(t, []string{"billing", "billing"}, s.exec.describeTargets)
+
+	err := prepare("PREPARE ord AS SELECT * FROM orders")
+	require.ErrorContains(t, err, "a transaction cannot span tablegroups")
+	assert.True(t, mterrors.IsErrorCode(err, mterrors.PgSSFeatureNotSupported))
+	assert.Len(t, s.exec.describeTargets, 2, "a refused PREPARE describes nothing")
+	assert.Nil(t, s.psc.GetPreparedStatementInfo(s.conn.Conn.ConnectionID(), "ord"), "a refused PREPARE leaves no statement")
 }
