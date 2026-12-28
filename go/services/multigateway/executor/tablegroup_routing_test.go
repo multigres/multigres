@@ -238,9 +238,10 @@ func TestTableGroupRouting_EveryProtocolPath(t *testing.T) {
 	})
 }
 
-// With no catalog at all (a single-pooler gateway, minigres), or no
-// snapshot of the database yet, every statement goes to default, whatever it
-// names, and nothing is refused.
+// With no catalog at all (a single-pooler gateway, minigres), or a catalog
+// that places nothing outside the home tablegroup, every statement goes to
+// default, whatever it names, and nothing is refused. With a catalog that has
+// not loaded the database's snapshot, no path runs a statement.
 func TestTableGroupRouting_WithoutASnapshotEverythingGoesToDefault(t *testing.T) {
 	statements := []string{
 		"SELECT * FROM invoices JOIN orders ON true",
@@ -272,7 +273,23 @@ func TestTableGroupRouting_WithoutASnapshotEverythingGoesToDefault(t *testing.T)
 
 	t.Run("no snapshot of the database", func(t *testing.T) {
 		e, exec, _ := newRoutedExecutor(t) // has a snapshot of routedDB only
-		run(t, e, exec, 0)
+		e.fenceWaitWindow = 20 * time.Millisecond
+		conn, state := testConnWithDB("unseen"), handler.NewMultigatewayConnectionState()
+		const sql = "SELECT * FROM orders"
+		notLoaded := func(err error) {
+			t.Helper()
+			require.True(t, mterrors.IsErrorCode(err, mterrors.MTF04.ID), "%v", err)
+		}
+		_, err := e.StreamExecute(t.Context(), conn, state, sql, parseOne(t, sql), noopCallback)
+		notLoaded(err)
+		_, err = e.PortalStreamExecute(t.Context(), conn, state, makePortalInfo(t, sql), 0, false, noopCallback)
+		notLoaded(err)
+		_, err = e.Describe(t.Context(), conn, state, makePortalInfo(t, sql), nil)
+		notLoaded(err)
+		notLoaded(e.PrepareInTransaction(t.Context(), conn, state, sql, nil))
+		_, err = e.StreamExecute(t.Context(), conn, state, "COPY orders FROM STDIN", parseOne(t, "COPY orders FROM STDIN"), noopCallback)
+		notLoaded(err)
+		assert.Empty(t, exec.take(), "nothing reaches a shard")
 	})
 	t.Run("no catalog", func(t *testing.T) {
 		exec := &routedExec{mockExec: &mockExec{}}

@@ -374,10 +374,17 @@ The gateway sends each statement to the tablegroup that holds the tables it
 names. This is routing between tablegroups only: every tablegroup it routes to
 has exactly one active shard.
 
-A gateway without a catalog (a single pooler, minigres), a database whose
-snapshot hasn't been fetched yet, and a catalog that places no table outside
-`default` all behave the same: every statement goes to `default`/`0-inf`, and
-nothing below applies.
+A gateway without a catalog (a single pooler, minigres) and a catalog that
+places no table outside `default` behave the same: every statement goes to
+`default`/`0-inf`, and nothing below applies.
+
+A gateway that has a catalog runs no statement of a database before it has
+loaded that database's first snapshot: until then it can't tell where the
+statement's tables are. The statement waits for the snapshot, for at most
+`--buffer-window`, and is refused with `MTF04` when it doesn't arrive. Nothing
+of it has run, so the client can retry. A snapshot, once loaded, is kept
+through any outage of the catalog shard, so this only happens after a gateway
+starts.
 
 ### The rule
 

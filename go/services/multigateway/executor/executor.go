@@ -93,9 +93,10 @@ func (e *Executor) SetTableGroupAdmin(admin engine.TableGroupAdmin) {
 	e.planner.SetTableGroupAdmin(admin)
 }
 
-// SetCatalog sets the catalog a refused statement waits on and plans record
-// the plan_epoch of, and window, which bounds the total wait of one
-// statement, and has the catalog invalidate the plan cache on every
+// SetCatalog sets the catalog statements are routed against, a refused
+// statement waits on and plans record the plan_epoch of, and window, which
+// bounds the total wait of one statement, including its wait for the
+// database's first snapshot (see routing), and has the catalog invalidate the plan cache on every
 // plan_epoch change (InvalidatePlanCache). A window that is not positive
 // means a refused statement is retried once, and only when the installed
 // snapshot already shows its fence lifted, or its plan_epoch caught up. Must
@@ -237,7 +238,10 @@ func (e *Executor) resolvePlan(
 	// Both epochs are read before planning, the cache's first (see
 	// InvalidatePlanCache for why that order).
 	epochAtPlan := e.planCache.Epoch()
-	routing := e.routing(conn, state)
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return nil, nil, false, "", "", err
+	}
 	planEpoch := routing.PlanEpoch()
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
 		plan, err := e.planner.Plan(queryStr, astStmt, conn, planner.PlanOptions{State: state, Routing: routing})
@@ -435,7 +439,10 @@ func (e *Executor) resolvePortalPlan(
 	// Both epochs are read before planning, the cache's first — see the
 	// matching comment in resolvePlan.
 	epochAtPlan := e.planCache.Epoch()
-	routing := e.routing(conn, state)
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return nil, false, "", "", err
+	}
 	planEpoch := routing.PlanEpoch()
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
 		plan, err := e.planner.Plan(portalInfo.PreparedStatementInfo.Query, astStmt, conn, planner.PlanOptions{State: state, Routing: routing})
@@ -601,7 +608,11 @@ func (e *Executor) Describe(
 	// Without a statement (an empty one) that is the home tablegroup. Inside a
 	// transaction it is described on the transaction's shard, or refused, by
 	// the rule its Execute follows (engine.TransactionTarget).
-	tableGroup, shard, namesTables, err := e.planner.RouteTarget(stmt, conn, e.routing(conn, state))
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return nil, err
+	}
+	tableGroup, shard, namesTables, err := e.planner.RouteTarget(stmt, conn, routing)
 	if err != nil {
 		return nil, err
 	}
@@ -700,7 +711,7 @@ func (e *Executor) PrepareInTransaction(
 	ps := &query.PreparedStatement{Query: queryStr, ParamTypes: paramTypes, ForceReparse: true}
 	return e.runFenced(ctx, conn, state, func(context.Context, *sqltypes.Result) error { return nil },
 		func(exec engine.IExecute, callback func(context.Context, *sqltypes.Result) error) error {
-			tableGroup, shard, info, err := e.prepareTarget(conn, state, queryStr)
+			tableGroup, shard, info, err := e.prepareTarget(ctx, conn, state, queryStr)
 			if err != nil {
 				return err
 			}
@@ -713,8 +724,11 @@ func (e *Executor) PrepareInTransaction(
 // parsed only when its tables can send it somewhere; text that is not exactly
 // one statement goes where a statement naming no table does, and the backend
 // there reports it.
-func (e *Executor) prepareTarget(conn *server.Conn, state *handler.MultigatewayConnectionState, queryStr string) (tableGroup, shard string, info engine.PlanExecInfo, err error) {
-	routing := e.routing(conn, state)
+func (e *Executor) prepareTarget(ctx context.Context, conn *server.Conn, state *handler.MultigatewayConnectionState, queryStr string) (tableGroup, shard string, info engine.PlanExecInfo, err error) {
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return "", "", info, err
+	}
 	var stmt ast.Stmt
 	if !routing.SingleDestination() {
 		info.PlanEpoch = routing.PlanEpoch()

@@ -149,8 +149,10 @@ type fakeCatalog struct {
 	onPlanEpochChange func()
 }
 
+// newFakeCatalog returns a catalog that has loaded a snapshot, at plan_epoch
+// 1, of the database of testConn (the empty name), and of no other.
 func newFakeCatalog(fenced bool) *fakeCatalog {
-	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{}}
+	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{"": 1}}
 }
 
 // setPlanEpoch installs a snapshot of database with plan_epoch epoch.

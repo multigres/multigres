@@ -53,10 +53,11 @@ import (
 // goes to its one tablegroup.
 type Routing struct {
 	// Snapshot is the database's sharding catalog snapshot, nil when the
-	// gateway has no catalog (a single pooler, minigres) or no snapshot of
-	// the database yet. Every statement then goes to the planner's one
-	// tablegroup. Otherwise the snapshot says where each table is served, and
-	// which tablegroup is the home of everything else.
+	// gateway has no catalog (a single pooler, minigres). Every statement
+	// then goes to the planner's one tablegroup. Otherwise the snapshot says
+	// where each table is served, and which tablegroup is the home of
+	// everything else. A gateway that has a catalog does not plan before the
+	// snapshot is loaded (see Executor.routing).
 	Snapshot *shardingcatalog.Snapshot
 
 	// SearchPath resolves unqualified table names.
@@ -251,8 +252,7 @@ func (p *Planner) fallbackTarget(routing Routing) (routeTarget, error) {
 }
 
 // noCatalogTarget is where every statement goes on a gateway without a
-// catalog (a single pooler, minigres), or before the database's snapshot is
-// loaded: the one tablegroup there is.
+// catalog (a single pooler, minigres): the one tablegroup there is.
 func (p *Planner) noCatalogTarget() routeTarget {
 	return routeTarget{tableGroup: p.defaultTableGroup, shard: constants.DefaultShard}
 }
