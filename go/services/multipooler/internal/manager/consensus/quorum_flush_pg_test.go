@@ -16,6 +16,10 @@ package consensus
 
 import (
 	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,10 +80,15 @@ func (r *walReceiver) resume() { require.NoError(r.t, r.cmd.Resume()) }
 // queryText runs a query that returns one text value, on a connection of its own.
 func queryText(t *testing.T, sql string) string {
 	t.Helper()
+	return pgTestFixture.queryText(t, sql)
+}
+
+func (f *pgPostgresFixture) queryText(t *testing.T, sql string) string {
+	t.Helper()
 	// Not the test's context: cleanups call this after it has ended.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := pgTestFixture.newClientConn(ctx)
+	conn, err := f.newClientConn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
 	results, err := conn.QueryArgs(ctx, sql)
@@ -165,6 +174,73 @@ func TestCheckFlushed_PG_NoFlushReportedYet(t *testing.T) {
 
 	err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), lsn)
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+}
+
+// TestCheckFlushed_PG_DivergedStandby: a standby whose own WAL goes past the point where
+// this primary's timeline began reports all of it as flushed when it connects, including
+// positions where this primary wrote something else. It does not count.
+func TestCheckFlushed_PG_DivergedStandby(t *testing.T) {
+	skipIfNoPG(t)
+	newServer := func() *pgPostgresFixture {
+		dir, err := os.MkdirTemp("/tmp", "diverged_pg_test-*") // short enough for a socket path
+		require.NoError(t, err)
+		f := &pgPostgresFixture{dataDir: dir, pgDataDir: filepath.Join(dir, "pg_data"), socketDir: filepath.Join(dir, "pg_sockets")}
+		require.NoError(t, os.Mkdir(f.socketDir, 0o700))
+		t.Cleanup(func() {
+			stopSharedPostgres(f)
+			os.RemoveAll(dir)
+		})
+		return f
+	}
+	run := func(name string, args ...string) {
+		t.Helper()
+		out, err := executil.Command(t.Context(), name, args...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	startAsStandby := func(f *pgPostgresFixture) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(f.pgDataDir, "standby.signal"), nil, 0o600))
+		require.NoError(t, startPostgres(f))
+	}
+
+	// The new primary is a copy of the old one, promoted.
+	oldPrimary, newPrimary := newServer(), newServer()
+	run("initdb", "-D", oldPrimary.pgDataDir, "-U", "postgres", "--no-locale", "-A", "trust")
+	require.NoError(t, startPostgres(oldPrimary))
+	stopSharedPostgres(oldPrimary)
+	run("cp", "-Rp", oldPrimary.pgDataDir, newPrimary.pgDataDir)
+	startAsStandby(newPrimary)
+	require.Equal(t, "true", newPrimary.queryText(t, "SELECT pg_promote()::text"))
+
+	// The old one writes more WAL that the new one never has, then follows it.
+	require.NoError(t, startPostgres(oldPrimary))
+	oldPrimary.queryText(t, "SELECT pg_logical_emit_message(false, 'test', repeat('x', 1000000), true)::text")
+	stopSharedPostgres(oldPrimary)
+	conf, err := os.OpenFile(filepath.Join(oldPrimary.pgDataDir, "postgresql.auto.conf"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = conf.WriteString("primary_conninfo = 'host=" + newPrimary.socketDir + " user=postgres application_name=zone1_standby-1'\n" +
+		"wal_retrieve_retry_interval = '100ms'\n") // it reconnects over and over
+	require.NoError(t, err)
+	require.NoError(t, conf.Close())
+	newPrimary.queryText(t, "SELECT pg_logical_emit_message(false, 'test', 'x', true)::text")
+	lsn, err := pgutil.ParseLSN(newPrimary.queryText(t, "SELECT pg_current_wal_flush_lsn()::text"))
+	require.NoError(t, err)
+	startAsStandby(oldPrimary)
+
+	conn, err := newPrimary.newClientConn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), &connQueryService{conn: conn}, testPoolerID(t, "zone1", "leader"))
+	pair := flushTestPolicy(t, 2, "leader", "standby-1")
+	seen := 0
+	require.Eventually(t, func() bool {
+		err := ssm.CheckFlushed(t.Context(), pair, lsn)
+		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
+		if strings.Contains(err.Error(), "was not sent that WAL") {
+			seen++
+		}
+		return seen >= 3
+	}, 20*time.Second, time.Millisecond, "the standby was never seen reporting its own WAL")
 }
 
 // TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided: PostgreSQL reports success for a

@@ -258,40 +258,8 @@ func startSharedPostgres(t *testing.T) (*pgPostgresFixture, error) {
 		socketDir: socketDir,
 	}
 
-	logFile := filepath.Join(dataDir, "postgres.log")
-	// listen_addresses= disables TCP entirely; postgres only creates a unix socket.
-	// The socket filename uses the default port (5432) by convention.
-	opts := fmt.Sprintf(
-		"-c listen_addresses= -c unix_socket_directories=%s -c logging_collector=off",
-		socketDir,
-	)
-
-	// Start postgres and wait up to 30 seconds for it to be ready.
-	pgStart := exec.Command(
-		"pg_ctl", "start",
-		"-D", pgDataDir,
-		"-o", opts,
-		"-l", logFile,
-		"-w", "-t", "30",
-	)
-	pgStart.Env = pgEnv
-	if out, err := pgStart.CombinedOutput(); err != nil {
-		pgLog, _ := os.ReadFile(logFile)
-		return nil, fmt.Errorf("pg_ctl start failed: %w\nOutput: %s\nPostgres log:\n%s", err, out, pgLog)
-	}
-
-	// Spawn an orphan-detection watchdog so postgres is stopped even if the test
-	// process is killed unexpectedly.  The watchdog runs in its own process group
-	// so signals delivered to the test process group do not terminate it early.
-	watchdog := exec.Command(
-		"run_command_if_parent_dies.sh",
-		"pg_ctl", "stop", "-D", pgDataDir, "-m", "fast",
-	)
-	watchdog.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	watchdog.Env = append(os.Environ(), "MULTIGRES_TESTDATA_DIR="+dataDir)
-	if err := watchdog.Start(); err != nil {
-		// Non-fatal: the deferred stopSharedPostgres call handles normal teardown.
-		fmt.Fprintf(os.Stderr, "Warning: failed to start watchdog: %v\n", err)
+	if err := startPostgres(f); err != nil {
+		return nil, err
 	}
 
 	// Create the multigres schema and rule tables so all tests start with a
@@ -320,6 +288,47 @@ func startSharedPostgres(t *testing.T) (*pgPostgresFixture, error) {
 	}
 
 	return f, nil
+}
+
+// startPostgres starts f's postgres, waits until it is ready, and stops it if this process
+// dies.
+func startPostgres(f *pgPostgresFixture) error {
+	logFile := filepath.Join(f.dataDir, "postgres.log")
+	// listen_addresses= disables TCP entirely; postgres only creates a unix socket.
+	// The socket filename uses the default port (5432) by convention.
+	opts := fmt.Sprintf(
+		"-c listen_addresses= -c unix_socket_directories=%s -c logging_collector=off",
+		f.socketDir,
+	)
+
+	// Start postgres and wait up to 30 seconds for it to be ready.
+	pgStart := exec.Command(
+		"pg_ctl", "start",
+		"-D", f.pgDataDir,
+		"-o", opts,
+		"-l", logFile,
+		"-w", "-t", "30",
+	)
+	pgStart.Env = append(os.Environ(), "LC_ALL=C")
+	if out, err := pgStart.CombinedOutput(); err != nil {
+		pgLog, _ := os.ReadFile(logFile)
+		return fmt.Errorf("pg_ctl start failed: %w\nOutput: %s\nPostgres log:\n%s", err, out, pgLog)
+	}
+
+	// Spawn an orphan-detection watchdog so postgres is stopped even if the test
+	// process is killed unexpectedly.  The watchdog runs in its own process group
+	// so signals delivered to the test process group do not terminate it early.
+	watchdog := exec.Command(
+		"run_command_if_parent_dies.sh",
+		"pg_ctl", "stop", "-D", f.pgDataDir, "-m", "fast",
+	)
+	watchdog.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	watchdog.Env = append(os.Environ(), "MULTIGRES_TESTDATA_DIR="+f.dataDir)
+	if err := watchdog.Start(); err != nil {
+		// Non-fatal: stopSharedPostgres handles normal teardown.
+		fmt.Fprintf(os.Stderr, "Warning: failed to start watchdog: %v\n", err)
+	}
+	return nil
 }
 
 // stopSharedPostgres stops the shared postgres instance.
