@@ -201,6 +201,9 @@ func (f *fakeRuleStore) DecideStuckProposal(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.decideStuckProposalCalled = true
+	if proposal := f.pos.GetPosition().GetProposal(); proposal != nil {
+		f.pos = &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{Decision: proposal}}
+	}
 	return nil
 }
 

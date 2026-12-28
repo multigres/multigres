@@ -22,6 +22,7 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus/consensustest"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
@@ -115,4 +116,38 @@ func TestTakeRemedialAction_DecideStuckProposal(t *testing.T) {
 
 	_ = pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary})
 	assert.True(t, frs.decideStuckProposalCalled)
+}
+
+// TestTakeRemedialAction_DecideStuckProposalUpdatesSlots: the cohort change that left the
+// proposal stuck never got to its slot updates, so deciding it must make them.
+func TestTakeRemedialAction_DecideStuckProposalUpdatesSlots(t *testing.T) {
+	pooler := func(name string) *clustermetadatapb.ID {
+		return &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: name}
+	}
+	self := pooler("test-pooler")
+	rule := func(subterm int64, cohort ...*clustermetadatapb.ID) *clustermetadatapb.ShardRule {
+		return &clustermetadatapb.ShardRule{
+			RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5, LeaderSubterm: subterm},
+			LeaderId:   self, CohortMembers: cohort,
+		}
+	}
+	// The stuck proposal removes replica-b.
+	frs := &fakeRuleStore{pos: &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{
+		Decision: rule(0, self, pooler("replica-a"), pooler("replica-b")),
+		Proposal: rule(1, self, pooler("replica-a")),
+	}}}
+	m := mock.NewQueryService()
+	m.AddQueryPatternOnce("SELECT EXISTS", mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}))
+	m.AddQueryPatternOnce("ALTER SYSTEM SET synchronized_standby_slots = 'mg_replica_a'$", mock.MakeQueryResult(nil, nil))
+	expectReloadConfig(m)
+	pm, _ := setupManagerWithMockDB(t, m, frs)
+	enableSlotBasedReplication(pm)
+
+	lockCtx, err := pm.actionLock.Acquire(t.Context(), "test")
+	require.NoError(t, err)
+	defer pm.actionLock.Release(lockCtx)
+
+	require.NoError(t, pm.takeRemedialAction(lockCtx, remedialActionDecideStuckProposal, postgresState{pgMode: pgmode.Primary}))
+	assert.True(t, frs.decideStuckProposalCalled)
+	assert.NoError(t, m.ExpectationsWereMet())
 }

@@ -39,7 +39,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -588,6 +592,90 @@ func TestTimedOutPromotionFinishedByItsLeader(t *testing.T) {
 	}, utils.ScaleTimeout(60*time.Second), 200*time.Millisecond, "the promoted leader should decide its rule and serve as primary")
 	_, err = leader.Pooler.ExecuteQuery(utils.WithTimeout(t, 10*time.Second), "CREATE TABLE written_after_promotion (id int)", 0)
 	require.NoError(t, err, "the new primary should accept writes")
+}
+
+// TestTimedOutCohortRemovalUpdatesSlots: the leader removes a standby from the cohort, but
+// the other standby doesn't acknowledge it in time, so the change fails before it updates
+// synchronized_standby_slots. Once the leader decides the rule itself, that setting must no
+// longer name the removed standby, or logical decoding would wait for it.
+func TestTimedOutCohortRemovalUpdatesSlots(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping TestTimedOutCohortRemovalUpdatesSlots test in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("Skipping end-to-end stuck proposal test (short mode or no postgres binaries)")
+	}
+
+	setup, cleanup := shardsetup.NewIsolated(t,
+		shardsetup.WithMultipoolerCount(3),
+		shardsetup.WithMultiorchCount(1),
+		shardsetup.WithDatabase("postgres"),
+		shardsetup.WithCellName("test-cell"),
+		shardsetup.WithMultipoolerExtraArgs("--enable-slot-based-replication=true"),
+	)
+	defer cleanup()
+	ctx := t.Context()
+
+	leader := setup.NewPrimaryClient(t)
+	defer leader.Close()
+	position := func() *clustermetadatapb.RulePosition {
+		resp, err := leader.Manager.Status(ctx, &multipoolermanagerdatapb.StatusRequest{})
+		require.NoError(t, err)
+		return resp.GetConsensusStatus().GetCurrentPosition().GetPosition()
+	}
+	queryText := func(client *shardsetup.MultipoolerClient, sql string) string {
+		resp, err := client.Pooler.ExecuteQuery(ctx, sql, 1)
+		require.NoError(t, err)
+		require.Len(t, resp.Rows, 1)
+		return string(resp.Rows[0].Values[0])
+	}
+	slotOf := func(pooler *shardsetup.MultipoolerInstance) string {
+		return "mg_" + strings.ReplaceAll(pooler.Name, "-", "_")
+	}
+	const showSlots = "SHOW synchronized_standby_slots"
+
+	standbys := setup.GetStandbys()
+	require.Len(t, standbys, 2)
+	kept, removed := standbys[0], standbys[1]
+	before := position().GetDecision()
+	require.Len(t, before.GetCohortMembers(), 3)
+	require.Contains(t, queryText(leader, showSlots), slotOf(kept))
+	require.Contains(t, queryText(leader, showSlots), slotOf(removed))
+
+	// Without the removed standby, the new cohort needs the kept one. Stop it from
+	// acknowledging WAL by pausing its WAL receiver.
+	keptClient := setup.NewClient(t, kept.Name)
+	defer keptClient.Close()
+	walReceiver, err := strconv.Atoi(queryText(keptClient, "SELECT pid::text FROM pg_stat_wal_receiver"))
+	require.NoError(t, err)
+	require.NoError(t, syscall.Kill(walReceiver, syscall.SIGSTOP))
+	resume := sync.OnceFunc(func() { _ = syscall.Kill(walReceiver, syscall.SIGCONT) })
+	defer resume()
+
+	_, err = leader.Consensus.UpdateConsensusRule(utils.WithTimeout(t, 3*time.Second), &multipoolermanagerdatapb.UpdateConsensusRuleRequest{
+		Operation: multipoolermanagerdatapb.RuleOperation_RULE_OPERATION_COHORT_REMOVE,
+		StandbyIds: []*clustermetadatapb.ID{{
+			Component: clustermetadatapb.ID_MULTIPOOLER, Cell: setup.CellName, Name: removed.Name,
+		}},
+		ExpectedOutgoingRule: before.GetRuleNumber(),
+	})
+	require.Error(t, err, "the kept standby can't acknowledge the change, so it must time out")
+	// Wait for the leader to give up too, or the change could still succeed the normal way.
+	// The proposal can't be seen yet: its backend is still waiting for the standby.
+	require.Eventually(t, func() bool {
+		log, err := os.ReadFile(setup.GetPrimary(t).Multipooler.LogFile)
+		require.NoError(t, err)
+		return strings.Contains(string(log), `"event_type":"consensus.rule_propose","outcome":"failed"`)
+	}, utils.ScaleTimeout(10*time.Second), 100*time.Millisecond, "the leader should report that the change failed")
+	require.Equal(t, before.GetRuleNumber().GetLeaderSubterm(), position().GetDecision().GetRuleNumber().GetLeaderSubterm())
+
+	resume()
+	require.Eventually(t, func() bool {
+		return commonconsensus.IsRuleDecided(position()) && len(position().GetDecision().GetCohortMembers()) == 2
+	}, utils.ScaleTimeout(60*time.Second), 200*time.Millisecond, "the leader should decide the removal itself")
+	require.Eventually(t, func() bool { return queryText(leader, showSlots) == slotOf(kept) },
+		utils.ScaleTimeout(10*time.Second), 200*time.Millisecond,
+		"synchronized_standby_slots should name only the kept standby")
 }
 
 // seedStuckProposal writes a stuck proposal at stuckTerm with raw SQL, as a
