@@ -84,6 +84,29 @@ func routingSnapshot(t *testing.T) *shardingcatalog.Snapshot {
 	return snap
 }
 
+// oddSchemaSnapshot places a table in each of the schemas public, app and odd,
+// outside the default tablegroup.
+func oddSchemaSnapshot(odd string) *shardingcatalogpb.Snapshot {
+	active := shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE
+	shardActive := shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE
+	return &shardingcatalogpb.Snapshot{
+		PlanEpoch: 1,
+		Tablegroups: []*shardingcatalogpb.TableGroup{
+			{TablegroupId: 1, Name: "default", State: active},
+			{TablegroupId: 2, Name: "billing", State: active},
+		},
+		Shards: []*shardingcatalogpb.Shard{
+			{ShardId: 1, TablegroupId: 1, Name: "0-inf", State: shardActive},
+			{ShardId: 2, TablegroupId: 2, Name: "0-inf", State: shardActive},
+		},
+		Tables: []*shardingcatalogpb.Table{
+			{TableId: 1, SchemaName: "public", TableName: "t", TablegroupId: 2},
+			{TableId: 2, SchemaName: "app", TableName: "t", TablegroupId: 2},
+			{TableId: 3, SchemaName: odd, TableName: "t", TablegroupId: 2},
+		},
+	}
+}
+
 func routingPlanner() *Planner {
 	return NewPlanner("default", slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil)
 }
@@ -389,6 +412,15 @@ func TestRouting_CacheKey(t *testing.T) {
 	assert.NotEqual(t, key(SearchPath{Schemas: []string{"public", "app"}}), key(SearchPath{Schemas: []string{"app", "public"}}))
 	assert.NotEqual(t, key(SearchPath{Schemas: []string{"public"}}), key(SearchPath{Unknown: true}))
 	assert.NotEqual(t, key(SearchPath{}), key(SearchPath{Unknown: true}))
+	// A schema name may hold any byte but NUL, so names are written with
+	// their lengths: no one name reads as two.
+	for _, odd := range []string{"public\x01app", "public6:app", "6:public3:app"} {
+		withOdd, err := shardingcatalog.New(oddSchemaSnapshot(odd))
+		require.NoError(t, err)
+		one := Routing{Snapshot: withOdd, SearchPath: SearchPath{Schemas: []string{odd}}}.CacheKey()
+		two := Routing{Snapshot: withOdd, SearchPath: SearchPath{Schemas: []string{"public", "app"}}}.CacheKey()
+		assert.NotEqual(t, one, two, "%q", odd)
+	}
 	// Schemas that place no table resolve no name, so they are not in the key:
 	// users whose paths differ only in their own schema share plans.
 	assert.Equal(t, key(SearchPath{Schemas: []string{"alice", "public"}}), key(SearchPath{Schemas: []string{"bob", "public"}}))

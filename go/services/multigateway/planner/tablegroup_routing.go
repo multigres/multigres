@@ -17,6 +17,7 @@ package planner
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -214,8 +215,11 @@ func (r Routing) CacheKey() string {
 	b.WriteByte(0)
 	for _, schema := range r.SearchPath.Schemas {
 		if r.Snapshot.HasTablesInSchema(schema) {
+			// Each name is written with its length, so no schema name,
+			// whatever bytes it holds, reads as two.
+			b.WriteString(strconv.Itoa(len(schema)))
+			b.WriteByte(':')
 			b.WriteString(schema)
-			b.WriteByte(1)
 		}
 	}
 	return b.String()
