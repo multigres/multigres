@@ -294,7 +294,8 @@ func (s *postgresqlSyncStandbyManager) CheckFlushed(ctx context.Context, pc comm
 		return mterrors.Wrap(err, "failed to query which standbys flushed the WAL")
 	}
 
-	// The primary holds its own WAL.
+	// The primary holds its own WAL. PostgreSQL sends WAL to a standby only after flushing it
+	// here, so a standby that was sent lsn shows that this primary has flushed it too.
 	holders := []*clustermetadatapb.ID{s.localID}
 	// Why each connected standby does not hold it, by application_name; "" if it does.
 	shortfalls := map[string]string{topoclient.ClusterIDString(s.localID): ""}
