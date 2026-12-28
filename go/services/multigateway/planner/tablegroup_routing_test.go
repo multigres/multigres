@@ -209,6 +209,28 @@ func TestCollectTableNames_ExecuteNamesThePreparedBody(t *testing.T) {
 	assert.Empty(t, collectTableNames(parseOne(t, "EXECUTE p(1)"), nil))
 }
 
+// A statement prepared through the protocol can EXECUTE itself, or one that
+// EXECUTEs it. Each prepared statement is walked once, so the walk ends.
+func TestCollectTableNames_ExecuteCycleEnds(t *testing.T) {
+	bodies := map[string]string{
+		"self": "EXECUTE self",
+		"a":    "EXECUTE b",
+		"b":    "EXPLAIN EXECUTE c",
+		"c":    "EXECUTE a",
+		"loop": "EXECUTE back",
+		"back": "EXECUTE loop",
+	}
+	prepared := func(name string) ast.Stmt {
+		if sql, ok := bodies[name]; ok {
+			return parseOne(t, sql)
+		}
+		return nil
+	}
+	for _, sql := range []string{"EXECUTE self", "EXECUTE a", "EXPLAIN EXECUTE loop"} {
+		assert.Empty(t, collectTableNames(parseOne(t, sql), prepared), sql)
+	}
+}
+
 func TestSplitSearchPath(t *testing.T) {
 	tests := []struct {
 		value string

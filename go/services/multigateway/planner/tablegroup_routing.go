@@ -460,7 +460,7 @@ var relationDropTypes = map[ast.ObjectType]bool{
 // of a name, or nil. The tables of the body of each statement EXECUTE names
 // are collected as the statement's own.
 func collectTableNames(stmt ast.Stmt, prepared func(name string) ast.Stmt) []*ast.RangeVar {
-	c := &tableCollector{prepared: prepared, seen: make(map[[2]string]struct{})}
+	c := &tableCollector{prepared: prepared, seen: make(map[[2]string]struct{}), expanded: make(map[string]struct{})}
 	c.walk(stmt, nil)
 	return c.names
 }
@@ -470,6 +470,8 @@ type tableCollector struct {
 	// seen is the schema and relation name of every table in names.
 	seen  map[[2]string]struct{}
 	names []*ast.RangeVar
+	// expanded is the prepared statements whose bodies have been walked.
+	expanded map[string]struct{}
 }
 
 // add collects table unless a table of its schema and name already is.
@@ -578,10 +580,18 @@ func (c *tableCollector) traverse(root ast.Node, scope *cteScope) {
 				}
 			}
 		case *ast.ExecuteStmt:
-			if n != nil && c.prepared != nil {
-				if body := c.prepared(n.Name); body != nil {
-					c.walk(body, nil)
-				}
+			// Each prepared statement is walked once. A statement prepared
+			// through the protocol can EXECUTE itself, or another that
+			// EXECUTEs it; walking it again would never end.
+			if n == nil || c.prepared == nil {
+				return true
+			}
+			if _, done := c.expanded[n.Name]; done {
+				return true
+			}
+			c.expanded[n.Name] = struct{}{}
+			if body := c.prepared(n.Name); body != nil {
+				c.walk(body, nil)
 			}
 		}
 
