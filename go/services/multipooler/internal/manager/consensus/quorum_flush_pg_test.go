@@ -310,3 +310,72 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	require.NoError(t, rs.DecideStuckProposal(ctx), "deciding a decided rule does nothing")
 	require.NoError(t, update(), "the leader can change the rule again")
 }
+
+// TestRuleStorePG_LaggingStandbyStillDecidesTheRule: a standby that holds a stuck proposal
+// but always trails the primary's newest WAL is enough to decide the rule.
+func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	leader := testPoolerID(t, "zone1", "leader")
+	cohort := []*clustermetadatapb.ID{leader, testPoolerID(t, "zone1", "standby-1")}
+	coordinator := testPoolerID(t, "zone1", "coordinator-1")
+
+	noStandbys, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	_, err := noStandbys.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "promotion", "bootstrap", time.Now()).
+		WithLeader(leader).WithCohort(cohort).WithSkipOutgoingQuorum())
+	require.NoError(t, err)
+
+	standby := startWALReceiver(t, "zone1_standby-1")
+	t.Cleanup(func() { resetGUCSettings(t) }) // before the receiver stops
+	rs, _ := newTestRuleStoreWithRealSSM(t, leader)
+	rs.proposalFlushTimeout = 200 * time.Millisecond
+	policy := flushTestPolicy(t, 2, "leader", "standby-1")
+	writeWAL := func() pgutil.LSN {
+		queryText(t, "SELECT pg_logical_emit_message(false, 'test', 'x', true)::text")
+		lsn, err := pgutil.ParseLSN(queryText(t, "SELECT pg_current_wal_flush_lsn()::text"))
+		require.NoError(t, err)
+		return lsn
+	}
+
+	// Leave a proposal undecided: its commit's wait is cancelled while the standby is paused.
+	standby.pause()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "config_change", "test", time.Now()))
+		done <- err
+	}()
+	var updateErr error
+	require.Eventually(t, func() bool {
+		select {
+		case updateErr = <-done:
+			return true
+		default:
+		}
+		queryText(t, "SELECT count(pg_cancel_backend(pid))::text FROM pg_stat_activity WHERE wait_event = 'SyncRep'")
+		return false
+	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
+	require.ErrorContains(t, updateErr, "stays undecided")
+	require.Error(t, rs.AwaitProposalDurable(ctx), "the standby does not hold the proposal yet")
+
+	// The standby receives the proposal, then falls behind again.
+	proposalFlushed := writeWAL()
+	standby.resume()
+	require.Eventually(t, func() bool { return rs.syncStandby.CheckFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
+	standby.pause()
+	newest := writeWAL()
+	require.Error(t, rs.syncStandby.CheckFlushed(ctx, policy, newest), "the standby trails the newest WAL")
+
+	require.NoError(t, rs.AwaitProposalDurable(ctx), "the standby holds the proposal")
+	decided := make(chan error, 1)
+	go func() { decided <- rs.DecideStuckProposal(ctx) }()
+	// The decision's own commit still needs the standby.
+	time.Sleep(3 * rs.proposalFlushTimeout)
+	standby.resume()
+	require.NoError(t, <-decided)
+	pos, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+}

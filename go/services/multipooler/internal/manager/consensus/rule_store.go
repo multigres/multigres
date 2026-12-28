@@ -117,6 +117,10 @@ type ruleStore struct {
 
 	mu      sync.Mutex
 	lastPos *clustermetadatapb.PoolerPosition // updated on every ObservePosition / UpdateRule
+
+	// The proposal awaitProposalFlushed last waited for, and the position it waited for.
+	awaitedProposal ruleNumber
+	awaitedLSN      pgutil.LSN
 }
 
 // NewRuleStore creates a ruleStore. ssm must not be nil; tests that do not
@@ -237,7 +241,8 @@ func (rs *ruleStore) AwaitProposalDurable(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, proposalDurableCheckTimeout)
 	defer cancel()
-	return rs.awaitProposalFlushed(ctx, policy)
+	number := pos.GetPosition().GetProposal().GetRuleNumber()
+	return rs.awaitProposalFlushed(ctx, policy, ruleNumber{number.GetCoordinatorTerm(), number.GetLeaderSubterm()})
 }
 
 // DecideStuckProposal implements RuleStorer. The proposal's WAL is already written, so
@@ -1160,7 +1165,7 @@ func (rs *ruleStore) decideProposalOnceDurable(
 	policy consensus.PolicyWithCohort,
 	proof *quorumProof,
 ) (*clustermetadatapb.PoolerPosition, error) {
-	if err := rs.awaitProposalFlushed(ctx, policy); err != nil {
+	if err := rs.awaitProposalFlushed(ctx, policy, ruleNumber{expectedTerm, expectedSubterm}); err != nil {
 		return nil, fmt.Errorf("rule %d.%d stays undecided: %w", expectedTerm, expectedSubterm, err)
 	}
 	// By now a quorum holds the proposal, so it can no longer be lost, only decided. Tell
@@ -1498,13 +1503,14 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 // the proposal this primary has committed. The caller has seen that commit return or read
 // the proposal back, so the primary's flushed position, read here, is past it.
 //
-// It waits because that position can also be past other sessions' newer WAL. The position
-// is read once, so a busy primary doesn't move the target. When the commit really was
-// acknowledged, the wait lasts about as long as one more acknowledgement.
+// It waits because that position can also be past other sessions' newer WAL. Later calls
+// for the same proposal wait for the same position, so standbys that lag on a busy primary
+// still get there. When the commit really was acknowledged, the wait lasts about as long
+// as one more acknowledgement.
 //
 // TODO: also notice the warning PostgreSQL sends when a COMMIT's wait for the standbys was
 // cancelled. It arrives after the command tag, and the client's QueryArgs drops it there.
-func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.PolicyWithCohort) error {
+func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.PolicyWithCohort, proposal ruleNumber) error {
 	ctx, cancel := context.WithTimeout(ctx, rs.proposalFlushTimeout)
 	defer cancel()
 	result, err := rs.queryService.QueryAdmin(ctx, "SELECT pg_current_wal_flush_lsn()::text")
@@ -1519,6 +1525,7 @@ func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.
 	if err != nil {
 		return mterrors.Wrap(err, "failed to parse the flushed WAL position")
 	}
+	lsn = rs.earliestPositionPast(proposal, lsn)
 	for {
 		err := rs.syncStandby.CheckFlushed(ctx, policy, lsn)
 		if err == nil || mterrors.Code(err) != mtrpcpb.Code_FAILED_PRECONDITION {
@@ -1530,6 +1537,18 @@ func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.
 		case <-time.After(proposalFlushCheckInterval):
 		}
 	}
+}
+
+// earliestPositionPast returns the earliest position known to be past the proposal's WAL:
+// flushed, just read, or the one an earlier call returned for the same proposal. That one
+// can be later than flushed if this server was rewound in between.
+func (rs *ruleStore) earliestPositionPast(proposal ruleNumber, flushed pgutil.LSN) pgutil.LSN {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.awaitedProposal != proposal || flushed < rs.awaitedLSN {
+		rs.awaitedProposal, rs.awaitedLSN = proposal, flushed
+	}
+	return rs.awaitedLSN
 }
 
 // confirmProposalQuorum performs a no-op write to the stuck proposal's own
