@@ -574,7 +574,8 @@ func TestEnsureSchemaCreatesStatViewOnlyWhereConnectionsExist(t *testing.T) {
 			require.NotContains(t, joined, "multigres.migration_connection", "no shard creates multigres.migration_connection")
 			require.Equal(t, tc.haveConnections, strings.Contains(joined, AddConnectionForeignKeySQL), "the foreign key only where connections exists")
 			require.Equal(t, tc.haveConnections, strings.Contains(joined, CreateStatMigrationViewSQL))
-			require.Equal(t, tc.haveConnections, strings.Contains(joined, GrantStatMigrationSQL))
+			require.Equal(t, tc.haveConnections, strings.Contains(joined, RevokeStatMigrationSQL))
+			require.NotContains(t, joined, GrantStatMigrationSQL, "the view shows every owner's migrations")
 		})
 	}
 }

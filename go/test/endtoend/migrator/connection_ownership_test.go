@@ -30,7 +30,8 @@ import (
 // TestConnectionOwnershipThroughTheGateway: SHOW CONNECTION[S] and
 // DROP CONNECTION through the gateway apply the connection's ownership. A
 // role that may manage migrations but has no USAGE on the owner neither sees
-// the connection nor can drop it; the owner can do both.
+// the connection nor can drop it; the owner can do both. Neither can read
+// multigres.stat_migration past the gateway's own ownership check.
 func TestConnectionOwnershipThroughTheGateway(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -106,6 +107,24 @@ func TestConnectionOwnershipThroughTheGateway(t *testing.T) {
 	assert.Contains(t, err.Error(), "connection not found", "the connection is reported as not existing")
 	_, err = stranger.ExecContext(ctx, "DROP CONNECTION IF EXISTS owned_src")
 	require.NoError(t, err, "IF EXISTS skips a connection the caller may not use")
+
+	// The gateway answers simple stat_migration queries itself, with the
+	// ownership check. Any other reaches the view, which only a superuser reads.
+	for _, db := range []*sql.DB{owner, stranger, admin} {
+		assert.Empty(t, shown(db, "SELECT * FROM multigres.stat_migration"))
+	}
+	for _, query := range []string{
+		"SELECT * FROM multigres.stat_migration LIMIT 100",
+		"SELECT * FROM multigres.stat_migration ORDER BY 1",
+		"SELECT * FROM multigres.stat_migration WHERE last_error::int = 1",
+	} {
+		for _, db := range []*sql.DB{owner, stranger} {
+			_, err = db.ExecContext(ctx, query)
+			require.Error(t, err, query)
+			assert.Contains(t, err.Error(), "permission denied for view stat_migration", query)
+		}
+		assert.Empty(t, shown(admin, query))
+	}
 
 	assert.Contains(t, shown(owner, "SHOW CONNECTIONS"), "owned_src", "the owner sees the connection")
 	assert.Contains(t, shown(admin, "SHOW CONNECTIONS"), "owned_src", "a superuser sees the connection")

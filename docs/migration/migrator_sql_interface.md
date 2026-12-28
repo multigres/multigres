@@ -179,7 +179,7 @@ The selection maps directly onto stock Postgres logical replication — the `CRE
 
 ## Status and inspection
 
-Migration status is read through `multigres.stat_migration`, a real Postgres view on the target. It is a genuine view that can be queried directly on the target Postgres. Since the gateway can block the query in import phase, the gateway recognizes a limited syntax and calls the RPC path instead of forwarding it:
+Migration status is read through `multigres.stat_migration`, a real Postgres view on the target. It is a genuine view that a superuser can query directly on the target Postgres. It shows every owner's migrations, so other roles cannot read it. Since the gateway can block the query in import phase, the gateway recognizes a limited syntax and calls the RPC path instead of forwarding it:
 
 ```text
 SELECT column_name [, ... ] | *
@@ -189,7 +189,7 @@ FROM multigres.stat_migration
 
 A column-list projection (or bare `*`) against this one view, with at most one equality filter on `migration_name` or `migration_id`, no joins, no aggregation. Omitting the `WHERE` lists every migration whose connection the caller may use (see `SHOW CONNECTION[S]`); filtering on `migration_name` or `migration_id` returns the single matching row, and one whose connection the caller may not use is reported as not existing.
 
-As mentioned above, this form is bypassing the serving gate the same way `CREATE`/`ALTER`/`DROP MIGRATION` already do so that migration status is visible even while the target is `NOT_SERVING`. A query that is not recognized by the gateway falls back to forwarding it as an ordinary query against the real view, which means it can be blocked if the pooler is `NOT_SERVING`.
+As mentioned above, this form is bypassing the serving gate the same way `CREATE`/`ALTER`/`DROP MIGRATION` already do so that migration status is visible even while the target is `NOT_SERVING`. A query that is not recognized by the gateway falls back to forwarding it as an ordinary query against the real view, which means it can be blocked if the pooler is `NOT_SERVING`, and that it fails with `permission denied` unless the caller is a superuser. Any other role reads its migrations through the recognized form, which checks ownership.
 
 ### `multigres.stat_migration` columns
 
