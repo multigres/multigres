@@ -40,9 +40,10 @@ import (
 //
 // No operation moves a table yet, so the test writes the move's catalog change
 // itself: it fences the source tablegroup, lets a statement on the table be
-// refused and wait, and then places the table in the target tablegroup while
-// the source stays fenced. Each tablegroup's table holds a row naming it, so
-// the row the statement returns says where it ran.
+// refused and wait, and then removes the table's placement, which moves it to
+// the default tablegroup, while the source stays fenced. Each tablegroup's
+// table holds a row naming it, so the row the statement returns says where it
+// ran.
 func TestFencedStatementRunsWhereItsTableMoved(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires built binaries, etcd and PostgreSQL")
@@ -50,22 +51,27 @@ func TestFencedStatementRunsWhereItsTableMoved(t *testing.T) {
 	ctx := t.Context()
 	s := getSharedSetup(t)
 
-	groups := s.AddTableGroups(t, TableGroupSpec{Name: "fencemove-source"}, TableGroupSpec{Name: "fencemove-target"})
-	source, target := groups[0], groups[1]
-	const table = "fencemove_t"
-	for where, db := range map[string]*sql.DB{source.Name: source.Shards[0].PrimaryDB(t), target.Name: target.Shards[0].PrimaryDB(t)} {
+	source := s.AddTableGroup(t, "fencemove-source")
+	const (
+		table  = "fencemove_t"
+		target = "default"
+	)
+	admin := s.ConnectPrimaryAdmin(t)
+	sourceDB := source.Shards[0].PrimaryDB(t)
+	for where, exec := range map[string]func(ctx context.Context, stmt string) error{
+		source.Name: func(ctx context.Context, stmt string) error { _, err := sourceDB.ExecContext(ctx, stmt); return err },
+		target:      func(ctx context.Context, stmt string) error { _, err := admin.Exec(ctx, stmt); return err },
+	} {
 		for _, stmt := range []string{
 			"CREATE TABLE public." + table + " (id int PRIMARY KEY, served_by text NOT NULL)",
 			"INSERT INTO public." + table + " VALUES (1, '" + where + "')",
 			"GRANT ALL ON public." + table + " TO PUBLIC",
 		} {
-			_, err := db.ExecContext(ctx, stmt)
-			require.NoError(t, err, "%s: %s", where, stmt)
+			require.NoError(t, exec(ctx, stmt), "%s: %s", where, stmt)
 		}
-		t.Cleanup(func() { _, _ = db.ExecContext(context.Background(), "DROP TABLE IF EXISTS public."+table) })
+		t.Cleanup(func() { _ = exec(context.Background(), "DROP TABLE IF EXISTS public."+table) })
 	}
 	source.Shards[0].WaitForReplicasCaughtUp(t)
-	target.Shards[0].WaitForReplicasCaughtUp(t)
 	placeTables(t, s, map[string]int64{table: source.ID})
 
 	conn, err := pgx.Connect(ctx, GetTestUserDSN("localhost", s.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5"))
@@ -92,7 +98,6 @@ func TestFencedStatementRunsWhereItsTableMoved(t *testing.T) {
 		return g.Fenced(source.Shards[0].Name)
 	}
 	op := uuid.NewString()
-	admin := s.ConnectPrimaryAdmin(t)
 	_, err = admin.Exec(ctx, `INSERT INTO multigres.operation (operation_id, kind, state) VALUES ($1::uuid, 'reshard', 'preparing')`, op)
 	require.NoError(t, err)
 	scopes := []*mdpb.FenceScopeSpec{{Tablegroup: source.Name}}
@@ -135,15 +140,23 @@ func TestFencedStatementRunsWhereItsTableMoved(t *testing.T) {
 	select {
 	case r := <-done:
 		require.FailNow(t, "the statement did not wait on the fenced tablegroup", "served by %q, err %v", r.where, r.err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Second):
 	}
 
-	// The move: the table is placed in the target tablegroup, which advances
-	// routing_version and plan_epoch. The source stays fenced.
+	// The move: the table's placement is removed, so it belongs to the
+	// default tablegroup, which advances routing_version and plan_epoch. The
+	// source stays fenced.
+	//
+	// The test writes the catalog with SQL, behind the catalog primary's
+	// back, so the gateway hears of the new version only after that pooler's
+	// next reread of catalog_state, up to 5s later (a write through the pooler
+	// is published at once). That still leaves the statement inside its 10s
+	// window, and it is served only if its wait ended inside it: at the
+	// window's end the gateway returns the MTF02.
 	moved := time.Now()
 	version, err := s.catalogTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE multigres.tablegroup_table SET tablegroup_id = $1
-			WHERE schema_name = 'public' AND table_name = $2`, target.ID, table)
+		_, err := tx.ExecContext(ctx, `DELETE FROM multigres.tablegroup_table
+			WHERE schema_name = 'public' AND table_name = $1`, table)
 		return err
 	})
 	require.NoError(t, err)
@@ -152,8 +165,8 @@ func TestFencedStatementRunsWhereItsTableMoved(t *testing.T) {
 	select {
 	case r := <-done:
 		require.NoError(t, r.err)
-		assert.Equal(t, target.Name, r.where, "the statement runs where its table moved")
-		assert.Less(t, time.Since(moved), 4*time.Second, "well within the gateway's 10s window, 2s of which had passed")
+		assert.Equal(t, target, r.where, "the statement runs where its table moved")
+		t.Logf("the statement was served %s after the move", time.Since(moved).Round(time.Millisecond))
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "the statement never returned")
 	}

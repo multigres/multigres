@@ -116,7 +116,7 @@ export const Migrator = {
       kind: MethodKind.Unary,
     },
     /**
-     * CreateConnection stores a named source conninfo, shard-scoped.
+     * CreateConnection stores a named source conninfo on the catalog shard.
      *
      * @generated from rpc migrator.Migrator.CreateConnection
      */
@@ -149,8 +149,8 @@ export const Migrator = {
       kind: MethodKind.Unary,
     },
     /**
-     * DropConnection removes a connection. Fails if a migration still
-     * references it.
+     * DropConnection removes a connection. Fails if a migration or a foreign
+     * tablegroup still references it.
      *
      * @generated from rpc migrator.Migrator.DropConnection
      */

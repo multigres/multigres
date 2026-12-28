@@ -210,6 +210,57 @@ func gaugeValue(t *testing.T, data metricdata.Aggregation, attrs map[string]stri
 	return 0, false
 }
 
+// TestMetrics_ReservedInUse verifies the two in-use gauges: the count is summed
+// across user pools without the connections held for life, and the longest use
+// is the longest of any pool, in seconds.
+func TestMetrics_ReservedInUse(t *testing.T) {
+	m, reader := setupPoolerMetrics(t)
+	m.SetRoutingRole(servingstate.RoutingRolePrimary)
+
+	stats := ManagerStats{
+		UserPools: map[string]UserPoolStats{
+			// Three in use, one of them the pubsub LISTEN connection.
+			"alice": {Reserved: reserved.PoolStats{Active: 4, InUse: 3, HeldForLife: 1, LongestInUse: 90 * time.Second}},
+			"bob":   {Reserved: reserved.PoolStats{Active: 2, InUse: 1, LongestInUse: 20 * time.Minute}},
+			"carol": {Reserved: reserved.PoolStats{Active: 1}},
+		},
+	}
+
+	require.NoError(t, m.RegisterManagerCallbacks(
+		func() ManagerStats { return stats },
+		func() int { return len(stats.UserPools) },
+		func() int64 { return 12 },
+		func() bool { return false },
+	))
+
+	inUse, ok := gaugeValue(t, collectMetric(t, reader, "mg.pooler.reserved.in_use_connections").Data,
+		map[string]string{"routing_role": "primary"})
+	require.True(t, ok)
+	require.Equal(t, int64(3), inUse, "alice's two operations and bob's one; the connection held for life is left out")
+
+	longest := collectMetric(t, reader, "mg.pooler.reserved.longest_in_use")
+	require.Equal(t, "s", longest.Unit)
+	g, ok := longest.Data.(metricdata.Gauge[float64])
+	require.True(t, ok)
+	require.Len(t, g.DataPoints, 1)
+	require.True(t, hasAttrs(g.DataPoints[0].Attributes, map[string]string{"routing_role": "primary"}))
+	require.InDelta(t, 1200.0, g.DataPoints[0].Value, 0.001, "the longest use of any pool, in seconds")
+
+	// Nothing in use any more: both gauges go back to zero and do not keep
+	// their last value.
+	stats = ManagerStats{UserPools: map[string]UserPoolStats{
+		"alice": {Reserved: reserved.PoolStats{Active: 1, InUse: 1, HeldForLife: 1}},
+	}}
+	inUse, ok = gaugeValue(t, collectMetric(t, reader, "mg.pooler.reserved.in_use_connections").Data,
+		map[string]string{"routing_role": "primary"})
+	require.True(t, ok)
+	require.Zero(t, inUse)
+	g, ok = collectMetric(t, reader, "mg.pooler.reserved.longest_in_use").Data.(metricdata.Gauge[float64])
+	require.True(t, ok)
+	require.Len(t, g.DataPoints, 1)
+	require.Zero(t, g.DataPoints[0].Value)
+}
+
 // TestMetrics_ReservedActiveByReason verifies the per-reason reserved gauge sums
 // across user pools, treats reasons as an overlapping breakdown, and emits every
 // known reason (including a zero for reasons with no active connections).

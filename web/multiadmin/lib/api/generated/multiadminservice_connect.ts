@@ -463,7 +463,7 @@ export const MultiadminService = {
       kind: MethodKind.Unary,
     },
     /**
-     * CreateConnection stores a named source conninfo, shard-scoped.
+     * CreateConnection stores a named source conninfo on the catalog shard.
      *
      * @generated from rpc multiadmin.MultiadminService.CreateConnection
      */

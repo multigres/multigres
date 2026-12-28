@@ -152,8 +152,10 @@ type fakeCatalog struct {
 	onPlanEpochChange func()
 }
 
+// newFakeCatalog returns a catalog that has loaded a snapshot, at plan_epoch
+// 1, of the database of testConn (the empty name), and of no other.
 func newFakeCatalog(fenced bool) *fakeCatalog {
-	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{}}
+	return &fakeCatalog{fenced: fenced, changed: make(chan struct{}), planEpochs: map[string]int64{"": 1}}
 }
 
 // setPlanEpoch installs a snapshot of database with plan_epoch epoch.
@@ -516,16 +518,22 @@ func TestFence_ASnapshotOfTheSamePlanEpochDoesNotEndTheWait(t *testing.T) {
 	assert.Equal(t, []string{"execute legacy/0-inf@5"}, exec.take())
 }
 
-// A statement refused before its database had a snapshot claimed no
-// plan_epoch, and waits for the fence to lift only: no snapshot is newer than
-// none.
+// A call that claims no plan_epoch (one made outside a plan) waits for the
+// fence to lift only: with no claim, no plan_epoch is newer.
 func TestFence_NoPlanEpochClaimedWaitsForTheFenceToLift(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
 	snapshots := newFakeCatalog(true)
+	snapshots.setPlanEpoch(epochDB, 5)
 	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
+	conn := testConnWithDB(epochDB)
 
 	done := make(chan error, 1)
-	go func() { done <- runSelect(t.Context(), t, e, testConnWithDB(epochDB), noopCallback) }()
+	go func() {
+		done <- e.runFenced(t.Context(), conn, handler.NewMultigatewayConnectionState(), noopCallback,
+			func(exec engine.IExecute, callback func(context.Context, *sqltypes.Result) error) error {
+				return exec.StreamExecute(t.Context(), conn, "tg", "", "SELECT 1", nil, nil, engine.PlanExecInfo{}, false, callback)
+			})
+	}()
 	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
 	snapshots.setPlanEpoch(epochDB, 7)
 	time.Sleep(50 * time.Millisecond)

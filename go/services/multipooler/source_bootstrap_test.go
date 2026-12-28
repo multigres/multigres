@@ -104,7 +104,7 @@ func TestRetryBootstrapStopsAtAPermanentFailure(t *testing.T) {
 		"INVALID_ARGUMENT":            status.Error(codes.InvalidArgument, "tablegroup id is required"),
 		"NOT_FOUND":                   status.Error(codes.NotFound, "tablegroup 7 not found"),
 		"FAILED_PRECONDITION":         status.Error(codes.FailedPrecondition, "tablegroup 7 is being dropped"),
-		"an invalid backing answer":   fmt.Errorf("%w: the source said nothing", errInvalidBackingConnection),
+		"an invalid answer":           fmt.Errorf("%w: the source said nothing", errInvalidConnection),
 		"an mterrors failed precond.": mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup 7 is being dropped"),
 		"wrapped":                     fmt.Errorf("default primary: %w", status.Error(codes.FailedPrecondition, "retired")),
 	}
@@ -204,9 +204,9 @@ func poolerOf(t *testing.T, ts topoclient.Store) *resolveFixture {
 // tablegroup is managed.
 func TestTheDefaultPrimaryIsAskedByTableGroup(t *testing.T) {
 	for name, tc := range map[string]struct {
-		reply       reply
-		wantMode    clustermetadatapb.LeadershipMode
-		wantBacking bool
+		reply    reply
+		wantMode clustermetadatapb.LeadershipMode
+		wantConn bool
 	}{
 		"a connection": {served, clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED, true},
 		"managed": {func(*multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
@@ -222,10 +222,10 @@ func TestTheDefaultPrimaryIsAskedByTableGroup(t *testing.T) {
 			got, err := poolerOf(t, ts).resolve(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, tc.wantMode, got.mode)
-			require.Equal(t, tc.wantBacking, got.backing != nil)
-			if tc.wantBacking {
-				require.Equal(t, "db.example.com", got.backing.Host())
-				require.Equal(t, "src", got.backing.Name)
+			require.Equal(t, tc.wantConn, got.conn != nil)
+			if tc.wantConn {
+				require.Equal(t, "db.example.com", got.conn.Host())
+				require.Equal(t, "src", got.conn.Name)
 			}
 
 			fake.mu.Lock()

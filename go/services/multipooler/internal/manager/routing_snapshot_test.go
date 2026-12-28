@@ -467,6 +467,15 @@ func TestHealthStreamer_CatalogVersions(t *testing.T) {
 	assert.Equal(t, int64(9), hs.getState().ToProto().GetRoutingVersion())
 }
 
+func TestRefreshesCatalogVersions(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	require.True(t, env.pm.isCatalogShard())
+	assert.True(t, env.pm.refreshesCatalogVersions(), "a catalog shard pooler refreshes")
+
+	env.pm.config.StaticLeader = true
+	assert.False(t, env.pm.refreshesCatalogVersions(), "a static leader has no reader of the versions")
+}
+
 func TestRefreshCatalogVersions(t *testing.T) {
 	t.Run("the catalog primary reads and publishes", func(t *testing.T) {
 		env := newCatalogTestEnv(t)

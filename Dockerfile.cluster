@@ -21,7 +21,7 @@
 # compose) to build against a different PostgreSQL, or a prebuilt base image. For
 # a base that already bundles the required extensions and pgBackRest, combine it
 # with PROVISION_PG_PACKAGES=false (see stage 3).
-# The default is pinned by digest and must match POSTGRES_IMAGE in
+# The default is pinned by digest and must match POSTGRES_17_IMAGE in
 # tools/postgres_version.sh (go/test/endtoend/pgbuilder/version_test.go checks).
 ARG POSTGRES_IMAGE=postgres:17.12@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
 

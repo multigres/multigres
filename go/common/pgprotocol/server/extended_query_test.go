@@ -845,6 +845,47 @@ func TestUnsupportedFunctionCallReportsDrainError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to discard unsupported FunctionCall message")
 }
 
+// TestCopyMessagesOutsideCopyAreIgnored: a COPY ... FROM STDIN that ended early
+// leaves the frontend still sending its data. Like PostgreSQL, the server
+// reads those messages and answers nothing, and the session carries on.
+func TestCopyMessagesOutsideCopyAreIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		msgType byte
+		body    []byte
+	}{
+		{"CopyData", protocol.MsgCopyData, []byte("1\t2\n")},
+		{"CopyDone", protocol.MsgCopyDone, nil},
+		{"CopyFail", protocol.MsgCopyFail, []byte("gave up\x00")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var readBuf bytes.Buffer
+			var writeBuf bytes.Buffer
+			conn := createExtendedQueryTestConn(t, &readBuf, &writeBuf, &testHandler{})
+
+			writeTestInt32(&readBuf, int32(4+len(tc.body)))
+			readBuf.Write(tc.body)
+
+			conn.startWriterBuffering()
+			require.NoError(t, conn.handleMessage(tc.msgType), "the session must stay alive")
+			require.NoError(t, conn.endWriterBuffering())
+			assert.Zero(t, readBuf.Len(), "the whole message must be consumed")
+			assert.Zero(t, writeBuf.Len(), "the message must get no answer")
+		})
+	}
+}
+
+func TestCopyMessageOutsideCopyReportsDrainError(t *testing.T) {
+	var readBuf bytes.Buffer
+	var writeBuf bytes.Buffer
+	conn := createExtendedQueryTestConn(t, &readBuf, &writeBuf, &testHandler{})
+
+	// No length follows the type byte: the connection is broken.
+	err := conn.handleMessage(protocol.MsgCopyData)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to discard COPY message outside COPY")
+}
+
 // TestHandleClose tests the Close message handler.
 func TestHandleClose(t *testing.T) {
 	tests := []struct {

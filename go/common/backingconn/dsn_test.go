@@ -309,7 +309,7 @@ var libpqRefusals = []refusedDSN{
 	},
 }
 
-// uncarriedParams are parameters libpq reads and a backing connection does not carry.
+// uncarriedParams are parameters libpq reads that a pooler's connection does not carry.
 var uncarriedParams = []string{
 	"sslcert=/c.pem", "sslkey=/k.pem", "sslcrl=/l.pem", "sslcrldir=/d", "sslpassword=x", "sslkeylogfile=/k.log", "servicefile=/s", "channel_binding=require", "options=-c%20role%3Dx",
 	"hostaddr=10.0.0.1", "target_session_attrs=read-write", "load_balance_hosts=disable",
@@ -428,7 +428,7 @@ func TestParseDSNAccepts(t *testing.T) {
 	}
 }
 
-// TestParseDSNKeepsWhatItDoesNotCarry: a libpq parameter that a backing connection does not carry
+// TestParseDSNKeepsWhatItDoesNotCarry: a libpq parameter that a pooler's connection does not carry
 // is kept, in either form, so that the migrator loses nothing; ForPooler is what refuses it.
 func TestParseDSNKeepsWhatItDoesNotCarry(t *testing.T) {
 	for _, param := range uncarriedParams {

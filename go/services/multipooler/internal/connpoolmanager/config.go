@@ -68,10 +68,10 @@ type ConnectionConfig struct {
 type pgPasswordSource int
 
 const (
-	pwSourceNone    pgPasswordSource = iota
-	pwSourceEnv                      // CONNPOOL_ADMIN_PASSWORD / POSTGRES_PASSWORD env var
-	pwSourceFile                     // password file path (flag or env var)
-	pwSourceBacking                  // the credential of a backing connection (unmanaged poolers)
+	pwSourceNone       pgPasswordSource = iota
+	pwSourceEnv                         // CONNPOOL_ADMIN_PASSWORD / POSTGRES_PASSWORD env var
+	pwSourceFile                        // password file path (flag or env var)
+	pwSourceConnection                  // the credential of a foreign tablegroup's connection (unmanaged poolers)
 )
 
 // Config holds viper-backed configuration values for the connection pool manager.
@@ -79,7 +79,8 @@ const (
 // manager with NewManager() when ready.
 //
 // With per-user connection pools, each user gets their own RegularPool and ReservedPool.
-// Connections authenticate directly as the user via trust/peer authentication.
+// Connections authenticate directly as the user with the SCRAM keys forwarded
+// from the client's session; the admin user authenticates with its password.
 type Config struct {
 	// --- PostgreSQL superuser credentials ---
 	// Used by the admin pool for kill operations and internal system queries
@@ -203,7 +204,7 @@ func NewConfig(reg *viperutil.Registry) *Config {
 		userRegularMaxLifetime = 1 * time.Hour
 
 		// Per-user reserved pool defaults (for transactions)
-		userReservedInactivityTimeout = 30 * time.Second // Aggressive - kills reserved connections if client inactive
+		userReservedInactivityTimeout = 30 * time.Second // Aggressive - kills reserved connections left idle between operations
 		userReservedIdleTimeout       = 5 * time.Minute  // Less aggressive - for pool size reduction
 		userReservedMaxLifetime       = 1 * time.Hour
 
@@ -374,7 +375,7 @@ func (c *Config) RegisterFlags(fs *pflag.FlagSet) {
 	fs.Duration("connpool-user-regular-max-lifetime", c.userRegularMaxLifetime.Default(), "Maximum lifetime of a user's regular connection before recycling")
 
 	// Per-user reserved pool flags (for transactions)
-	fs.Duration("connpool-user-reserved-inactivity-timeout", c.userReservedInactivityTimeout.Default(), "How long a reserved connection can be inactive (no client activity) before being killed")
+	fs.Duration("connpool-user-reserved-inactivity-timeout", c.userReservedInactivityTimeout.Default(), "How long a reserved connection can stay idle (no operation running on it) before being killed. Time spent running a statement does not count. Zero selects the default")
 	fs.Duration("connpool-user-reserved-idle-timeout", c.userReservedIdleTimeout.Default(), "How long a connection in the reserved pool can remain idle before being closed")
 	fs.Duration("connpool-user-reserved-max-lifetime", c.userReservedMaxLifetime.Default(), "Maximum lifetime of a user's reserved connection before recycling")
 
@@ -588,7 +589,8 @@ func (c *Config) UserRegularMaxLifetime() time.Duration {
 }
 
 // UserReservedInactivityTimeout returns the reserved connection inactivity timeout.
-// This is how long a reserved connection can be inactive before being killed.
+// This is how long a reserved connection can stay idle, with no operation
+// running on it, before being killed.
 func (c *Config) UserReservedInactivityTimeout() time.Duration {
 	return c.userReservedInactivityTimeout.Get()
 }
@@ -731,14 +733,14 @@ func (c *Config) NewManager(logger *slog.Logger) *Manager {
 	return mgr
 }
 
-// SetBackingCredentials installs the credentials and TLS settings of an unmanaged pooler's
+// SetConnectionCredentials installs the credentials and TLS settings of an unmanaged pooler's
 // external backend. It is a startup-only hook: the password stays in the in-memory cache and
 // never becomes a flag or config value. The mode is the connection's own (backingconn.Complete
 // has filled it in); an empty root cert or negotiation keeps the configured default.
-func (c *Config) SetBackingCredentials(user, password, sslMode, sslRootCert, sslNegotiation string) {
+func (c *Config) SetConnectionCredentials(user, password, sslMode, sslRootCert, sslNegotiation string) {
 	c.pgUser.Set(user)
 	c.pgPasswordCached = password
-	c.pgPasswordSource = pwSourceBacking
+	c.pgPasswordSource = pwSourceConnection
 	c.pgSSLMode.Set(sslMode)
 	if sslRootCert != "" {
 		c.pgSSLRootCert.Set(sslRootCert)

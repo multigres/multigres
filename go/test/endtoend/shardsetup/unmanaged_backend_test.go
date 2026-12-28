@@ -234,13 +234,13 @@ func TestUnmanagedPoolerServesExternalPostgres(t *testing.T) {
 	ctx := t.Context()
 	s := getSharedSetup(t)
 	extPort := startExternalPostgres(t)
-	tablegroupID, creation := seedExternalTablegroup(t, s, "externaltg", "serves-queries", &backingconn.Conn{
+	tablegroupID, creation := seedExternalTablegroup(t, s, "foreigntg", "serves-queries", &backingconn.Conn{
 		Hosts: []string{"127.0.0.1"}, Ports: []int{extPort}, Database: "postgres", User: "postgres",
 		Password: externalPostgresPassword, SSLMode: "disable",
 	})
 
 	const name = "unmanaged-serves"
-	p := startUnmanagedPooler(t, s, name, "externaltg", tablegroupID)
+	p := startUnmanagedPooler(t, s, name, "foreigntg", tablegroupID)
 
 	client, err := NewMultipoolerClient(p.grpcPort)
 	require.NoError(t, err)
@@ -291,7 +291,7 @@ func TestUnmanagedPoolerServesExternalPostgres(t *testing.T) {
 	require.NoError(t, ext.Ping(ctx), "external PostgreSQL must keep running after the pooler stops")
 
 	// A restart under the same name goes by the pooler's own topology record.
-	restarted := startUnmanagedPooler(t, s, name, "externaltg", tablegroupID)
+	restarted := startUnmanagedPooler(t, s, name, "foreigntg", tablegroupID)
 	again, err := NewMultipoolerClient(restarted.grpcPort)
 	require.NoError(t, err)
 	defer again.Close()

@@ -327,7 +327,7 @@ paths:
       tags:
         - connections
     post:
-      description: CreateConnection stores a named source conninfo, shard-scoped.
+      description: CreateConnection stores a named source conninfo on the catalog shard.
       operationId: multiadmin.MultiadminService.CreateConnection
       requestBody:
         content:
@@ -1248,7 +1248,8 @@ paths:
                  catch-up) — there is no separate start action, since there is nothing yet
                  to resume. Otherwise this performs the symmetric cutover/rollback: drain
                  the current publisher, flip direction, establish the reverse link.
-                 Requires a caught-up STREAMING state for an already-running migration.
+                 A migration that is already running must be caught up (IMPORTING or
+                 EXPORTING).
               properties:
                 callerRole:
                   description: |-
@@ -2968,9 +2969,9 @@ components:
          CreateConnection, GetConnection, ListConnections, DropConnection and
          CreateMigration fail with FAILED_PRECONDITION. Every migration
          references one by id via Migration.connection_name. Connections are
-         immutable once created: there is no in-place update, only create/drop —
-         so a migration's resolved source never changes underneath it except by
-         pointing it at a different, newly-created connection.
+         immutable once created: there is no in-place update, only create/drop.
+         A migration's connection is fixed when the migration is created, so its
+         source never changes underneath it.
       properties:
         createdAt:
           $ref: '#/components/schemas/google.protobuf.Timestamp'
@@ -3177,6 +3178,9 @@ components:
         - MIGRATION_EVENT_DEACTIVATE
         - MIGRATION_EVENT_DROP
         - MIGRATION_EVENT_FAILED
+        - MIGRATION_EVENT_RESEED
+        - MIGRATION_EVENT_REVERSE_LINK_DEGRADED
+        - MIGRATION_EVENT_QUIESCE_RESTORE_FAILED
       title: MigrationEvent
       type: string
     migrator.MigrationJournalEntry:
@@ -3406,7 +3410,9 @@ components:
           type: string
         streamingSince:
           $ref: '#/components/schemas/google.protobuf.Timestamp'
-          description: streaming_since is set when the migration first reaches STREAMING.
+          description: |-
+            streaming_since is set when the migration first catches up and reaches
+             IMPORTING.
           title: streaming_since
         subscriptionName:
           title: subscription_name

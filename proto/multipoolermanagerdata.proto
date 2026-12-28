@@ -884,7 +884,7 @@ message Operation {
   // done creation it equals shards_desired. Zero for a drop.
   int32 shards_serving = 7;
   // last_error is the reason a failed operation failed, or the most recent
-  // transient error observed while creating. Empty otherwise.
+  // transient error observed while the operation runs. Empty otherwise.
   string last_error = 8;
   // cancel_requested is set once a cancel has been requested; the completion
   // loop then fails a creation on its next pass. A drop cannot be cancelled.

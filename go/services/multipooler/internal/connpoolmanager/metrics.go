@@ -103,6 +103,16 @@ type Metrics struct {
 	// values sum to more than the total.
 	reservedActiveByReason metric.Int64ObservableGauge
 
+	// reservedInUseConnections is the number of reserved connections with an
+	// operation running on them, leaving out those held for life (the pubsub
+	// LISTEN connection, logical-replication tunnels).
+	reservedInUseConnections metric.Int64ObservableGauge
+
+	// reservedLongestInUse is how long the reserved connection that has been
+	// in use the longest has been in use, leaving out the same connections.
+	// The signal for a stuck operation or a use that was never ended.
+	reservedLongestInUse metric.Float64ObservableGauge
+
 	// configMaxServerConnections is the configured maximum server connections (global capacity).
 	configMaxServerConnections metric.Int64ObservableGauge
 
@@ -258,6 +268,26 @@ func NewMetrics() (*Metrics, error) {
 		errs = append(errs, fmt.Errorf("mg.pooler.reserved.active_by_reason gauge: %w", err))
 	}
 
+	// Reserved connections with an operation running
+	m.reservedInUseConnections, err = meter.Int64ObservableGauge(
+		"mg.pooler.reserved.in_use_connections",
+		metric.WithDescription("Reserved connections with an operation running, not counting those held for life (pubsub LISTEN, logical replication)"),
+		metric.WithUnit("{connection}"),
+	)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("mg.pooler.reserved.in_use_connections gauge: %w", err))
+	}
+
+	// How long the longest-used reserved connection has been in use
+	m.reservedLongestInUse, err = meter.Float64ObservableGauge(
+		"mg.pooler.reserved.longest_in_use",
+		metric.WithDescription("How long the reserved connection in use the longest has been in use without going idle; 0 when none is in use. Connections held for life are not counted"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("mg.pooler.reserved.longest_in_use gauge: %w", err))
+	}
+
 	// Config max server connections gauge
 	m.configMaxServerConnections, err = meter.Int64ObservableGauge(
 		"mg.pooler.config.max_server_connections",
@@ -402,6 +432,8 @@ func (m *Metrics) RegisterManagerCallbacks(
 		m.clientWaitingConnections,
 		m.reservedActiveConnections,
 		m.reservedActiveByReason,
+		m.reservedInUseConnections,
+		m.reservedLongestInUse,
 		m.configMaxServerConnections,
 		m.poolCapacity,
 		m.poolCurrentConnections,
@@ -459,6 +491,8 @@ func (m *Metrics) RegisterManagerCallbacks(
 			var totalActive, totalIdle int64
 			var totalWaiting int
 			var totalReservedActive int
+			var totalReservedInUse int
+			var longestReservedInUse time.Duration
 			var totalWaitTime float64
 			var totalGetCount int64
 			// Reserved active connections summed per reservation reason across
@@ -476,6 +510,10 @@ func (m *Metrics) RegisterManagerCallbacks(
 
 				// Reserved active (clients in transactions)
 				totalReservedActive += userStats.Reserved.Active
+
+				// Reserved in use, and the longest of those uses across pools.
+				totalReservedInUse += userStats.Reserved.InUse - userStats.Reserved.HeldForLife
+				longestReservedInUse = max(longestReservedInUse, userStats.Reserved.LongestInUse)
 
 				// Per-reason reserved active breakdown.
 				for reason, count := range userStats.Reserved.ActiveByReason {
@@ -526,6 +564,14 @@ func (m *Metrics) RegisterManagerCallbacks(
 
 			if m.reservedActiveConnections != nil {
 				o.ObserveInt64(m.reservedActiveConnections, int64(totalReservedActive), routingRoleAttr)
+			}
+
+			if m.reservedInUseConnections != nil {
+				o.ObserveInt64(m.reservedInUseConnections, int64(totalReservedInUse), routingRoleAttr)
+			}
+
+			if m.reservedLongestInUse != nil {
+				o.ObserveFloat64(m.reservedLongestInUse, longestReservedInUse.Seconds(), routingRoleAttr)
 			}
 
 			// Emit every known reason (0 when none are active) so each series

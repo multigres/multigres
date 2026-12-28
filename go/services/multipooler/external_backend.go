@@ -23,11 +23,11 @@ import (
 	"github.com/multigres/multigres/go/common/backingconn"
 )
 
-// checkBackingDatabase refuses a backing connection that serves another database than the
+// checkConnectionDatabase refuses a connection that serves another database than the
 // pooler's own: the pooler advertises --database to the cluster and dials the connection's.
-func checkBackingDatabase(conn *backingconn.Conn, database string) error {
+func checkConnectionDatabase(conn *backingconn.Conn, database string) error {
 	if conn.Database != database {
-		return fmt.Errorf("backing connection %q serves database %q, which does not match --database %q", conn.Name, conn.Database, database)
+		return fmt.Errorf("connection %q serves database %q, which does not match --database %q", conn.Name, conn.Database, database)
 	}
 	return nil
 }
@@ -40,9 +40,9 @@ type connectionSource interface {
 	TableGroupConnection(ctx context.Context, tablegroupID int64) (conn *backingconn.Conn, managed bool, err error)
 }
 
-// errInvalidBackingConnection marks an answer of a source that asking again does not change: it
+// errInvalidConnection marks an answer of a source that asking again does not change: it
 // says nothing, says both, or names a connection a pooler cannot front.
-var errInvalidBackingConnection = errors.New("invalid backing connection")
+var errInvalidConnection = errors.New("invalid foreign tablegroup connection")
 
 // fetchConnection asks a source how a tablegroup is served and refuses an answer that says nothing, both,
 // or a connection a pooler cannot front (Conn.ForPooler).
@@ -52,14 +52,14 @@ func fetchConnection(ctx context.Context, source connectionSource, tablegroupID 
 	case err != nil:
 		return nil, false, err
 	case managed && conn != nil:
-		return nil, false, fmt.Errorf("%w: tablegroup %d: the source returned a connection for a managed tablegroup", errInvalidBackingConnection, tablegroupID)
+		return nil, false, fmt.Errorf("%w: tablegroup %d: the source returned a connection for a managed tablegroup", errInvalidConnection, tablegroupID)
 	case managed:
 		return nil, true, nil
 	case conn == nil:
-		return nil, false, fmt.Errorf("%w: tablegroup %d: the source said neither that it is managed nor which connection serves it", errInvalidBackingConnection, tablegroupID)
+		return nil, false, fmt.Errorf("%w: tablegroup %d: the source said neither that it is managed nor which connection serves it", errInvalidConnection, tablegroupID)
 	}
 	if err := conn.ForPooler(); err != nil {
-		return nil, false, fmt.Errorf("%w %q: %w", errInvalidBackingConnection, conn.Name, err)
+		return nil, false, fmt.Errorf("%w %q: %w", errInvalidConnection, conn.Name, err)
 	}
 	return conn, false, nil
 }

@@ -350,7 +350,7 @@ type MultiadminServiceClient interface {
 	// ReseedReverseLink repairs a degraded EXPORT reverse link: an explicit,
 	// operator-triggered full-copy reseed.
 	ReseedReverseLink(context.Context, *connect.Request[migrator.ReseedReverseLinkRequest]) (*connect.Response[migrator.ReseedReverseLinkResponse], error)
-	// CreateConnection stores a named source conninfo, shard-scoped.
+	// CreateConnection stores a named source conninfo on the catalog shard.
 	CreateConnection(context.Context, *connect.Request[migrator.CreateConnectionRequest]) (*connect.Response[migrator.CreateConnectionResponse], error)
 	// GetConnection returns one connection, addressed by ref (id or name).
 	GetConnection(context.Context, *connect.Request[migrator.GetConnectionRequest]) (*connect.Response[migrator.GetConnectionResponse], error)
@@ -994,7 +994,7 @@ type MultiadminServiceHandler interface {
 	// ReseedReverseLink repairs a degraded EXPORT reverse link: an explicit,
 	// operator-triggered full-copy reseed.
 	ReseedReverseLink(context.Context, *connect.Request[migrator.ReseedReverseLinkRequest]) (*connect.Response[migrator.ReseedReverseLinkResponse], error)
-	// CreateConnection stores a named source conninfo, shard-scoped.
+	// CreateConnection stores a named source conninfo on the catalog shard.
 	CreateConnection(context.Context, *connect.Request[migrator.CreateConnectionRequest]) (*connect.Response[migrator.CreateConnectionResponse], error)
 	// GetConnection returns one connection, addressed by ref (id or name).
 	GetConnection(context.Context, *connect.Request[migrator.GetConnectionRequest]) (*connect.Response[migrator.GetConnectionResponse], error)

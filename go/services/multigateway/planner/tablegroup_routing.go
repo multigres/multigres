@@ -17,10 +17,12 @@ package planner
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/parser"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
@@ -51,10 +53,11 @@ import (
 // goes to its one tablegroup.
 type Routing struct {
 	// Snapshot is the database's sharding catalog snapshot, nil when the
-	// gateway has no catalog (a single pooler, minigres) or no snapshot of
-	// the database yet. Every statement then goes to the planner's one
-	// tablegroup. Otherwise the snapshot says where each table is served, and
-	// which tablegroup is the home of everything else.
+	// gateway has no catalog (a single pooler, minigres). Every statement
+	// then goes to the planner's one tablegroup. Otherwise the snapshot says
+	// where each table is served, and which tablegroup is the home of
+	// everything else. A gateway that has a catalog does not plan before the
+	// snapshot is loaded (see Executor.routing).
 	Snapshot *shardingcatalog.Snapshot
 
 	// SearchPath resolves unqualified table names.
@@ -121,9 +124,11 @@ func EffectiveSearchPath(user string, state *handler.MultigatewayConnectionState
 
 // splitSearchPath splits a search_path value into schema names as PostgreSQL
 // does (SplitIdentifierString): names are separated by commas, an unquoted
-// name is folded to lower case, and a quoted name is taken as written with ""
-// standing for one quote. It returns false for a value PostgreSQL would
-// reject. An empty value is an empty path.
+// name is folded to lower case as the parser folds an identifier (ASCII
+// letters only), a quoted name is taken as written with "" standing for one
+// quote, and every name is truncated to PostgreSQL's identifier length. It
+// returns false for a value PostgreSQL would reject. An empty value is an
+// empty path.
 func splitSearchPath(value string) ([]string, bool) {
 	var schemas []string
 	rest := strings.TrimSpace(value)
@@ -155,12 +160,12 @@ func splitSearchPath(value string) ([]string, bool) {
 			if end < 0 {
 				end = len(rest)
 			}
-			name, rest = strings.ToLower(rest[:end]), rest[end:]
+			name, rest = parser.DowncaseIdentifier(rest[:end]), rest[end:]
 		}
 		if name == "" {
 			return nil, false
 		}
-		schemas = append(schemas, name)
+		schemas = append(schemas, parser.TruncateIdentifier(name))
 		rest = strings.TrimSpace(rest)
 		if rest == "" {
 			return schemas, true
@@ -214,8 +219,11 @@ func (r Routing) CacheKey() string {
 	b.WriteByte(0)
 	for _, schema := range r.SearchPath.Schemas {
 		if r.Snapshot.HasTablesInSchema(schema) {
+			// Each name is written with its length, so no schema name,
+			// whatever bytes it holds, reads as two.
+			b.WriteString(strconv.Itoa(len(schema)))
+			b.WriteByte(':')
 			b.WriteString(schema)
-			b.WriteByte(1)
 		}
 	}
 	return b.String()
@@ -244,8 +252,7 @@ func (p *Planner) fallbackTarget(routing Routing) (routeTarget, error) {
 }
 
 // noCatalogTarget is where every statement goes on a gateway without a
-// catalog (a single pooler, minigres), or before the database's snapshot is
-// loaded: the one tablegroup there is.
+// catalog (a single pooler, minigres): the one tablegroup there is.
 func (p *Planner) noCatalogTarget() routeTarget {
 	return routeTarget{tableGroup: p.defaultTableGroup, shard: constants.DefaultShard}
 }
@@ -456,7 +463,7 @@ var relationDropTypes = map[ast.ObjectType]bool{
 // of a name, or nil. The tables of the body of each statement EXECUTE names
 // are collected as the statement's own.
 func collectTableNames(stmt ast.Stmt, prepared func(name string) ast.Stmt) []*ast.RangeVar {
-	c := &tableCollector{prepared: prepared, seen: make(map[[2]string]struct{})}
+	c := &tableCollector{prepared: prepared, seen: make(map[[2]string]struct{}), expanded: make(map[string]struct{})}
 	c.walk(stmt, nil)
 	return c.names
 }
@@ -466,6 +473,8 @@ type tableCollector struct {
 	// seen is the schema and relation name of every table in names.
 	seen  map[[2]string]struct{}
 	names []*ast.RangeVar
+	// expanded is the prepared statements whose bodies have been walked.
+	expanded map[string]struct{}
 }
 
 // add collects table unless a table of its schema and name already is.
@@ -574,10 +583,18 @@ func (c *tableCollector) traverse(root ast.Node, scope *cteScope) {
 				}
 			}
 		case *ast.ExecuteStmt:
-			if n != nil && c.prepared != nil {
-				if body := c.prepared(n.Name); body != nil {
-					c.walk(body, nil)
-				}
+			// Each prepared statement is walked once. A statement prepared
+			// through the protocol can EXECUTE itself, or another that
+			// EXECUTEs it; walking it again would never end.
+			if n == nil || c.prepared == nil {
+				return true
+			}
+			if _, done := c.expanded[n.Name]; done {
+				return true
+			}
+			c.expanded[n.Name] = struct{}{}
+			if body := c.prepared(n.Name); body != nil {
+				c.walk(body, nil)
 			}
 		}
 

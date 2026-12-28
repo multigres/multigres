@@ -186,13 +186,13 @@ func TestTableGroupConnectionIsServedFromTheStoredConnInfo(t *testing.T) {
 	})
 }
 
-// backingFromColumns serves a connection read by its columns, for a foreign tablegroup, by the
-// rules BackingConnection serves one by: every refusal is FAILED_PRECONDITION, naming the
+// connectionFromColumns serves a connection read by its columns, for a foreign tablegroup, by the
+// rules GetBackingConnection serves one by: every refusal is FAILED_PRECONDITION, naming the
 // connection once and no value of it.
-func TestBackingFromColumns(t *testing.T) {
+func TestConnectionFromColumns(t *testing.T) {
 	const secret = "s3cr3t"
 	t.Run("a connection a pooler can front", func(t *testing.T) {
-		conn, err := backingFromColumns("src", `{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"`+secret+`","sslmode":"prefer"}`)
+		conn, err := connectionFromColumns("src", `{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"`+secret+`","sslmode":"prefer"}`)
 		require.NoError(t, err)
 		require.Equal(t, "src", conn.GetName())
 		require.Equal(t, []string{"h"}, conn.GetHosts())
@@ -210,7 +210,7 @@ func TestBackingFromColumns(t *testing.T) {
 		"a parameter it does not carry":  {`{"host":["h"],"port":[5432],"dbname":"app","user":"u","password":"` + secret + `","sslmode":"prefer","params":{"application_name":"x"}}`, "application_name"},
 	} {
 		t.Run(name+" is refused", func(t *testing.T) {
-			_, err := backingFromColumns("src", tc.conninfo)
+			_, err := connectionFromColumns("src", tc.conninfo)
 			require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
 			require.ErrorContains(t, err, tc.msg)
 			require.Equal(t, 1, strings.Count(err.Error(), `connection "src"`), "%v", err)

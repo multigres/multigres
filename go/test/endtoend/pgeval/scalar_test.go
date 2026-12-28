@@ -138,7 +138,7 @@ func compareFunctions(t *testing.T, ctx context.Context, conn *pgx.Conn, version
 			sets := make([][]any, len(proc.ArgTypes))
 			for i, typ := range proc.ArgTypes {
 				sets[i] = scalarSamples(typ, len(proc.ArgTypes) == 5)
-				if typ == pgoid.CSTRINGOID {
+				if typ == pgoid.CSTRINGOID || typ == pgoid.TEXTOID {
 					sets[i] = inputSamples(proc.Src)
 				}
 			}
@@ -169,7 +169,7 @@ func compareFunctions(t *testing.T, ctx context.Context, conn *pgx.Conn, version
 						args[i] = int64(rng.Uint64())
 					case pgoid.BOOLOID:
 						args[i] = rng.IntN(2) == 1
-					case pgoid.CSTRINGOID:
+					case pgoid.CSTRINGOID, pgoid.TEXTOID:
 						// Deterministic malformed inputs probe scanner error
 						// precedence, not just acceptance of valid numbers.
 						alphabet := "0123456789abcdefABCDEFxXoObB_+- \t\n"

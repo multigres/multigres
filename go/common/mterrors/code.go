@@ -78,6 +78,7 @@ const (
 	PgSSWrongObjectType       = "42809" // wrong_object_type
 	PgSSCannotCoerce          = "42846" // cannot_coerce
 	PgSSTooManyArguments      = "54023" // too_many_arguments
+	PgSSTooManyColumns        = "54011" // too_many_columns
 )
 
 // NewQueryCanceled creates a PgDiagnostic for an explicit cancel request
@@ -100,6 +101,14 @@ func NewStatementTimeout() *PgDiagnostic {
 func NewIdleSessionTimeout() *PgDiagnostic {
 	return NewPgError("FATAL", PgSSIdleSessionTimeout,
 		"terminating connection due to idle-session timeout", "")
+}
+
+// NewAdminShutdown creates the PgDiagnostic that ends a client session because
+// the server is shutting down. SQLSTATE 57P01, severity FATAL, with the message
+// PostgreSQL sends when it terminates a backend.
+func NewAdminShutdown() *PgDiagnostic {
+	return NewPgError("FATAL", PgSSAdminShutdown,
+		"terminating connection due to administrator command", "")
 }
 
 // NewReservedConnectionTerminated creates a PgDiagnostic for a reserved
@@ -337,6 +346,17 @@ var (
 		ID: "MTF03", Severity: "ERROR",
 		Format:      "statement planned under an older catalog: the pooler is at plan epoch %d",
 		Description: "The statement was planned before a change to the sharding catalog that the pooler has already seen. The query is retried automatically once the gateway sees the change; if this error reaches the client, retry the query.",
+	}
+
+	// MTF04 is returned by multigateway when it has a sharding catalog but
+	// has not loaded the database's first snapshot of it, and the snapshot
+	// did not arrive within the wait window. Without the snapshot the gateway
+	// does not know which tablegroup serves the statement's tables, and it
+	// does not guess: nothing of the statement ran.
+	MTF04 = &MTError{
+		ID: "MTF04", Severity: "ERROR",
+		Format:      "the sharding catalog of database %q is not loaded yet",
+		Description: "The gateway has not loaded the database's sharding catalog yet, so it cannot tell which tablegroup serves the statement. Nothing ran. Retry the query.",
 	}
 )
 

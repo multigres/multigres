@@ -1,11 +1,11 @@
-# Integer and boolean primitives and type support
+# Integer, boolean and text primitives and type support
 
 This package registers PostgreSQL `REL_17_6` scalar implementations with
 `fmgr.RegisterBuiltin` during initialization. Consumers import it for its side
 effects, resolve an OID through `fmgr.FmgrInfoFor`, and invoke the resulting
 function with `fmgr.CallFunction` inside a `pgerror.Recover` boundary.
 
-The implementation currently covers **191 `prosrc` names / 197 catalog OIDs**.
+The implementation currently covers **193 `prosrc` names / 199 catalog OIDs**.
 The extra OIDs are the SQL `abs` and `mod` aliases sharing implementations.
 
 ## Supported operations
@@ -18,6 +18,8 @@ The extra OIDs are the SQL `abs` and `mod` aliases sharing implementations.
   than truncating.
 - `int4inc`, `int8inc`, `int8dec`, and integer `gcd`/`lcm` where PG provides them.
 - Boolean comparisons, text/binary I/O, boolean-to-text and int4/boolean casts.
+- `text` text I/O (`textin`, `textout`), which statement analysis needs to
+  resolve unknown-type output columns to text.
 - Three-way integer/boolean comparators, including mixed integer widths.
   `btint2cmp` returns the actual widened difference, not just its sign.
 - PostgreSQL-compatible integer hashes and seeded hashes, plus the shared
@@ -29,7 +31,7 @@ The extra OIDs are the SQL `abs` and `mod` aliases sharing implementations.
 
 ## Porting details
 
-Source: `src/backend/utils/adt/{int.c,int8.c,bool.c,numutils.c}`,
+Source: `src/backend/utils/adt/{int.c,int8.c,bool.c,numutils.c,varlena.c}`,
 `src/backend/access/{nbtree/nbtcompare.c,hash/hashfunc.c}`,
 `src/backend/libpq/pqformat.c`, `src/common/hashfn.c`, and
 `src/include/common/int.h` in PostgreSQL `REL_17_6`.

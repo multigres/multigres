@@ -759,7 +759,8 @@ message BackingConnection {
   string password = 6;
 
   // ssl_mode, ssl_root_cert and ssl_negotiation are the TLS settings of the
-  // connection; empty keeps the pooler's configured default.
+  // connection. ssl_mode is always set; an empty ssl_root_cert or
+  // ssl_negotiation keeps the pooler's configured default.
   string ssl_mode = 7;
   string ssl_root_cert = 8;
   string ssl_negotiation = 9;
@@ -786,7 +787,7 @@ message GetBackingConnectionResponse {
   // connection is the external PostgreSQL that serves the tablegroup.
   BackingConnection connection = 1;
 
-  // managed is set when the tablegroup has no backing connection.
+  // managed is set when the tablegroup is not a foreign tablegroup.
   bool managed = 2;
 }
 

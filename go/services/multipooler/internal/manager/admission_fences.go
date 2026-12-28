@@ -346,7 +346,7 @@ func planFenceChange(cat *shardingCatalog, change fenceChange) (fencePlan, error
 	}
 
 	for _, r := range scopes {
-		if r.tg.state == "dropping" {
+		if r.tg.state == tableGroupStateDropping {
 			return fencePlan{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup %q is being dropped", r.tg.name)
 		}
 		// A fence of another operation keeps every overlapping scope from

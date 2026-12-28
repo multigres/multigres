@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,9 +28,11 @@ import (
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
+	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	"github.com/multigres/multigres/go/pb/query"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multigateway/engine"
 	"github.com/multigres/multigres/go/services/multigateway/handler"
@@ -82,6 +85,29 @@ func routingSnapshot(t *testing.T) *shardingcatalog.Snapshot {
 	})
 	require.NoError(t, err)
 	return snap
+}
+
+// oddSchemaSnapshot places a table in each of the schemas public, app and odd,
+// outside the default tablegroup.
+func oddSchemaSnapshot(odd string) *shardingcatalogpb.Snapshot {
+	active := shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE
+	shardActive := shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE
+	return &shardingcatalogpb.Snapshot{
+		PlanEpoch: 1,
+		Tablegroups: []*shardingcatalogpb.TableGroup{
+			{TablegroupId: 1, Name: "default", State: active},
+			{TablegroupId: 2, Name: "billing", State: active},
+		},
+		Shards: []*shardingcatalogpb.Shard{
+			{ShardId: 1, TablegroupId: 1, Name: "0-inf", State: shardActive},
+			{ShardId: 2, TablegroupId: 2, Name: "0-inf", State: shardActive},
+		},
+		Tables: []*shardingcatalogpb.Table{
+			{TableId: 1, SchemaName: "public", TableName: "t", TablegroupId: 2},
+			{TableId: 2, SchemaName: "app", TableName: "t", TablegroupId: 2},
+			{TableId: 3, SchemaName: odd, TableName: "t", TablegroupId: 2},
+		},
+	}
 }
 
 func routingPlanner() *Planner {
@@ -186,6 +212,28 @@ func TestCollectTableNames_ExecuteNamesThePreparedBody(t *testing.T) {
 	assert.Empty(t, collectTableNames(parseOne(t, "EXECUTE p(1)"), nil))
 }
 
+// A statement prepared through the protocol can EXECUTE itself, or one that
+// EXECUTEs it. Each prepared statement is walked once, so the walk ends.
+func TestCollectTableNames_ExecuteCycleEnds(t *testing.T) {
+	bodies := map[string]string{
+		"self": "EXECUTE self",
+		"a":    "EXECUTE b",
+		"b":    "EXPLAIN EXECUTE c",
+		"c":    "EXECUTE a",
+		"loop": "EXECUTE back",
+		"back": "EXECUTE loop",
+	}
+	prepared := func(name string) ast.Stmt {
+		if sql, ok := bodies[name]; ok {
+			return parseOne(t, sql)
+		}
+		return nil
+	}
+	for _, sql := range []string{"EXECUTE self", "EXECUTE a", "EXPLAIN EXECUTE loop"} {
+		assert.Empty(t, collectTableNames(parseOne(t, sql), prepared), sql)
+	}
+}
+
 func TestSplitSearchPath(t *testing.T) {
 	tests := []struct {
 		value string
@@ -201,6 +249,10 @@ func TestSplitSearchPath(t *testing.T) {
 		{`a b`, nil, false},
 		{`"unterminated`, nil, false},
 		{`,a`, nil, false},
+		// Only ASCII letters are folded, as the parser folds an identifier.
+		{`ÜNITS, "Ünits"`, []string{"Ünits", "Ünits"}, true},
+		// Names are truncated to 63 bytes, quoted or not.
+		{strings.Repeat("X", 70) + `, "` + strings.Repeat("Y", 70) + `"`, []string{strings.Repeat("x", 63), strings.Repeat("Y", 63)}, true},
 	}
 	for _, tt := range tests {
 		got, ok := splitSearchPath(tt.value)
@@ -389,6 +441,15 @@ func TestRouting_CacheKey(t *testing.T) {
 	assert.NotEqual(t, key(SearchPath{Schemas: []string{"public", "app"}}), key(SearchPath{Schemas: []string{"app", "public"}}))
 	assert.NotEqual(t, key(SearchPath{Schemas: []string{"public"}}), key(SearchPath{Unknown: true}))
 	assert.NotEqual(t, key(SearchPath{}), key(SearchPath{Unknown: true}))
+	// A schema name may hold any byte but NUL, so names are written with
+	// their lengths: no one name reads as two.
+	for _, odd := range []string{"public\x01app", "public6:app", "6:public3:app"} {
+		withOdd, err := shardingcatalog.New(oddSchemaSnapshot(odd))
+		require.NoError(t, err)
+		one := Routing{Snapshot: withOdd, SearchPath: SearchPath{Schemas: []string{odd}}}.CacheKey()
+		two := Routing{Snapshot: withOdd, SearchPath: SearchPath{Schemas: []string{"public", "app"}}}.CacheKey()
+		assert.NotEqual(t, one, two, "%q", odd)
+	}
 	// Schemas that place no table resolve no name, so they are not in the key:
 	// users whose paths differ only in their own schema share plans.
 	assert.Equal(t, key(SearchPath{Schemas: []string{"alice", "public"}}), key(SearchPath{Schemas: []string{"bob", "public"}}))
@@ -533,4 +594,33 @@ func TestPlan_SetLocalSearchPathMakesThePathUnknown(t *testing.T) {
 	_, err = planRouted(t, p, conn, "SET LOCAL search_path = app", PlanOptions{State: state})
 	require.NoError(t, err)
 	assert.True(t, EffectiveSearchPath("alice", state).Unknown)
+}
+
+// Inside a transaction, SQL PREPARE describes its statement where the
+// transaction runs when the statement names no table, and is refused when its
+// tables are elsewhere, as its EXECUTE would be.
+func TestPlan_PrepareInsideATransactionFollowsIt(t *testing.T) {
+	s := newTestSetup(t)
+	routing := Routing{Snapshot: routingSnapshot(t), SearchPath: publicPath()}
+	state := handler.NewMultigatewayConnectionState()
+	s.conn.Conn.SetConnectionState(state)
+	s.conn.Conn.SetTxnStatus(protocol.TxnStatusInBlock)
+	state.SetReservedConnection(
+		&query.Target{ShardRef: &clustermetadatapb.ShardRef{TableGroup: "billing", Shard: "0-inf"}, Mode: query.Mode_MODE_WRITABLE},
+		&query.ReservedState{ReservedConnectionId: 7, ReservationReasons: protoutil.ReasonTransaction})
+
+	prepare := func(sql string) error {
+		plan, err := s.p.Plan(sql, parseOne(t, sql), s.conn.Conn, PlanOptions{State: state, Routing: routing})
+		require.NoError(t, err, sql)
+		return plan.StreamExecute(context.Background(), s.exec, s.conn.Conn, state, nil, func(context.Context, *sqltypes.Result) error { return nil })
+	}
+	require.NoError(t, prepare("PREPARE nothing AS SELECT 1"))
+	require.NoError(t, prepare("PREPARE inv AS SELECT * FROM invoices"))
+	assert.Equal(t, []string{"billing", "billing"}, s.exec.describeTargets)
+
+	err := prepare("PREPARE ord AS SELECT * FROM orders")
+	require.ErrorContains(t, err, "a transaction cannot span tablegroups")
+	assert.True(t, mterrors.IsErrorCode(err, mterrors.PgSSFeatureNotSupported))
+	assert.Len(t, s.exec.describeTargets, 2, "a refused PREPARE describes nothing")
+	assert.Nil(t, s.psc.GetPreparedStatementInfo(s.conn.Conn.ConnectionID(), "ord"), "a refused PREPARE leaves no statement")
 }

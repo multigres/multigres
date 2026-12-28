@@ -262,28 +262,15 @@ func compareExpression(t *testing.T, ctx context.Context, conn *pgx.Conn, tc exp
 			return fail("column name mismatch: server %q, local %q", want, got)
 		}
 	}
-	ps := analyze.NewParseState()
-	ps.SetVariableParameters(tc.params)
-	tree, localErr := ps.TransformExpr(raw)
+	// Analyze the whole statement as the server's Parse message does
+	// (pg_analyze_and_rewrite_varparams): that applies the statement-level
+	// rules (an unknown-type output column resolves to text), the
+	// variable-parameter check, and the check that every parameter type got
+	// determined, including ones the expression never referenced.
+	var tree ast.Node
+	qry, localParams, localErr := analyze.PgAnalyzeAndRewriteVarparams(stmts[0], tc.params)
 	if localErr == nil {
-		localErr = ps.CheckVariableParameters(tree)
-	}
-	if localErr == nil {
-		// exec_parse_message's check that every declared parameter got a
-		// type, including ones the expression never referenced.
-		for i, typ := range ps.ParamTypes() {
-			if typ == pgoid.InvalidOid || typ == pgoid.UNKNOWNOID {
-				localErr = mterrors.NewPgError("ERROR", mterrors.PgSSIndeterminateDatatype,
-					fmt.Sprintf("could not determine data type of parameter $%d", i+1), "")
-				break
-			}
-		}
-	}
-	if localErr == nil && analyze.ExprType(tree) == pgoid.UNKNOWNOID {
-		// An unknown-type result column is resolved to text by the
-		// statement-level analysis (parse_target.c), which calls textin;
-		// that is not ported yet.
-		return expressionOutcome{status: "skip", reason: "unknown-type result column"}
+		tree = qry.TargetList[0].Expr
 	}
 
 	var localDiag *mterrors.PgDiagnostic
@@ -329,7 +316,11 @@ func compareExpression(t *testing.T, ctx context.Context, conn *pgx.Conn, tc exp
 	if got, want := analyze.ExprType(tree), pgoid.Oid(sd.Fields[0].DataTypeOID); got != want {
 		return fail("result type mismatch: server %s, local %s", analyze.FormatTypeBe(want), analyze.FormatTypeBe(got))
 	}
-	localParams := ps.ParamTypes()
+	// The analyzed target's name, figured after its expression was
+	// transformed, as upstream's transformTargetEntry does.
+	if got, want := qry.TargetList[0].Resname, sd.Fields[0].Name; got != want {
+		return fail("target name mismatch: server %q, local %q", want, got)
+	}
 	if len(localParams) != len(sd.ParamOIDs) {
 		return fail("parameter count mismatch: server %v, local %v", sd.ParamOIDs, localParams)
 	}

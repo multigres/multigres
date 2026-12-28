@@ -58,6 +58,8 @@ export enum MigrationPhase {
   COPYING = 5,
 
   /**
+   * DROPPED is never returned: dropping a migration deletes it.
+   *
    * @generated from enum value: MIGRATION_PHASE_DROPPED = 6;
    */
   DROPPED = 6,
@@ -191,6 +193,31 @@ export enum MigrationEvent {
    * @generated from enum value: MIGRATION_EVENT_FAILED = 7;
    */
   FAILED = 7,
+
+  /**
+   * RESEED: the EXPORT reverse link was dropped and recreated with a fresh
+   * full copy (ReseedReverseLink). detail carries the reason.
+   *
+   * @generated from enum value: MIGRATION_EVENT_RESEED = 8;
+   */
+  RESEED = 8,
+
+  /**
+   * REVERSE_LINK_DEGRADED: the EXPORT reverse link was found unusable and
+   * recorded as degraded; ReseedReverseLink repairs it. detail carries the
+   * reason.
+   *
+   * @generated from enum value: MIGRATION_EVENT_REVERSE_LINK_DEGRADED = 9;
+   */
+  REVERSE_LINK_DEGRADED = 9,
+
+  /**
+   * QUIESCE_RESTORE_FAILED: restoring the CONNECT privileges that the cutover
+   * revoked failed, so a manual GRANT may be needed. detail carries the error.
+   *
+   * @generated from enum value: MIGRATION_EVENT_QUIESCE_RESTORE_FAILED = 10;
+   */
+  QUIESCE_RESTORE_FAILED = 10,
 }
 // Retrieve enum metadata with: proto3.getEnumType(MigrationEvent)
 proto3.util.setEnumType(MigrationEvent, "migrator.MigrationEvent", [
@@ -202,6 +229,9 @@ proto3.util.setEnumType(MigrationEvent, "migrator.MigrationEvent", [
   { no: 5, name: "MIGRATION_EVENT_DEACTIVATE" },
   { no: 6, name: "MIGRATION_EVENT_DROP" },
   { no: 7, name: "MIGRATION_EVENT_FAILED" },
+  { no: 8, name: "MIGRATION_EVENT_RESEED" },
+  { no: 9, name: "MIGRATION_EVENT_REVERSE_LINK_DEGRADED" },
+  { no: 10, name: "MIGRATION_EVENT_QUIESCE_RESTORE_FAILED" },
 ]);
 
 /**
@@ -504,7 +534,8 @@ export class MigrationStatus extends Message<MigrationStatus> {
   activeDirection = MigrationDirection.UNSPECIFIED;
 
   /**
-   * streaming_since is set when the migration first reaches STREAMING.
+   * streaming_since is set when the migration first catches up and reaches
+   * IMPORTING.
    *
    * @generated from field: google.protobuf.Timestamp streaming_since = 11;
    */
@@ -1034,7 +1065,8 @@ export class MigrationRef extends Message<MigrationRef> {
  * catch-up) — there is no separate start action, since there is nothing yet
  * to resume. Otherwise this performs the symmetric cutover/rollback: drain
  * the current publisher, flip direction, establish the reverse link.
- * Requires a caught-up STREAMING state for an already-running migration.
+ * A migration that is already running must be caught up (IMPORTING or
+ * EXPORTING).
  *
  * @generated from message migrator.SetMigrationDirectionRequest
  */
@@ -1585,9 +1617,9 @@ export class ReseedReverseLinkResponse extends Message<ReseedReverseLinkResponse
  * CreateConnection, GetConnection, ListConnections, DropConnection and
  * CreateMigration fail with FAILED_PRECONDITION. Every migration
  * references one by id via Migration.connection_name. Connections are
- * immutable once created: there is no in-place update, only create/drop —
- * so a migration's resolved source never changes underneath it except by
- * pointing it at a different, newly-created connection.
+ * immutable once created: there is no in-place update, only create/drop.
+ * A migration's connection is fixed when the migration is created, so its
+ * source never changes underneath it.
  *
  * @generated from message migrator.Connection
  */
@@ -2000,8 +2032,8 @@ export class ListConnectionsResponse extends Message<ListConnectionsResponse> {
 
 /**
  * DropConnectionRequest is addressed by ref (id or name). Dropping a
- * connection still referenced by a migration (migration.connection_id) fails
- * with a foreign-key-violation error; point those migrations elsewhere first.
+ * connection that a migration or a foreign tablegroup still references fails
+ * with FAILED_PRECONDITION; drop those first.
  *
  * @generated from message migrator.DropConnectionRequest
  */

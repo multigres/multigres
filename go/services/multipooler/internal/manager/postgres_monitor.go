@@ -158,8 +158,9 @@ type postgresState struct {
 	restoreSentinelPresent bool
 	// rewindSourceReady is true when this pooler is a primary whose last completed
 	// checkpoint is on its current running timeline, so it is safe to pg_rewind
-	// from. False on standbys and on a freshly promoted primary that has not yet
-	// checkpointed onto its new timeline.
+	// from. False on standbys. Probed only while a rewind-ready advertisement is
+	// pending (RewindReadyPending); otherwise set true without probing, so it is
+	// meaningful only to shouldMarkRewindReady.
 	rewindSourceReady bool
 }
 
@@ -604,18 +605,31 @@ func (pm *MultipoolerManager) discoverPostgresState(ctx context.Context) (postgr
 			return state, fmt.Errorf("determine recovery mode: %w", err)
 		}
 
-		if connInfoStr, err := pm.readPrimaryConnInfo(ctx); err != nil {
-			pm.logger.WarnContext(ctx, "failed to determine primary_conninfo", "error", err)
-		} else if connInfo, err := parseAndRedactPrimaryConnInfo(connInfoStr); err != nil || connInfo == nil {
-			pm.logger.WarnContext(ctx, "failed to determine parse primary_conninfo", "error", err)
-		} else {
-			state.connInfo = connInfo
+		// primary_conninfo is a standby concern: only the standby checks read it
+		// (determineReplicationSettingsAction, standbyStuckDiverged), so a primary
+		// does not query it.
+		if !state.pgMode.OutOfRecovery() {
+			if connInfoStr, err := pm.readPrimaryConnInfo(ctx); err != nil {
+				pm.logger.WarnContext(ctx, "failed to determine primary_conninfo", "error", err)
+			} else if connInfo, err := parseAndRedactPrimaryConnInfo(connInfoStr); err != nil || connInfo == nil {
+				pm.logger.WarnContext(ctx, "failed to determine parse primary_conninfo", "error", err)
+			} else {
+				state.connInfo = connInfo
+			}
 		}
 
 		// A primary is a rewind source only once it has checkpointed onto its
 		// current timeline. Cheap to skip on standbys (rewindSourceReady would
-		// return false anyway).
-		if state.pgMode.OutOfRecovery() {
+		// return false anyway). Its only reader is shouldMarkRewindReady, which
+		// acts only while a rewind-ready advertisement is pending
+		// (RewindReadyPending), so the probe runs only then. Otherwise this primary
+		// has already advertised readiness, which stays true until a promotion
+		// makes it pending again, or it is a static leader with no followers to
+		// advertise to: report it ready without probing, so the state the monitor
+		// compares between ticks is unchanged.
+		if state.pgMode.OutOfRecovery() && !pm.consensusMgr.RewindReadyPending() {
+			state.rewindSourceReady = true
+		} else if state.pgMode.OutOfRecovery() {
 			ready, rrErr := pm.rewindSourceReady(ctx)
 			if rrErr != nil {
 				// Unlike isPrimary above, this is safe to leave best-effort: a failed

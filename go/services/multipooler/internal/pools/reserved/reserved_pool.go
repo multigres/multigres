@@ -31,12 +31,27 @@ import (
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
+// defaultLongUseWarnAfter is how long a reserved connection may stay in use
+// before the pool warns about it, unless PoolConfig.LongUseWarnAfter says
+// otherwise.
+const defaultLongUseWarnAfter = 10 * time.Minute
+
 // PoolConfig holds configuration for the reserved pool.
 type PoolConfig struct {
-	// InactivityTimeout is the maximum duration a reserved connection can be inactive
-	// (no client activity) before being killed. A value of 0 means no timeout.
-	// Default: 30s
+	// InactivityTimeout is the maximum duration a reserved connection can stay
+	// idle (no operation running on it) before being killed. Time spent running
+	// an operation does not count: the timeout starts when the operation ends.
+	// Zero or negative selects the default of 30s; the pool has no setting that
+	// turns the timeout off (a single connection can opt out with
+	// Conn.SetInactivityTimeout(0)).
 	InactivityTimeout time.Duration
+
+	// LongUseWarnAfter is how long a reserved connection may stay in use
+	// before the pool logs a warning about it. Nothing is killed: an operation
+	// is bounded by its request's cancellation, and this only makes a stuck
+	// operation, or a caller that never ended its use, visible. Zero or
+	// negative selects the default of 10 minutes.
+	LongUseWarnAfter time.Duration
 
 	// Logger for pool operations.
 	Logger *slog.Logger
@@ -62,7 +77,7 @@ type PoolConfig struct {
 //   - Unique connection IDs for client-side tracking
 //   - Transaction state management
 //   - Portal reservation tracking
-//   - Lock/unlock semantics for concurrent access
+//   - In-use tracking, so a connection with an operation running is not idle
 //   - Background killer for idle connections
 type Pool struct {
 	config *PoolConfig
@@ -98,10 +113,15 @@ type Pool struct {
 	timeoutCount    atomic.Int64
 	txCommitCount   atomic.Int64
 	txRollbackCount atomic.Int64
+	overlapCount    atomic.Int64
 
 	// txnMetrics publishes transaction outcomes (commit/rollback/abort) and
 	// durations as OTel metrics.
 	txnMetrics *txnMetrics
+
+	// useMetrics publishes how often operations overlap on one reserved
+	// connection as an OTel metric.
+	useMetrics *useMetrics
 }
 
 // NewPool creates a new reserved connection pool.
@@ -111,6 +131,9 @@ type Pool struct {
 func NewPool(ctx context.Context, config *PoolConfig) *Pool {
 	if config.InactivityTimeout <= 0 {
 		config.InactivityTimeout = 30 * time.Second
+	}
+	if config.LongUseWarnAfter <= 0 {
+		config.LongUseWarnAfter = defaultLongUseWarnAfter
 	}
 	logger := config.Logger
 	if logger == nil {
@@ -131,6 +154,7 @@ func NewPool(ctx context.Context, config *PoolConfig) *Pool {
 		ctx:        poolCtx,
 		cancel:     cancel,
 		txnMetrics: newTxnMetrics(),
+		useMetrics: newUseMetrics(),
 	}
 
 	// Initialize lastID with current Unix nanoseconds to prevent ID collisions
@@ -146,7 +170,8 @@ func NewPool(ctx context.Context, config *PoolConfig) *Pool {
 	return p
 }
 
-// idleKiller periodically scans for and kills timed out connections.
+// idleKiller periodically scans for and kills idle connections that have
+// timed out, and reports connections that have been in use for a long time.
 func (p *Pool) idleKiller(interval time.Duration) {
 	ctx := telemetry.WithTask(p.ctx, "reserved-idle-killer")
 	ticker := time.NewTicker(interval)
@@ -158,6 +183,7 @@ func (p *Pool) idleKiller(interval time.Duration) {
 			return
 		case <-ticker.C:
 			p.KillTimedOut(ctx)
+			p.WarnLongInUse(ctx)
 		}
 	}
 }
@@ -165,6 +191,10 @@ func (p *Pool) idleKiller(interval time.Duration) {
 // NewConn acquires a new reserved connection.
 // The connection is assigned a unique ID for client-side tracking.
 // The connection is already authenticated as the pool's configured user.
+//
+// The connection is returned in use, as from Get: the caller must call EndUse
+// on it when the operation it was created for has finished, or the idle killer
+// will never reap it (see Conn.EndUse).
 //
 // If WithValidate is supplied, the callback runs against the freshly
 // acquired *regular.Conn before the reserved connection is registered.
@@ -196,6 +226,11 @@ func (p *Pool) NewConn(ctx context.Context, settings *connstate.Settings, opts .
 	// Create reserved connection.
 	rc := newConn(pooled, connID, p, o.releaseCleanups)
 	rc.SetInactivityTimeout(p.config.InactivityTimeout)
+	// In use by the caller from the start: the statement that created the
+	// reservation may run for longer than the inactivity timeout. Not yet
+	// shared, so no lock is needed.
+	rc.inUse = 1
+	rc.inUseSince = time.Now()
 
 	// Register in active map.
 	p.mu.Lock()
@@ -287,34 +322,80 @@ func (p *Pool) acquireValidated(
 	return nil, fmt.Errorf("reserved connection validate failed after %d attempts: %w", constants.MaxConnPoolRetryAttempts, lastErr)
 }
 
-// Get retrieves a reserved connection by ID and resets its expiry time.
-// Returns nil, false if the connection is not found or has timed out.
+// Get retrieves a reserved connection by ID and marks it in use. The caller
+// must call EndUse on the connection when its operation has finished. While a
+// connection is in use the idle killer leaves it alone, however long the
+// operation runs; EndUse starts the inactivity timeout afresh.
+//
+// Returns nil, false if the connection is not found, or if it is idle and has
+// timed out: the idle killer is about to reap it.
+//
+// In use is a count and not a lock, so a Get on a connection that already has
+// an operation running succeeds, as it did before in-use tracking existed.
+// The gateway sends one request at a time for a session, but its cleanup on
+// client disconnect can arrive while a cancelled statement is still unwinding
+// here, and refusing it would leave the reservation behind. Overlaps are
+// counted in mg.pooler.reserved.overlapping_operations.
 func (p *Pool) Get(connID int64) (*Conn, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if p.closed {
+		p.mu.Unlock()
 		return nil, false
 	}
 
 	rc, ok := p.active[connID]
 	if !ok {
+		p.mu.Unlock()
 		return nil, false
 	}
 
-	// Check if the connection has timed out.
-	if rc.IsTimedOut() {
-		p.timeoutCount.Add(1)
+	// Only an idle connection can time out. One with an operation running has
+	// an expiry left over from before that operation started.
+	if rc.inUse == 0 && rc.IsTimedOut() {
+		p.mu.Unlock()
 		return nil, false
 	}
 
-	// Reset expiry time since the connection is being used.
-	rc.ResetExpiryTime()
+	overlap := rc.inUse > 0
+	if !overlap {
+		rc.inUseSince = time.Now()
+	}
+	rc.inUse++
+	p.mu.Unlock()
+
+	if overlap {
+		p.overlapCount.Add(1)
+		// p.ctx is the pool's lifecycle context, matching the pool's other OTel
+		// calls; metric recording is synchronous and unaffected by cancellation.
+		p.useMetrics.recordOverlap(p.ctx)
+	}
 
 	return rc, true
 }
 
-// KillConnection kills a reserved connection by ID.
+// endUse records that one operation on rc has finished. When the last one
+// finishes, the inactivity timeout starts afresh: the connection has been idle
+// since now, not since that operation looked it up.
+//
+// The count and the expiry change together under p.mu, so the idle killer
+// never finds the connection idle while its expiry is still the one from
+// before the operation started.
+func (p *Pool) endUse(rc *Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if rc.inUse > 0 {
+		rc.inUse--
+	}
+	if rc.inUse == 0 {
+		rc.inUseSince = time.Time{}
+		rc.longUseWarned = false
+		rc.ResetExpiryTime()
+	}
+}
+
+// KillConnection kills a reserved connection by ID, whether or not an
+// operation is running on it.
 func (p *Pool) KillConnection(ctx context.Context, connID int64) error {
 	p.mu.Lock()
 	rc, ok := p.active[connID]
@@ -325,10 +406,23 @@ func (p *Pool) KillConnection(ctx context.Context, connID int64) error {
 	delete(p.active, connID)
 	p.mu.Unlock()
 
+	processID := rc.ProcessID()
+	p.killRemoved(ctx, rc, ReleaseKill)
+
+	p.logger.InfoContext(ctx, "connection killed",
+		"conn_id", connID,
+		"process_id", processID)
+
+	return nil
+}
+
+// killRemoved terminates the backend of rc and releases it with reason. The
+// caller has already removed rc from the active map, so no Get can find it.
+func (p *Pool) killRemoved(ctx context.Context, rc *Conn, reason ReleaseReason) {
 	// Kill the backend process.
 	if err := rc.Kill(ctx); err != nil {
 		p.logger.WarnContext(ctx, "failed to kill connection",
-			"conn_id", connID,
+			"conn_id", rc.ConnID(),
 			"error", err)
 	}
 
@@ -338,13 +432,7 @@ func (p *Pool) KillConnection(ctx context.Context, connID int64) error {
 	// Release handles OnRelease, Recycle, and metrics. The CAS inside
 	// Release prevents double-release if an in-flight request also calls
 	// Release after Kill causes it to fail.
-	rc.Release(ReleaseKill, nil)
-
-	p.logger.InfoContext(ctx, "connection killed",
-		"conn_id", connID,
-		"process_id", rc.ProcessID())
-
-	return nil
+	rc.Release(reason, nil)
 }
 
 // release is called when a reserved connection is released. Clean releases
@@ -479,6 +567,9 @@ func (p *Pool) Close() {
 func (p *Pool) Stats() PoolStats {
 	p.mu.Lock()
 	active := len(p.active)
+	now := time.Now()
+	var inUse, heldForLife int
+	var longestInUse time.Duration
 	var replActive int
 	// activeByReason is an overlapping breakdown: a connection holding several
 	// reasons at once (e.g. transaction+portal) increments each of its reasons,
@@ -486,6 +577,14 @@ func (p *Pool) Stats() PoolStats {
 	// reason label from protoutil.ReasonLabels.
 	activeByReason := make(map[string]int)
 	for _, rc := range p.active {
+		if rc.inUse > 0 {
+			inUse++
+			if rc.heldForLife() {
+				heldForLife++
+			} else if d := now.Sub(rc.inUseSince); d > longestInUse {
+				longestInUse = d
+			}
+		}
 		if rc.reservedProps == nil {
 			continue
 		}
@@ -502,12 +601,16 @@ func (p *Pool) Stats() PoolStats {
 
 	return PoolStats{
 		Active:                   active,
+		InUse:                    inUse,
+		HeldForLife:              heldForLife,
+		LongestInUse:             longestInUse,
 		LogicalReplicationActive: replActive,
 		ActiveByReason:           activeByReason,
 		ReserveCount:             p.reserveCount.Load(),
 		ReleaseCount:             p.releaseCount.Load(),
 		KillCount:                p.killCount.Load(),
 		TimeoutCount:             p.timeoutCount.Load(),
+		OverlapCount:             p.overlapCount.Load(),
 		TxCommitCount:            p.txCommitCount.Load(),
 		TxRollbackCount:          p.txRollbackCount.Load(),
 		RegularPool:              p.conns.Stats(),
@@ -552,6 +655,23 @@ type PoolStats struct {
 	// Active is the number of currently reserved connections.
 	Active int
 
+	// InUse is the number of active reserved conns that have an operation
+	// running on them. Sub-count of Active; the rest are idle and subject to
+	// the inactivity timeout.
+	InUse int
+
+	// HeldForLife is the number of reserved conns that are in use for as long
+	// as they exist, by design: those that have opted out of the inactivity
+	// timeout (the pubsub LISTEN connection, logical-replication tunnels).
+	// Sub-count of InUse.
+	HeldForLife int
+
+	// LongestInUse is how long the reserved conn that has been in use the
+	// longest has been in use without going idle, leaving out the HeldForLife
+	// ones. Zero when none is in use. A value that only grows points at a
+	// stuck operation, or at a caller that never called Conn.EndUse.
+	LongestInUse time.Duration
+
 	// LogicalReplicationActive is the number of active reserved conns that
 	// have ReasonLogicalReplication set. Sub-count of Active.
 	LogicalReplicationActive int
@@ -569,11 +689,17 @@ type PoolStats struct {
 	// ReleaseCount is the total number of releases.
 	ReleaseCount int64
 
-	// KillCount is the total number of killed connections.
+	// KillCount is the total number of connections killed for a reason other
+	// than inactivity (a drain, or KillConnection).
 	KillCount int64
 
-	// TimeoutCount is the total number of timed out connections.
+	// TimeoutCount is the total number of connections the idle killer reaped
+	// for exceeding the inactivity timeout.
 	TimeoutCount int64
+
+	// OverlapCount is the total number of operations that started on a
+	// connection while another operation was still running on it.
+	OverlapCount int64
 
 	// TxCommitCount is the total number of committed transactions.
 	TxCommitCount int64
@@ -658,28 +784,91 @@ func (p *Pool) KillAllForDrain(ctx context.Context, timeout time.Duration) (int,
 	})
 }
 
-// KillTimedOut kills all connections that have exceeded their timeout.
+// WarnLongInUse logs a warning for every connection that has been in use for
+// longer than PoolConfig.LongUseWarnAfter without going idle, and returns how
+// many it reported. Each stretch of use is reported once. Nothing is killed:
+// what bounds an operation is its request's cancellation, and a long one can
+// be legitimate. The warning is there so that an operation that is stuck, or a
+// caller that never called Conn.EndUse, does not hold a backend unnoticed.
+//
+// Connections held for life (see Conn.heldForLife) are not reported.
 // This should be called periodically by a background goroutine.
-func (p *Pool) KillTimedOut(ctx context.Context) int {
-	var timedOutIDs []int64
+func (p *Pool) WarnLongInUse(ctx context.Context) int {
+	type longUse struct {
+		connID    int64
+		processID uint32
+		inUseFor  time.Duration
+		reasons   uint32
+	}
+	var found []longUse
 
-	// Find all timed out connections.
+	now := time.Now()
 	p.mu.Lock()
 	for id, rc := range p.active {
-		if rc.IsTimedOut() {
-			timedOutIDs = append(timedOutIDs, id)
+		if rc.inUse == 0 || rc.longUseWarned || rc.heldForLife() {
+			continue
+		}
+		inUseFor := now.Sub(rc.inUseSince)
+		if inUseFor <= p.config.LongUseWarnAfter {
+			continue
+		}
+		rc.longUseWarned = true
+		found = append(found, longUse{
+			connID:    id,
+			processID: rc.ProcessID(),
+			inUseFor:  inUseFor,
+			reasons:   rc.RemainingReasons(),
+		})
+	}
+	p.mu.Unlock()
+
+	for _, u := range found {
+		p.logger.WarnContext(ctx, "reserved connection in use for a long time",
+			"conn_id", u.connID,
+			"process_id", u.processID,
+			"in_use_for", u.inUseFor,
+			"warn_after", p.config.LongUseWarnAfter,
+			"reservation_reasons", protoutil.ReasonsString(u.reasons))
+	}
+
+	return len(found)
+}
+
+// KillTimedOut kills every connection that is idle and has exceeded its
+// inactivity timeout, and returns how many it killed. A connection with an
+// operation running is never killed here, however long that operation has
+// run: its timeout starts when the operation ends (see Conn.EndUse).
+// This should be called periodically by a background goroutine.
+func (p *Pool) KillTimedOut(ctx context.Context) int {
+	// Decide and remove in one critical section: once a connection is chosen
+	// here no Get can find it, so nothing can start an operation on a
+	// connection that is about to be killed.
+	var timedOut []*Conn
+	p.mu.Lock()
+	for id, rc := range p.active {
+		if rc.inUse == 0 && rc.IsTimedOut() {
+			delete(p.active, id)
+			timedOut = append(timedOut, rc)
 		}
 	}
 	p.mu.Unlock()
 
-	// Kill them.
-	for _, connID := range timedOutIDs {
-		if err := p.KillConnection(ctx, connID); err != nil {
-			p.logger.WarnContext(ctx, "failed to kill timed out connection",
-				"conn_id", connID,
-				"error", err)
-		}
+	for _, rc := range timedOut {
+		// Read before the release: nothing else uses the connection now that
+		// it is idle and out of the active map.
+		processID := rc.ProcessID()
+		idle := rc.idleDuration()
+		reasons := rc.RemainingReasons()
+
+		p.killRemoved(ctx, rc, ReleaseTimeout)
+
+		p.logger.InfoContext(ctx, "reserved connection killed after inactivity timeout",
+			"conn_id", rc.ConnID(),
+			"process_id", processID,
+			"idle", idle,
+			"inactivity_timeout", rc.InactivityTimeout(),
+			"reservation_reasons", protoutil.ReasonsString(reasons))
 	}
 
-	return len(timedOutIDs)
+	return len(timedOut)
 }

@@ -3217,7 +3217,7 @@ export class Operation extends Message<Operation> {
 
   /**
    * last_error is the reason a failed operation failed, or the most recent
-   * transient error observed while creating. Empty otherwise.
+   * transient error observed while the operation runs. Empty otherwise.
    *
    * @generated from field: string last_error = 8;
    */
