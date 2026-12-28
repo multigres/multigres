@@ -298,10 +298,15 @@ func TestCatalogStore_WaitsForAnUnconfirmedCommitToBeRecorded(t *testing.T) {
 	st.idle(t)
 
 	// The backend is still running COMMIT at the first look, and has written
-	// its commit record, moving the WAL to 0/200, by the second.
-	running := mock.MakeQueryResult([]string{"?column?"}, [][]any{{int64(1)}})
+	// its commit record, moving the WAL to 0/200, by the second. The second
+	// look asks for the backend that started when the first one said it did,
+	// so that another session given the same process ID is not waited for.
+	const started = "2026-01-02 03:04:05.678901+00"
+	var looks [][]any
+	running := mock.MakeQueryResult([]string{"backend_start"}, [][]any{{started}})
 	st.env.qs.AddQueryPatternOnce("FROM pg_stat_activity", running)
-	st.env.qs.AddQueryPatternWithCallback("FROM pg_stat_activity", mock.MakeQueryResult(nil, nil), func(string) {
+	st.env.qs.AddQueryPatternWithArgsCallback("FROM pg_stat_activity", mock.MakeQueryResult(nil, nil), func(_ string, args []any) {
+		looks = append(looks, args)
 		st.set("0/200", "0/100")
 	})
 
@@ -313,6 +318,35 @@ func TestCatalogStore_WaitsForAnUnconfirmedCommitToBeRecorded(t *testing.T) {
 	written := st.store.written.String()
 	st.store.mu.Unlock()
 	assert.Equal(t, "0/200", written)
+	require.Len(t, looks, 1)
+	assert.Equal(t, []any{int64(4242), started}, looks[0])
+}
+
+// A read that began in one generation is not answered in the next, even when
+// the pooler became primary again only while the read was being checked: the
+// check that it is still the primary runs outside the store's lock.
+func TestCatalogStore_ReadIsAbortedWhenTheGenerationChangesDuringThePrimaryCheck(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	store := env.pm.catalog
+	store.walPosition = func(context.Context) (pgutil.LSN, error) { return pgutil.LSN(0x100), nil }
+	store.checkDurable = func(context.Context, pgutil.LSN) error { return nil }
+	// The primary check reads pg_is_in_recovery. While it runs, the pooler
+	// becomes the serving primary again.
+	becamePrimaryAgain := false
+	env.qs.AddQueryPatternWithCallback("SELECT pg_is_in_recovery",
+		mock.MakeQueryResult([]string{"pg_is_in_recovery"}, [][]any{{"f"}}), func(string) {
+			if !becamePrimaryAgain {
+				becamePrimaryAgain = true
+				store.forget()
+			}
+		})
+
+	_, err := store.awaitDurable(t.Context(), store.beginRead())
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_ABORTED, mterrors.Code(err))
+
+	_, err = store.awaitDurable(t.Context(), store.beginRead())
+	require.NoError(t, err, "a read of the new generation is answered")
 }
 
 // A write that began before the pooler became primary again does not store

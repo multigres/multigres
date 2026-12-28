@@ -30,7 +30,7 @@ import (
 
 // catalogStore runs every write of a catalog table and tells every catalog
 // read whether what it read is durable. It has both jobs because the second
-// needs the first: a read is durable once the cohort holds the WAL of the last
+// needs the first: a read is durable once the standbys hold the WAL of the last
 // write, and only the writer knows where that WAL ends. Every transaction that
 // writes a catalog table runs in transact, most of them through write; every
 // read that leaves this pooler asks awaitDurable.
@@ -76,7 +76,7 @@ import (
 // written is unknown when a pooler starts, each time it becomes the serving
 // primary, and after a write whose end position could not be read. The next
 // read then takes the current WAL position as written, which is at or after
-// every commit it can see, and waits for the cohort to reach it.
+// every commit it can see, and waits for the standbys to reach it.
 //
 // While a write is running, reads wait for it to end: until then nothing
 // bounds where its commit will land. A commit that did not report its outcome
@@ -108,14 +108,15 @@ type catalogStore struct {
 	// setWrittenLocked changes both.
 	written pgutil.LSN
 	durable bool
-	// polling is whether the goroutine that asks the cohort is running.
+	// polling is whether the goroutine that asks whether written is durable
+	// is running.
 	polling bool
 	// changed is closed and replaced whenever a field above changes, to wake
 	// the reads waiting in awaitDurable. Nil until the first wait.
 	changed chan struct{}
 
 	// generation is the tenure the fields above describe (see
-	// catalogGeneration). A round of asking the cohort, or a read, that began
+	// catalogGeneration). A check of whether written is durable, or a read, that began
 	// in an earlier one is not finished against what the store learns in this
 	// one.
 	generation catalogGeneration
@@ -157,15 +158,15 @@ var errNoConsensusState = mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler ha
 // catalogPositionTimeout bounds reading where this pooler's own WAL ends.
 const catalogPositionTimeout = 2 * time.Second
 
-// Backoff between rounds of asking the cohort. A standby that is streaming
+// Backoff between checks of whether written is durable. A standby that is streaming
 // reaches the leader's position within milliseconds, so the first retry is
 // short.
 const (
-	catalogCohortRetryBase = 10 * time.Millisecond
-	catalogCohortRetryMax  = time.Second
+	catalogDurableRetryBase = 10 * time.Millisecond
+	catalogDurableRetryMax  = time.Second
 )
 
-// tracksDurability reports whether this pooler has a cohort to hold its
+// tracksDurability reports whether this pooler has standbys to hold its
 // catalog: a static leader does not.
 func (c *catalogStore) tracksDurability() bool {
 	return c.pm.config == nil || !c.pm.config.StaticLeader
@@ -209,7 +210,7 @@ func (c *catalogStore) forget() {
 // begins and calls the result once the transaction has ended, however it
 // ended. committed is whether the transaction wrote a row and reached its
 // commit: only then can a read see something new, so only then is the WAL
-// position taken and the cohort asked. unconfirmed is the backend of a commit
+// position taken and its durability checked. unconfirmed is the backend of a commit
 // that did not report its outcome, 0 when the commit did.
 func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed bool, unconfirmed uint32)) {
 	if !c.tracksDurability() {
@@ -255,13 +256,19 @@ func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed boo
 const catalogCommitCheckInterval = 100 * time.Millisecond
 
 // commitNotRecordedSQL finds the backend of a commit that may not yet have
-// written its commit record. Such a backend is in one of two states: it has
-// not read the COMMIT yet and is idle in its transaction, or it is running
-// it. It is past the record once it waits for the standbys, which a backend
-// does only with the record in the WAL, or once it is idle outside a
-// transaction or gone.
-const commitNotRecordedSQL = `SELECT 1 FROM pg_stat_activity
-WHERE pid = $1 AND state <> 'idle' AND wait_event IS DISTINCT FROM 'SyncRep'`
+// written its commit record, and returns when that backend started. Such a
+// backend is in one of two states: it has not read the COMMIT yet and is idle
+// in its transaction, or it is running it. It is past the record once it waits
+// for the standbys, which a backend does only with the record in the WAL, or
+// once it is idle outside a transaction or gone.
+//
+// $2 is the start time an earlier look returned, ” on the first look. A
+// process ID is reused once its backend is gone, so the backend is told apart
+// by when it started: another session that later gets the same process ID is
+// not waited for.
+const commitNotRecordedSQL = `SELECT backend_start::text FROM pg_stat_activity
+WHERE pid = $1 AND state <> 'idle' AND wait_event IS DISTINCT FROM 'SyncRep'
+  AND ($2 = '' OR backend_start = $2::timestamptz)`
 
 // awaitCommitRecorded returns once the commit that backend pid was running can
 // no longer land in the WAL after this pooler's current position. A commit
@@ -269,17 +276,22 @@ WHERE pid = $1 AND state <> 'idle' AND wait_event IS DISTINCT FROM 'SyncRep'`
 // a WAL position taken before that backend writes its commit record would be
 // short of the commit, and a later end of the backend's wait for the standbys
 // would show a write beyond written. So it waits until the backend is gone,
-// idle outside a transaction, or waiting for the standbys. While it waits the write counts as running, which
-// holds the catalog reads.
+// idle outside a transaction, or waiting for the standbys. While it waits the
+// write counts as running, which holds the catalog reads.
 //
 // It keeps trying while PostgreSQL cannot be asked (after a crash the backend
 // is gone, which the first answer shows), and gives up only when the pooler
-// shuts down.
+// shuts down. The wait has no other bound: until that backend is past its
+// commit record, no position this pooler can read covers the commit.
 func (c *catalogStore) awaitCommitRecorded(ctx context.Context, pid uint32) {
+	started := ""
 	for {
-		recorded, err := c.commitRecorded(ctx, pid)
-		if err == nil && recorded {
-			return
+		recorded, backendStart, err := c.commitRecorded(ctx, pid, started)
+		if err == nil {
+			if recorded {
+				return
+			}
+			started = backendStart
 		}
 		select {
 		case <-c.pm.shutdownCtx.Done():
@@ -289,20 +301,30 @@ func (c *catalogStore) awaitCommitRecorded(ctx context.Context, pid uint32) {
 	}
 }
 
-// commitRecorded reports whether backend pid is past writing its commit
-// record: gone, or waiting for the standbys.
-func (c *catalogStore) commitRecorded(ctx context.Context, pid uint32) (bool, error) {
+// commitRecorded reports whether the backend with process ID pid that started
+// at started is past writing its commit record: gone, idle outside a
+// transaction, or waiting for the standbys. The first look passes "" for
+// started and takes whichever backend has that process ID. When the backend
+// is not past its commit record, backendStart is when it started, for the
+// caller to pass to the next look.
+func (c *catalogStore) commitRecorded(ctx context.Context, pid uint32, started string) (recorded bool, backendStart string, err error) {
 	qs, err := c.pm.catalogQueryService()
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, catalogPositionTimeout)
 	defer cancel()
-	res, err := qs.QueryAdminArgs(ctx, commitNotRecordedSQL, int64(pid))
+	res, err := qs.QueryAdminArgs(ctx, commitNotRecordedSQL, int64(pid), started)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return len(res.Rows) == 0, nil
+	if len(res.Rows) == 0 {
+		return true, "", nil
+	}
+	if err := executor.ScanSingleRow(res, &backendStart); err != nil {
+		return false, "", mterrors.Wrap(err, "failed to read when the committing backend started")
+	}
+	return false, backendStart, nil
 }
 
 // errCatalogNothingToCommit is what a transact body returns to end its
@@ -438,10 +460,15 @@ func (c *catalogStore) beginRead() catalogGeneration {
 	return c.generation
 }
 
+// errCatalogReadSpansGenerations is what awaitDurable answers a read that began
+// in an earlier generation than the one the store is in.
+var errCatalogReadSpansGenerations = mterrors.New(mtrpcpb.Code_ABORTED,
+	"this pooler became the catalog primary again during the catalog read; retry")
+
 // awaitDurable returns once every commit a catalog read could have seen is
 // durable. It is called after the read has returned, with what beginRead
 // returned before it began, and returns at once unless a catalog write is
-// running or the cohort has not yet reached the last one.
+// running or the standbys are not yet seen to hold the last one.
 //
 // It has to come after the read. A check made before it would say nothing
 // about a write that became visible between the check and the read. Made
@@ -468,8 +495,7 @@ func (c *catalogStore) awaitDurable(ctx context.Context, generation catalogGener
 		switch {
 		case c.generation != generation:
 			c.mu.Unlock()
-			return nil, mterrors.New(mtrpcpb.Code_ABORTED,
-				"this pooler became the catalog primary again during the catalog read; retry")
+			return nil, errCatalogReadSpansGenerations
 		case c.writing > 0:
 		case c.written == 0:
 			c.mu.Unlock()
@@ -479,7 +505,20 @@ func (c *catalogStore) awaitDurable(ctx context.Context, generation catalogGener
 			continue
 		case c.durable:
 			c.mu.Unlock()
-			return c.stillPrimary(ctx)
+			rule, err := c.stillPrimary(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// The primary check is not made under the lock. A pooler that was
+			// demoted and became primary again while it ran would pass it in a
+			// new generation, about whose WAL the durable above says nothing.
+			c.mu.Lock()
+			same := c.generation == generation
+			c.mu.Unlock()
+			if !same {
+				return nil, errCatalogReadSpansGenerations
+			}
+			return rule, nil
 		default:
 			c.startPollLocked()
 		}
@@ -488,7 +527,7 @@ func (c *catalogStore) awaitDurable(ctx context.Context, generation catalogGener
 		select {
 		case <-ctx.Done():
 			return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
-				"the catalog read is not known to be durable: the cohort has not acknowledged the last catalog write: %v", context.Cause(ctx))
+				"the catalog read is not known to be durable: the standbys are not yet seen to hold the last catalog write: %v", context.Cause(ctx))
 		case <-changed:
 		}
 	}
@@ -524,8 +563,8 @@ func (c *catalogStore) takeWritten(ctx context.Context, generation catalogGenera
 	return nil
 }
 
-// startPollLocked starts the goroutine that asks the cohort, unless it is
-// running. Caller holds c.mu.
+// startPollLocked starts the goroutine that asks whether written is durable,
+// unless it is running. Caller holds c.mu.
 func (c *catalogStore) startPollLocked() {
 	if c.polling {
 		return
@@ -534,11 +573,11 @@ func (c *catalogStore) startPollLocked() {
 	go c.poll(telemetry.WithTask(c.pm.shutdownCtx, "catalog-durability"))
 }
 
-// poll asks the cohort until it shows written to be durable, and then ends. It
+// poll asks whether written is durable until it is, and then ends. It
 // also ends when written is unknown (the next read takes the position and
 // starts it again), and when this pooler no longer leads.
 func (c *catalogStore) poll(ctx context.Context) {
-	backoff := retry.NewExponentialBackoff(catalogCohortRetryBase, catalogCohortRetryMax)
+	backoff := retry.NewExponentialBackoff(catalogDurableRetryBase, catalogDurableRetryMax)
 	stop := func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -567,7 +606,7 @@ func (c *catalogStore) poll(ctx context.Context) {
 			c.mu.Unlock()
 			continue
 		}
-		// A pooler that no longer leads has no cohort to ask; a read that
+		// A pooler that no longer leads cannot show anything durable; a read that
 		// still reaches it starts the poll again and fails at its deadline.
 		if mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION {
 			stop()
