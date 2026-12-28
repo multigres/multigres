@@ -30,6 +30,8 @@
 # the PGDG apt version of postgresql-N and postgresql-client-N for Ubuntu 24.04
 # (noble). The main PGDG repository only serves the newest minor, so CI also
 # reads apt-archive.postgresql.org, which keeps every published version.
+# POSTGRES_N_IMAGE, when a major has one, is the official postgres Docker image
+# of that minor, pinned by its multi-arch index digest.
 #
 # To move a major to a new minor, update its values together, then update the
 # copies that the version test names.
@@ -44,7 +46,9 @@ POSTGRES_17_APT_VERSION="17.12-1.pgdg24.04+1"
 # Official postgres Docker image, pinned by its multi-arch index digest.
 POSTGRES_17_IMAGE="postgres:17.12@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49"
 
-# PostgreSQL 18, for the non-blocking PG18 jobs of the integration test matrix.
-# Only setup-test-environment.sh reads these, when POSTGRES_MAJOR=18.
+# PostgreSQL 18, for the non-blocking PG18 jobs of the integration test matrix
+# (setup-test-environment.sh, when POSTGRES_MAJOR=18) and of the compose smoke
+# test (docker-compose-ci.yml). Nothing uses it by default.
 POSTGRES_18_VERSION="18.7"
 POSTGRES_18_APT_VERSION="18.7-1.pgdg24.04+5"
+POSTGRES_18_IMAGE="postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"

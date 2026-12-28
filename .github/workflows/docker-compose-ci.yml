@@ -21,6 +21,7 @@ on:
       - "docker-compose.yml"
       - "Dockerfile.cluster"
       - "docker/**"
+      - "tools/postgres_version.sh"
       - ".github/workflows/docker-compose-ci.yml"
       - "go/**"
       - "go.mod"
@@ -64,11 +65,18 @@ jobs:
           token: ${{ secrets.TRUNK_API_TOKEN }}
 
   compose-smoke-test:
-    name: Build cluster image and run compatibility smoke test
+    name: >-
+      Build cluster image and run compatibility smoke test${{
+      matrix.postgres != '17' && format(' (pg{0})', matrix.postgres) || '' }}
     needs: [dynamic-ci]
     if: >-
       !cancelled() &&
       needs.dynamic-ci.outputs.compose-smoke-test != 'false'
+    continue-on-error: ${{ matrix.postgres != '17' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
     runs-on: ubuntu-24.04
     environment:
       name: ci
@@ -81,6 +89,25 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Select the PostgreSQL image
+        env:
+          POSTGRES_MAJOR: ${{ matrix.postgres }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=tools/postgres_version.sh
+          source tools/postgres_version.sh
+          image_var="POSTGRES_${POSTGRES_MAJOR}_IMAGE"
+          image="${!image_var:-}"
+          if [ -z "${image}" ]; then
+            echo "::error::tools/postgres_version.sh has no image for PostgreSQL ${POSTGRES_MAJOR}"
+            exit 1
+          fi
+          echo "PostgreSQL ${POSTGRES_MAJOR} image: ${image}"
+          echo "MULTIGRES_POSTGRES_IMAGE=${image}" >> "$GITHUB_ENV"
+          if [ "${POSTGRES_MAJOR}" != "${POSTGRES_DEFAULT_MAJOR}" ]; then
+            echo "MULTIGRES_TEST_POSTGRES_MAJOR=${POSTGRES_MAJOR}" >> "$GITHUB_ENV"
+          fi
 
       - name: Build and start the Multigres cluster
         run: docker compose up -d --build
@@ -106,6 +133,8 @@ jobs:
           exit 1
 
       - name: Run PostgreSQL compatibility smoke test
+        env:
+          POSTGRES_MAJOR: ${{ matrix.postgres }}
         run: |
           set -euo pipefail
           # Resolve the gateway port from the container's own env so the smoke
@@ -118,6 +147,13 @@ jobs:
           }
           echo "== SELECT version() =="
           run_sql -c "SELECT version();"
+          # Guard against the job silently testing the wrong base image.
+          server_major="$(run_sql -tAc "SELECT current_setting('server_version_num')::int / 10000;" | tr -d '[:space:]')"
+          echo "  server major: ${server_major}"
+          if [ "${server_major}" != "${POSTGRES_MAJOR}" ]; then
+            echo "Expected PostgreSQL ${POSTGRES_MAJOR}, the cluster runs ${server_major}" >&2
+            exit 1
+          fi
           echo "== DDL + DML round-trip =="
           run_sql <<'SQL'
           CREATE TABLE compat_check (id int primary key, label text);
