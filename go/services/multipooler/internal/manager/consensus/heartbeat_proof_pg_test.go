@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/heartbeat"
@@ -125,6 +126,36 @@ func TestRuleStorePG_PropagationReportsConfirmedLSNToHook(t *testing.T) {
 	for _, lsn := range *lsns {
 		assert.NotEmpty(t, lsn)
 	}
+}
+
+// TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat: a leader that decides its own
+// stuck proposal records a new quorum write in the heartbeat row, as a promotion does.
+func TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	rs, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	writer, query := newHeartbeatWriterForTest(ctx, t)
+	var lsns *[]string
+	rs.onProposalAcked, lsns = newProofRecorder(t, writer)
+
+	leaderID := testPoolerID(t, "zone1", "leader-1")
+	cohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "member-1"), testPoolerID(t, "zone1", "member-2")}
+	_, err := rs.UpdateRule(ctx, NewRuleUpdate(3, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "bootstrap", time.Now()).
+		WithLeader(leaderID).WithCohort(cohort))
+	require.NoError(t, err)
+	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
+	*lsns = nil // only the decision below matters
+
+	require.NoError(t, rs.DecideStuckProposal(ctx))
+	require.Len(t, *lsns, 1)
+	assert.Equal(t, (*lsns)[0], query(`SELECT quorum_commit_lsn::text FROM multigres.heartbeat`))
+	pos, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+	assert.Equal(t, int64(4), pos.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
 }
 
 // confirmWriteCounter counts, and can fail, the no-op writes that confirm a proposal's

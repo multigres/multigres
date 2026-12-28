@@ -927,8 +927,9 @@ func TestAwaitProposalFlushed_SaysWhatWasMissing(t *testing.T) {
 func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 	m := mock.NewQueryService()
 	m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
-	m.AddQueryPatternOnce(expectedTermPattern, mockDecidedReadResult())
-	for _, flushed := range []string{"0/200", "0/300", "0/400"} {
+	m.AddQueryPatternOnce(confirmProposalQuorumPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/500"}}))
+	m.AddQueryPatternOnce(expectedTermPattern, mockFinalizeResult())
+	for _, flushed := range []string{"0/200", "0/300", "0/400", "0/500"} {
 		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{flushed}}))
 	}
 	var asked []string
@@ -943,8 +944,9 @@ func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 	require.Error(t, rs.CheckProposalDurable(t.Context()))
 	standbyHolds = true
 	require.NoError(t, rs.CheckProposalDurable(t.Context()))
-	_ = rs.DecideStuckProposal(withTestActionLock(t)) // only what it asks for matters here
-	assert.Equal(t, []string{"0/200", "0/200", "0/200"}, asked)
+	require.NoError(t, rs.DecideStuckProposal(withTestActionLock(t)))
+	// The decision looks twice: before its no-op write and after it.
+	assert.Equal(t, []string{"0/200", "0/200", "0/200", "0/200"}, asked)
 }
 
 // TestPositionPastProposal_FailedReadKeepsNothing: a failed read must not be remembered.
@@ -1003,9 +1005,66 @@ func TestDecideStuckProposal_WriteFailures(t *testing.T) {
 			m := mock.NewQueryService()
 			rs := newMockRuleStore(m)
 			m.AddQueryPatternOnce(readPattern, mockProposeWriteResult("0/100"))
+			m.AddQueryPatternOnce(confirmProposalQuorumPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/200"}}))
 			m.AddQueryPatternOnce(expectedTermPattern, tt.result)
 			require.ErrorContains(t, rs.DecideStuckProposal(withTestActionLock(t)), tt.want)
 			assert.NoError(t, m.ExpectationsWereMet())
+		})
+	}
+}
+
+// orderedSSM is a SyncStandbyManager that reports each SetPolicy call.
+type orderedSSM struct {
+	noopSyncStandbyManager
+	setPolicy func() error
+}
+
+func (s orderedSSM) SetPolicy(context.Context, commonconsensus.PolicyWithCohort) error {
+	return s.setPolicy()
+}
+
+// TestDecideStuckProposal_ProvesTheQuorumFirst: the heartbeat must show a recent quorum write
+// before the decision is visible, or the orchestrator could replace a healthy leader. If any
+// step before the decision fails, nothing may be decided.
+func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tt := range []struct {
+		name                  string
+		policyErr, confirmErr error
+		wantSteps             []string
+	}{
+		{name: "all steps succeed", wantSteps: []string{"set policy", "quorum write", "heartbeat 0/200", "decide"}},
+		{name: "the standby policy can't be set", policyErr: boom, wantSteps: []string{"set policy"}},
+		{name: "the standbys never acknowledge", confirmErr: boom, wantSteps: []string{"set policy"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var steps []string
+			step := func(name string) { steps = append(steps, name) }
+			m := mock.NewQueryService()
+			rs := newMockRuleStore(m)
+			rs.syncStandby = orderedSSM{setPolicy: func() error { step("set policy"); return tt.policyErr }}
+			began := time.Now()
+			rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, startedAt time.Time) {
+				step("heartbeat " + lsn.String())
+				assert.False(t, startedAt.Before(began), "the proof is from this call's own write")
+			}
+			m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
+			// Registered before the decide pattern, which also matches this write.
+			if tt.confirmErr != nil {
+				m.AddQueryPatternWithError(confirmProposalQuorumPattern, tt.confirmErr)
+			} else {
+				m.AddQueryPatternWithCallback(confirmProposalQuorumPattern,
+					mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/200"}}), func(string) { step("quorum write") })
+			}
+			m.AddQueryPatternWithCallback(expectedTermPattern, mockFinalizeResult(), func(string) { step("decide") })
+
+			err := rs.DecideStuckProposal(withTestActionLock(t))
+			if tt.policyErr != nil || tt.confirmErr != nil {
+				require.ErrorIs(t, err, boom)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantSteps, steps)
 		})
 	}
 }
@@ -1037,7 +1096,7 @@ func TestUpdateRule_FinishingAnEarlierProposalFails(t *testing.T) {
 		prepare func(m *mock.QueryService)
 		want    string
 	}{
-		{name: "the standby policy can't be set", policy: boom, want: "propagation: pre-promote GUC"},
+		{name: "the standby policy can't be set", policy: boom, want: "propagation: failed to set the standby policy"},
 		{name: "the promotion fails", hook: boom, want: "propagation: promotion hook"},
 		{name: "the standbys never acknowledge", want: "propagation: failed to confirm", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnceWithError(confirmPattern, boom)
@@ -1063,6 +1122,23 @@ func TestUpdateRule_FinishingAnEarlierProposalFails(t *testing.T) {
 			assert.NoError(t, m.ExpectationsWereMet())
 		})
 	}
+}
+
+// TestUpdateRule_EarlierProposalHasNoUsablePolicy: without knowing which standbys must hold
+// the earlier proposal, a promotion must not decide it or even promote.
+func TestUpdateRule_EarlierProposalHasNoUsablePolicy(t *testing.T) {
+	m := mock.NewQueryService() // any write would fail as an unexpected query
+	rs := newMockRuleStore(m)
+	stuck := mockProposeWriteResult("0/100")
+	stuck.Rows[0].Values[14] = []byte("QUORUM_TYPE_UNKNOWN")
+	m.AddQueryPatternOnce(readPattern, stuck)
+	leader := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "member-1"}
+	promoted := false
+	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(2, leader, "promotion", "test", time.Now()).
+		WithLeader(leader).WithDurabilityPolicy(testBootstrapPolicy()).
+		WithPromotionHook(func(context.Context) error { promoted = true; return nil }))
+	require.ErrorContains(t, err, "propagation: computing decision->proposal transition")
+	assert.False(t, promoted)
 }
 
 // mockFinalizeResult is the row a decision write returns.
