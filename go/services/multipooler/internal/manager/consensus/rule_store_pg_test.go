@@ -223,41 +223,13 @@ func TestMain(m *testing.M) {
 // It sets up the multigres schema via CreateRuleTables so tests do not need to.
 func startSharedPostgres(t *testing.T) (*pgPostgresFixture, error) {
 	t.Helper()
-	// Use /tmp explicitly so the unix socket path stays under the 104-byte macOS limit.
-	dataDir, err := os.MkdirTemp("/tmp", "rule_store_pg_test-*")
+	f, err := newPostgresFixture("rule_store_pg_test-*")
 	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
+		return nil, err
 	}
-
-	pgDataDir := filepath.Join(dataDir, "pg_data")
-	socketDir := filepath.Join(dataDir, "pg_sockets")
-
-	if err := os.MkdirAll(socketDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create socket dir: %w", err)
+	if err := initPostgres(f); err != nil {
+		return nil, err
 	}
-
-	// LC_ALL=C avoids locale-library issues on macOS with Homebrew postgres.
-	pgEnv := append(os.Environ(), "LC_ALL=C")
-
-	// Initialise the data directory.
-	initdb := exec.Command(
-		"initdb",
-		"-D", pgDataDir,
-		"-U", "postgres",
-		"--no-instructions",
-		"-A", "trust",
-	)
-	initdb.Env = pgEnv
-	if out, err := initdb.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("initdb failed: %w\nOutput: %s", err, out)
-	}
-
-	f := &pgPostgresFixture{
-		dataDir:   dataDir,
-		pgDataDir: pgDataDir,
-		socketDir: socketDir,
-	}
-
 	if err := startPostgres(f); err != nil {
 		return nil, err
 	}
@@ -269,25 +241,61 @@ func startSharedPostgres(t *testing.T) (*pgPostgresFixture, error) {
 
 	conn, err := f.newClientConn(ctx)
 	if err != nil {
-		_ = exec.Command("pg_ctl", "stop", "-D", pgDataDir, "-m", "fast").Run()
+		stopSharedPostgres(f)
 		return nil, fmt.Errorf("connect to postgres: %w", err)
 	}
 	defer conn.Close()
 
 	qs := &connQueryService{conn: conn}
 	if _, err := qs.conn.Query(ctx, "CREATE SCHEMA multigres"); err != nil {
-		_ = exec.Command("pg_ctl", "stop", "-D", pgDataDir, "-m", "fast").Run()
+		stopSharedPostgres(f)
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 
 	logger := slog.New(slog.DiscardHandler)
 	rs := NewRuleStore(logger, qs, noopSyncStandbyManager{})
 	if err := rs.CreateRuleTables(ctx, testBootstrapPolicy(), testBootstrapID()); err != nil {
-		_ = exec.Command("pg_ctl", "stop", "-D", pgDataDir, "-m", "fast").Run()
+		stopSharedPostgres(f)
 		return nil, fmt.Errorf("create rule tables: %w", err)
 	}
 
 	return f, nil
+}
+
+// newPostgresFixture makes the directories for a postgres server. dirPattern is as for
+// os.MkdirTemp.
+func newPostgresFixture(dirPattern string) (*pgPostgresFixture, error) {
+	// Use /tmp explicitly so the unix socket path stays under the 104-byte macOS limit.
+	dataDir, err := os.MkdirTemp("/tmp", dirPattern)
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	f := &pgPostgresFixture{
+		dataDir:   dataDir,
+		pgDataDir: filepath.Join(dataDir, "pg_data"),
+		socketDir: filepath.Join(dataDir, "pg_sockets"),
+	}
+	if err := os.MkdirAll(f.socketDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	return f, nil
+}
+
+// initPostgres initialises f's data directory.
+func initPostgres(f *pgPostgresFixture) error {
+	initdb := exec.Command(
+		"initdb",
+		"-D", f.pgDataDir,
+		"-U", "postgres",
+		"--no-instructions",
+		"-A", "trust",
+	)
+	// LC_ALL=C avoids locale-library issues on macOS with Homebrew postgres.
+	initdb.Env = append(os.Environ(), "LC_ALL=C")
+	if out, err := initdb.CombinedOutput(); err != nil {
+		return fmt.Errorf("initdb failed: %w\nOutput: %s", err, out)
+	}
+	return nil
 }
 
 // startPostgres starts f's postgres, waits until it is ready, and stops it if this process
@@ -315,20 +323,21 @@ func startPostgres(f *pgPostgresFixture) error {
 		return fmt.Errorf("pg_ctl start failed: %w\nOutput: %s\nPostgres log:\n%s", err, out, pgLog)
 	}
 
-	// Spawn an orphan-detection watchdog so postgres is stopped even if the test
-	// process is killed unexpectedly.  The watchdog runs in its own process group
-	// so signals delivered to the test process group do not terminate it early.
-	watchdog := exec.Command(
-		"run_command_if_parent_dies.sh",
-		"pg_ctl", "stop", "-D", f.pgDataDir, "-m", "fast",
-	)
+	runIfTestProcessDies(f.dataDir, "pg_ctl", "stop", "-D", f.pgDataDir, "-m", "fast")
+	return nil
+}
+
+// runIfTestProcessDies runs command if this process dies without cleaning up, as when a test
+// run times out, or once dir is deleted.
+func runIfTestProcessDies(dir string, command ...string) {
+	watchdog := exec.Command("run_command_if_parent_dies.sh", command...)
+	// Its own process group, so that signals to the test's group do not end it early.
 	watchdog.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	watchdog.Env = append(os.Environ(), "MULTIGRES_TESTDATA_DIR="+f.dataDir)
+	watchdog.Env = append(os.Environ(), "MULTIGRES_TESTDATA_DIR="+dir)
 	if err := watchdog.Start(); err != nil {
-		// Non-fatal: stopSharedPostgres handles normal teardown.
+		// Non-fatal: tests clean up after themselves unless they are killed.
 		fmt.Fprintf(os.Stderr, "Warning: failed to start watchdog: %v\n", err)
 	}
-	return nil
 }
 
 // stopSharedPostgres stops the shared postgres instance.
