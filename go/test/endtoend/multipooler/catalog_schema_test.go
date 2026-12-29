@@ -35,8 +35,9 @@ const catalogSchemaLockKey int64 = 0x6d756c7469677273
 // catalogFormat1Columns are the catalog tables format 1 creates, each with its
 // columns in declaration order.
 var catalogFormat1Columns = map[string][]string{
-	// definition_hash is an additive column, not part of format 1.
-	"catalog_state":    {"singleton", "format_version", "routing_version", "plan_epoch", "definition_hash"},
+	// definition_hash is an additive column, not part of format 1, and
+	// home_tablegroup_id came with format 4.
+	"catalog_state":    {"singleton", "format_version", "routing_version", "plan_epoch", "definition_hash", "home_tablegroup_id"},
 	"tablegroup":       {"tablegroup_id", "name", "state", "created_at"},
 	"shard":            {"shard_id", "tablegroup_id", "shard_name", "range_start", "range_end", "state"},
 	"tablegroup_table": {"table_id", "schema_name", "table_name", "tablegroup_id"},
@@ -113,9 +114,10 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 }
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
-// rows only and format 3 changed a column default, so the tables keep the
-// format 1 columns.
-const currentCatalogFormat = 3
+// rows only, format 3 changed a column default and format 4 added
+// catalog_state.home_tablegroup_id, so the other tables keep the format 1
+// columns.
+const currentCatalogFormat = 4
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column

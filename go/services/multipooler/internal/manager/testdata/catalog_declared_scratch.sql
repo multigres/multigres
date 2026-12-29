@@ -1,6 +1,6 @@
-CREATE TABLE scratch.catalog_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), format_version INT NOT NULL, routing_version BIGINT NOT NULL DEFAULT 0, plan_epoch BIGINT NOT NULL DEFAULT 1, definition_hash TEXT);
-
 CREATE TABLE scratch.tablegroup (tablegroup_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('creating', 'active', 'dropping')), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+
+CREATE TABLE scratch.catalog_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), format_version INT NOT NULL, routing_version BIGINT NOT NULL DEFAULT 0, plan_epoch BIGINT NOT NULL DEFAULT 1, definition_hash TEXT, home_tablegroup_id BIGINT CONSTRAINT catalog_state_home_tablegroup_id_fkey REFERENCES scratch.tablegroup(tablegroup_id));
 
 CREATE TABLE scratch.shard (shard_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tablegroup_id BIGINT NOT NULL REFERENCES scratch.tablegroup(tablegroup_id), shard_name TEXT NOT NULL, range_start BYTEA, range_end BYTEA, state TEXT NOT NULL CHECK (state IN ('preparing', 'active', 'retired')), UNIQUE (tablegroup_id, shard_name));
 
