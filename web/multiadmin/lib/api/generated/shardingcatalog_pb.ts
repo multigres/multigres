@@ -709,6 +709,17 @@ export class Snapshot extends Message<Snapshot> {
    */
   fences: Fence[] = [];
 
+  /**
+   * home_tablegroup_id is the database's home tablegroup: the one that serves
+   * a statement that names no table, and every table the catalog does not
+   * place. 0 means the default tablegroup. It is an active tablegroup with
+   * exactly one active shard. The catalog itself stays on the default
+   * tablegroup whatever the home is.
+   *
+   * @generated from field: int64 home_tablegroup_id = 10;
+   */
+  homeTablegroupId = protoInt64.zero;
+
   constructor(data?: PartialMessage<Snapshot>) {
     super();
     proto3.util.initPartial(data, this);
@@ -725,6 +736,7 @@ export class Snapshot extends Message<Snapshot> {
     { no: 6, name: "shard_indices", kind: "message", T: ShardIndex, repeated: true },
     { no: 7, name: "shard_keys", kind: "message", T: ShardKey, repeated: true },
     { no: 9, name: "fences", kind: "message", T: Fence, repeated: true },
+    { no: 10, name: "home_tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Snapshot {

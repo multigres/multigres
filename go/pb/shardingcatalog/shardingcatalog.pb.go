@@ -866,15 +866,21 @@ type Snapshot struct {
 	// plan_epoch advances with every catalog change that can change how an
 	// existing query is planned, so a reader invalidates cached plans when it
 	// moves. Every such change also advances routing_version.
-	PlanEpoch     int64         `protobuf:"varint,2,opt,name=plan_epoch,json=planEpoch,proto3" json:"plan_epoch,omitempty"`
-	Tablegroups   []*TableGroup `protobuf:"bytes,3,rep,name=tablegroups,proto3" json:"tablegroups,omitempty"`
-	Shards        []*Shard      `protobuf:"bytes,4,rep,name=shards,proto3" json:"shards,omitempty"`
-	Tables        []*Table      `protobuf:"bytes,5,rep,name=tables,proto3" json:"tables,omitempty"`
-	ShardIndices  []*ShardIndex `protobuf:"bytes,6,rep,name=shard_indices,json=shardIndices,proto3" json:"shard_indices,omitempty"`
-	ShardKeys     []*ShardKey   `protobuf:"bytes,7,rep,name=shard_keys,json=shardKeys,proto3" json:"shard_keys,omitempty"`
-	Fences        []*Fence      `protobuf:"bytes,9,rep,name=fences,proto3" json:"fences,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PlanEpoch    int64         `protobuf:"varint,2,opt,name=plan_epoch,json=planEpoch,proto3" json:"plan_epoch,omitempty"`
+	Tablegroups  []*TableGroup `protobuf:"bytes,3,rep,name=tablegroups,proto3" json:"tablegroups,omitempty"`
+	Shards       []*Shard      `protobuf:"bytes,4,rep,name=shards,proto3" json:"shards,omitempty"`
+	Tables       []*Table      `protobuf:"bytes,5,rep,name=tables,proto3" json:"tables,omitempty"`
+	ShardIndices []*ShardIndex `protobuf:"bytes,6,rep,name=shard_indices,json=shardIndices,proto3" json:"shard_indices,omitempty"`
+	ShardKeys    []*ShardKey   `protobuf:"bytes,7,rep,name=shard_keys,json=shardKeys,proto3" json:"shard_keys,omitempty"`
+	Fences       []*Fence      `protobuf:"bytes,9,rep,name=fences,proto3" json:"fences,omitempty"`
+	// home_tablegroup_id is the database's home tablegroup: the one that serves
+	// a statement that names no table, and every table the catalog does not
+	// place. 0 means the default tablegroup. It is an active tablegroup with
+	// exactly one active shard. The catalog itself stays on the default
+	// tablegroup whatever the home is.
+	HomeTablegroupId int64 `protobuf:"varint,10,opt,name=home_tablegroup_id,json=homeTablegroupId,proto3" json:"home_tablegroup_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Snapshot) Reset() {
@@ -963,6 +969,13 @@ func (x *Snapshot) GetFences() []*Fence {
 	return nil
 }
 
+func (x *Snapshot) GetHomeTablegroupId() int64 {
+	if x != nil {
+		return x.HomeTablegroupId
+	}
+	return 0
+}
+
 var File_shardingcatalog_proto protoreflect.FileDescriptor
 
 const file_shardingcatalog_proto_rawDesc = "" +
@@ -1009,7 +1022,7 @@ const file_shardingcatalog_proto_rawDesc = "" +
 	"\bshard_id\x18\x04 \x01(\x03H\x00R\ashardId\x88\x01\x01\x121\n" +
 	"\x05state\x18\x05 \x01(\x0e2\x1b.shardingcatalog.FenceStateR\x05state\x12\x18\n" +
 	"\aversion\x18\x06 \x01(\x03R\aversionB\v\n" +
-	"\t_shard_id\"\xb2\x03\n" +
+	"\t_shard_id\"\xe0\x03\n" +
 	"\bSnapshot\x12'\n" +
 	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\x12\x1d\n" +
 	"\n" +
@@ -1020,7 +1033,9 @@ const file_shardingcatalog_proto_rawDesc = "" +
 	"\rshard_indices\x18\x06 \x03(\v2\x1b.shardingcatalog.ShardIndexR\fshardIndices\x128\n" +
 	"\n" +
 	"shard_keys\x18\a \x03(\v2\x19.shardingcatalog.ShardKeyR\tshardKeys\x12.\n" +
-	"\x06fences\x18\t \x03(\v2\x16.shardingcatalog.FenceR\x06fencesJ\x04\b\b\x10\tR\rrouting_rules*\x92\x01\n" +
+	"\x06fences\x18\t \x03(\v2\x16.shardingcatalog.FenceR\x06fences\x12,\n" +
+	"\x12home_tablegroup_id\x18\n" +
+	" \x01(\x03R\x10homeTablegroupIdJ\x04\b\b\x10\tR\rrouting_rules*\x92\x01\n" +
 	"\x0fTableGroupState\x12!\n" +
 	"\x1dTABLE_GROUP_STATE_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aTABLE_GROUP_STATE_CREATING\x10\x01\x12\x1c\n" +
