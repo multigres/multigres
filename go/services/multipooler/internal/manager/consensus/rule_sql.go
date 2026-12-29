@@ -638,10 +638,9 @@ func (rs *ruleStore) writeRuleDecision(
 	return pos, nil
 }
 
-// writeAndAwaitQuorum performs a no-op write to the stuck proposal's own row, under whatever
-// synchronous_standby_names policy the caller has already applied. Its purpose is to wait for
-// that policy's standbys, which on a promotion may still be reconnecting. A successful COMMIT
-// is not proof that they acknowledged it, so decideProposalOnceDurable checks what they hold.
+// writeAndAwaitQuorum makes a no-op write to the proposal's own row, only to wait until the
+// standbys that the current policy requires are connected and acknowledge it. It proves
+// nothing about the proposal (see quorumProver).
 func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal ruleNumber) error {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()

@@ -853,7 +853,7 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 		{name: "a recent check is the proof", wantSteps: []string{"set policy", "heartbeat 0/90", "decide"}},
 		{name: "an old one is refreshed", age: old, wantSteps: []string{"set policy", "heartbeat 0/100", "decide"}},
 		{name: "if the standbys lag too much for that, the old one stands", age: old, lag: true, wantSteps: []string{"set policy", "heartbeat 0/90", "decide"}},
-		{name: "the standby policy can't be set", policyErr: boom, wantErr: "failed to set the standby policy", wantSteps: []string{"set policy"}},
+		{name: "the standby policy can't be set", policyErr: boom, wantErr: "pre-write GUC", wantSteps: []string{"set policy"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var steps []string
@@ -927,7 +927,7 @@ func TestUpdateRule_FinishingAnEarlierProposalFails(t *testing.T) {
 		{name: "the standbys never acknowledge", want: "propagation: failed to wait for the standbys", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnceWithError(confirmPattern, boom)
 		}},
-		{name: "the decision fails", want: "propagation: failed to finish deciding", prepare: func(m *mock.QueryService) {
+		{name: "the decision fails", want: "propagation: failed to promote rule proposal to decision", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnce(confirmPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
 			m.AddQueryPatternOnceWithError("AS new_coordinator_id", boom)
 		}},

@@ -203,8 +203,7 @@ func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 	return rs.quorum.check(ctx, policy, ruleNumberFromProto(pos.GetPosition().GetProposal().GetRuleNumber()))
 }
 
-// DecideStuckProposal implements RuleStorer. The proposal's WAL is already written, so
-// there is nothing to write again: only the decision is missing.
+// DecideStuckProposal implements RuleStorer.
 //
 // The row doesn't say whether the proposal was externally certified, so this asks for the
 // combined policy, which such a proposal may never meet. It then stays undecided until a
@@ -224,23 +223,12 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
-	// The decision's COMMIT must wait for these standbys.
-	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
-		return fmt.Errorf("DecideStuckProposal: failed to set the standby policy: %w", err)
-	}
 	// This pooler leads the proposed rule, so it records itself as the one finishing it.
 	proposal := pos.GetPosition().GetProposal()
-	if _, err := rs.decideAsProposed(ctx, proposal, proposal.GetLeaderId(), policy); err != nil {
+	if err := rs.finishStuckProposal(ctx, lockedCtx, proposal, proposal.GetLeaderId(), policy, nil /* promote */); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
 	return nil
-}
-
-// decideAsProposed decides a stuck proposal without changing the rule it proposes. decidedBy
-// is recorded as the decision's coordinator; rule_history still names who proposed it.
-func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermetadatapb.ShardRule, decidedBy *clustermetadatapb.ID, policy consensus.PolicyWithCohort) (*clustermetadatapb.PoolerPosition, error) {
-	return rs.decideProposalOnceDurable(ctx,
-		ruleNumberFromProto(proposal.GetRuleNumber()), decidedBy, proposal.GetCreationTime().AsTime(), policy)
 }
 
 // CheckFlushed implements RuleStorer.
@@ -368,57 +356,70 @@ func resolveNewRuleValues(
 	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
 }
 
-// finishStuckProposal decides the undecided proposal in current exactly as it stands: same
-// leader, cohort and policy, even if that leader may now be unreachable. If update is a
-// promotion, it promotes postgres first. The caller then makes its own change as an ordinary
-// rule change, so neither write claims that a different leader wrote it.
+// finishStuckProposal decides an earlier, undecided proposal exactly as it stands: same
+// leader, cohort and policy, even if that leader may now be unreachable. decidedBy is recorded
+// as the decision's coordinator; rule_history still names who proposed it.
 //
-// The standbys that must hold the proposal are those that satisfy:
-//   - normally, both the previous decision and the proposal, as for any rule change.
-//   - with skipOutgoingQuorum, only incoming, the policy of the caller's own change. The
-//     certificate already covers the change from the old cohort, which may be unreachable.
+// Its leader calls this to finish its own rule. A promotion calls it before making its own
+// change, passing promote.
 func (rs *ruleStore) finishStuckProposal(
 	ctx, lockedCtx context.Context,
-	current *clustermetadatapb.PoolerPosition,
-	update *RuleUpdateBuilder,
-	incoming consensus.PolicyWithCohort,
+	proposal *clustermetadatapb.ShardRule,
+	decidedBy *clustermetadatapb.ID,
+	policy consensus.PolicyWithCohort,
+	promote promotionFn,
 ) error {
-	stuckProposal := current.GetPosition().GetProposal()
-
-	var finalizePolicy consensus.PolicyWithCohort
-	if update.skipOutgoingQuorum {
-		finalizePolicy = incoming
-	} else {
-		var err error
-		finalizePolicy, err = expectedSyncStandbyPolicy(current.GetPosition())
-		if err != nil {
-			return fmt.Errorf("propagation: computing decision->proposal transition: %w", err)
+	if err := rs.applyPolicyAndPromote(lockedCtx, policy, promote); err != nil {
+		return err
+	}
+	number := ruleNumberFromProto(proposal.GetRuleNumber())
+	if promote != nil {
+		// Standbys reconnect only once they get SetPrimary. A write is an easy way to wait for
+		// that. It isn't needed for correctness: deciding checks what the standbys hold.
+		// TODO: a longer wait in that check could replace it, and save a quorum commit.
+		if err := rs.writeAndAwaitQuorum(lockedCtx, number); err != nil {
+			return fmt.Errorf("failed to wait for the standbys: %w", err)
 		}
 	}
-	if err := rs.syncStandby.SetPolicy(lockedCtx, finalizePolicy); err != nil {
-		return fmt.Errorf("propagation: pre-promote GUC: %w", err)
-	}
+	_, err := rs.decideProposalOnceDurable(ctx, number, decidedBy, proposal.GetCreationTime().AsTime(), policy)
+	return err
+}
 
-	if update.promotionHook != nil {
-		if err := update.promotionHook(lockedCtx); err != nil {
-			return fmt.Errorf("propagation: promotion hook: %w", err)
-		}
-		// A position kept from before the promotion was read on an earlier timeline.
-		rs.quorum.forget()
+// applyPolicyAndPromote makes postgres wait for standbys that satisfy policy, then promotes it
+// if promote is set. In that order, postgres never accepts writes under a weaker policy.
+func (rs *ruleStore) applyPolicyAndPromote(lockedCtx context.Context, policy consensus.PolicyWithCohort, promote promotionFn) error {
+	stage := "pre-write"
+	if promote != nil {
+		stage = "pre-promote"
 	}
-
-	// After a promotion, standbys reconnect only once they get SetPrimary. Writing a proposal
-	// normally waits for them, but this one is already written, so a no-op write waits instead.
-	// decideProposalOnceDurable then checks what they hold. Waiting longer in that check
-	// (quorumProver.prove) might do instead, and wouldn't keep the row lock on a timeout.
-	if err := rs.writeAndAwaitQuorum(lockedCtx, ruleNumberFromProto(stuckProposal.GetRuleNumber())); err != nil {
-		return fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
+	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
+		return fmt.Errorf("%s GUC: %w", stage, err)
 	}
-
-	if _, err := rs.decideAsProposed(ctx, stuckProposal, update.coordinatorID, finalizePolicy); err != nil {
-		return fmt.Errorf("propagation: failed to finish deciding stuck proposal: %w", err)
+	if promote == nil {
+		return nil
 	}
+	if err := promote(lockedCtx); err != nil {
+		return fmt.Errorf("promotion hook: %w", err)
+	}
+	// A position remembered from before the promotion was read on an earlier timeline.
+	rs.quorum.forget()
 	return nil
+}
+
+// stuckProposalPolicy returns the policy that the undecided proposal in current must satisfy
+// before update may finish it. Normally that is both the previous decision's and the
+// proposal's own, as for any rule change. With skipOutgoingQuorum it is only incoming, the
+// policy of update's own change: the certificate already covers the change from the old
+// cohort, which may be unreachable.
+func stuckProposalPolicy(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
+	if update.skipOutgoingQuorum {
+		return incoming, nil
+	}
+	policy, err := expectedSyncStandbyPolicy(current.GetPosition())
+	if err != nil {
+		return consensus.PolicyWithCohort{}, fmt.Errorf("computing decision->proposal transition: %w", err)
+	}
+	return policy, nil
 }
 
 // UpdateRule replaces the current rule with the one that update describes, in these steps:
@@ -486,10 +487,16 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		return nil, err
 	}
 
+	promote := update.promotionHook
 	if stuck {
-		if err := rs.finishStuckProposal(ctx, lockedCtx, current, update, values.policyWithCohort); err != nil {
-			return nil, err
+		policy, err := stuckProposalPolicy(current, update, values.policyWithCohort)
+		if err != nil {
+			return nil, fmt.Errorf("propagation: %w", err)
 		}
+		if err := rs.finishStuckProposal(ctx, lockedCtx, current.GetPosition().GetProposal(), update.coordinatorID, policy, promote); err != nil {
+			return nil, fmt.Errorf("propagation: %w", err)
+		}
+		promote = nil // that has already promoted it
 	}
 
 	transition, err := policyTransition(currentRule, values.policyWithCohort, update.skipOutgoingQuorum)
@@ -501,20 +508,9 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		return nil, err
 	}
 
-	// Before promoting, so that postgres never accepts writes under a weaker policy.
-	stage := "pre-write"
-	if isPromotion {
-		stage = "pre-promote"
+	if err := rs.applyPolicyAndPromote(lockedCtx, transition.Both, promote); err != nil {
+		return nil, err
 	}
-	if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Both); err != nil {
-		return nil, fmt.Errorf("%s GUC: %w", stage, err)
-	}
-	if isPromotion && !stuck { // finishStuckProposal has already promoted it
-		if err := update.promotionHook(lockedCtx); err != nil {
-			return nil, fmt.Errorf("promotion hook: %w", err)
-		}
-	}
-
 	if err := rs.proposeRule(ctx, params); err != nil {
 		return nil, err
 	}
