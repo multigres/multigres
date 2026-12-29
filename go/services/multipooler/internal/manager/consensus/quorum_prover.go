@@ -23,6 +23,7 @@ import (
 	"github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/timeouts"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/tools/pgutil"
@@ -65,7 +66,7 @@ type quorumProver struct {
 
 // proposalPosition is a flushed WAL position past a proposal's own WAL.
 type proposalPosition struct {
-	proposal ruleNumber
+	proposal *clustermetadatapb.RuleNumber
 	position flushedPosition
 }
 
@@ -102,7 +103,7 @@ func newQuorumProver(logger *slog.Logger, qs executor.InternalQueryService, ssm 
 //
 // TODO: also notice the warning PostgreSQL sends when a COMMIT's wait for the standbys was
 // cancelled. It arrives after the command tag, and the client's QueryArgs drops it there.
-func (q *quorumProver) prove(ctx context.Context, policy consensus.PolicyWithCohort, proposal ruleNumber) (quorumProof, error) {
+func (q *quorumProver) prove(ctx context.Context, policy consensus.PolicyWithCohort, proposal *clustermetadatapb.RuleNumber) (quorumProof, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, q.waitTimeout)
 	defer cancel()
 	past, err := q.positionPastProposal(waitCtx, proposal)
@@ -118,7 +119,7 @@ func (q *quorumProver) prove(ctx context.Context, policy consensus.PolicyWithCoh
 
 // check is prove without the waiting: it looks once, and returns nil if a quorum already
 // holds the proposal.
-func (q *quorumProver) check(ctx context.Context, policy consensus.PolicyWithCohort, proposal ruleNumber) error {
+func (q *quorumProver) check(ctx context.Context, policy consensus.PolicyWithCohort, proposal *clustermetadatapb.RuleNumber) error {
 	past, err := q.positionPastProposal(ctx, proposal)
 	if err != nil {
 		return err
@@ -140,14 +141,14 @@ func (q *quorumProver) forget() {
 //
 // Later calls for the same proposal return the same position, so that lagging standbys can
 // reach it. If this server was rewound and its WAL now ends earlier, that end replaces it.
-func (q *quorumProver) positionPastProposal(ctx context.Context, proposal ruleNumber) (flushedPosition, error) {
+func (q *quorumProver) positionPastProposal(ctx context.Context, proposal *clustermetadatapb.RuleNumber) (flushedPosition, error) {
 	flushed, err := q.readFlushedPosition(ctx)
 	if err != nil {
 		return flushedPosition{}, err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if past := q.remembered; past == nil || past.proposal != proposal || flushed.lsn < past.position.lsn {
+	if past := q.remembered; past == nil || consensus.CompareRuleNumbers(past.proposal, proposal) != 0 || flushed.lsn < past.position.lsn {
 		q.remembered = &proposalPosition{proposal: proposal, position: flushed}
 	}
 	return q.remembered.position, nil

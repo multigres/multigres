@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/multigres/multigres/go/cmd/pgctld/testutil"
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/servenv"
@@ -907,10 +908,9 @@ func TestPromote(t *testing.T) {
 				// outgoing_rule (what the coordinator asserted at Recruit
 				// time), not a local read — see rpc_consensus.go's
 				// WithPreviousRule call.
-				prevTerm, prevSubterm, ok := update.GetPreviousRule()
-				require.True(t, ok, "Promote should set a previous-rule CAS")
-				assert.Equal(t, recruitedTerm.GetOutgoingRule().GetCoordinatorTerm(), prevTerm)
-				assert.Equal(t, recruitedTerm.GetOutgoingRule().GetLeaderSubterm(), prevSubterm)
+				previous := update.GetPreviousRule()
+				require.NotNil(t, previous, "Promote should set a previous-rule CAS")
+				assert.Zero(t, commonconsensus.CompareRuleNumbers(recruitedTerm.GetOutgoingRule(), previous))
 
 				state := pm.healthStreamer.getState()
 				require.NotNil(t, state.RoutingState)

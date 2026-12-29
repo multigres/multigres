@@ -428,6 +428,17 @@ func TestBuildPoolerPosition_UnknownQuorumType(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown quorum_type")
 }
 
+// TestUpdateRule_UnknownPreviousRuleConflicts: a caller that says it knows the current rule but
+// has no number for it must not skip the check.
+func TestUpdateRule_UnknownPreviousRuleConflicts(t *testing.T) {
+	m := mock.NewQueryService() // any write would fail as an unexpected query
+	m.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
+	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
+	_, err := newMockRuleStore(m).UpdateRule(withTestActionLock(t),
+		NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()).WithPreviousRule(nil))
+	require.ErrorIs(t, err, errRuleConflict)
+}
+
 func TestUpdateRule_RequiresCoordinatorID(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 	update := NewRuleUpdate(1, nil /* coordinatorID */, "promotion", "test", time.Now())
@@ -648,7 +659,7 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
 				[]string{"?column?"}, [][]any{{int64(1)}}))
 		})
-		err := rs.writeAndAwaitQuorum(t.Context(), ruleNumber{4, 1})
+		err := rs.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
 		require.NoError(t, err)
 	})
 
@@ -656,7 +667,7 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 		rs := newStore(func(qs *mock.QueryService) {
 			qs.AddQueryPatternWithError(writeAndAwaitQuorumPattern, errors.New("connection reset"))
 		})
-		err := rs.writeAndAwaitQuorum(t.Context(), ruleNumber{4, 1})
+		err := rs.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "the no-op write to the proposal failed")
 		assert.Contains(t, err.Error(), "connection reset")
@@ -667,7 +678,7 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
 				[]string{"?column?"}, [][]any{}))
 		})
-		err := rs.writeAndAwaitQuorum(t.Context(), ruleNumber{4, 1})
+		err := rs.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
 		assert.ErrorIs(t, err, errRuleConflict)
 	})
 }
@@ -780,7 +791,7 @@ func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
 		asked = append(asked, lsn.String())
 		return nil
 	}})
-	rs.quorum.remembered = &proposalPosition{proposal: ruleNumber{1, 1}, position: flushedPosition{lsn: 0x100}}
+	rs.quorum.remembered = &proposalPosition{proposal: testRuleNumber(1, 1), position: flushedPosition{lsn: 0x100}}
 	m.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
 	m.AddQueryPatternOnce(proposeWritePattern, mockProposeWriteResult("0/900")) // writes rule 1.1
 	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/A00"}}))
@@ -872,7 +883,7 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, ssm)
 			rs.quorum.refreshTimeout = 20 * time.Millisecond
 			firstRead := time.Now().Add(-tt.age)
-			rs.quorum.remembered = &proposalPosition{proposal: ruleNumber{1, 1}, position: flushedPosition{lsn: 0x90, readAt: firstRead}}
+			rs.quorum.remembered = &proposalPosition{proposal: testRuleNumber(1, 1), position: flushedPosition{lsn: 0x90, readAt: firstRead}}
 			rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, startedAt time.Time) {
 				step("heartbeat " + lsn.String())
 				if lsn == 0x90 {

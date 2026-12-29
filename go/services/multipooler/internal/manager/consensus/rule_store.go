@@ -193,7 +193,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 
 	// This stays accurate if the rule is stuck, because step 2 only marks it decided.
 	currentRule := consensus.PossiblyUndecidedRule(current.GetPosition())
-	currentNumber := ruleNumberFromProto(currentRule.GetRuleNumber())
+	currentNumber := currentRule.GetRuleNumber()
 	newNumber, err := nextRuleNumber(currentNumber, update)
 	if err != nil {
 		return nil, err
@@ -329,7 +329,7 @@ func (rs *ruleStore) decideStuckProposal(
 	if err := rs.setStandbyPolicyAndPromote(lockedCtx, policy, promote); err != nil {
 		return err
 	}
-	number := ruleNumberFromProto(proposal.GetRuleNumber())
+	number := proposal.GetRuleNumber()
 	if promote != nil {
 		// Standbys reconnect only once they get SetPrimary. A write is an easy way to wait for
 		// that. It isn't needed for correctness: deciding checks what the standbys hold.
@@ -401,7 +401,7 @@ func (rs *ruleStore) setStandbyPolicyAndPromote(lockedCtx context.Context, polic
 // proposeRule writes the proposal (see writeRuleProposal) and logs the attempt as an event.
 func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWriteParams) error {
 	event := eventlog.ConsensusRulePropose{
-		Rule: params.new.String(),
+		Rule: consensus.FormatRuleNumber(params.new),
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Started, event)
 	if err := rs.writeRuleProposal(ctx, params); err != nil {
@@ -419,14 +419,14 @@ func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWritePa
 // decidedBy is recorded as the rule's coordinator, and createdAt as its creation time.
 func (rs *ruleStore) decideProposalOnceDurable(
 	ctx context.Context,
-	proposal ruleNumber,
+	proposal *clustermetadatapb.RuleNumber,
 	decidedBy *clustermetadatapb.ID,
 	createdAt time.Time,
 	policy consensus.PolicyWithCohort,
 ) (*clustermetadatapb.PoolerPosition, error) {
 	proof, err := rs.quorum.prove(ctx, policy, proposal)
 	if err != nil {
-		return nil, fmt.Errorf("rule %s stays undecided: %w", proposal, err)
+		return nil, fmt.Errorf("rule %s stays undecided: %w", consensus.FormatRuleNumber(proposal), err)
 	}
 	// By now a quorum holds the proposal, so it can no longer be lost, only decided. Tell
 	// the hook first, so anything that observes the decision also sees this proof.
@@ -477,7 +477,7 @@ func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return rs.quorum.check(ctx, policy, ruleNumberFromProto(pos.GetPosition().GetProposal().GetRuleNumber()))
+	return rs.quorum.check(ctx, policy, pos.GetPosition().GetProposal().GetRuleNumber())
 }
 
 // ObservePosition implements RuleStorer. It fails if postgres is unreachable, or if

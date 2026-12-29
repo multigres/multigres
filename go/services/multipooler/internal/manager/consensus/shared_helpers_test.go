@@ -111,3 +111,7 @@ func expectReloadConfigFailure(m *mock.QueryService, reloadErr error) {
 		mock.MakeQueryResult([]string{"date_part"}, [][]any{{"1767225600"}}))
 	m.AddQueryPatternOnceWithError("SELECT pg_reload_conf", reloadErr)
 }
+
+func testRuleNumber(term, subterm int64) *clustermetadatapb.RuleNumber {
+	return &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: subterm}
+}

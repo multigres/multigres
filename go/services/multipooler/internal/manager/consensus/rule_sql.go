@@ -256,8 +256,8 @@ func (rs *ruleStore) wrapInRollback(ctx context.Context, query string, args ...a
 // IDs converted to app names, etc.) — this struct is just a wide argument
 // list.
 type ruleProposalWriteParams struct {
-	current          ruleNumber // the write fails unless this is still the decision
-	new              ruleNumber
+	current          *clustermetadatapb.RuleNumber // the write fails unless this is still the decision
+	new              *clustermetadatapb.RuleNumber
 	newLeaderStr     string
 	newCohort        []string
 	dpName           string
@@ -275,7 +275,7 @@ type ruleProposalWriteParams struct {
 
 // newRuleProposalWriteParams converts a rule change to SQL parameters. The write replaces the
 // rule numbered current, which must still be the decision by then.
-func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next ruleNumber, values newRuleValues) (ruleProposalWriteParams, error) {
+func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next *clustermetadatapb.RuleNumber, values newRuleValues) (ruleProposalWriteParams, error) {
 	var leaderStr string
 	if values.leader != nil {
 		pid, err := NewReplicaID(values.leader)
@@ -444,10 +444,10 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		       END::text AS current_lsn
 		FROM updated, inserted`,
 		[]byte("0"), // shard_id
-		p.current.coordinatorTerm,
-		p.current.leaderSubterm,
-		p.new.coordinatorTerm,
-		p.new.leaderSubterm,
+		p.current.GetCoordinatorTerm(),
+		p.current.GetLeaderSubterm(),
+		p.new.GetCoordinatorTerm(),
+		p.new.GetLeaderSubterm(),
 		p.newLeaderStr,
 		p.newCohort,
 		p.dpName,
@@ -518,7 +518,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 // guards against another writer having replaced it.
 func (rs *ruleStore) writeRuleDecision(
 	ctx context.Context,
-	proposal ruleNumber,
+	proposal *clustermetadatapb.RuleNumber,
 	decidedBy *clustermetadatapb.ID,
 	createdAt time.Time,
 ) (*clustermetadatapb.PoolerPosition, error) {
@@ -593,8 +593,8 @@ func (rs *ruleStore) writeRuleDecision(
 		       END::text AS current_lsn
 		FROM updated, history_updated`,
 		[]byte("0"), // shard_id
-		proposal.coordinatorTerm,
-		proposal.leaderSubterm,
+		proposal.GetCoordinatorTerm(),
+		proposal.GetLeaderSubterm(),
 		topoclient.ClusterIDString(decidedBy),
 		createdAt,
 	)
@@ -639,7 +639,7 @@ func (rs *ruleStore) writeRuleDecision(
 // writeAndAwaitQuorum makes a no-op write to the proposal's own row, only to wait until the
 // standbys that the current policy requires are connected and acknowledge it. It proves
 // nothing about the proposal (see quorumProver).
-func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal ruleNumber) error {
+func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal *clustermetadatapb.RuleNumber) error {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
@@ -666,8 +666,8 @@ func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal ruleNumbe
 		WHERE current_rule.shard_id = locked.shard_id
 		RETURNING 1`,
 		[]byte("0"), // shard_id
-		proposal.coordinatorTerm,
-		proposal.leaderSubterm)
+		proposal.GetCoordinatorTerm(),
+		proposal.GetLeaderSubterm())
 	if err != nil {
 		return mterrors.Wrap(err, "the no-op write to the proposal failed")
 	}

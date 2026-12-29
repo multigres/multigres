@@ -658,7 +658,7 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 		NewRuleUpdate(5, coordinatorID, "promotion", "recover stuck proposal", time.Now()).
 			WithLeader(newLeaderID).
 			WithCohort(cohort).
-			WithPreviousRule(stuckRuleNumber.CoordinatorTerm, stuckRuleNumber.LeaderSubterm).
+			WithPreviousRule(stuckRuleNumber).
 			WithSkipOutgoingQuorum().
 			WithPromotionHook(func(context.Context) error { return nil }),
 	)
@@ -950,7 +950,7 @@ func TestRuleStorePG_UpdateRule_CASSuccess(t *testing.T) {
 	// CAS: only proceed if current rule is still (term=1, subterm=0).
 	pos2, err := rs.UpdateRule(ctx,
 		NewRuleUpdate(1, coordinatorID, "config_change", "cas write", now).
-			WithPreviousRule(term, subterm),
+			WithPreviousRule(testRuleNumber(term, subterm)),
 	)
 	require.NoError(t, err, "CAS should succeed when term/subterm match")
 	assert.Equal(t, int64(1), pos2.Position.Decision.RuleNumber.LeaderSubterm, "subterm should advance to 1")
@@ -974,7 +974,7 @@ func TestRuleStorePG_UpdateRule_CASConflict(t *testing.T) {
 	// CAS with stale coordinates should fail with errRuleConflict.
 	_, err = rs.UpdateRule(ctx,
 		NewRuleUpdate(1, coordinatorID, "config_change", "stale cas", now).
-			WithPreviousRule(0, 0), // initial-row coordinates no longer current
+			WithPreviousRule(testRuleNumber(0, 0)), // initial-row coordinates no longer current
 	)
 	require.ErrorIs(t, err, errRuleConflict, "CAS with wrong term/subterm must return errRuleConflict")
 }

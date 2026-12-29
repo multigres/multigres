@@ -16,27 +16,13 @@ package consensus
 
 import (
 	"context"
-	"fmt"
 	"time"
 
+	"github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
-
-// ruleNumber identifies a specific rule version by coordinator term and subterm.
-type ruleNumber struct {
-	coordinatorTerm int64
-	leaderSubterm   int64
-}
-
-func ruleNumberFromProto(n *clustermetadatapb.RuleNumber) ruleNumber {
-	return ruleNumber{coordinatorTerm: n.GetCoordinatorTerm(), leaderSubterm: n.GetLeaderSubterm()}
-}
-
-func (n ruleNumber) String() string {
-	return fmt.Sprintf("%d.%d", n.coordinatorTerm, n.leaderSubterm)
-}
 
 // RuleUpdateBuilder constructs the parameters for UpdateRule.
 // coordinatorID, eventType, reason, and createdAt are always required.
@@ -59,9 +45,9 @@ type RuleUpdateBuilder struct {
 	operation       string
 	acceptedMembers []*clustermetadatapb.ID
 
-	skipOutgoingQuorum bool        // see WithSkipOutgoingQuorum
-	previousRule       *ruleNumber // for compare-and-swap; nil means no check
-	promotionHook      promotionFn // non-nil iff postgres is known to be in recovery
+	skipOutgoingQuorum bool                          // see WithSkipOutgoingQuorum
+	previousRule       *clustermetadatapb.RuleNumber // for compare-and-swap; nil means no check
+	promotionHook      promotionFn                   // non-nil iff postgres is known to be in recovery
 }
 
 // promotionFn is called by UpdateRule after the standby policy is set and
@@ -88,14 +74,8 @@ func (b *RuleUpdateBuilder) GetAcceptedMembers() []*clustermetadatapb.ID { retur
 // GetPromotionHook returns the promotion hook set on this update, if any. Exposed for tests.
 func (b *RuleUpdateBuilder) GetPromotionHook() promotionFn { return b.promotionHook }
 
-// GetPreviousRule returns the compare-and-swap rule number set via
-// WithPreviousRule, and whether one was set at all. Exposed for tests.
-func (b *RuleUpdateBuilder) GetPreviousRule() (coordinatorTerm, leaderSubterm int64, ok bool) {
-	if b.previousRule == nil {
-		return 0, 0, false
-	}
-	return b.previousRule.coordinatorTerm, b.previousRule.leaderSubterm, true
-}
+// GetPreviousRule returns the rule number set via WithPreviousRule, or nil. Exposed for tests.
+func (b *RuleUpdateBuilder) GetPreviousRule() *clustermetadatapb.RuleNumber { return b.previousRule }
 
 func NewRuleUpdate(termNumber int64, coordinatorID *clustermetadatapb.ID, eventType, reason string, createdAt time.Time) *RuleUpdateBuilder {
 	return &RuleUpdateBuilder{
@@ -150,10 +130,14 @@ func (b *RuleUpdateBuilder) WithSkipOutgoingQuorum() *RuleUpdateBuilder {
 	return b
 }
 
-// WithPreviousRule adds a compare-and-swap check: the update only proceeds if the
-// current rule matches the given coordinator term and subterm.
-func (b *RuleUpdateBuilder) WithPreviousRule(coordinatorTerm, leaderSubterm int64) *RuleUpdateBuilder {
-	b.previousRule = &ruleNumber{coordinatorTerm: coordinatorTerm, leaderSubterm: leaderSubterm}
+// WithPreviousRule adds a compare-and-swap check: the update only proceeds if number is still
+// the current rule's. A nil number matches no rule, so that a caller that doesn't know the
+// current rule can't skip the check by accident.
+func (b *RuleUpdateBuilder) WithPreviousRule(number *clustermetadatapb.RuleNumber) *RuleUpdateBuilder {
+	if number == nil {
+		number = &clustermetadatapb.RuleNumber{}
+	}
+	b.previousRule = number
 	return b
 }
 
@@ -175,18 +159,19 @@ func (b *RuleUpdateBuilder) validate() error {
 // nextRuleNumber returns the number of the rule that update makes out of current: the next
 // subterm in the same term, or subterm 0 in a newer one. It fails if WithPreviousRule named
 // another rule than current, or if current's term is already newer.
-func nextRuleNumber(current ruleNumber, update *RuleUpdateBuilder) (ruleNumber, error) {
-	if update.previousRule != nil && current != *update.previousRule {
-		return ruleNumber{}, errRuleConflict
+func nextRuleNumber(current *clustermetadatapb.RuleNumber, update *RuleUpdateBuilder) (*clustermetadatapb.RuleNumber, error) {
+	if update.previousRule != nil && consensus.CompareRuleNumbers(current, update.previousRule) != 0 {
+		return nil, errRuleConflict
 	}
+	term := current.GetCoordinatorTerm()
 	switch {
-	case update.termNumber > current.coordinatorTerm:
-		return ruleNumber{update.termNumber, 0}, nil
-	case update.termNumber < current.coordinatorTerm:
-		return ruleNumber{}, mterrors.Errorf(mtrpcpb.Code_INTERNAL,
+	case update.termNumber > term:
+		return &clustermetadatapb.RuleNumber{CoordinatorTerm: update.termNumber}, nil
+	case update.termNumber < term:
+		return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL,
 			"rule update rejected for term %d: current rule is at term %d",
-			update.termNumber, current.coordinatorTerm)
+			update.termNumber, term)
 	default:
-		return ruleNumber{current.coordinatorTerm, current.leaderSubterm + 1}, nil
+		return &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: current.GetLeaderSubterm() + 1}, nil
 	}
 }

@@ -540,10 +540,7 @@ func (pm *MultipoolerManager) UpdateConsensusRule(ctx context.Context, operation
 		WithLeader(leaderID.ID()).
 		WithCohort(updatedStandbyIDs).
 		WithOperation(operationName).
-		WithPreviousRule(
-			expectedOutgoingRule.GetCoordinatorTerm(),
-			expectedOutgoingRule.GetLeaderSubterm(),
-		)
+		WithPreviousRule(expectedOutgoingRule)
 	newPos, err := pm.DoUpdateRule(ctx, standbyUpdate)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to record replication config history")

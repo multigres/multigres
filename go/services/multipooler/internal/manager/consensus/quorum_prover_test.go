@@ -23,6 +23,7 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/tools/pgutil"
@@ -37,15 +38,15 @@ func TestPositionPastProposal(t *testing.T) {
 	m := mock.NewQueryService()
 	q := newQuorumProver(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
 	for _, step := range []struct {
-		proposal      ruleNumber
+		proposal      *clustermetadatapb.RuleNumber
 		flushed, want string
 	}{
-		{ruleNumber{5, 1}, "0/200", "0/200"},
-		{ruleNumber{5, 1}, "0/300", "0/200"},
-		{ruleNumber{5, 1}, "0/150", "0/150"}, // rewound
-		{ruleNumber{5, 1}, "0/300", "0/150"},
-		{ruleNumber{5, 2}, "0/400", "0/400"}, // same term, next rule
-		{ruleNumber{6, 2}, "0/500", "0/500"}, // next term, same subterm
+		{testRuleNumber(5, 1), "0/200", "0/200"},
+		{testRuleNumber(5, 1), "0/300", "0/200"},
+		{testRuleNumber(5, 1), "0/150", "0/150"}, // rewound
+		{testRuleNumber(5, 1), "0/300", "0/150"},
+		{testRuleNumber(5, 2), "0/400", "0/400"}, // same term, next rule
+		{testRuleNumber(6, 2), "0/500", "0/500"}, // next term, same subterm
 	} {
 		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{step.flushed}}))
 		got, err := q.positionPastProposal(t.Context(), step.proposal)
@@ -88,7 +89,7 @@ func TestProve_SaysWhatWasMissing(t *testing.T) {
 				return tt.check(ctx, looks)
 			}})
 			q.waitTimeout = tt.timeout
-			_, err := q.prove(t.Context(), commonconsensus.PolicyWithCohort{}, ruleNumber{5, 1})
+			_, err := q.prove(t.Context(), commonconsensus.PolicyWithCohort{}, testRuleNumber(5, 1))
 			require.ErrorContains(t, err, tt.want)
 		})
 	}
@@ -99,10 +100,10 @@ func TestPositionPastProposal_FailedReadKeepsNothing(t *testing.T) {
 	m := mock.NewQueryService()
 	q := newQuorumProver(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
 	m.AddQueryPatternOnceWithError(flushedPattern, errors.New("connection reset"))
-	_, err := q.positionPastProposal(t.Context(), ruleNumber{5, 1})
+	_, err := q.positionPastProposal(t.Context(), testRuleNumber(5, 1))
 	require.Error(t, err)
 	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/300"}}))
-	got, err := q.positionPastProposal(t.Context(), ruleNumber{5, 1})
+	got, err := q.positionPastProposal(t.Context(), testRuleNumber(5, 1))
 	require.NoError(t, err)
 	assert.Equal(t, "0/300", got.lsn.String())
 }
