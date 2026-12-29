@@ -30,18 +30,20 @@
 // are therefore unqualified too, and must run with the search_path set to the
 // schema being changed.
 //
-// The model covers ordinary tables: whether they are UNLOGGED, whether PUBLIC
-// may SELECT them, columns (type, collation, default, NOT NULL, identity,
-// stored or virtual generation, serial), constraints (primary key, unique,
-// check, foreign key, exclusion) and the indexes that back no constraint. It
+// The model covers ordinary tables: whether they are UNLOGGED, the privileges
+// PUBLIC holds on them, their storage options, columns (type, collation,
+// default, NOT NULL, identity, stored or virtual generation, serial),
+// constraints (primary key, unique, check, foreign key, exclusion) and the
+// indexes that back no constraint. It
 // covers views (their query, and whether PUBLIC may SELECT them), functions
 // and procedures (their definition, and whether PUBLIC may execute them), and
 // composite types (their attributes), with what each uses in the schema, and
 // the functions a table's defaults, constraints, indexes and triggers call and
 // the composite types its columns have. It does not cover sequences (beyond
-// the one a serial column's default calls), other types, table or view
-// options, ownership, other privileges, comments, row security, triggers, or
-// partitioning. Introspect fails on what it cannot model faithfully: a
+// the one a serial column's default calls), other types, the storage options
+// of a table's TOAST table or of a view, ownership, other privileges,
+// comments, row security, triggers, or partitioning. Introspect fails on what
+// it cannot model faithfully: a
 // partitioned table, a typed table, a materialized view, a view with options,
 // a view or function that depends on a constraint, an aggregate or window
 // function. What a view or function has that dropping it would lose (grants
@@ -176,9 +178,15 @@ type Table struct {
 	Name string
 	// Unlogged reports an UNLOGGED table (relpersistence 'u').
 	Unlogged bool
-	// PublicSelect reports whether PUBLIC may SELECT from the table, as it
-	// may once SELECT is granted to PUBLIC.
-	PublicSelect bool
+	// PublicPrivileges are the privileges PUBLIC holds on the table, such as
+	// SELECT, sorted; nil for none. A privilege on a column alone is not one.
+	PublicPrivileges []string
+	// Options are the table's storage options (pg_class.reloptions), such as
+	// fillfactor or autovacuum_vacuum_threshold, by option name. A value is
+	// the text PostgreSQL stores, which is the value as the DDL wrote it: 0
+	// and 0.0 are two values. The options of its TOAST table (toast.*) are
+	// not among them.
+	Options map[string]string
 	// Columns are in attribute-number order.
 	Columns []*Column
 	// Constraints are by name. NOT NULL is a column property, not a
