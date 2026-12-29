@@ -289,7 +289,7 @@ type ruleProposalWriteParams struct {
 // pg_rewind). For primary-side cohort changes standbys are already streaming
 // and the ack is nearly immediate. RuleWriteTimeout covers both cases.
 func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteParams) (*clustermetadatapb.PoolerPosition, error) {
-	rs.forgetPositionPastProposal()
+	rs.quorum.forget()
 
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()

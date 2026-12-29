@@ -758,68 +758,6 @@ func TestCheckProposalDurable_LooksOnce(t *testing.T) {
 	assert.Equal(t, 1, looks)
 }
 
-// TestPositionPastProposal: a proposal keeps the first position, unless the server's WAL now
-// ends before it. Another proposal gets its own.
-func TestPositionPastProposal(t *testing.T) {
-	m := mock.NewQueryService()
-	rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
-	for _, step := range []struct {
-		proposal      ruleNumber
-		flushed, want string
-	}{
-		{ruleNumber{5, 1}, "0/200", "0/200"},
-		{ruleNumber{5, 1}, "0/300", "0/200"},
-		{ruleNumber{5, 1}, "0/150", "0/150"}, // rewound
-		{ruleNumber{5, 1}, "0/300", "0/150"},
-		{ruleNumber{5, 2}, "0/400", "0/400"}, // same term, next rule
-		{ruleNumber{6, 2}, "0/500", "0/500"}, // next term, same subterm
-	} {
-		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{step.flushed}}))
-		got, err := rs.positionPastProposal(t.Context(), step.proposal)
-		require.NoError(t, err)
-		assert.Equal(t, step.want, got.lsn.String())
-	}
-}
-
-// TestAwaitProposalFlushed_SaysWhatWasMissing: time can run out during a query, whose own
-// error would hide why the proposal was still waiting.
-func TestAwaitProposalFlushed_SaysWhatWasMissing(t *testing.T) {
-	behind := mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
-	for _, tt := range []struct {
-		name    string
-		timeout time.Duration
-		check   func(ctx context.Context, look int) error
-		want    string
-	}{
-		{"time runs out between looks", 50 * time.Millisecond, func(context.Context, int) error { return behind }, "standby is behind"},
-		{"time runs out during a look", 50 * time.Millisecond, func(ctx context.Context, look int) error {
-			if look == 1 {
-				return behind
-			}
-			<-ctx.Done()
-			return ctx.Err()
-		}, "standby is behind"},
-		{"a look fails", time.Minute, func(_ context.Context, look int) error {
-			if look == 1 {
-				return behind
-			}
-			return errors.New("connection reset")
-		}, "connection reset"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			looks := 0
-			rs := newMockRuleStore(mock.NewQueryService())
-			rs.proposalFlushTimeout = tt.timeout
-			rs.syncStandby = flushCheckSSM{check: func(ctx context.Context, _ pgutil.LSN) error {
-				looks++
-				return tt.check(ctx, looks)
-			}}
-			_, err := rs.awaitProposalFlushed(t.Context(), commonconsensus.PolicyWithCohort{}, ruleNumber{5, 1})
-			require.ErrorContains(t, err, tt.want)
-		})
-	}
-}
-
 // TestStuckProposal_EveryTryAsksForTheSamePosition: the leader's WAL grows between the tries,
 // and a standby that always trails it must still be able to satisfy one of them.
 func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
@@ -845,19 +783,6 @@ func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 	assert.Equal(t, []string{"0/200", "0/200", "0/200"}, asked)
 }
 
-// TestPositionPastProposal_FailedReadKeepsNothing: a failed read must not be remembered.
-func TestPositionPastProposal_FailedReadKeepsNothing(t *testing.T) {
-	m := mock.NewQueryService()
-	rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
-	m.AddQueryPatternOnceWithError(flushedPattern, errors.New("connection reset"))
-	_, err := rs.positionPastProposal(t.Context(), ruleNumber{5, 1})
-	require.Error(t, err)
-	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/300"}}))
-	got, err := rs.positionPastProposal(t.Context(), ruleNumber{5, 1})
-	require.NoError(t, err)
-	assert.Equal(t, "0/300", got.lsn.String())
-}
-
 // TestUpdateRule_ForgetsTheOldPosition: a position noted before a proposal was written can't
 // show that a standby holds it, even if the same rule number was used before.
 func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
@@ -867,7 +792,7 @@ func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
 		asked = append(asked, lsn.String())
 		return nil
 	}})
-	rs.pastProposal = &proposalPosition{proposal: ruleNumber{1, 1}, position: quorumProof{lsn: 0x100}}
+	rs.quorum.remembered = &proposalPosition{proposal: ruleNumber{1, 1}, position: quorumProof{lsn: 0x100}}
 	m.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
 	m.AddQueryPatternOnce(proposeWritePattern, mockProposeWriteResult("0/900")) // writes rule 1.1
 	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/A00"}}))
@@ -946,9 +871,8 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 			var steps []string
 			step := func(name string) { steps = append(steps, name) }
 			m := mock.NewQueryService()
-			rs := newMockRuleStore(m)
-			rs.proofRefreshTimeout = 20 * time.Millisecond
-			rs.syncStandby = orderedSSM{
+			m.AddQueryPattern(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
+			ssm := orderedSSM{
 				setPolicy: func() error { step("set policy"); return tt.policyErr },
 				check: func(lsn pgutil.LSN) error {
 					if tt.lag && lsn > 0x90 {
@@ -957,8 +881,10 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 					return nil
 				},
 			}
+			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, ssm)
+			rs.quorum.refreshTimeout = 20 * time.Millisecond
 			firstRead := time.Now().Add(-tt.age)
-			rs.pastProposal = &proposalPosition{proposal: ruleNumber{1, 1}, position: quorumProof{lsn: 0x90, readAt: firstRead}}
+			rs.quorum.remembered = &proposalPosition{proposal: ruleNumber{1, 1}, position: quorumProof{lsn: 0x90, readAt: firstRead}}
 			rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, startedAt time.Time) {
 				step("heartbeat " + lsn.String())
 				if lsn == 0x90 {

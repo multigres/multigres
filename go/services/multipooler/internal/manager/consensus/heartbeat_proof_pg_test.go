@@ -117,7 +117,7 @@ func TestRuleStorePG_PropagationReportsConfirmedLSNToHook(t *testing.T) {
 	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
 	*lsns = nil // only the propagation below matters
 	// Left from when this server led before, on an earlier timeline.
-	rs.pastProposal = &proposalPosition{proposal: ruleNumber{4, 0}, position: quorumProof{lsn: 1, readAt: time.Now()}}
+	rs.quorum.remembered = &proposalPosition{proposal: ruleNumber{4, 0}, position: quorumProof{lsn: 1, readAt: time.Now()}}
 
 	_, err = rs.UpdateRule(ctx, NewRuleUpdate(5, coordinatorID, "promotion", "auto-recover stuck proposal", time.Now()).
 		WithLeader(testPoolerID(t, "zone1", "leader-3")).WithCohort(cohort).
@@ -191,7 +191,7 @@ func propagate(ctx context.Context, t *testing.T, proofRefreshAfter time.Duratio
 	t.Cleanup(func() { _ = conn.Close() })
 	counter := &confirmWriteCounter{connQueryService: &connQueryService{conn: conn}}
 	rs := NewRuleStore(slog.New(slog.DiscardHandler), counter, noopSyncStandbyManager{})
-	rs.proofRefreshAfter = proofRefreshAfter
+	rs.quorum.refreshAfter = proofRefreshAfter
 
 	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
 	leaderID := testPoolerID(t, "zone1", "leader-1")

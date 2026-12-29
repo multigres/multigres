@@ -266,7 +266,7 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	standby := startWALReceiver(t, "zone1_standby-1")
 	t.Cleanup(func() { resetGUCSettings(t) }) // before the receiver stops
 	rs, _ := newTestRuleStoreWithRealSSM(t, leader)
-	rs.proposalFlushTimeout = 200 * time.Millisecond
+	rs.quorum.waitTimeout = 200 * time.Millisecond
 	update := func() error {
 		_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "config_change", "test", time.Now()))
 		return err
@@ -332,7 +332,7 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	standby := startWALReceiver(t, "zone1_standby-1")
 	t.Cleanup(func() { resetGUCSettings(t) }) // before the receiver stops
 	rs, _ := newTestRuleStoreWithRealSSM(t, leader)
-	rs.proposalFlushTimeout = 200 * time.Millisecond
+	rs.quorum.waitTimeout = 200 * time.Millisecond
 	policy := flushTestPolicy(t, 2, "leader", "standby-1")
 
 	// Leave a proposal undecided: its commit's wait is cancelled while the standby is paused.
@@ -367,7 +367,7 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	decided := make(chan error, 1)
 	go func() { decided <- rs.DecideStuckProposal(ctx) }()
 	// The decision's own commit still needs the standby.
-	time.Sleep(3 * rs.proposalFlushTimeout)
+	time.Sleep(3 * rs.quorum.waitTimeout)
 	standby.resume()
 	require.NoError(t, <-decided)
 	pos, err := rs.ObservePosition(ctx)
@@ -418,20 +418,20 @@ func TestRuleStorePG_LagLongerThanTheProofRefresh(t *testing.T) {
 	defer rsConn.Close()
 	_, ssm := newTestRuleStoreWithRealSSM(t, leader)
 	rs := NewRuleStore(slog.New(slog.DiscardHandler), &hangUpQueryService{&connQueryService{conn: rsConn}}, ssm)
-	rs.proofRefreshAfter = time.Nanosecond
-	rs.proofRefreshTimeout = 200 * time.Millisecond
+	rs.quorum.refreshAfter = time.Nanosecond
+	rs.quorum.refreshTimeout = 200 * time.Millisecond
 	var proofs []pgutil.LSN
 	rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, _ time.Time) { proofs = append(proofs, lsn) }
 
 	// The standby gets the proposal, then falls behind the leader's newer WAL.
 	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
-	checked := rs.pastProposal.position.lsn
+	checked := rs.quorum.remembered.position.lsn
 	standby.pause()
 	writeWAL(t)
 
 	decided := make(chan error, 1)
 	go func() { decided <- rs.DecideStuckProposal(ctx) }()
-	time.Sleep(3 * rs.proofRefreshTimeout) // longer than the refresh waits
+	time.Sleep(3 * rs.quorum.refreshTimeout) // longer than the refresh waits
 	standby.resume()
 	require.NoError(t, <-decided)
 	assert.Equal(t, []pgutil.LSN{checked}, proofs, "the old proof stands")
