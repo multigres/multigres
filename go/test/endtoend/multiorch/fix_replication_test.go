@@ -289,14 +289,14 @@ func verifyReplicationStreaming(t *testing.T, client *shardsetup.MultipoolerClie
 }
 
 // breakReplicationAndWrite clears primary_conninfo on the standby, then inserts
-// a row on the primary that the standby does not get, and returns the row's
+// a row on the primary that the standby does not receive, and returns the row's
 // data value.
 //
 // The standby's own postgres monitor rewrites a cleared primary_conninfo from
-// the consensus rule on its next tick (every 5s), without multiorch. A tick can
-// land right after the reset, before the test sees replication broken, or
-// between the insert and the check that the standby lacks the row. When that
-// happens the arrangement is tried again, with a new row.
+// the consensus rule on its next tick (every 5s), without multiorch. When a tick
+// lands before the last check here, the arrangement is tried again with a new
+// row. A tick can still land after that check: the row then arrives without
+// multiorch, which the caller's assertions accept.
 func breakReplicationAndWrite(t *testing.T, primary, replica *shardsetup.MultipoolerClient, data string) string {
 	t.Helper()
 	const attempts = 5
@@ -313,16 +313,21 @@ func breakReplicationAndWrite(t *testing.T, primary, replica *shardsetup.Multipo
 		_, err = replica.Pooler.ExecuteQuery(ctx, "SELECT pg_reload_conf()", 1)
 		require.NoError(t, err, "pg_reload_conf should succeed")
 
-		if host := primaryConnInfoHost(t, replica); host != "" {
-			t.Logf("attempt %d: primary_conninfo already restored (host %s); breaking again", attempt, host)
+		// The WAL receiver stops some time after the reload, and until then it
+		// would still receive the row.
+		if !waitReplicationOff(t, replica) {
+			t.Logf("attempt %d: replication did not stop or was restored; breaking again", attempt)
 			continue
 		}
+		before := queryValue(t, primary, "SELECT pg_current_wal_insert_lsn()")
 		_, err = primary.Pooler.ExecuteQuery(ctx, fmt.Sprintf("INSERT INTO fix_replication_test (data) VALUES ('%s')", row), 0)
 		require.NoError(t, err, "should be able to insert data on primary")
-		count, err := countRows(t, replica, row)
-		require.NoError(t, err, "should be able to query replica")
-		if count != "0" {
-			t.Logf("attempt %d: replication restored before the check (count=%s); breaking again", attempt, count)
+
+		// Compare WAL positions rather than look for the row: a row that is
+		// missing may only be waiting for replay.
+		noNewWAL := fmt.Sprintf("coalesce(pg_last_wal_receive_lsn() <= '%[1]s', true) AND pg_last_wal_replay_lsn() <= '%[1]s'", before)
+		if queryValue(t, replica, "SELECT "+replicationOffSQL+" AND "+noNewWAL) != "t" {
+			t.Logf("attempt %d: replication restored before the check; breaking again", attempt)
 			continue
 		}
 		t.Logf("Replication broken; %q is on the primary only", row)
@@ -332,13 +337,33 @@ func breakReplicationAndWrite(t *testing.T, primary, replica *shardsetup.Multipo
 	return ""
 }
 
-// primaryConnInfoHost returns the host of the standby's primary_conninfo, or
-// "" when it is cleared.
-func primaryConnInfoHost(t *testing.T, client *shardsetup.MultipoolerClient) string {
+// replicationOffSQL is true on a standby that neither receives WAL nor is
+// configured to.
+const replicationOffSQL = "current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver)"
+
+// waitReplicationOff waits a short time for replicationOffSQL, and reports
+// whether it became true.
+func waitReplicationOff(t *testing.T, replica *shardsetup.MultipoolerClient) bool {
 	t.Helper()
-	resp, err := client.Manager.Status(utils.WithShortDeadline(t), &multipoolermanagerdatapb.StatusRequest{})
-	require.NoError(t, err, "Status should succeed")
-	return resp.GetStatus().GetReplicationStatus().GetPrimaryConnInfo().GetHost()
+	deadline := time.Now().Add(utils.ScaleTimeout(2 * time.Second))
+	for {
+		if queryValue(t, replica, "SELECT "+replicationOffSQL) == "t" {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// queryValue runs a query that returns one value.
+func queryValue(t *testing.T, client *shardsetup.MultipoolerClient, query string) string {
+	t.Helper()
+	result, err := client.Pooler.ExecuteQuery(utils.WithShortDeadline(t), query, 1)
+	require.NoError(t, err, "query should succeed: %s", query)
+	require.Len(t, result.Rows, 1, "query should return one row: %s", query)
+	return string(result.Rows[0].Values[0])
 }
 
 // countRows counts the rows of fix_replication_test with the given data value.
