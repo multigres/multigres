@@ -112,6 +112,11 @@ func TestConsensusManager_CheckDurable(t *testing.T) {
 			want: mtrpcpb.Code_FAILED_PRECONDITION,
 		},
 		{
+			name:     "it is taking over from itself, and has only proposed the later term's rule",
+			position: &clustermetadatapb.RulePosition{Decision: decided, Proposal: laterTerm}, holders: []string{"me", "old"}, flushed: lsn, promised: 2,
+			want: mtrpcpb.Code_UNAVAILABLE,
+		},
+		{
 			name:     "it was told of a later leader",
 			position: &clustermetadatapb.RulePosition{Decision: decided}, holders: []string{"me", "old"}, flushed: lsn, replicates: rule(2, "old", "me", "old"),
 			want: mtrpcpb.Code_FAILED_PRECONDITION,
