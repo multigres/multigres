@@ -20,6 +20,7 @@ import (
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
 // testBootstrapPolicy returns a minimal valid durability policy for use in tests.
@@ -44,6 +45,10 @@ func (noopSyncStandbyManager) Clear(_ context.Context) error {
 
 func (noopSyncStandbyManager) NeedsApply(_ context.Context, _ commonconsensus.PolicyWithCohort) (bool, error) {
 	return false, nil
+}
+
+func (noopSyncStandbyManager) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+	return nil
 }
 
 // testBootstrapID returns a pooler ID suitable for the initial row's
@@ -79,6 +84,10 @@ func (f *failingSyncStandbyManager) Clear(_ context.Context) error { return nil 
 
 func (f *failingSyncStandbyManager) NeedsApply(_ context.Context, _ commonconsensus.PolicyWithCohort) (bool, error) {
 	return false, nil
+}
+
+func (f *failingSyncStandbyManager) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+	return nil
 }
 
 // expectReloadConfig sets up the mock query expectations for one successful call

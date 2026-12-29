@@ -91,6 +91,17 @@ func TestNewPolicyWithCohort(t *testing.T) {
 	})
 }
 
+func TestPolicyWithCohort_SatisfiedBy(t *testing.T) {
+	a, b, outsider := id("a", "zone1"), id("b", "zone1"), id("outsider", "zone1")
+	pc, err := NewPolicyWithCohort([]*clustermetadatapb.ID{a, b}, topoclient.AtLeastN(2))
+	require.NoError(t, err)
+
+	require.NoError(t, pc.SatisfiedBy([]*clustermetadatapb.ID{b, a, outsider}))
+	require.Error(t, pc.SatisfiedBy([]*clustermetadatapb.ID{a}))
+	require.Error(t, pc.SatisfiedBy([]*clustermetadatapb.ID{a, outsider}), "a pooler outside the cohort counts for nothing")
+	require.Error(t, pc.SatisfiedBy([]*clustermetadatapb.ID{a, a}), "a pooler counts once")
+}
+
 // stubPolicy is a DurabilityPolicy used only to exercise the "unsupported
 // policy type" branch of BuildPolicyTransition. It is not a real policy
 // family — its method bodies are deliberately minimal.
