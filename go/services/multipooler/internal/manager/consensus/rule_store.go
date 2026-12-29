@@ -1090,7 +1090,6 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		}),
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Started, proposeEvent)
-	rs.forgetPositionPastProposal()
 	_, writeErr := rs.writeRuleProposal(ctx, ruleProposalWriteParams{
 		casTerm:          currentTerm,
 		casSubterm:       currentSubterm,
@@ -1324,6 +1323,8 @@ type ruleProposalWriteParams struct {
 // pg_rewind). For primary-side cohort changes standbys are already streaming
 // and the ack is nearly immediate. RuleWriteTimeout covers both cases.
 func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteParams) (*clustermetadatapb.PoolerPosition, error) {
+	rs.forgetPositionPastProposal()
+
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
@@ -1582,8 +1583,8 @@ func (rs *ruleStore) flushedPosition(ctx context.Context) (quorumProof, error) {
 	return quorumProof{lsn: lsn, readAt: readAt}, nil
 }
 
-// forgetPositionPastProposal is called before a proposal is written: a position from before
-// that write can't be past it, even if its rule number was used before.
+// forgetPositionPastProposal drops the remembered position. A position from before a proposal
+// is written can't be past it, even if its rule number was used before.
 func (rs *ruleStore) forgetPositionPastProposal() {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
