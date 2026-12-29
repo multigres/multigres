@@ -24,6 +24,7 @@ import (
 	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/eventlog"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/timeouts"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
@@ -52,13 +53,30 @@ func (pm *MultipoolerManager) Backup(ctx context.Context, forcePrimary bool, bac
 	}
 	defer pm.actionLock.Release(ctx)
 
+	// A started backup outlives the RPC that asked for it: multiadmin runs it as
+	// a job that callers look up by job ID, so a multiadmin restart must not kill
+	// pgbackrest halfway. Until the backup starts there is nothing to preserve,
+	// so a caller that goes away still cancels the wait for the lease.
+	//
+	// Detach outside the lease rather than inside the callback, because the lease
+	// monitor stops watching for a lost lease once its context is cancelled.
+	// WithoutCancel rather than actionlock.Detach: this RPC handler still waits for
+	// the backup, so the backup's spans belong under the RPC's own span.
+	backupCtx, cancelBackup := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelBackup()
+	stopFollowingCaller := context.AfterFunc(ctx, cancelBackup)
+	defer stopFollowingCaller()
+
 	// Acquire the distributed backup lease via steal protocol.
 	// If another pooler holds the lease, revoke it and acquire a new one.
 	// This ensures the most recent backup request always wins.
 	var backupID string
 	var fnStarted bool
 	health := pm.backup.Health()
-	err = pm.withBackupLease(ctx, true /* steal */, "backup", func(ctx context.Context) error {
+	err = pm.withBackupLease(backupCtx, true /* steal */, "backup", func(ctx context.Context) error {
+		if !stopFollowingCaller() {
+			return context.Canceled // the caller left before the backup started
+		}
 		// The lease is held for the duration of this function.
 		fnStarted = true
 		health.SetLeaseHeld(true)
@@ -78,6 +96,10 @@ func (pm *MultipoolerManager) Backup(ctx context.Context, forcePrimary bool, bac
 			// means fn was never invoked — the failure really is in lease
 			// acquisition (e.g. steal/revoke failed, or the post-steal
 			// grace-period wait was aborted by context cancellation).
+			if callerErr := ctx.Err(); callerErr != nil {
+				// backupCtx only reports Canceled; keep the caller's own reason.
+				err = callerErr
+			}
 			return "", mterrors.Wrap(err, "failed to acquire backup lease")
 		}
 		// fn ran and failed on its own; that error (e.g. a pgbackrest
@@ -235,7 +257,11 @@ func (pm *MultipoolerManager) GetPrimaryAsPg2Args(
 				"primary pooler ID not available")
 		}
 
-		primaryInfo, err := pm.topoClient.GetMultipooler(ctx, primaryPoolerID)
+		// Bounded on its own, since a running backup no longer ends with its caller
+		// and this read comes before the backup's own timeout starts.
+		topoCtx, cancel := context.WithTimeout(ctx, timeouts.RemoteOperationTimeout)
+		defer cancel()
+		primaryInfo, err := pm.topoClient.GetMultipooler(topoCtx, primaryPoolerID)
 		if err != nil {
 			return nil, mterrors.Wrap(err, "failed to get primary pooler info from topology")
 		}
