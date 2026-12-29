@@ -297,17 +297,17 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), pos.GetPosition().GetProposal().GetRuleNumber().GetLeaderSubterm(), "the proposal is visible")
 	assert.Equal(t, int64(1), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
-	require.ErrorContains(t, rs.CheckProposalDurable(ctx), "zone1_standby-1 has flushed only up to")
+	require.ErrorContains(t, rs.CheckProposalHeldByQuorum(ctx), "zone1_standby-1 has flushed only up to")
 	require.ErrorContains(t, rs.DecideOwnStuckProposal(ctx), "stays undecided")
 
 	standby.resume()
-	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return rs.CheckProposalHeldByQuorum(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, rs.DecideOwnStuckProposal(ctx))
 	pos, err = rs.ObservePosition(ctx)
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
 	assert.Equal(t, int64(2), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
-	require.NoError(t, rs.CheckProposalDurable(ctx), "nothing is outstanding")
+	require.NoError(t, rs.CheckProposalHeldByQuorum(ctx), "nothing is outstanding")
 	require.NoError(t, rs.DecideOwnStuckProposal(ctx), "deciding a decided rule does nothing")
 	require.NoError(t, update(), "the leader can change the rule again")
 }
@@ -353,7 +353,7 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 		return false
 	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
 	require.ErrorContains(t, updateErr, "stays undecided")
-	require.Error(t, rs.CheckProposalDurable(ctx), "the standby does not hold the proposal yet")
+	require.Error(t, rs.CheckProposalHeldByQuorum(ctx), "the standby does not hold the proposal yet")
 
 	// The standby receives the proposal, then falls behind again.
 	proposalFlushed := writeWAL(t)
@@ -363,7 +363,7 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	newest := writeWAL(t)
 	require.Error(t, rs.CheckQuorumFlushed(ctx, policy, newest), "the standby trails the newest WAL")
 
-	require.NoError(t, rs.CheckProposalDurable(ctx), "the standby holds the proposal")
+	require.NoError(t, rs.CheckProposalHeldByQuorum(ctx), "the standby holds the proposal")
 	decided := make(chan error, 1)
 	go func() { decided <- rs.DecideOwnStuckProposal(ctx) }()
 	// The decision's own commit still needs the standby.
@@ -424,7 +424,7 @@ func TestRuleStorePG_LagLongerThanTheProofRefresh(t *testing.T) {
 	rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, _ time.Time) { proofs = append(proofs, lsn) }
 
 	// The standby gets the proposal, then falls behind the leader's newer WAL.
-	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return rs.CheckProposalHeldByQuorum(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
 	checked := rs.quorum.remembered.position.lsn
 	standby.pause()
 	writeWAL(t)

@@ -46,7 +46,8 @@ const (
 	quorumCheckInterval      = 10 * time.Millisecond
 )
 
-// quorumProver proves that a quorum holds a rule proposal: it notes a flushed WAL position
+// quorumProver proves that a quorum holds a rule proposal, which does not always make it
+// durable (see the top of rule_store.go): it notes a flushed WAL position
 // past the proposal, then checks that enough standbys have flushed that far.
 //
 // It remembers the position, so that lagging standbys can catch up to it over several calls.
@@ -203,7 +204,7 @@ func (q *quorumProver) awaitQuorum(ctx context.Context, policy consensus.PolicyW
 // refresh returns proof, or a newer one if proof is old enough that the decided rule would
 // start out looking stalled. That happens when the proposal was stuck for a while, because
 // positionPastProposal keeps its first position. If the standbys lag too much to reach a newer
-// position in time, the older proof stands: the proposal is still durable.
+// position in time, the older proof stands: a quorum still holds the proposal.
 //
 // It reads rather than writes. A write that times out waiting for standbys would keep the
 // row lock that the decision needs.

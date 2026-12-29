@@ -52,6 +52,18 @@ import (
 // it must be decided as it stands, not discarded. The leader that wrote it does that
 // (DecideOwnStuckProposal), or else the next one does while it takes over (UpdateRule).
 //
+// Three things that sound alike are not the same:
+//
+//   - Held by a quorum: enough poolers are seen to have the WAL. quorumProver checks this.
+//   - Durable: no later leader can be chosen without it.
+//   - Decided: recorded as the current rule.
+//
+// Once a quorum holds a rule that a leader wrote in its own term, that rule and all WAL before
+// it are durable. A takeover that finishes an earlier leader's stuck rule is different: even
+// when a quorum holds the stuck rule, nothing the takeover did is durable until a quorum also
+// holds the new leader's own rule. Until then, a later takeover can still choose a pooler that
+// lacks the stuck rule but has another one with a higher number.
+//
 // The standby policy is what postgres waits for on each COMMIT: synchronous_standby_names and
 // synchronous_commit. It follows the rule. During a change it covers both the old rule and the
 // new one.
@@ -86,12 +98,12 @@ type RuleStorer interface {
 	// it requires. Requires the action lock.
 	ReapplyStandbyPolicy(ctx context.Context, inRecovery bool) error
 
-	// CheckProposalDurable returns nil if a quorum holds the WAL of the undecided
+	// CheckProposalHeldByQuorum returns nil if a quorum holds the WAL of the undecided
 	// proposal, or if the rule is already decided, and otherwise an error saying what is
 	// missing. It looks once and does not wait. The first look can fail only because the
 	// standbys are a moment behind, so ask again. Only meaningful on the primary that wrote
 	// the proposal. Safe to call without the action lock.
-	CheckProposalDurable(ctx context.Context) error
+	CheckProposalHeldByQuorum(ctx context.Context) error
 
 	// DecideOwnStuckProposal decides the current proposal exactly as it stands, once a quorum
 	// holds its WAL. It waits only briefly for that. It does nothing if the rule is already
@@ -154,8 +166,10 @@ func NewRuleStore(
 //  5. Once enough standbys are seen to hold the proposal, decide it.
 //  6. Make postgres wait only for standbys that satisfy the new rule.
 //
-// Stopping partway is safe. Until step 5 the rule is at most a proposal, which a later
-// coordinator can find and finish, and it is never decided before a quorum holds it.
+// Stopping partway loses no acknowledged write. Until step 5 the new rule is at most a
+// proposal, which a later coordinator can find and finish. In a takeover nothing is durable
+// before step 5, not even a stuck rule decided in step 2, and the new leader must not serve
+// clients until this returns.
 //
 // Fields that update leaves unset (leader, cohort, durability policy) keep their current
 // values. The new rule number is described at nextRuleNumber.
@@ -237,7 +251,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	// the decided rule on the incoming side. That would also let quorumProver.refresh wait on
 	// the incoming cohort alone. Needs a safety review of how recruit and
 	// propagation treat an undecided proposal on the outgoing cohort.
-	pos, err := rs.decideProposalOnceDurable(ctx, newNumber, update.coordinatorID, update.createdAt, transition.Both)
+	pos, err := rs.decideProposalOnceQuorumHolds(ctx, newNumber, update.coordinatorID, update.createdAt, transition.Both)
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +333,14 @@ func resolveNewRuleValues(
 //
 // Its leader calls this to finish its own rule. A promotion calls it before making its own
 // change, passing promote.
+//
+// In a promotion this decides the rule before it is durable (see the top of this file), so a
+// crash before the caller's own rule is held by a quorum can leave a decided rule that a later
+// takeover drops.
+//
+// TODO: in a promotion, decide the stuck rule together with the caller's own, once a quorum
+// holds that one. That closes this gap and needs fewer quorum commits. It needs care with
+// skipOutgoingQuorum, where the stuck rule's own quorum may never have held it.
 func (rs *ruleStore) decideStuckProposal(
 	ctx, lockedCtx context.Context,
 	proposal *clustermetadatapb.ShardRule,
@@ -338,7 +360,7 @@ func (rs *ruleStore) decideStuckProposal(
 			return fmt.Errorf("failed to wait for the standbys: %w", err)
 		}
 	}
-	_, err := rs.decideProposalOnceDurable(ctx, number, decidedBy, proposal.GetCreationTime().AsTime(), policy)
+	_, err := rs.decideProposalOnceQuorumHolds(ctx, number, decidedBy, proposal.GetCreationTime().AsTime(), policy)
 	return err
 }
 
@@ -412,12 +434,13 @@ func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWritePa
 	return nil
 }
 
-// decideProposalOnceDurable waits until enough standbys to satisfy policy are seen to hold the
+// decideProposalOnceQuorumHolds waits until enough standbys to satisfy policy are seen to hold the
 // proposal, then decides it. It is the last step of every rule write, and the only caller of
-// writeRuleDecision, so no rule is decided without that proof.
+// writeRuleDecision, so no rule is decided without that proof. The proof makes the caller's own
+// rule durable, but not a stuck one that a promotion finishes (see decideStuckProposal).
 //
 // decidedBy is recorded as the rule's coordinator, and createdAt as its creation time.
-func (rs *ruleStore) decideProposalOnceDurable(
+func (rs *ruleStore) decideProposalOnceQuorumHolds(
 	ctx context.Context,
 	proposal *clustermetadatapb.RuleNumber,
 	decidedBy *clustermetadatapb.ID,
@@ -428,8 +451,7 @@ func (rs *ruleStore) decideProposalOnceDurable(
 	if err != nil {
 		return nil, fmt.Errorf("rule %s stays undecided: %w", consensus.FormatRuleNumber(proposal), err)
 	}
-	// By now a quorum holds the proposal, so it can no longer be lost, only decided. Tell
-	// the hook first, so anything that observes the decision also sees this proof.
+	// Tell the hook first, so anything that observes the decision also sees this proof.
 	if rs.onProposalAcked != nil {
 		rs.onProposalAcked(ctx, proof.lsn, proof.readAt)
 	}
@@ -464,8 +486,8 @@ func (rs *ruleStore) DecideOwnStuckProposal(ctx context.Context) error {
 	return nil
 }
 
-// CheckProposalDurable implements RuleStorer.
-func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
+// CheckProposalHeldByQuorum implements RuleStorer.
+func (rs *ruleStore) CheckProposalHeldByQuorum(ctx context.Context) error {
 	pos, err := rs.ObservePosition(ctx)
 	if err != nil {
 		return err

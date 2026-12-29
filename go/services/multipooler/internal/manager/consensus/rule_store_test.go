@@ -732,7 +732,7 @@ func TestStuckProposal_ReportsWhatItCannotRead(t *testing.T) {
 			m := mock.NewQueryService()
 			tt.prepare(m)
 			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
-			require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), tt.want)
+			require.ErrorContains(t, rs.CheckProposalHeldByQuorum(t.Context()), tt.want)
 			require.ErrorContains(t, rs.DecideOwnStuckProposal(withTestActionLock(t)), tt.want)
 		})
 	}
@@ -743,8 +743,8 @@ func TestDecideStuckProposal_RequiresActionLock(t *testing.T) {
 	require.ErrorContains(t, rs.DecideOwnStuckProposal(t.Context()), "DecideOwnStuckProposal")
 }
 
-// TestCheckProposalDurable_LooksOnce: the monitor calls it on every tick, so it must not wait.
-func TestCheckProposalDurable_LooksOnce(t *testing.T) {
+// TestCheckProposalHeldByQuorum_LooksOnce: the monitor calls it on every tick, so it must not wait.
+func TestCheckProposalHeldByQuorum_LooksOnce(t *testing.T) {
 	m := mock.NewQueryService()
 	m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
 	m.AddQueryPattern(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
@@ -753,7 +753,7 @@ func TestCheckProposalDurable_LooksOnce(t *testing.T) {
 		looks++
 		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
 	}})
-	require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), "standby is behind")
+	require.ErrorContains(t, rs.CheckProposalHeldByQuorum(t.Context()), "standby is behind")
 	assert.Equal(t, 1, looks)
 }
 
@@ -775,9 +775,9 @@ func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 		}
 		return nil
 	}})
-	require.Error(t, rs.CheckProposalDurable(t.Context()))
+	require.Error(t, rs.CheckProposalHeldByQuorum(t.Context()))
 	standbyHolds = true
-	require.NoError(t, rs.CheckProposalDurable(t.Context()))
+	require.NoError(t, rs.CheckProposalHeldByQuorum(t.Context()))
 	require.NoError(t, rs.DecideOwnStuckProposal(withTestActionLock(t)))
 	assert.Equal(t, []string{"0/200", "0/200", "0/200"}, asked)
 }

@@ -331,7 +331,7 @@ func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next *cluste
 // proposal (not the decision) to current_rule and inserts the matching
 // decided=false rule_history row. Writing the proposal first means a crash
 // or a context timeout between this commit and the decision
-// (decideProposalOnceDurable) leaves a durably observable trace
+// (decideProposalOnceQuorumHolds) leaves an observable trace
 // (Position.Proposal, and a decided=false rule_history row) instead of the
 // change being silently lost or a fresh coordinator having no record of it
 // to discover and recover from.
@@ -467,7 +467,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 
 // writeRuleDecision makes the proposal the decision: it moves current_rule's proposal_*
 // columns to the decision columns, and marks the matching rule_history row decided. Only call
-// it once the proposal is proved durable (see decideProposalOnceDurable).
+// it once a quorum is seen to hold the proposal (see decideProposalOnceQuorumHolds).
 //
 // It fails with errRuleConflict unless current_rule still holds exactly this proposal, which
 // guards against another writer having replaced it.

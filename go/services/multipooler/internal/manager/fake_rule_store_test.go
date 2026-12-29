@@ -77,14 +77,14 @@ type fakeRuleStore struct {
 	updates            []*consensus.RuleUpdateBuilder
 	inconsistentGUC    bool
 
-	stuckProposalHasQuorum    bool
-	checkProposalDurableCalls int
-	decideStuckProposalCalled bool
-	decideStuckProposalErr    error
-	reconcileGUCCalled        bool
-	reconcileGUCErr           error
-	clearSyncCalled           bool
-	clearSyncErr              error
+	stuckProposalHasQuorum         bool
+	checkProposalHeldByQuorumCalls int
+	decideStuckProposalCalled      bool
+	decideStuckProposalErr         error
+	reconcileGUCCalled             bool
+	reconcileGUCErr                error
+	clearSyncCalled                bool
+	clearSyncErr                   error
 }
 
 func (f *fakeRuleStore) observePositionCallCount() int {
@@ -184,10 +184,10 @@ func (f *fakeRuleStore) ReapplyStandbyPolicy(_ context.Context, _ bool) error {
 	return f.reconcileGUCErr
 }
 
-func (f *fakeRuleStore) CheckProposalDurable(_ context.Context) error {
+func (f *fakeRuleStore) CheckProposalHeldByQuorum(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.checkProposalDurableCalls++
+	f.checkProposalHeldByQuorumCalls++
 	if !f.stuckProposalHasQuorum {
 		return errors.New("no quorum holds the proposal")
 	}

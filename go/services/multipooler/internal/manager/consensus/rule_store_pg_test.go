@@ -559,7 +559,7 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 		policy.GetRequiredCount()))
 	require.NoError(t, err)
 
-	// decideProposalOnceDurable's CAS cross-joins with a matching rule_history row
+	// decideProposalOnceQuorumHolds's CAS cross-joins with a matching rule_history row
 	// (decided=false), mirroring what the propose step of an ordinary write inserts. A
 	// real stuck proposal always has this row; seed it here too so the finalize
 	// step in propagation can find it.

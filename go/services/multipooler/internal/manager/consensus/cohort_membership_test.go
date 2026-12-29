@@ -52,7 +52,7 @@ func (f *fakeCohortRuleStore) StandbyPolicyNeedsUpdate(context.Context) bool { r
 
 func (f *fakeCohortRuleStore) ReapplyStandbyPolicy(context.Context, bool) error { return nil }
 
-func (f *fakeCohortRuleStore) CheckProposalDurable(context.Context) error { return nil }
+func (f *fakeCohortRuleStore) CheckProposalHeldByQuorum(context.Context) error { return nil }
 
 func (f *fakeCohortRuleStore) CheckQuorumFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
 	return nil
