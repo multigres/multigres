@@ -354,7 +354,7 @@ func (s *postgresqlSyncStandbyManager) SetPolicy(ctx context.Context, pc commonc
 		return fmt.Errorf("SetPolicy: %w", err)
 	}
 
-	if err := AssertPriorRuleWritesDrained(ctx); err != nil {
+	if err := assertPriorRuleWritesDrained(ctx); err != nil {
 		return fmt.Errorf("SetPolicy: %w", err)
 	}
 

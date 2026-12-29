@@ -283,7 +283,7 @@ func (rs *ruleStore) ObservePosition(ctx context.Context) (*clustermetadatapb.Po
 
 // readCurrentRuleLocked reads the current_rule row and returns a lockedCtx that
 // carries proof that prior rule writes from any previous action lock holder have
-// been drained (WithPriorRuleWritesDrained). The timeout is managed internally;
+// been drained (withPriorRuleWritesDrained). The timeout is managed internally;
 // lockedCtx is derived from ctx (not the internal timeout context) and remains
 // valid for subsequent operations after the read completes.
 //
@@ -299,7 +299,7 @@ func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool)
 	if err != nil {
 		return nil, nil, err
 	}
-	lockedCtx := WithPriorRuleWritesDrained(ctx)
+	lockedCtx := withPriorRuleWritesDrained(ctx)
 	return pos, lockedCtx, nil
 }
 
@@ -619,17 +619,17 @@ func (rs *ruleStore) decideProposalOnceDurable(
 // concurrent goroutine in this process can also hold this proof.
 type priorRuleWritesDrainedKey struct{}
 
-// WithPriorRuleWritesDrained returns a derived context carrying proof that any
+// withPriorRuleWritesDrained returns a derived context carrying proof that any
 // in-flight rule writes from the previous action lock holder have been resolved.
 // Called by readCurrentRuleLocked; callers must not stamp the context themselves.
-func WithPriorRuleWritesDrained(ctx context.Context) context.Context {
+func withPriorRuleWritesDrained(ctx context.Context) context.Context {
 	return context.WithValue(ctx, priorRuleWritesDrainedKey{}, struct{}{})
 }
 
-// AssertPriorRuleWritesDrained returns an error if the context does not carry
+// assertPriorRuleWritesDrained returns an error if the context does not carry
 // proof that prior rule writes have been drained. Called automatically via
 // readCurrentRuleLocked; callers must not stamp the context themselves.
-func AssertPriorRuleWritesDrained(ctx context.Context) error {
+func assertPriorRuleWritesDrained(ctx context.Context) error {
 	if _, ok := ctx.Value(priorRuleWritesDrainedKey{}).(struct{}); !ok {
 		return errors.New("SetPolicy requires prior rule writes to be drained (call readCurrentRuleLocked first)")
 	}

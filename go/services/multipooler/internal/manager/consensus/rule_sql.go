@@ -174,7 +174,7 @@ func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clus
 		// Load-bearing, not just a raw-SQL tripwire: proves a prior
 		// action-lock holder's write transaction has actually ended on
 		// postgres, even after that holder's own context timed out (see
-		// WithPriorRuleWritesDrained).
+		// withPriorRuleWritesDrained).
 		result, err = rs.wrapInRollback(ctx, query+" FOR UPDATE NOWAIT", []byte("0"))
 	} else {
 		result, err = rs.queryService.QueryAdminArgs(ctx, query, []byte("0"))
