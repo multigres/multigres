@@ -28,7 +28,6 @@ import (
 	"github.com/multigres/multigres/go/common/eventlog"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/timeouts"
-	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -201,8 +200,7 @@ func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	number := pos.GetPosition().GetProposal().GetRuleNumber()
-	return rs.quorum.check(ctx, policy, ruleNumber{number.GetCoordinatorTerm(), number.GetLeaderSubterm()})
+	return rs.quorum.check(ctx, policy, ruleNumberFromProto(pos.GetPosition().GetProposal().GetRuleNumber()))
 }
 
 // DecideStuckProposal implements RuleStorer. The proposal's WAL is already written, so
@@ -242,9 +240,7 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 // is recorded as the decision's coordinator; rule_history still names who proposed it.
 func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermetadatapb.ShardRule, decidedBy *clustermetadatapb.ID, policy consensus.PolicyWithCohort) (*clustermetadatapb.PoolerPosition, error) {
 	return rs.decideProposalOnceDurable(ctx,
-		proposal.GetRuleNumber().GetCoordinatorTerm(), proposal.GetRuleNumber().GetLeaderSubterm(),
-		topoclient.ClusterIDString(decidedBy), proposal.GetCreationTime().AsTime(),
-		policy)
+		ruleNumberFromProto(proposal.GetRuleNumber()), decidedBy, proposal.GetCreationTime().AsTime(), policy)
 }
 
 // CheckFlushed implements RuleStorer.
@@ -388,7 +384,6 @@ func (rs *ruleStore) finishStuckProposal(
 	incoming consensus.PolicyWithCohort,
 ) error {
 	stuckProposal := current.GetPosition().GetProposal()
-	stuckRuleNumber := stuckProposal.GetRuleNumber()
 
 	var finalizePolicy consensus.PolicyWithCohort
 	if update.skipOutgoingQuorum {
@@ -416,7 +411,7 @@ func (rs *ruleStore) finishStuckProposal(
 	// normally waits for them, but this one is already written, so a no-op write waits instead.
 	// decideProposalOnceDurable then checks what they hold. Waiting longer in that check
 	// (quorumProver.prove) might do instead, and wouldn't keep the row lock on a timeout.
-	if err := rs.writeAndAwaitQuorum(lockedCtx, stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm()); err != nil {
+	if err := rs.writeAndAwaitQuorum(lockedCtx, ruleNumberFromProto(stuckProposal.GetRuleNumber())); err != nil {
 		return fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
 	}
 
@@ -493,7 +488,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 
 	// This stays accurate if the rule is stuck, because finishing it only marks it decided.
 	currentRule := consensus.PossiblyUndecidedRule(current.GetPosition())
-	currentNumber := ruleNumber{currentRule.GetRuleNumber().GetCoordinatorTerm(), currentRule.GetRuleNumber().GetLeaderSubterm()}
+	currentNumber := ruleNumberFromProto(currentRule.GetRuleNumber())
 	newNumber, err := nextRuleNumber(currentNumber, update)
 	if err != nil {
 		return nil, err
@@ -542,8 +537,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	// the decided rule on the incoming side. That would also let quorumProver.refresh wait on
 	// the incoming cohort alone. Needs a safety review of how recruit and
 	// propagation treat an undecided proposal on the outgoing cohort.
-	pos, err := rs.decideProposalOnceDurable(ctx, newNumber.coordinatorTerm, newNumber.leaderSubterm, params.coordinatorIDStr, update.createdAt,
-		transition.Both)
+	pos, err := rs.decideProposalOnceDurable(ctx, newNumber, update.coordinatorID, update.createdAt, transition.Both)
 	if err != nil {
 		return nil, err
 	}
@@ -576,10 +570,7 @@ func policyTransition(currentRule *clustermetadatapb.ShardRule, incoming consens
 // proposeRule writes the proposal (see writeRuleProposal) and logs the attempt as an event.
 func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWriteParams) error {
 	event := eventlog.ConsensusRulePropose{
-		Rule: consensus.FormatRuleNumber(&clustermetadatapb.RuleNumber{
-			CoordinatorTerm: params.newTerm,
-			LeaderSubterm:   params.newSubterm,
-		}),
+		Rule: params.new.String(),
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Started, event)
 	if err := rs.writeRuleProposal(ctx, params); err != nil {
@@ -590,32 +581,28 @@ func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWritePa
 	return nil
 }
 
-// decideProposalOnceDurable waits until the proposal is durable (quorumProver.prove), then
-// decides it (writeRuleDecision). It is the last step of every rule write: UpdateRule calls it
-// immediately after writing the matching proposal, passing coordinatorIDStr/createdAt as that
-// same write's own fields. decideAsProposed also calls it, for a stuck proposal: there
-// createdAt is the proposal's own, and coordinatorIDStr names whoever is now finishing it.
+// decideProposalOnceDurable waits until enough standbys to satisfy policy are seen to hold the
+// proposal, then decides it. It is the last step of every rule write, and the only caller of
+// writeRuleDecision, so no rule is decided without that proof.
 //
-// policy is the one the proposal's WAL must satisfy. The proposal is not decided unless
-// the standbys are seen to hold that WAL.
+// decidedBy is recorded as the rule's coordinator, and createdAt as its creation time.
 func (rs *ruleStore) decideProposalOnceDurable(
 	ctx context.Context,
-	expectedTerm, expectedSubterm int64,
-	coordinatorIDStr string,
+	proposal ruleNumber,
+	decidedBy *clustermetadatapb.ID,
 	createdAt time.Time,
 	policy consensus.PolicyWithCohort,
 ) (*clustermetadatapb.PoolerPosition, error) {
-	proof, err := rs.quorum.prove(ctx, policy, ruleNumber{expectedTerm, expectedSubterm})
+	proof, err := rs.quorum.prove(ctx, policy, proposal)
 	if err != nil {
-		return nil, fmt.Errorf("rule %d.%d stays undecided: %w", expectedTerm, expectedSubterm, err)
+		return nil, fmt.Errorf("rule %s stays undecided: %w", proposal, err)
 	}
 	// By now a quorum holds the proposal, so it can no longer be lost, only decided. Tell
 	// the hook first, so anything that observes the decision also sees this proof.
 	if rs.onProposalAcked != nil {
 		rs.onProposalAcked(ctx, proof.lsn, proof.readAt)
 	}
-
-	return rs.writeRuleDecision(ctx, expectedTerm, expectedSubterm, coordinatorIDStr, createdAt)
+	return rs.writeRuleDecision(ctx, proposal, decidedBy, createdAt)
 }
 
 // priorRuleWritesDrainedKey is a context key proving that any in-flight rule

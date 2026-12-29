@@ -16,6 +16,7 @@ package consensus
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/multigres/multigres/go/common/mterrors"
@@ -27,6 +28,14 @@ import (
 type ruleNumber struct {
 	coordinatorTerm int64
 	leaderSubterm   int64
+}
+
+func ruleNumberFromProto(n *clustermetadatapb.RuleNumber) ruleNumber {
+	return ruleNumber{coordinatorTerm: n.GetCoordinatorTerm(), leaderSubterm: n.GetLeaderSubterm()}
+}
+
+func (n ruleNumber) String() string {
+	return fmt.Sprintf("%d.%d", n.coordinatorTerm, n.leaderSubterm)
 }
 
 // RuleUpdateBuilder constructs the parameters for UpdateRule.

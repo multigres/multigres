@@ -66,16 +66,20 @@ type quorumProver struct {
 // proposalPosition is a flushed WAL position past a proposal's own WAL.
 type proposalPosition struct {
 	proposal ruleNumber
-	position quorumProof // not a proof until the standbys are checked
+	position flushedPosition
 }
 
-// quorumProof says that a quorum holds all WAL up to lsn, which covers everything this
-// server had flushed by readAt. The quorum may have flushed it earlier and stalled since,
-// but then the decision's own commit won't return.
-type quorumProof struct {
+// flushedPosition is how far this server had flushed its own WAL. It says nothing about the
+// standbys.
+type flushedPosition struct {
 	lsn    pgutil.LSN
-	readAt time.Time // just before lsn was read
+	readAt time.Time // just before lsn was read, so all WAL flushed by then is covered
 }
+
+// quorumProof is a flushedPosition that a quorum was seen to have flushed too, so the quorum
+// holds all WAL up to it. Only awaitQuorum makes one. The quorum may have stalled since, but
+// then the decision's own commit won't return.
+type quorumProof flushedPosition
 
 func newQuorumProver(logger *slog.Logger, qs executor.InternalQueryService, ssm SyncStandbyManager) *quorumProver {
 	return &quorumProver{
@@ -105,10 +109,11 @@ func (q *quorumProver) prove(ctx context.Context, policy consensus.PolicyWithCoh
 	if err != nil {
 		return quorumProof{}, err
 	}
-	if err := q.awaitFlushed(waitCtx, policy, past.lsn); err != nil {
+	proof, err := q.awaitQuorum(waitCtx, policy, past)
+	if err != nil {
 		return quorumProof{}, err
 	}
-	return q.refresh(ctx, past, policy), nil
+	return q.refresh(ctx, policy, proof), nil
 }
 
 // check is prove without the waiting: it looks once, and returns nil if a quorum already
@@ -135,10 +140,10 @@ func (q *quorumProver) forget() {
 //
 // Later calls for the same proposal return the same position, so that lagging standbys can
 // reach it. If this server was rewound and its WAL now ends earlier, that end replaces it.
-func (q *quorumProver) positionPastProposal(ctx context.Context, proposal ruleNumber) (quorumProof, error) {
-	flushed, err := q.flushedPosition(ctx)
+func (q *quorumProver) positionPastProposal(ctx context.Context, proposal ruleNumber) (flushedPosition, error) {
+	flushed, err := q.readFlushedPosition(ctx)
 	if err != nil {
-		return quorumProof{}, err
+		return flushedPosition{}, err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -148,72 +153,78 @@ func (q *quorumProver) positionPastProposal(ctx context.Context, proposal ruleNu
 	return q.remembered.position, nil
 }
 
-// flushedPosition reads how far this server has flushed its WAL. It is a quorum proof only
-// once enough standbys are seen to have flushed that far too.
-func (q *quorumProver) flushedPosition(ctx context.Context) (quorumProof, error) {
+// readFlushedPosition reads how far this server has flushed its WAL.
+func (q *quorumProver) readFlushedPosition(ctx context.Context) (flushedPosition, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
 	defer cancel()
 	readAt := time.Now()
 	result, err := q.queryService.QueryAdmin(ctx, "SELECT pg_current_wal_flush_lsn()::text")
 	if err != nil {
-		return quorumProof{}, mterrors.Wrap(err, "failed to read the flushed WAL position")
+		return flushedPosition{}, mterrors.Wrap(err, "failed to read the flushed WAL position")
 	}
 	var raw string
 	if err := executor.ScanSingleRow(result, &raw); err != nil {
-		return quorumProof{}, mterrors.Wrap(err, "failed to read the flushed WAL position")
+		return flushedPosition{}, mterrors.Wrap(err, "failed to read the flushed WAL position")
 	}
 	lsn, err := pgutil.ParseLSN(raw)
 	if err != nil {
-		return quorumProof{}, mterrors.Wrap(err, "failed to parse the flushed WAL position")
+		return flushedPosition{}, mterrors.Wrap(err, "failed to parse the flushed WAL position")
 	}
-	return quorumProof{lsn: lsn, readAt: readAt}, nil
+	return flushedPosition{lsn: lsn, readAt: readAt}, nil
 }
 
-// awaitFlushed returns nil once enough standbys to satisfy policy have flushed lsn, or, when
-// ctx ends, what they still lacked.
-func (q *quorumProver) awaitFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
+// awaitQuorum waits until enough standbys to satisfy policy have flushed position, which
+// proves it. If ctx ends first, the error says what they still lacked.
+func (q *quorumProver) awaitQuorum(ctx context.Context, policy consensus.PolicyWithCohort, position flushedPosition) (quorumProof, error) {
 	var shortfall error // what the standbys last lacked
 	for {
-		err := q.syncStandby.CheckFlushed(ctx, policy, lsn)
+		err := q.syncStandby.CheckFlushed(ctx, policy, position.lsn)
 		switch {
 		case err == nil:
-			return nil
+			return quorumProof(position), nil
 		case mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION:
 			shortfall = err
 		case shortfall != nil && ctx.Err() != nil:
-			return shortfall // time ran out during the query; say why it was waiting
+			return quorumProof{}, shortfall // time ran out during the query; say why it was waiting
 		default:
 			// Not retried, even if only the query's own limit ran out: a local query that slow
 			// means postgres is in trouble, and the monitor can finish the rule later.
-			return err
+			return quorumProof{}, err
 		}
 		select {
 		case <-ctx.Done():
-			return shortfall
+			return quorumProof{}, shortfall
 		case <-time.After(quorumCheckInterval):
 		}
 	}
 }
 
-// refresh returns proof, or, if it is old enough that the decided rule would start out
-// looking stalled, a newer one. A proof is old if the proposal was stuck for a while, because its position is read once and kept (positionPastProposal). Best effort: if
-// the standbys lag too much to reach a newer position in time, the older proof stands.
+// refresh returns proof, or a newer one if proof is old enough that the decided rule would
+// start out looking stalled. That happens when the proposal was stuck for a while, because
+// positionPastProposal keeps its first position. If the standbys lag too much to reach a newer
+// position in time, the older proof stands: the proposal is still durable.
 //
 // It reads rather than writes. A write that times out waiting for standbys would keep the
 // row lock that the decision needs.
-func (q *quorumProver) refresh(ctx context.Context, proof quorumProof, policy consensus.PolicyWithCohort) quorumProof {
+func (q *quorumProver) refresh(ctx context.Context, policy consensus.PolicyWithCohort, proof quorumProof) quorumProof {
 	if time.Since(proof.readAt) < q.refreshAfter {
 		return proof
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, q.refreshTimeout)
 	defer cancel()
-	newer, err := q.flushedPosition(refreshCtx)
-	if err == nil {
-		err = q.awaitFlushed(refreshCtx, policy, newer.lsn)
-	}
+	newer, err := q.proveLatest(refreshCtx, policy)
 	if err != nil {
 		q.logger.WarnContext(ctx, "could not refresh the quorum proof before deciding the rule; using the older one", "error", err)
 		return proof
 	}
 	return newer
+}
+
+// proveLatest waits until a quorum holds everything this server has flushed by now.
+func (q *quorumProver) proveLatest(ctx context.Context, policy consensus.PolicyWithCohort) (quorumProof, error) {
+	flushed, err := q.readFlushedPosition(ctx)
+	if err != nil {
+		return quorumProof{}, err
+	}
+	return q.awaitQuorum(ctx, policy, flushed)
 }

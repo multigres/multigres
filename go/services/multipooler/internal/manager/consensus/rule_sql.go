@@ -256,21 +256,21 @@ func (rs *ruleStore) wrapInRollback(ctx context.Context, query string, args ...a
 // IDs converted to app names, etc.) — this struct is just a wide argument
 // list.
 type ruleProposalWriteParams struct {
-	casTerm, casSubterm int64
-	newTerm, newSubterm int64
-	newLeaderStr        string
-	newCohort           []string
-	dpName              string
-	dpQuorumType        string
-	dpRequiredCount     int64
-	createdAt           time.Time
-	eventType           string
-	walPosition         string
-	operation           string
-	reason              string
-	acceptedMembers     []string
-	coordinatorIDStr    string
-	isPromotion         bool
+	current          ruleNumber // the write fails unless this is still the decision
+	new              ruleNumber
+	newLeaderStr     string
+	newCohort        []string
+	dpName           string
+	dpQuorumType     string
+	dpRequiredCount  int64
+	createdAt        time.Time
+	eventType        string
+	walPosition      string
+	operation        string
+	reason           string
+	acceptedMembers  []string
+	coordinatorIDStr string
+	isPromotion      bool
 }
 
 // newRuleProposalWriteParams converts a rule change to SQL parameters. The write replaces the
@@ -304,10 +304,8 @@ func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next ruleNum
 	}
 
 	return ruleProposalWriteParams{
-		casTerm:          current.coordinatorTerm,
-		casSubterm:       current.leaderSubterm,
-		newTerm:          next.coordinatorTerm,
-		newSubterm:       next.leaderSubterm,
+		current:          current,
+		new:              next,
 		newLeaderStr:     leaderStr,
 		newCohort:        cohort,
 		dpName:           values.durabilityPolicy.PolicyName,
@@ -448,10 +446,10 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		       END::text AS current_lsn
 		FROM updated, inserted`,
 		[]byte("0"), // shard_id
-		p.casTerm,
-		p.casSubterm,
-		p.newTerm,
-		p.newSubterm,
+		p.current.coordinatorTerm,
+		p.current.leaderSubterm,
+		p.new.coordinatorTerm,
+		p.new.leaderSubterm,
 		p.newLeaderStr,
 		p.newCohort,
 		p.dpName,
@@ -514,18 +512,16 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 	return nil
 }
 
-// writeRuleDecision promotes the current_rule row's proposal_* columns to decision_*, clears
-// proposal_*, and flips the matching rule_history row (keyed by expectedTerm/expectedSubterm)
-// from decided=false to decided=true. The caller must have proved that the proposal is durable.
+// writeRuleDecision makes the proposal the decision: it moves current_rule's proposal_*
+// columns to the decision columns, and marks the matching rule_history row decided. Only call
+// it once the proposal is proved durable (see decideProposalOnceDurable).
 //
-// The CAS key is the proposal itself (expectedTerm/expectedSubterm), not the
-// prior decision: by the time this is called the proposal is the source of
-// truth for what's being decided, and matching it also guards against a
-// concurrent writer having raced in since the proposal was written.
+// It fails with errRuleConflict unless current_rule still holds exactly this proposal, which
+// guards against another writer having replaced it.
 func (rs *ruleStore) writeRuleDecision(
 	ctx context.Context,
-	expectedTerm, expectedSubterm int64,
-	coordinatorIDStr string,
+	proposal ruleNumber,
+	decidedBy *clustermetadatapb.ID,
 	createdAt time.Time,
 ) (*clustermetadatapb.PoolerPosition, error) {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
@@ -599,9 +595,9 @@ func (rs *ruleStore) writeRuleDecision(
 		       END::text AS current_lsn
 		FROM updated, history_updated`,
 		[]byte("0"), // shard_id
-		expectedTerm,
-		expectedSubterm,
-		coordinatorIDStr,
+		proposal.coordinatorTerm,
+		proposal.leaderSubterm,
+		topoclient.ClusterIDString(decidedBy),
 		createdAt,
 	)
 	if err != nil {
@@ -646,7 +642,7 @@ func (rs *ruleStore) writeRuleDecision(
 // synchronous_standby_names policy the caller has already applied. Its purpose is to wait for
 // that policy's standbys, which on a promotion may still be reconnecting. A successful COMMIT
 // is not proof that they acknowledged it, so decideProposalOnceDurable checks what they hold.
-func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, expectedTerm, expectedSubterm int64) error {
+func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal ruleNumber) error {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
@@ -673,8 +669,8 @@ func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, expectedTerm, expe
 		WHERE current_rule.shard_id = locked.shard_id
 		RETURNING 1`,
 		[]byte("0"), // shard_id
-		expectedTerm,
-		expectedSubterm)
+		proposal.coordinatorTerm,
+		proposal.leaderSubterm)
 	if err != nil {
 		return mterrors.Wrap(err, "the no-op write to the proposal failed")
 	}
