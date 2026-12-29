@@ -512,6 +512,10 @@ func TestUpdateRule_DecideErrorPropagated(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to promote rule proposal to decision")
 	assert.Contains(t, err.Error(), "connection reset")
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
+
+	cached := rs.CachedPosition()
+	require.NotNil(t, cached)
+	assert.NotNil(t, cached.GetPosition().GetProposal(), "readers must see that the rule is stuck")
 }
 
 // mockProposeWriteResult is the result of the proposal write, reporting currentLSN.
@@ -663,7 +667,7 @@ func TestStuckProposal_ReportsWhatItCannotRead(t *testing.T) {
 
 func TestDecideStuckProposal_RequiresActionLock(t *testing.T) {
 	rs := NewRuleStore(slog.New(slog.DiscardHandler), mock.NewQueryService(), noopSyncStandbyManager{})
-	require.ErrorContains(t, rs.DecideOwnStuckProposal(t.Context()), "DecideOwnStuckProposal")
+	require.EqualError(t, rs.DecideOwnStuckProposal(t.Context()), "DecideOwnStuckProposal: context does not hold an action lock")
 }
 
 // TestCheckProposalHeldByQuorum_LooksOnce: the monitor calls it on every tick, so it must not wait.

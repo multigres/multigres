@@ -911,6 +911,7 @@ func TestPromote(t *testing.T) {
 				previous := update.GetPreviousRule()
 				require.NotNil(t, previous, "Promote should set a previous-rule CAS")
 				assert.Zero(t, commonconsensus.CompareRuleNumbers(recruitedTerm.GetOutgoingRule(), previous))
+				assert.False(t, update.GetSkipOutgoingQuorum())
 
 				state := pm.healthStreamer.getState()
 				require.NotNil(t, state.RoutingState)
@@ -928,6 +929,22 @@ func TestPromote(t *testing.T) {
 				assert.True(t, proto.Equal(selfID, rp.GetPrimary().GetId()))
 				assert.Equal(t, "pg-primary.internal", rp.GetPrimary().GetHost())
 				assert.Equal(t, int32(5432), rp.GetPrimary().GetPostgresPort())
+			},
+		},
+		{
+			name:        "LeaderSkipsOutgoingQuorum",
+			initialTerm: recruitedTerm,
+			ruleStore:   &fakeRuleStore{pos: makeRulePosition(0)},
+			req: func() *consensusdatapb.PromoteRequest {
+				req := makeLeaderReq()
+				req.Proposal.SkipOutgoingQuorum = true
+				return req
+			}(),
+			setupMocks: func(m *mock.QueryService) {
+				expectLeaderPromoteMocks(m)
+			},
+			postCheck: func(t *testing.T, _ *MultipoolerManager, rs *fakeRuleStore) {
+				assert.True(t, rs.assertPromoteRecorded(t).GetSkipOutgoingQuorum())
 			},
 		},
 		{

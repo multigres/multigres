@@ -32,9 +32,8 @@ import (
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
-// CreateRuleTables creates multigres.current_rule and multigres.rule_history if
-// they do not already exist, then inserts the initial row for the default
-// shard. It is idempotent and safe to call multiple times.
+// CreateRuleTables creates multigres.current_rule and multigres.rule_history, then
+// inserts the initial row for the default shard. It fails if the tables exist.
 //
 // current_rule holds a single row per shard representing the current cluster rule.
 // It is used as a locking target (SELECT FOR UPDATE) to serialise concurrent
@@ -47,8 +46,7 @@ import (
 // real rule number. {0,1} means "no leader has been elected yet" while still
 // being an unambiguous, real rule. policy is written into the initial row so
 // all subsequent rule reads have a non-nil DurabilityPolicy; operations that
-// do not change the policy (e.g. Promote) carry it forward via COALESCE in
-// UpdateRule.
+// do not change the policy carry it forward (see resolveNewRuleValues).
 //
 // bootstrapID becomes the initial row's coordinator_id. The pooler that
 // initializes the schema acts as the coordinator for the initial row —
@@ -241,11 +239,8 @@ func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clus
 //
 // Uses BeginAdmin, not Begin: this touches the locked-down multigres schema.
 //
-// Untested: the synchronous_commit stall this avoids only reproduces against
-// real postgres with synchronous_standby_names set to an unreachable
-// standby, which the existing rule_store_pg_test.go harness doesn't yet set
-// up. The NOWAIT-fails-fast behavior is covered by
-// TestRuleStorePG_*_FailsWhenRuleIsLocked; the stall-avoidance itself isn't.
+// No test covers the synchronous_commit stall this avoids. That NOWAIT fails
+// fast is covered by TestRuleStorePG_*_FailsWhenRuleIsLocked.
 func (rs *ruleStore) wrapInRollback(ctx context.Context, query string, args ...any) (*sqltypes.Result, error) {
 	tx, err := rs.queryService.BeginAdmin(ctx)
 	if err != nil {

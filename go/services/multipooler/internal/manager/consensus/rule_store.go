@@ -66,10 +66,10 @@ import (
 //
 // The standby policy is what postgres waits for on each COMMIT: synchronous_standby_names and
 // synchronous_commit. It follows the rule. During a change it covers both the old rule and the
-// new one.
+// new one, unless the change is externally certified (WithSkipOutgoingQuorum).
 //
-// See docs/ha/rule-change.md and docs/ha/propagation.md for the whole protocol. The statements
-// themselves are in rule_sql.go.
+// See docs/ha/rule-change.md for the whole protocol. The statements themselves are in
+// rule_sql.go.
 
 // RuleStorer is the interface for reading and writing the current shard rule.
 // *ruleStore implements this; tests use fakeRuleStore.
@@ -78,12 +78,11 @@ type RuleStorer interface {
 	// Always returns a non-nil position when err is nil (the initial row guarantees a row exists).
 	ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error)
 	UpdateRule(ctx context.Context, update *RuleUpdateBuilder) (*clustermetadatapb.PoolerPosition, error)
-	// CreateRuleTables creates multigres.current_rule and multigres.rule_history
-	// if they do not already exist, and inserts the initial row for the default
+	// CreateRuleTables creates multigres.current_rule and multigres.rule_history,
+	// which must not exist yet, and inserts the initial row for the default
 	// shard, populated with the given durability policy. bootstrapID is recorded
 	// as the initial row's coordinator_id, analogous to how a pooler is the
-	// coordinator for leader-led rule changes. It is idempotent and safe to
-	// call multiple times.
+	// coordinator for leader-led rule changes.
 	CreateRuleTables(ctx context.Context, policy *clustermetadatapb.DurabilityPolicy, bootstrapID *clustermetadatapb.ID) error
 	// CachedPosition returns the most recently observed or written PoolerPosition
 	// from memory, without querying postgres. Returns nil if no position has been
@@ -160,22 +159,22 @@ func NewRuleStore(
 //
 //  1. Read the current rule, and check that update may replace it.
 //  2. If the current rule was left undecided, decide it (decideStuckProposal).
-//  3. Make postgres wait for standbys that satisfy both the old and the new rule. For a
-//     promotion, then promote it.
+//  3. Make postgres wait for standbys that satisfy both the old and the new rule, or only
+//     the new one with skipOutgoingQuorum. For a promotion, then promote it.
 //  4. Write the new rule as a proposal.
 //  5. Once enough standbys are seen to hold the proposal, decide it.
 //  6. Make postgres wait only for standbys that satisfy the new rule.
 //
 // Stopping partway loses no acknowledged write. Until step 5 the new rule is at most a
-// proposal, which a later coordinator can find and finish. In a takeover nothing is durable
-// before step 5, not even a stuck rule decided in step 2, and the new leader must not serve
-// clients until this returns.
+// proposal, which a later coordinator can find and finish. In a takeover nothing written here
+// is durable before step 5, and a stuck rule decided in step 2 may not be either. So the new
+// leader must not serve clients until this returns.
 //
 // Fields that update leaves unset (leader, cohort, durability policy) keep their current
 // values. The new rule number is described at nextRuleNumber.
 //
-// It returns the node's position (rule + WAL LSN) at the time of the decision. If the
-// standbys don't acknowledge the writes in time, it fails with a timeout.
+// It returns the node's position (rule + WAL LSN) at the time of the decision. It fails if too
+// few standbys hold the writes in time.
 //
 // TODO: make it safe to retry a promotion that failed after postgres left recovery. A retry
 // calls promotionHook, and so pg_promote, again. Checking here whether postgres is still in
@@ -202,7 +201,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	// took effect. Only a promotion or an externally certified change may finish it here.
 	if stuck && !update.skipOutgoingQuorum && !isPromotion {
 		return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-			"current rule has an undecided proposal; propagation is not yet supported")
+			"current rule has an undecided proposal, which must be decided before another change")
 	}
 
 	// This stays accurate if the rule is stuck, because step 2 only marks it decided.
@@ -328,7 +327,7 @@ func resolveNewRuleValues(
 // Its leader calls this to finish its own rule. A promotion calls it before making its own
 // change, passing promote.
 //
-// In a promotion this decides the rule before it is durable (see the top of this file), so a
+// In a promotion this may decide the rule before it is durable (see the top of this file), so a
 // crash before the caller's own rule is held by a quorum can leave a decided rule that a later
 // takeover drops.
 //
@@ -428,10 +427,10 @@ func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWritePa
 	return nil
 }
 
-// decideProposalOnceQuorumHolds waits until enough standbys to satisfy policy are seen to hold the
-// proposal, then decides it. It is the last step of every rule write, and the only caller of
-// writeRuleDecision, so no rule is decided without that proof. The proof makes the caller's own
-// rule durable, but not a stuck one that a promotion finishes (see decideStuckProposal).
+// decideProposalOnceQuorumHolds waits until enough standbys to satisfy policy are seen to hold
+// the proposal, then decides it. It is the only caller of writeRuleDecision, so no rule is
+// decided without that proof. The proof makes the caller's own rule durable, but not always a
+// stuck one that a promotion finishes (see decideStuckProposal).
 //
 // decidedBy is recorded as the rule's coordinator, and createdAt as its creation time.
 func (rs *ruleStore) decideProposalOnceQuorumHolds(

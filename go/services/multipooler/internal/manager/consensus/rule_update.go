@@ -73,6 +73,9 @@ func (b *RuleUpdateBuilder) GetAcceptedMembers() []*clustermetadatapb.ID { retur
 // GetPromotionHook returns the promotion hook set on this update, if any. Exposed for tests.
 func (b *RuleUpdateBuilder) GetPromotionHook() promotionFn { return b.promotionHook }
 
+// GetSkipOutgoingQuorum reports whether WithSkipOutgoingQuorum was called. Exposed for tests.
+func (b *RuleUpdateBuilder) GetSkipOutgoingQuorum() bool { return b.skipOutgoingQuorum }
+
 // GetPreviousRule returns the rule number set via WithPreviousRule, or nil. Exposed for tests.
 func (b *RuleUpdateBuilder) GetPreviousRule() *clustermetadatapb.RuleNumber { return b.previousRule }
 

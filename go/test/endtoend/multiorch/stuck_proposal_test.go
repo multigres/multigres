@@ -681,7 +681,7 @@ func TestTimedOutCohortRemovalUpdatesSlots(t *testing.T) {
 // seedStuckProposal writes a stuck proposal at stuckTerm with raw SQL, as a
 // coordinator that crashed between UpdateRule's two write phases would leave it:
 // the proposal on current_rule and its undecided rule_history row, which
-// finishing the proposal (decideProposalOnceDurable) requires. It reuses the
+// finishing the proposal (decideProposalOnceQuorumHolds) requires. It reuses the
 // decision's leader, cohort and policy; only the rule number is new.
 func seedStuckProposal(ctx context.Context, t *testing.T, client *shardsetup.MultipoolerClient, stuckTerm int64) {
 	t.Helper()
