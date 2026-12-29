@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -154,6 +155,25 @@ func (c *Coordinator) runFailover(ctx context.Context, cohort []*multiorchdatapb
 		return err
 	}
 	return nil
+}
+
+// CheckFailoverPossible runs the failover pre-vote against the given eligible
+// survivors without issuing a Recruit or choosing a leader for the real election.
+func CheckFailoverPossible(survivors []*multiorchdatapb.PoolerHealthState, coordinatorID *clustermetadatapb.ID, now time.Time) error {
+	statuses := consensusStatusesOf(survivors)
+	rev, err := commonconsensus.NewTermRevocation(statuses, coordinatorID, timestamppb.New(now), ha.DefaultBackoffResetDuration())
+	if err != nil {
+		return err
+	}
+	addresses, _ := buildCohortMaps(survivors)
+	return commonconsensus.CheckProposalPossible(rev, statuses, func(r commonconsensus.RecruitmentResult) (*consensusdatapb.CoordinatorProposal, error) {
+		candidates, err := failoverCandidates(r)
+		if err != nil {
+			return nil, err
+		}
+		// Any eligible candidate suffices to demonstrate feasibility.
+		return buildFailoverProposal(r, candidates[0], addresses)
+	})
 }
 
 // failoverCandidates returns the recruits a failover may appoint: the eligible

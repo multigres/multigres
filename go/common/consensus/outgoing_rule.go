@@ -118,6 +118,20 @@ func disagreeError(a, b *clustermetadatapb.ConsensusStatus) error {
 		topoclient.ClusterIDString(a.GetId()), topoclient.ClusterIDString(b.GetId()))
 }
 
+// SameRecordedRule compares a rule advertised by SetPrimary or Promote with
+// a WAL decision. Only the name, quorum type and count of a durability policy
+// are stored in current_rule. The advertised policy can also have a description.
+func SameRecordedRule(a, b *clustermetadatapb.ShardRule) bool {
+	ap, bp := a.GetDurabilityPolicy(), b.GetDurabilityPolicy()
+	return a != nil && b != nil && ap != nil && bp != nil &&
+		CompareRuleNumbers(a.GetRuleNumber(), b.GetRuleNumber()) == 0 &&
+		idsEqual(a.GetLeaderId(), b.GetLeaderId()) &&
+		sameCohort(a.GetCohortMembers(), b.GetCohortMembers()) &&
+		ap.GetPolicyName() == bp.GetPolicyName() &&
+		ap.GetQuorumType() == bp.GetQuorumType() &&
+		ap.GetRequiredCount() == bp.GetRequiredCount()
+}
+
 // sameRuleContent reports whether two rules with the same number agree on what
 // the protocol acts on: leader, cohort and policy. The coordinator and creation
 // time are bookkeeping that deciding a proposal can rewrite.
