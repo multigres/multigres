@@ -789,7 +789,8 @@ func (op operationRow) toProto() *multipoolermanagerdatapb.Operation {
 // operation. A dropping tablegroup returns its drop operation, recording one
 // if it has none, which is the case after a failed creation. With tablegroup_id
 // set, a tablegroup of the name under another id counts as missing. An active
-// tablegroup is refused while it contains tables.
+// tablegroup is refused while it contains tables, and a tablegroup in any
+// state while it is the database's home tablegroup.
 func (pm *MultipoolerManager) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	return pm.dropTableGroup(ctx, req, false)
 }
@@ -873,6 +874,9 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 		return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %q does not exist", req.GetName())
 	}
 	if err := checkDropKind(ctx, tx, req.GetName(), id, foreign); err != nil {
+		return nil, catalogNoSnapshotChange, err
+	}
+	if err := checkNotHomeTableGroup(ctx, tx, req.GetName(), id); err != nil {
 		return nil, catalogNoSnapshotChange, err
 	}
 
