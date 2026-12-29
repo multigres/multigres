@@ -684,6 +684,24 @@ func TestCrossProtocol_SimpleCachedPlanReconstructsSQL(t *testing.T) {
 		"cache hit must reconstruct SQL with current bind values")
 }
 
+func TestPrefixOperatorsKeptApartInBackendSQL(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT - -a FROM t WHERE id = 1",
+		"DELETE FROM t WHERE id = 1 AND - -a > 0",
+		"SELECT @ -5",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			mock := &mockExec{}
+			exec := newTestExecutor(mock)
+			defer exec.planCache.Close()
+
+			_, err := exec.StreamExecute(t.Context(), testConn(), nil, sql, parseOne(t, sql), noopCallback)
+			require.NoError(t, err)
+			assert.Equal(t, sql, mock.lastStreamExecuteSQL.Load())
+		})
+	}
+}
+
 func TestCrossProtocol_MixedWorkload(t *testing.T) {
 	mock := &mockExec{}
 	exec := newTestExecutor(mock)
