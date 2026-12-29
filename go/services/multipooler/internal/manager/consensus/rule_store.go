@@ -123,305 +123,6 @@ func NewRuleStore(
 	}
 }
 
-// cacheRuleObservation updates the in-memory position cache.
-func (rs *ruleStore) cacheRuleObservation(pos *clustermetadatapb.PoolerPosition) {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if rs.lastPos != nil && pos != nil && consensus.CompareAuthority(pos.GetPosition(), rs.lastPos.GetPosition()) < 0 {
-		// This position observation is stale. Ignore it.
-		return
-	}
-	rs.lastPos = pos
-}
-
-// CachedPosition returns the most recently observed or written PoolerPosition
-// from memory. Returns nil if no position has been cached yet.
-func (rs *ruleStore) CachedPosition() *clustermetadatapb.PoolerPosition {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	return rs.lastPos
-}
-
-// expectedSyncStandbyPolicy returns the PolicyWithCohort that should currently
-// be applied for position: the policy a write under it must satisfy (see
-// consensus.RuleTransition.WritePolicy), which is the Both policy the
-// two-phase UpdateRule write applies before its own WAL write while a
-// proposal is outstanding.
-func expectedSyncStandbyPolicy(position *clustermetadatapb.RulePosition) (consensus.PolicyWithCohort, error) {
-	return consensus.NewRuleTransition(position).WritePolicy()
-}
-
-// HasInconsistentGUC returns true if the cached position's expected policy
-// (see expectedSyncStandbyPolicy) would produce different GUC strings than
-// what postgres currently has. Safe to call without the action lock.
-func (rs *ruleStore) HasInconsistentGUC(ctx context.Context) bool {
-	policy, err := expectedSyncStandbyPolicy(rs.CachedPosition().GetPosition())
-	if err != nil || policy.Policy == nil {
-		return false
-	}
-	needs, err := rs.syncStandby.NeedsApply(ctx, policy)
-	if err != nil {
-		return false
-	}
-	return needs
-}
-
-// ReconcileGUC re-reads the current rule under SELECT FOR UPDATE to drain prior
-// writers, then re-applies the GUC if the cached values are stale. Requires the
-// action lock.
-func (rs *ruleStore) ReconcileGUC(ctx context.Context, inRecovery bool) error {
-	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
-		return fmt.Errorf("ReconcileGUC: %w", err)
-	}
-	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, inRecovery)
-	if err != nil {
-		return fmt.Errorf("ReconcileGUC: %w", err)
-	}
-	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
-	if err != nil {
-		return fmt.Errorf("ReconcileGUC: %w", err)
-	}
-	if policy.Policy == nil {
-		return nil
-	}
-	return rs.syncStandby.SetPolicy(lockedCtx, policy)
-}
-
-// CheckProposalDurable implements RuleStorer.
-func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
-	pos, err := rs.ObservePosition(ctx)
-	if err != nil {
-		return err
-	}
-	if consensus.IsRuleDecided(pos.GetPosition()) {
-		return nil
-	}
-	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
-	if err != nil {
-		return err
-	}
-	return rs.quorum.check(ctx, policy, ruleNumberFromProto(pos.GetPosition().GetProposal().GetRuleNumber()))
-}
-
-// DecideStuckProposal implements RuleStorer.
-//
-// The row doesn't say whether the proposal was externally certified, so this asks for the
-// combined policy, which such a proposal may never meet. It then stays undecided until a
-// new externally certified change replaces it. See the TODO in CreateRuleTables.
-func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
-	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
-	}
-	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, false /* inRecovery */)
-	if err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
-	}
-	if consensus.IsRuleDecided(pos.GetPosition()) {
-		return nil
-	}
-	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
-	if err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
-	}
-	// This pooler leads the proposed rule, so it records itself as the one finishing it.
-	proposal := pos.GetPosition().GetProposal()
-	if err := rs.finishStuckProposal(ctx, lockedCtx, proposal, proposal.GetLeaderId(), policy, nil /* promote */); err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
-	}
-	return nil
-}
-
-// CheckFlushed implements RuleStorer.
-func (rs *ruleStore) CheckFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
-	return rs.syncStandby.CheckFlushed(ctx, policy, lsn)
-}
-
-// ClearSyncStandby clears synchronous_standby_names via SyncStandbyManager so the
-// manager's cache stays coherent. See SyncStandbyManager.Clear.
-func (rs *ruleStore) ClearSyncStandby(ctx context.Context) error {
-	return rs.syncStandby.Clear(ctx)
-}
-
-// ObservePosition reads the current rule and WAL LSN from postgres and returns
-// the observed position. Always returns a non-nil position when err is nil.
-//
-// Returns an error if postgres is unreachable or if the current_rule sentinel
-// row is missing (which indicates the tables are not initialized).
-//
-// TODO: a position observation is how a node first learns its committed rule was
-// superseded by a higher one — a consensus change that flips the routing role
-// with no revoke/promote to carry it. Ideally observing such a change would
-// trigger a state recalc here too (like the revoke path does), so the routing
-// role converges immediately instead of on the monitor's next drift tick. The
-// obstacle is layering + locking: ObservePosition is a hot read path called
-// without the action lock, and it lives below the manager's StateManager, so it
-// cannot call Recalc directly. Figure out if/how to surface "the observed rule
-// moved" to the StateManager (a lock-free recalc, or an observer the manager
-// wires up) without coupling this layer to serving state.
-func (rs *ruleStore) ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
-	queryCtx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
-	defer cancel()
-	pos, err := rs.readCurrentRule(queryCtx, false)
-	if err != nil {
-		return nil, err
-	}
-	rs.cacheRuleObservation(pos)
-	return pos, nil
-}
-
-// readCurrentRuleLocked reads the current_rule row and returns a lockedCtx that
-// carries proof that prior rule writes from any previous action lock holder have
-// been drained (withPriorRuleWritesDrained). The timeout is managed internally;
-// lockedCtx is derived from ctx (not the internal timeout context) and remains
-// valid for subsequent operations after the read completes.
-//
-// When inRecovery is false (primary path): uses FOR UPDATE NOWAIT, which
-// succeeds immediately if no other transaction holds the row lock, or fails
-// fast if the row is locked. Callers that receive an error should retry.
-// When inRecovery is true (standby/promotion path): omits FOR UPDATE since the
-// node is read-only and no concurrent writes to current_rule are possible.
-func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool) (*clustermetadatapb.PoolerPosition, context.Context, error) {
-	readCtx, readCancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
-	defer readCancel()
-	pos, err := rs.readCurrentRule(readCtx, !inRecovery)
-	if err != nil {
-		return nil, nil, err
-	}
-	lockedCtx := withPriorRuleWritesDrained(ctx)
-	return pos, lockedCtx, nil
-}
-
-// newRuleValues is what a rule change will write, once the fields that the caller left unset
-// have been taken from the current rule.
-type newRuleValues struct {
-	leader           *clustermetadatapb.ID
-	cohort           []*clustermetadatapb.ID
-	durabilityPolicy *clustermetadatapb.DurabilityPolicy
-	policyWithCohort consensus.PolicyWithCohort // cohort and durabilityPolicy together
-}
-
-// resolveNewRuleValues returns the values that update asks for, with those it leaves unset
-// taken from currentRule. It fails if update may not change the leader, or if the new cohort
-// can't satisfy the new durability policy.
-func resolveNewRuleValues(
-	currentRule *clustermetadatapb.ShardRule,
-	update *RuleUpdateBuilder,
-	isPromotion bool,
-) (newRuleValues, error) {
-	// Outside of a promotion, an existing leader can't be replaced: the current leader
-	// is the one issuing this write, and it has no way to instantaneously stop accepting
-	// transactions the moment the row changes — only a promotion (which goes through
-	// revocation/fencing on the outgoing leader first) can safely hand off leadership.
-	// Establishing the very first leader (currentRule has none yet) has no such risk and
-	// is allowed either way.
-	newLeader := currentRule.GetLeaderId()
-	if update.leaderID != nil {
-		if !isPromotion && currentRule.GetLeaderId() != nil && !proto.Equal(update.leaderID, currentRule.GetLeaderId()) {
-			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-				"UpdateRule cannot change leader outside of a promotion: current leader %v, requested %v",
-				currentRule.GetLeaderId(), update.leaderID)
-		}
-		newLeader = update.leaderID
-	}
-	newCohort := currentRule.GetCohortMembers()
-	if update.cohortMembers != nil {
-		newCohort = update.cohortMembers
-	}
-	newDP := currentRule.GetDurabilityPolicy()
-	if update.durabilityPolicy != nil {
-		dp := update.durabilityPolicy
-		if dp.QuorumType == clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN || dp.RequiredCount <= 0 {
-			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
-				"durability policy has missing or invalid fields: quorum_type=%v required_count=%d",
-				dp.QuorumType, dp.RequiredCount)
-		}
-		newDP = dp
-	}
-
-	// Validate that the new cohort can satisfy the new durability policy.
-	if len(newCohort) > 0 {
-		policy, policyErr := consensus.NewPolicyFromProto(newDP)
-		if policyErr != nil {
-			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid durability policy: %v", policyErr)
-		}
-		if achievableErr := policy.SatisfiedBy(newCohort); achievableErr != nil {
-			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "cohort cannot achieve durability policy: %v", achievableErr)
-		}
-	}
-
-	policyWithCohort, err := consensus.NewPolicyWithCohort(newCohort, newDP)
-	if err != nil {
-		return newRuleValues{}, err
-	}
-	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
-}
-
-// finishStuckProposal decides an earlier, undecided proposal exactly as it stands: same
-// leader, cohort and policy, even if that leader may now be unreachable. decidedBy is recorded
-// as the decision's coordinator; rule_history still names who proposed it.
-//
-// Its leader calls this to finish its own rule. A promotion calls it before making its own
-// change, passing promote.
-func (rs *ruleStore) finishStuckProposal(
-	ctx, lockedCtx context.Context,
-	proposal *clustermetadatapb.ShardRule,
-	decidedBy *clustermetadatapb.ID,
-	policy consensus.PolicyWithCohort,
-	promote promotionFn,
-) error {
-	if err := rs.applyPolicyAndPromote(lockedCtx, policy, promote); err != nil {
-		return err
-	}
-	number := ruleNumberFromProto(proposal.GetRuleNumber())
-	if promote != nil {
-		// Standbys reconnect only once they get SetPrimary. A write is an easy way to wait for
-		// that. It isn't needed for correctness: deciding checks what the standbys hold.
-		// TODO: a longer wait in that check could replace it, and save a quorum commit.
-		if err := rs.writeAndAwaitQuorum(lockedCtx, number); err != nil {
-			return fmt.Errorf("failed to wait for the standbys: %w", err)
-		}
-	}
-	_, err := rs.decideProposalOnceDurable(ctx, number, decidedBy, proposal.GetCreationTime().AsTime(), policy)
-	return err
-}
-
-// applyPolicyAndPromote makes postgres wait for standbys that satisfy policy, then promotes it
-// if promote is set. In that order, postgres never accepts writes under a weaker policy.
-func (rs *ruleStore) applyPolicyAndPromote(lockedCtx context.Context, policy consensus.PolicyWithCohort, promote promotionFn) error {
-	stage := "pre-write"
-	if promote != nil {
-		stage = "pre-promote"
-	}
-	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
-		return fmt.Errorf("%s GUC: %w", stage, err)
-	}
-	if promote == nil {
-		return nil
-	}
-	if err := promote(lockedCtx); err != nil {
-		return fmt.Errorf("promotion hook: %w", err)
-	}
-	// A position remembered from before the promotion was read on an earlier timeline.
-	rs.quorum.forget()
-	return nil
-}
-
-// stuckProposalPolicy returns the policy that the undecided proposal in current must satisfy
-// before update may finish it. Normally that is both the previous decision's and the
-// proposal's own, as for any rule change. With skipOutgoingQuorum it is only incoming, the
-// policy of update's own change: the certificate already covers the change from the old
-// cohort, which may be unreachable.
-func stuckProposalPolicy(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
-	if update.skipOutgoingQuorum {
-		return incoming, nil
-	}
-	policy, err := expectedSyncStandbyPolicy(current.GetPosition())
-	if err != nil {
-		return consensus.PolicyWithCohort{}, fmt.Errorf("computing decision->proposal transition: %w", err)
-	}
-	return policy, nil
-}
-
 // UpdateRule replaces the current rule with the one that update describes, in these steps:
 //
 //  1. Read the current rule, and check that update may replace it.
@@ -532,6 +233,116 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	return pos, nil
 }
 
+// newRuleValues is what a rule change will write, once the fields that the caller left unset
+// have been taken from the current rule.
+type newRuleValues struct {
+	leader           *clustermetadatapb.ID
+	cohort           []*clustermetadatapb.ID
+	durabilityPolicy *clustermetadatapb.DurabilityPolicy
+	policyWithCohort consensus.PolicyWithCohort // cohort and durabilityPolicy together
+}
+
+// resolveNewRuleValues returns the values that update asks for, with those it leaves unset
+// taken from currentRule. It fails if update may not change the leader, or if the new cohort
+// can't satisfy the new durability policy.
+func resolveNewRuleValues(
+	currentRule *clustermetadatapb.ShardRule,
+	update *RuleUpdateBuilder,
+	isPromotion bool,
+) (newRuleValues, error) {
+	// Outside of a promotion, an existing leader can't be replaced: the current leader
+	// is the one issuing this write, and it has no way to instantaneously stop accepting
+	// transactions the moment the row changes — only a promotion (which goes through
+	// revocation/fencing on the outgoing leader first) can safely hand off leadership.
+	// Establishing the very first leader (currentRule has none yet) has no such risk and
+	// is allowed either way.
+	newLeader := currentRule.GetLeaderId()
+	if update.leaderID != nil {
+		if !isPromotion && currentRule.GetLeaderId() != nil && !proto.Equal(update.leaderID, currentRule.GetLeaderId()) {
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
+				"UpdateRule cannot change leader outside of a promotion: current leader %v, requested %v",
+				currentRule.GetLeaderId(), update.leaderID)
+		}
+		newLeader = update.leaderID
+	}
+	newCohort := currentRule.GetCohortMembers()
+	if update.cohortMembers != nil {
+		newCohort = update.cohortMembers
+	}
+	newDP := currentRule.GetDurabilityPolicy()
+	if update.durabilityPolicy != nil {
+		dp := update.durabilityPolicy
+		if dp.QuorumType == clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN || dp.RequiredCount <= 0 {
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
+				"durability policy has missing or invalid fields: quorum_type=%v required_count=%d",
+				dp.QuorumType, dp.RequiredCount)
+		}
+		newDP = dp
+	}
+
+	// Validate that the new cohort can satisfy the new durability policy.
+	if len(newCohort) > 0 {
+		policy, policyErr := consensus.NewPolicyFromProto(newDP)
+		if policyErr != nil {
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid durability policy: %v", policyErr)
+		}
+		if achievableErr := policy.SatisfiedBy(newCohort); achievableErr != nil {
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "cohort cannot achieve durability policy: %v", achievableErr)
+		}
+	}
+
+	policyWithCohort, err := consensus.NewPolicyWithCohort(newCohort, newDP)
+	if err != nil {
+		return newRuleValues{}, err
+	}
+	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
+}
+
+// finishStuckProposal decides an earlier, undecided proposal exactly as it stands: same
+// leader, cohort and policy, even if that leader may now be unreachable. decidedBy is recorded
+// as the decision's coordinator; rule_history still names who proposed it.
+//
+// Its leader calls this to finish its own rule. A promotion calls it before making its own
+// change, passing promote.
+func (rs *ruleStore) finishStuckProposal(
+	ctx, lockedCtx context.Context,
+	proposal *clustermetadatapb.ShardRule,
+	decidedBy *clustermetadatapb.ID,
+	policy consensus.PolicyWithCohort,
+	promote promotionFn,
+) error {
+	if err := rs.applyPolicyAndPromote(lockedCtx, policy, promote); err != nil {
+		return err
+	}
+	number := ruleNumberFromProto(proposal.GetRuleNumber())
+	if promote != nil {
+		// Standbys reconnect only once they get SetPrimary. A write is an easy way to wait for
+		// that. It isn't needed for correctness: deciding checks what the standbys hold.
+		// TODO: a longer wait in that check could replace it, and save a quorum commit.
+		if err := rs.writeAndAwaitQuorum(lockedCtx, number); err != nil {
+			return fmt.Errorf("failed to wait for the standbys: %w", err)
+		}
+	}
+	_, err := rs.decideProposalOnceDurable(ctx, number, decidedBy, proposal.GetCreationTime().AsTime(), policy)
+	return err
+}
+
+// stuckProposalPolicy returns the policy that the undecided proposal in current must satisfy
+// before update may finish it. Normally that is both the previous decision's and the
+// proposal's own, as for any rule change. With skipOutgoingQuorum it is only incoming, the
+// policy of update's own change: the certificate already covers the change from the old
+// cohort, which may be unreachable.
+func stuckProposalPolicy(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
+	if update.skipOutgoingQuorum {
+		return incoming, nil
+	}
+	policy, err := expectedSyncStandbyPolicy(current.GetPosition())
+	if err != nil {
+		return consensus.PolicyWithCohort{}, fmt.Errorf("computing decision->proposal transition: %w", err)
+	}
+	return policy, nil
+}
+
 // policyTransition returns the policies to write the new rule under. Both satisfies the old
 // and new durability requirements at once and applies until the rule is decided; Incoming
 // applies after. With skipOutgoing the outgoing cohort is empty (bootstrap) or the
@@ -549,6 +360,27 @@ func policyTransition(currentRule *clustermetadatapb.ShardRule, incoming consens
 		return nil, fmt.Errorf("compute GUC transition: %w", err)
 	}
 	return transition, nil
+}
+
+// applyPolicyAndPromote makes postgres wait for standbys that satisfy policy, then promotes it
+// if promote is set. In that order, postgres never accepts writes under a weaker policy.
+func (rs *ruleStore) applyPolicyAndPromote(lockedCtx context.Context, policy consensus.PolicyWithCohort, promote promotionFn) error {
+	stage := "pre-write"
+	if promote != nil {
+		stage = "pre-promote"
+	}
+	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
+		return fmt.Errorf("%s GUC: %w", stage, err)
+	}
+	if promote == nil {
+		return nil
+	}
+	if err := promote(lockedCtx); err != nil {
+		return fmt.Errorf("promotion hook: %w", err)
+	}
+	// A position remembered from before the promotion was read on an earlier timeline.
+	rs.quorum.forget()
+	return nil
 }
 
 // proposeRule writes the proposal (see writeRuleProposal) and logs the attempt as an event.
@@ -589,6 +421,118 @@ func (rs *ruleStore) decideProposalOnceDurable(
 	return rs.writeRuleDecision(ctx, proposal, decidedBy, createdAt)
 }
 
+// DecideStuckProposal implements RuleStorer.
+//
+// The row doesn't say whether the proposal was externally certified, so this asks for the
+// combined policy, which such a proposal may never meet. It then stays undecided until a
+// new externally certified change replaces it. See the TODO in CreateRuleTables.
+func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
+	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
+		return fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, false /* inRecovery */)
+	if err != nil {
+		return fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	if consensus.IsRuleDecided(pos.GetPosition()) {
+		return nil
+	}
+	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
+	if err != nil {
+		return fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	// This pooler leads the proposed rule, so it records itself as the one finishing it.
+	proposal := pos.GetPosition().GetProposal()
+	if err := rs.finishStuckProposal(ctx, lockedCtx, proposal, proposal.GetLeaderId(), policy, nil /* promote */); err != nil {
+		return fmt.Errorf("DecideStuckProposal: %w", err)
+	}
+	return nil
+}
+
+// CheckProposalDurable implements RuleStorer.
+func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
+	pos, err := rs.ObservePosition(ctx)
+	if err != nil {
+		return err
+	}
+	if consensus.IsRuleDecided(pos.GetPosition()) {
+		return nil
+	}
+	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
+	if err != nil {
+		return err
+	}
+	return rs.quorum.check(ctx, policy, ruleNumberFromProto(pos.GetPosition().GetProposal().GetRuleNumber()))
+}
+
+// ObservePosition reads the current rule and WAL LSN from postgres and returns
+// the observed position. Always returns a non-nil position when err is nil.
+//
+// Returns an error if postgres is unreachable or if the current_rule sentinel
+// row is missing (which indicates the tables are not initialized).
+//
+// TODO: a position observation is how a node first learns its committed rule was
+// superseded by a higher one — a consensus change that flips the routing role
+// with no revoke/promote to carry it. Ideally observing such a change would
+// trigger a state recalc here too (like the revoke path does), so the routing
+// role converges immediately instead of on the monitor's next drift tick. The
+// obstacle is layering + locking: ObservePosition is a hot read path called
+// without the action lock, and it lives below the manager's StateManager, so it
+// cannot call Recalc directly. Figure out if/how to surface "the observed rule
+// moved" to the StateManager (a lock-free recalc, or an observer the manager
+// wires up) without coupling this layer to serving state.
+func (rs *ruleStore) ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
+	defer cancel()
+	pos, err := rs.readCurrentRule(queryCtx, false)
+	if err != nil {
+		return nil, err
+	}
+	rs.cacheRuleObservation(pos)
+	return pos, nil
+}
+
+// CachedPosition returns the most recently observed or written PoolerPosition
+// from memory. Returns nil if no position has been cached yet.
+func (rs *ruleStore) CachedPosition() *clustermetadatapb.PoolerPosition {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.lastPos
+}
+
+// cacheRuleObservation updates the in-memory position cache.
+func (rs *ruleStore) cacheRuleObservation(pos *clustermetadatapb.PoolerPosition) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.lastPos != nil && pos != nil && consensus.CompareAuthority(pos.GetPosition(), rs.lastPos.GetPosition()) < 0 {
+		// This position observation is stale. Ignore it.
+		return
+	}
+	rs.lastPos = pos
+}
+
+// readCurrentRuleLocked reads the current_rule row and returns a lockedCtx that
+// carries proof that prior rule writes from any previous action lock holder have
+// been drained (withPriorRuleWritesDrained). The timeout is managed internally;
+// lockedCtx is derived from ctx (not the internal timeout context) and remains
+// valid for subsequent operations after the read completes.
+//
+// When inRecovery is false (primary path): uses FOR UPDATE NOWAIT, which
+// succeeds immediately if no other transaction holds the row lock, or fails
+// fast if the row is locked. Callers that receive an error should retry.
+// When inRecovery is true (standby/promotion path): omits FOR UPDATE since the
+// node is read-only and no concurrent writes to current_rule are possible.
+func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool) (*clustermetadatapb.PoolerPosition, context.Context, error) {
+	readCtx, readCancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
+	defer readCancel()
+	pos, err := rs.readCurrentRule(readCtx, !inRecovery)
+	if err != nil {
+		return nil, nil, err
+	}
+	lockedCtx := withPriorRuleWritesDrained(ctx)
+	return pos, lockedCtx, nil
+}
+
 // priorRuleWritesDrainedKey is a context key proving that any in-flight rule
 // writes from a previous action lock holder have been resolved before
 // SyncStandbyManager.SetPolicy is called. This is established in one of two ways:
@@ -618,4 +562,60 @@ func assertPriorRuleWritesDrained(ctx context.Context) error {
 		return errors.New("SetPolicy requires prior rule writes to be drained (call readCurrentRuleLocked first)")
 	}
 	return nil
+}
+
+// expectedSyncStandbyPolicy returns the PolicyWithCohort that should currently
+// be applied for position: the policy a write under it must satisfy (see
+// consensus.RuleTransition.WritePolicy), which is the Both policy the
+// two-phase UpdateRule write applies before its own WAL write while a
+// proposal is outstanding.
+func expectedSyncStandbyPolicy(position *clustermetadatapb.RulePosition) (consensus.PolicyWithCohort, error) {
+	return consensus.NewRuleTransition(position).WritePolicy()
+}
+
+// HasInconsistentGUC returns true if the cached position's expected policy
+// (see expectedSyncStandbyPolicy) would produce different GUC strings than
+// what postgres currently has. Safe to call without the action lock.
+func (rs *ruleStore) HasInconsistentGUC(ctx context.Context) bool {
+	policy, err := expectedSyncStandbyPolicy(rs.CachedPosition().GetPosition())
+	if err != nil || policy.Policy == nil {
+		return false
+	}
+	needs, err := rs.syncStandby.NeedsApply(ctx, policy)
+	if err != nil {
+		return false
+	}
+	return needs
+}
+
+// ReconcileGUC re-reads the current rule under SELECT FOR UPDATE to drain prior
+// writers, then re-applies the GUC if the cached values are stale. Requires the
+// action lock.
+func (rs *ruleStore) ReconcileGUC(ctx context.Context, inRecovery bool) error {
+	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
+		return fmt.Errorf("ReconcileGUC: %w", err)
+	}
+	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, inRecovery)
+	if err != nil {
+		return fmt.Errorf("ReconcileGUC: %w", err)
+	}
+	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
+	if err != nil {
+		return fmt.Errorf("ReconcileGUC: %w", err)
+	}
+	if policy.Policy == nil {
+		return nil
+	}
+	return rs.syncStandby.SetPolicy(lockedCtx, policy)
+}
+
+// CheckFlushed implements RuleStorer.
+func (rs *ruleStore) CheckFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	return rs.syncStandby.CheckFlushed(ctx, policy, lsn)
+}
+
+// ClearSyncStandby clears synchronous_standby_names via SyncStandbyManager so the
+// manager's cache stays coherent. See SyncStandbyManager.Clear.
+func (rs *ruleStore) ClearSyncStandby(ctx context.Context) error {
+	return rs.syncStandby.Clear(ctx)
 }
