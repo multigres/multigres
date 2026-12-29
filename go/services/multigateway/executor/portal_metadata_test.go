@@ -27,6 +27,7 @@ import (
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/preparedstatement"
 	querypb "github.com/multigres/multigres/go/pb/query"
+	"github.com/multigres/multigres/go/services/multigateway/planner"
 )
 
 func TestPortalMetadataPreservesDatabaseAndEpoch(t *testing.T) {
@@ -43,7 +44,7 @@ func TestPortalMetadataPreservesDatabaseAndEpoch(t *testing.T) {
 	require.Equal(t, originalAST, sql)
 	require.Equal(t, ast.FingerprintSQL(sql), fp)
 	require.Eventually(t, func() bool {
-		_, ok := exec.planCache.Get(ctx, buildCacheKey("first", sql))
+		_, ok := exec.planCache.Get(ctx, buildCacheKey("first", sql, planner.Routing{}))
 		return ok
 	}, time.Second, time.Millisecond)
 	cached, hit, sql2, fp2, err := exec.resolvePortalPlan(ctx, portal, firstDB, nil)
@@ -61,7 +62,7 @@ func TestPortalMetadataPreservesDatabaseAndEpoch(t *testing.T) {
 	require.Equal(t, sql, sql2)
 	require.Equal(t, fp, fp2)
 	require.Eventually(t, func() bool {
-		_, ok := exec.planCache.Get(ctx, buildCacheKey("second", sql))
+		_, ok := exec.planCache.Get(ctx, buildCacheKey("second", sql, planner.Routing{}))
 		return ok
 	}, time.Second, time.Millisecond)
 

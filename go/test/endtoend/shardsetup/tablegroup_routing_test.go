@@ -1,0 +1,270 @@
+// Copyright 2026 Supabase, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package shardsetup
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/backingconn"
+	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/test/utils"
+)
+
+// placeTables records each table of public as a member of the tablegroup with
+// the given id, by writing multigres.tablegroup_table as RegisterShardedTable
+// does (catalogTx advances routing_version and plan_epoch), waits until the
+// gateway has installed the result, and removes the rows when the test ends.
+func placeTables(t *testing.T, s *ShardSetup, placement map[string]int64) {
+	t.Helper()
+	ctx := t.Context()
+	version, err := s.catalogTx(ctx, func(tx *sql.Tx) error {
+		for table, tablegroupID := range placement {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO multigres.tablegroup_table (schema_name, table_name, tablegroup_id)
+				VALUES ('public', $1, $2)`, table, tablegroupID); err != nil {
+				return mterrors.Wrapf(err, "place %s", table)
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		version, err := s.catalogTx(ctx, func(tx *sql.Tx) error {
+			for table := range placement {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM multigres.tablegroup_table
+					WHERE schema_name = 'public' AND table_name = $1`, table); err != nil {
+					return mterrors.Wrapf(err, "unplace %s", table)
+				}
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		s.requireCatalogSnapshot(ctx, t, version)
+	})
+	s.requireCatalogSnapshot(ctx, t, version)
+	s.WaitForGatewayRoutingVersion(t, version)
+}
+
+// requireFeatureNotSupported requires err to be a PostgreSQL error with
+// SQLSTATE 0A000 whose message contains msg.
+func requireFeatureNotSupported(t *testing.T, err error, msg string) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	require.True(t, errors.As(err, &pgErr), "want a PostgreSQL error, got %v", err)
+	assert.Equal(t, mterrors.PgSSFeatureNotSupported, pgErr.Code, "%s", pgErr.Message)
+	assert.Contains(t, pgErr.Message, msg)
+}
+
+// TestGatewayRoutesStatementsBetweenTablegroups runs statements through the
+// gateway against three tablegroups: default, a second managed unsharded
+// tablegroup, and a foreign tablegroup served from an external PostgreSQL.
+// Each shard has a table of every name used here, holding one row that says
+// which shard it is, so the row a statement returns proves where it ran.
+func TestGatewayRoutesStatementsBetweenTablegroups(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires built binaries, etcd and PostgreSQL")
+	}
+	ctx := t.Context()
+	s := getSharedSetup(t)
+
+	// A second managed tablegroup with one shard.
+	managed := s.AddTableGroup(t, "tgroute-managed")
+	managedShard := managed.Shards[0]
+
+	// A foreign tablegroup: an external PostgreSQL behind an unmanaged pooler.
+	ext := startStoppableExternalPostgres(t)
+	foreignID, _ := seedExternalTablegroup(t, s, "tgroute-foreign", "tgroute-foreign-conn", &backingconn.Conn{
+		Hosts: []string{"127.0.0.1"}, Ports: []int{ext.port}, Database: "postgres", User: "postgres",
+		Password: externalPostgresPassword, SSLMode: "disable",
+	})
+	pooler := startUnmanagedPooler(t, s, "tgroute-unmanaged", "tgroute-foreign", foreignID)
+	poolerClient, err := NewMultipoolerClient(pooler.grpcPort)
+	require.NoError(t, err)
+	t.Cleanup(func() { poolerClient.Close() })
+	requireServesQueries(t, poolerClient, "the unmanaged pooler never served a query")
+
+	// The same three tables on every shard, each with the row naming its shard.
+	tables := []string{"tgroute_in_managed", "tgroute_in_foreign", "tgroute_unplaced"}
+	extConn, err := pgx.Connect(ctx, externalDSN(ext.port))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = extConn.Close(context.Background()) })
+	defaultAdmin := s.ConnectPrimaryAdmin(t)
+	managedDB := managedShard.PrimaryDB(t)
+	seed := func(where string, exec func(stmt string) error) {
+		for _, table := range tables {
+			for _, stmt := range []string{
+				fmt.Sprintf("CREATE TABLE public.%s (id int PRIMARY KEY, served_by text NOT NULL)", table),
+				fmt.Sprintf("INSERT INTO public.%s VALUES (1, '%s')", table, where),
+				fmt.Sprintf("GRANT ALL ON public.%s TO PUBLIC", table),
+			} {
+				require.NoError(t, exec(stmt), "%s: %s", where, stmt)
+			}
+		}
+	}
+	drop := func(exec func(stmt string) error) {
+		for _, table := range tables {
+			_ = exec("DROP TABLE IF EXISTS public." + table)
+		}
+	}
+	execDefault := func(stmt string) error { _, err := defaultAdmin.Exec(context.Background(), stmt); return err }
+	execManaged := func(stmt string) error { _, err := managedDB.ExecContext(context.Background(), stmt); return err }
+	execForeign := func(stmt string) error { _, err := extConn.Exec(context.Background(), stmt); return err }
+	t.Cleanup(func() { drop(execDefault); drop(execManaged) })
+	seed("default", execDefault)
+	seed("managed", execManaged)
+	seed("foreign", execForeign)
+	managedShard.WaitForReplicasCaughtUp(t)
+
+	connect := func(t *testing.T, mode pgx.QueryExecMode) *pgx.Conn {
+		t.Helper()
+		cfg, err := pgx.ParseConfig(GetTestUserDSN("localhost", s.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5"))
+		require.NoError(t, err)
+		cfg.DefaultQueryExecMode = mode
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close(context.Background()) })
+		return conn
+	}
+	servedBy := func(t *testing.T, conn *pgx.Conn, query string, args ...any) string {
+		t.Helper()
+		qctx := utils.WithTimeout(t, 30*time.Second)
+		var where string
+		require.NoError(t, conn.QueryRow(qctx, query, args...).Scan(&where), query)
+		return where
+	}
+
+	// Before any table is placed, every statement is served by default.
+	before := connect(t, pgx.QueryExecModeSimpleProtocol)
+	for _, table := range tables {
+		assert.Equal(t, "default", servedBy(t, before, "SELECT served_by FROM "+table+" WHERE id = 1"), table)
+	}
+
+	placeTables(t, s, map[string]int64{"tgroute_in_managed": managed.ID, "tgroute_in_foreign": foreignID})
+
+	modes := map[string]pgx.QueryExecMode{
+		"simple protocol":                pgx.QueryExecModeSimpleProtocol,
+		"extended protocol, unnamed":     pgx.QueryExecModeExec,
+		"extended protocol, prepared":    pgx.QueryExecModeCacheStatement,
+		"extended protocol, describe":    pgx.QueryExecModeDescribeExec,
+		"extended protocol, cache descr": pgx.QueryExecModeCacheDescribe,
+	}
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			conn := connect(t, mode)
+
+			// A statement on each tablegroup's table is served by that tablegroup.
+			assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tgroute_in_managed WHERE id = $1", 1))
+			assert.Equal(t, "foreign", servedBy(t, conn, "SELECT served_by FROM public.tgroute_in_foreign WHERE id = $1", 1))
+			// A statement naming no placed table is served by default.
+			assert.Equal(t, "default", servedBy(t, conn, "SELECT served_by FROM tgroute_unplaced WHERE id = $1", 1))
+			assert.Equal(t, "ok", servedBy(t, conn, "SELECT 'ok'"))
+			// The same statements again, now from the plan cache.
+			assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tgroute_in_managed WHERE id = $1", 1))
+			assert.Equal(t, "foreign", servedBy(t, conn, "SELECT served_by FROM public.tgroute_in_foreign WHERE id = $1", 1))
+
+			// Writes go where the table is too.
+			qctx := utils.WithTimeout(t, 30*time.Second)
+			_, err := conn.Exec(qctx, "UPDATE tgroute_in_managed SET served_by = served_by WHERE id = $1", 1)
+			require.NoError(t, err)
+			assert.Equal(t, "managed", servedBy(t, conn,
+				"WITH touched AS (UPDATE tgroute_in_managed SET id = id WHERE id = $1 RETURNING served_by) SELECT served_by FROM touched", 1))
+
+			// A statement mixing tablegroups is refused with 0A000.
+			for _, mixed := range []string{
+				"SELECT m.served_by FROM tgroute_in_managed m JOIN tgroute_in_foreign f USING (id)",
+				"SELECT m.served_by FROM tgroute_in_managed m JOIN tgroute_unplaced u USING (id)",
+				"INSERT INTO tgroute_unplaced SELECT id + 100, served_by FROM tgroute_in_foreign",
+			} {
+				_, err := conn.Exec(qctx, mixed)
+				requireFeatureNotSupported(t, err, "more than one tablegroup")
+			}
+		})
+	}
+
+	t.Run("search_path decides an unqualified name", func(t *testing.T) {
+		conn := connect(t, pgx.QueryExecModeSimpleProtocol)
+		qctx := utils.WithTimeout(t, 30*time.Second)
+		assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tgroute_in_managed WHERE id = 1"))
+		// With public off the path, the catalog places no tgroute_in_managed in
+		// it, so the statement goes to default, where PostgreSQL finds no such
+		// relation in pg_catalog.
+		_, err := conn.Exec(qctx, "SET search_path = pg_catalog")
+		require.NoError(t, err)
+		_, err = conn.Exec(qctx, "SELECT served_by FROM tgroute_in_managed WHERE id = 1")
+		var pgErr *pgconn.PgError
+		require.True(t, errors.As(err, &pgErr), "%v", err)
+		assert.Equal(t, "42P01", pgErr.Code, "%s", pgErr.Message)
+		assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM public.tgroute_in_managed WHERE id = 1"))
+		_, err = conn.Exec(qctx, "RESET search_path")
+		require.NoError(t, err)
+		assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tgroute_in_managed WHERE id = 1"))
+	})
+
+	t.Run("a transaction stays on one tablegroup", func(t *testing.T) {
+		conn := connect(t, pgx.QueryExecModeSimpleProtocol)
+		qctx := utils.WithTimeout(t, 30*time.Second)
+		tx, err := conn.Begin(qctx)
+		require.NoError(t, err)
+		var where string
+		require.NoError(t, tx.QueryRow(qctx, "SELECT served_by FROM tgroute_in_managed WHERE id = 1").Scan(&where))
+		assert.Equal(t, "managed", where)
+		// Statements that name no table run where the transaction does.
+		_, err = tx.Exec(qctx, "SAVEPOINT sp")
+		require.NoError(t, err)
+		_, err = tx.Exec(qctx, "UPDATE tgroute_in_managed SET served_by = 'changed' WHERE id = 1")
+		require.NoError(t, err)
+		_, err = tx.Exec(qctx, "ROLLBACK TO SAVEPOINT sp")
+		require.NoError(t, err)
+		require.NoError(t, tx.QueryRow(qctx, "SELECT served_by FROM tgroute_in_managed WHERE id = 1").Scan(&where))
+		assert.Equal(t, "managed", where, "ROLLBACK TO SAVEPOINT ran on the transaction's shard")
+		// A table of another tablegroup, or one the catalog does not place, is refused.
+		_, err = tx.Exec(qctx, "SELECT served_by FROM tgroute_unplaced")
+		requireFeatureNotSupported(t, err, "a transaction cannot span tablegroups")
+		require.NoError(t, tx.Rollback(qctx))
+
+		assert.Equal(t, "default", servedBy(t, conn, "SELECT served_by FROM tgroute_unplaced WHERE id = 1"))
+	})
+
+	t.Run("COPY", func(t *testing.T) {
+		conn := connect(t, pgx.QueryExecModeSimpleProtocol)
+		qctx := utils.WithTimeout(t, 30*time.Second)
+		_, err := conn.PgConn().CopyFrom(qctx, strings.NewReader("2\tcopied\n"), "COPY tgroute_in_managed FROM STDIN")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = execManaged("DELETE FROM public.tgroute_in_managed WHERE id = 2") })
+		var n int
+		require.NoError(t, managedDB.QueryRowContext(qctx, "SELECT count(*) FROM public.tgroute_in_managed WHERE id = 2").Scan(&n))
+		assert.Equal(t, 1, n, "COPY FROM wrote to the managed tablegroup's shard")
+		require.NoError(t, defaultAdmin.QueryRow(qctx, "SELECT count(*) FROM public.tgroute_in_managed WHERE id = 2").Scan(&n))
+		assert.Zero(t, n, "COPY FROM did not write to default")
+
+		var out bytes.Buffer
+		_, err = conn.PgConn().CopyTo(qctx, &out, "COPY (SELECT served_by FROM tgroute_in_foreign) TO STDOUT")
+		require.NoError(t, err)
+		assert.Equal(t, "foreign\n", out.String())
+	})
+}

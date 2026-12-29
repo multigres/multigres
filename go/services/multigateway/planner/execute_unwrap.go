@@ -17,7 +17,6 @@ package planner
 import (
 	"strings"
 
-	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
@@ -50,7 +49,7 @@ import (
 //   - (plan, nil) if the statement was a wrapped EXECUTE and was rewritten;
 //   - (nil, nil) if no rewrite applies (caller should continue normal dispatch);
 //   - (nil, err) if a wrapped EXECUTE referenced an unknown prepared statement.
-func (p *Planner) tryUnwrapWrappedExecute(sql string, stmt ast.Stmt, conn *server.Conn) (*engine.Plan, error) {
+func (p *Planner) tryUnwrapWrappedExecute(sql string, stmt ast.Stmt, conn *server.Conn, routing Routing) (*engine.Plan, error) {
 	execStmt, isTemp, executes := findWrappedExecute(stmt)
 	if execStmt == nil {
 		return nil, nil
@@ -115,12 +114,25 @@ func (p *Planner) tryUnwrapWrappedExecute(sql string, stmt ast.Stmt, conn *serve
 	// its own SELECT ... INTO TEMP); isTemp is the separate, wrapper-level
 	// need — `CREATE TEMP TABLE t AS EXECUTE p` materializes its own temp
 	// table regardless of what the body does.
+	//
+	// The statement runs where the tables of the wrapper and of the prepared
+	// body are, which the substituted statement names together.
+	target, err := p.targetFor(substituted, nil, routing)
+	if err != nil {
+		return nil, err
+	}
+	if isTemp {
+		if err := p.requireFallbackTableGroup(target, routing, "a temporary table cannot be created from tables"); err != nil {
+			return nil, err
+		}
+	}
 	plan := engine.NewPlan(deparsedSQL,
-		engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, deparsedSQL, substituted))
+		engine.NewRoute(target.tableGroup, target.shard, deparsedSQL, substituted))
 	plan.ExecInfo = execInfo
 	if isTemp {
 		plan.ExecInfo.TempTable = true
 	}
+	plan.ExecInfo.BoundTarget = boundToTarget(target, plan.ExecInfo)
 	return plan, nil
 }
 

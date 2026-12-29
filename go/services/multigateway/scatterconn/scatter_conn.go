@@ -296,6 +296,9 @@ func (sc *ScatterConn) StreamExecute(
 	keepStructured bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
+	if tableGroup, shard, retErr = engine.TransactionTarget(conn, state, tableGroup, shard, info.BoundTarget); retErr != nil {
+		return retErr
+	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.execute",
 		trace.WithAttributes(
 			attribute.String("tablegroup", tableGroup),
@@ -549,6 +552,9 @@ func (sc *ScatterConn) PortalStreamExecute(
 	keepStructured bool,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
+	if tableGroup, shard, retErr = engine.TransactionTarget(conn, state, tableGroup, shard, info.BoundTarget); retErr != nil {
+		return retErr
+	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.execute",
 		trace.WithAttributes(
 			attribute.String("tablegroup", tableGroup),
@@ -1141,6 +1147,10 @@ func (sc *ScatterConn) CopyOutInitiate(
 	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 ) (int16, []int16, []*mterrors.PgDiagnostic, error) {
+	// COPY names the table or query it copies, so it is bound to its target.
+	if _, _, err := engine.TransactionTarget(conn, state, tableGroup, shard, true); err != nil {
+		return 0, nil, nil, err
+	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.copy_out_initiate",
 		trace.WithAttributes(
 			attribute.String("tablegroup", tableGroup),
@@ -1300,6 +1310,10 @@ func (sc *ScatterConn) CopyInitiate(
 	state *handler.MultigatewayConnectionState,
 	callback func(ctx context.Context, result *sqltypes.Result) error,
 ) (int16, []int16, error) {
+	// COPY names the table it copies into, so it is bound to its target.
+	if _, _, err := engine.TransactionTarget(conn, state, tableGroup, shard, true); err != nil {
+		return 0, nil, err
+	}
 	ctx, span := telemetry.Tracer().Start(ctx, "shard.copy_initiate",
 		trace.WithAttributes(
 			attribute.String("tablegroup", tableGroup),

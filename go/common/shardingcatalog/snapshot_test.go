@@ -365,3 +365,36 @@ func TestSnapshot_ConcurrentReaders(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSnapshot_TablesByNameAndSchema(t *testing.T) {
+	pbSnap := validSnapshot(t)
+	pbSnap.Tables = append(pbSnap.Tables, &pb.Table{TableId: 12, SchemaName: "archive", TableName: "orders", TablegroupId: 1})
+	s, err := New(pbSnap)
+	require.NoError(t, err)
+
+	var schemas []string
+	for _, table := range s.TablesNamed("orders") {
+		schemas = append(schemas, table.Schema())
+	}
+	assert.Equal(t, []string{"public", "archive"}, schemas, "in table id order")
+	assert.Empty(t, s.TablesNamed("missing"))
+
+	assert.True(t, s.HasTablesInSchema("public"))
+	assert.True(t, s.HasTablesInSchema("archive"))
+	assert.False(t, s.HasTablesInSchema("other"))
+	assert.False(t, s.SingleDestination())
+
+	assert.Equal(t, "default", s.Home().Name())
+	assert.Equal(t, "commerce", s.TableGroupOf("public", "orders").Name())
+	assert.Equal(t, "default", s.TableGroupOf("archive", "orders").Name())
+	assert.Equal(t, "default", s.TableGroupOf("public", "unplaced").Name(), "an unplaced table is in the home tablegroup")
+	assert.Equal(t, "default", s.TableGroupOf("multigres", "tablegroup").Name())
+
+	// Only tables in the home tablegroup: nothing is placed outside it.
+	pbSnap = validSnapshot(t)
+	pbSnap.Tables = pbSnap.Tables[1:]
+	pbSnap.ShardKeys = nil
+	s, err = New(pbSnap)
+	require.NoError(t, err)
+	assert.True(t, s.SingleDestination())
+}

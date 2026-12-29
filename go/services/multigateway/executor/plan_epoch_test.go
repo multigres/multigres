@@ -62,23 +62,65 @@ func TestPlanEpoch_SentOnEveryCallOfAPlan(t *testing.T) {
 	assert.Equal(t, []int64{5, 5, 5, 5, 5}, exec.sentPlanEpochs())
 }
 
-// With no installed snapshot for the database, or no routing snapshots at all
-// (minigres), a plan records plan_epoch 0, which claims nothing.
-func TestPlanEpoch_NothingSentWithoutASnapshot(t *testing.T) {
+// With no catalog at all (minigres), a plan records plan_epoch 0, which
+// claims nothing.
+func TestPlanEpoch_NothingSentWithoutACatalog(t *testing.T) {
 	exec := newFencedExec()
-	snapshots := newFakeCatalog(false)
-	snapshots.setPlanEpoch("other", 5)
-	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
+	e := newFenceTestExecutor(t, exec, nil, 0)
 	_, err := runSelectOn(t.Context(), t, e, testConnWithDB(epochDB))
 	require.NoError(t, err)
-
-	exec2 := newFencedExec()
-	e2 := newFenceTestExecutor(t, exec2, nil, 0)
-	_, err = runSelectOn(t.Context(), t, e2, testConnWithDB(epochDB))
-	require.NoError(t, err)
-
 	assert.Equal(t, []int64{0}, exec.sentPlanEpochs())
-	assert.Equal(t, []int64{0}, exec2.sentPlanEpochs())
+}
+
+// A gateway with a catalog runs no statement of a database before it has the
+// database's first snapshot: the statement waits for it, and is refused with
+// MTF04 when the wait window ends first.
+func TestPlanEpoch_WaitsForTheFirstSnapshot(t *testing.T) {
+	t.Run("refused when it does not arrive", func(t *testing.T) {
+		exec := newFencedExec()
+		catalog := newFakeCatalog(false)
+		catalog.setPlanEpoch("other", 5)
+		e := newFenceTestExecutor(t, exec, catalog, 50*time.Millisecond)
+		_, err := runSelectOn(t.Context(), t, e, testConnWithDB(epochDB))
+		require.True(t, mterrors.IsErrorCode(err, mterrors.MTF04.ID), "%v", err)
+		assert.Zero(t, exec.calls(), "nothing reaches a pooler")
+		assert.Equal(t, []int64{1}, catalog.planEpochWaits(), "it waited for the first snapshot")
+	})
+
+	t.Run("refused at once without a window", func(t *testing.T) {
+		exec := newFencedExec()
+		catalog := newFakeCatalog(false)
+		e := newFenceTestExecutor(t, exec, catalog, 0)
+		_, err := runSelectOn(t.Context(), t, e, testConnWithDB(epochDB))
+		require.True(t, mterrors.IsErrorCode(err, mterrors.MTF04.ID), "%v", err)
+		assert.Empty(t, catalog.planEpochWaits())
+	})
+
+	t.Run("runs once it arrives", func(t *testing.T) {
+		exec := newFencedExec()
+		catalog := newFakeCatalog(false)
+		e := newFenceTestExecutor(t, exec, catalog, 10*time.Second)
+		done := make(chan error, 1)
+		go func() {
+			_, err := runSelectOn(t.Context(), t, e, testConnWithDB(epochDB))
+			done <- err
+		}()
+		require.Eventually(t, func() bool { return len(catalog.planEpochWaits()) == 1 }, 5*time.Second, time.Millisecond)
+		assert.Zero(t, exec.calls())
+		catalog.setPlanEpoch(epochDB, 3)
+		require.NoError(t, <-done)
+		assert.Equal(t, []int64{3}, exec.sentPlanEpochs())
+	})
+
+	t.Run("the statement's context ends the wait", func(t *testing.T) {
+		catalog := newFakeCatalog(false)
+		e := newFenceTestExecutor(t, newFencedExec(), catalog, 10*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		_, err := runSelectOn(ctx, t, e, testConnWithDB(epochDB))
+		require.Error(t, err)
+		assert.False(t, mterrors.IsErrorCode(err, mterrors.MTF04.ID), "%v", err)
+	})
 }
 
 // A plan_epoch change in any database invalidates the whole plan cache.
