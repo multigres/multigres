@@ -240,6 +240,11 @@ func (cm *ConsensusManager) CheckDurable(ctx context.Context, lsn pgutil.LSN) er
 	if !consensus.IsActiveLeader(status) {
 		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "this pooler is not the active leader under its rule %s", transition)
 	}
+	// It is taking over from itself: its earlier rule is decided, but its new term's is not. Until
+	// that one is, a later leader can still lack WAL that a quorum holds.
+	if transition.Decision().GetRuleNumber().GetCoordinatorTerm() != transition.PossiblyUndecidedRule().GetRuleNumber().GetCoordinatorTerm() {
+		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "this pooler's new term is not established yet: rule %s", transition)
+	}
 	policy, err := transition.WritePolicy()
 	if err != nil {
 		return mterrors.WithCode(mterrors.Wrap(err, "cannot tell which durability policy applies"), mtrpcpb.Code_UNAVAILABLE)
