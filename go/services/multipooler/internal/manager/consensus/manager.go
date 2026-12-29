@@ -179,7 +179,7 @@ func NewConsensusManager(deps Deps) (*ConsensusManager, error) {
 			return nil, fmt.Errorf("failed to load consensus state from disk: %w", err)
 		}
 	}
-	rules := NewRuleStore(deps.Logger, deps.QueryService, NewSyncStandbyManager(deps.Logger, deps.QueryService, deps.ID))
+	rules := NewRuleStore(deps.Logger, deps.QueryService, newSyncStandbyManager(deps.Logger, deps.QueryService, deps.ID))
 	rules.onProposalAcked = deps.OnProposalAcked
 	cm := newConsensusManager(deps.ID, promises, rules, deps.Broadcaster)
 	cm.staticLeader = deps.StaticLeader

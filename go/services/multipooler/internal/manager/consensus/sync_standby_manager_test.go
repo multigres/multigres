@@ -37,7 +37,7 @@ var ssmTestPrimary = &clustermetadatapb.ID{Cell: "zone1", Name: "primary"}
 
 // newTestSSM creates a postgresqlSyncStandbyManager backed by the given mock query service.
 func newTestSSM(mockQS *mock.QueryService) *postgresqlSyncStandbyManager {
-	return NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, ssmTestPrimary)
+	return newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, ssmTestPrimary)
 }
 
 // withTestActionLock returns a context that satisfies actionlock.AssertActionLockHeld.
@@ -472,7 +472,7 @@ func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 		t.Run(tt.title, func(t *testing.T) {
 			mockQS := mock.NewQueryService()
 			mockQS.AddQueryPattern("FROM .* pg_stat_replication", mock.MakeQueryResult(columns, tt.rows))
-			ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
+			ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
 			err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), 0x200)
 			if tt.want == "" {
@@ -491,7 +491,7 @@ func TestCheckFlushed_QueryAndScanFailures(t *testing.T) {
 	mockQS := mock.NewQueryService()
 	mockQS.AddQueryPatternOnceWithError("FROM .* pg_stat_replication", errors.New("postgres is down"))
 	mockQS.AddQueryPatternOnce("FROM .* pg_stat_replication", mock.MakeQueryResult([]string{"in_recovery"}, [][]any{{false}}))
-	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
+	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
 	require.ErrorContains(t, ssm.CheckFlushed(t.Context(), pc, 0x200), "postgres is down")
 	require.ErrorContains(t, ssm.CheckFlushed(t.Context(), pc, 0x200), "not enough columns")
@@ -504,7 +504,7 @@ func TestCheckFlushed_InRecovery(t *testing.T) {
 	mockQS.AddQueryPattern("FROM .* pg_stat_replication", mock.MakeQueryResult(
 		[]string{"in_recovery", "application_name", "state", "flush_lsn", "sent", "flushed"},
 		[][]any{{true, "zone1_standby-1", "streaming", "0/200", true, true}}))
-	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
+	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
 	for _, required := range []int32{1, 2} {
 		err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, required, "leader", "standby-1"), 0x200)

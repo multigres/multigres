@@ -1254,7 +1254,7 @@ func newTestRuleStoreWithRealSSM(t *testing.T, localID *clustermetadatapb.ID) (*
 	t.Cleanup(func() { ssmConn.Close() })
 
 	logger := slog.New(slog.DiscardHandler)
-	ssm := NewSyncStandbyManager(logger, &connQueryService{conn: ssmConn}, localID)
+	ssm := newSyncStandbyManager(logger, &connQueryService{conn: ssmConn}, localID)
 	rs := NewRuleStore(logger, &connQueryService{conn: rsConn}, ssm)
 	return rs, ssm
 }

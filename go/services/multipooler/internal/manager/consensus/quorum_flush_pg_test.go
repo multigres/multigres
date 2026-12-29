@@ -231,7 +231,7 @@ func TestCheckFlushed_PG_DivergedStandby(t *testing.T) {
 	conn, err := newPrimary.newClientConn(t.Context())
 	require.NoError(t, err)
 	defer conn.Close()
-	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), &connQueryService{conn: conn}, testPoolerID(t, "zone1", "leader"))
+	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), &connQueryService{conn: conn}, testPoolerID(t, "zone1", "leader"))
 	pair := flushTestPolicy(t, 2, "leader", "standby-1")
 	seen := 0
 	require.Eventually(t, func() bool {

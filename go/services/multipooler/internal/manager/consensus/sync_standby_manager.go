@@ -90,7 +90,7 @@ type postgresqlSyncStandbyManager struct {
 	lastStandbyNames string // serialised GUC string ("FIRST 1 (…)"); empty = unknown
 }
 
-func NewSyncStandbyManager(logger *slog.Logger, qs executor.InternalQueryService, localID *clustermetadatapb.ID) *postgresqlSyncStandbyManager {
+func newSyncStandbyManager(logger *slog.Logger, qs executor.InternalQueryService, localID *clustermetadatapb.ID) *postgresqlSyncStandbyManager {
 	return &postgresqlSyncStandbyManager{logger: logger, qs: qs, localID: localID}
 }
 
