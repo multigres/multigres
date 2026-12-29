@@ -16,6 +16,7 @@ package schemadiff
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -53,7 +54,8 @@ type Querier interface {
 //   - kind 0, a table: v1..v5 are relkind, relpersistence, the privileges
 //     PUBLIC holds on it, separated by commas, whether it is a typed table
 //     (CREATE TABLE ... OF a type), and its storage options
-//     (pg_class.reloptions), each as name=value, separated by newlines.
+//     (pg_class.reloptions) as a JSON array of name=value strings, or empty
+//     for none.
 //   - kind 1, a column: ordinal is attnum; v1..v6 are the type (with its
 //     collation when not the type's default), NOT NULL, attidentity,
 //     attgenerated, the default expression, and whether the column owns a
@@ -101,7 +103,7 @@ SELECT 0 AS kind, c.relname AS tbl, 0 AS ord, ''::text AS name, c.relkind::text 
 		FROM pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
 		WHERE a.grantee = 0) AS v3,
 	(c.reloftype <> 0)::text AS v4,
-	coalesce(pg_catalog.array_to_string(c.reloptions, E'\n'), '') AS v5, NULL::text AS v6
+	coalesce(pg_catalog.array_to_json(c.reloptions)::text, '') AS v5, NULL::text AS v6
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -348,8 +350,13 @@ func Introspect(ctx context.Context, q Querier, schema string) (_ *Schema, err e
 				t.PublicPrivileges = slices.Compact(t.PublicPrivileges)
 			}
 			if v[4] != "" {
+				var options []string
+				if err := json.Unmarshal([]byte(v[4]), &options); err != nil {
+					return nil, mterrors.Wrapf(err, "failed to read the storage options of table %s.%s", schema, r[1])
+				}
 				t.Options = map[string]string{}
-				for option := range strings.SplitSeq(v[4], "\n") {
+				for _, option := range options {
+					// A name has no "=", so the first one ends it.
 					optionName, value, _ := strings.Cut(option, "=")
 					t.Options[optionName] = value
 				}

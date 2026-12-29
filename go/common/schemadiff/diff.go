@@ -113,7 +113,14 @@ const (
 //
 // A table's storage options change with ALTER TABLE ... SET and RESET, and the
 // privileges PUBLIC holds on it with a REVOKE of those only from has and a
-// GRANT of those only to has.
+// GRANT of those only to has. A REVOKE takes away what the role that runs it
+// granted, or, run by a superuser, what the table's owner granted: a
+// privilege another role granted PUBLIC with its grant option stays, and
+// Converge then fails its check. So does a privilege a table Diff creates
+// takes from the default privileges of the schema it is created in (ALTER
+// DEFAULT PRIVILEGES IN SCHEMA), which to's table, created in another
+// schema, does not have: Diff assumes no one but the code that converges the
+// schema changes its privileges.
 //
 // Diff fails on a change it cannot express as DDL that keeps the column: a
 // column that becomes or stops being an identity, generated or serial column,
