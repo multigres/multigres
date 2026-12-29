@@ -461,7 +461,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 
 	isPromotion := update.promotionHook != nil
 
-	// This also waits out any rule write left over from a previous action lock holder.
+	// This fails if a rule write from a previous action lock holder is still running.
 	current, lockedCtx, err := rs.readCurrentRuleLocked(ctx, isPromotion)
 	if err != nil {
 		return nil, err
