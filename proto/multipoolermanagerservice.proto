@@ -284,7 +284,10 @@ service MultipoolerManager {
   // the tablegroup up through ListTableGroups, and the completion loop on the
   // catalog primary marks everything active once every shard has a serving
   // primary registered in topology. Idempotent on the name: a repeat while the
-  // tablegroup is still creating returns the existing operation.
+  // tablegroup is still creating returns the existing operation. A new
+  // tablegroup is refused with FAILED_PRECONDITION while an import (a
+  // migration from a foreign tablegroup) is unfinished, since an import copies
+  // the source's schemas into the default tablegroup only.
   rpc CreateTableGroup(multipoolermanagerdata.CreateTableGroupRequest)
       returns (multipoolermanagerdata.CreateTableGroupResponse);
 

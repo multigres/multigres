@@ -288,6 +288,84 @@ func TestTableGroupCreation(t *testing.T) {
 		require.NoError(t, dropConnection(), "the dropped tablegroup no longer holds the connection")
 	})
 
+	// An import copies the source's schemas into default only, so no managed
+	// tablegroup is created while one is unfinished.
+	t.Run("an unfinished import refuses a new managed tablegroup", func(t *testing.T) {
+		admin, err := pgx.Connect(t.Context(), fmt.Sprintf("host=127.0.0.1 port=%d user=postgres password=%s dbname=postgres sslmode=disable",
+			setup.PrimaryPgctld(t).PgPort, shardsetup.TestPostgresPassword))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = admin.Close(context.Background()) })
+		_, err = admin.Exec(t.Context(), `INSERT INTO multigres.connections (name, dsn, conninfo) VALUES
+			('import-src', 'not read', '{"host":["db.example.com"],"port":[5432],"dbname":"postgres","user":"app","password":"secret","sslmode":"require"}'),
+			('import-src-two', 'not read', '{"host":["db2.example.com"],"port":[5432],"dbname":"postgres","user":"app","password":"secret","sslmode":"require"}')`)
+		require.NoError(t, err)
+		_, err = manager.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+			Name: "import-source", Connection: "import-src",
+		})
+		require.NoError(t, err)
+		// An import reads through the foreign tablegroup's connection. EXPORTING,
+		// so the pooler does not hold serving for the migration.
+		const insertImport = `INSERT INTO multigres.migration (migration_id, migration_name, migration_phase, migration_target, connection_id)
+			SELECT $1, $2, 'EXPORTING', ROW('postgres', 'default', '0-inf')::multigres.shard_ref, connection_id
+			FROM multigres.connections WHERE name = 'import-src'`
+		_, err = admin.Exec(t.Context(), insertImport, 9001, "shop-import")
+		require.NoError(t, err)
+
+		_, err = manager.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "imported"})
+		requireCode(t, err, codes.FailedPrecondition)
+		assert.Contains(t, err.Error(), `cannot create tablegroup "imported" while import "shop-import" is unfinished`)
+		assert.Nil(t, prov.find(t, "imported"), "a rejected request leaves the catalog unchanged")
+
+		// A foreign tablegroup is still allowed.
+		_, err = manager.CreateForeignTableGroup(t.Context(), &multipoolermanagerdatapb.CreateForeignTableGroupRequest{
+			Name: "import-source-two", Connection: "import-src-two",
+		})
+		require.NoError(t, err)
+
+		// Finishing the import frees the name.
+		_, err = admin.Exec(t.Context(), `DELETE FROM multigres.migration WHERE migration_id = 9001`)
+		require.NoError(t, err)
+
+		// An import whose insert is in flight is seen: the creation waits on
+		// the connection row the insert's foreign key holds, and reads the
+		// migration once the insert commits.
+		writer, err := admin.Begin(t.Context())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = writer.Rollback(context.Background()) })
+		_, err = writer.Exec(t.Context(), insertImport, 9002, "late-import")
+		require.NoError(t, err)
+		created := make(chan error, 1)
+		go func() {
+			_, err := manager.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "imported"})
+			created <- err
+		}()
+		observer, err := pgx.Connect(t.Context(), fmt.Sprintf("host=127.0.0.1 port=%d user=postgres password=%s dbname=postgres sslmode=disable",
+			setup.PrimaryPgctld(t).PgPort, shardsetup.TestPostgresPassword))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = observer.Close(context.Background()) })
+		require.Eventually(t, func() bool {
+			var waiting bool
+			err := observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE OF c%')`).Scan(&waiting)
+			return err == nil && waiting
+		}, utils.ScaleTimeout(30*time.Second), 100*time.Millisecond, "the creation never waited on the connection")
+		require.NoError(t, writer.Commit(t.Context()))
+		select {
+		case err := <-created:
+			requireCode(t, err, codes.FailedPrecondition)
+			assert.Contains(t, err.Error(), `while import "late-import" is unfinished`)
+		case <-time.After(utils.ScaleTimeout(30 * time.Second)):
+			require.FailNow(t, "the creation kept waiting after the insert committed")
+		}
+		assert.Nil(t, prov.find(t, "imported"), "a rejected request leaves the catalog unchanged")
+
+		_, err = admin.Exec(t.Context(), `DELETE FROM multigres.migration WHERE migration_id = 9002`)
+		require.NoError(t, err)
+		resp, err := manager.CreateTableGroup(t.Context(), &multipoolermanagerdatapb.CreateTableGroupRequest{Name: "imported"})
+		require.NoError(t, err)
+		assert.False(t, resp.GetAlreadyExists())
+	})
+
 	t.Run("provisioned shards complete the creation", func(t *testing.T) {
 		require.NotNil(t, tg)
 		setup.ProvisionTableGroup(t, tg, shardsetup.DefaultPoolersPerShard)
