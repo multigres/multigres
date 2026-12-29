@@ -307,41 +307,47 @@ func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool)
 	return pos, lockedCtx, nil
 }
 
-// resolveNewRuleValues resolves the leader/cohort/durability-policy values
-// UpdateRule should write: caller-supplied values (via the builder) take
-// priority, nil retains the existing value from currentRule. Also validates
-// the resolved cohort can satisfy the resolved policy, and computes the
-// incoming PolicyWithCohort used both by propagation's finalize step (see
-// finalizeStuckProposal) and the GUC transition.
+// newRuleValues is what a rule change will write, once the fields that the caller left unset
+// have been taken from the current rule.
+type newRuleValues struct {
+	leader           *clustermetadatapb.ID
+	cohort           []*clustermetadatapb.ID
+	durabilityPolicy *clustermetadatapb.DurabilityPolicy
+	policyWithCohort consensus.PolicyWithCohort // cohort and durabilityPolicy together
+}
+
+// resolveNewRuleValues returns the values that update asks for, with those it leaves unset
+// taken from currentRule. It fails if update may not change the leader, or if the new cohort
+// can't satisfy the new durability policy.
 func resolveNewRuleValues(
 	currentRule *clustermetadatapb.ShardRule,
 	update *RuleUpdateBuilder,
 	isPromotion bool,
-) (newLeader *clustermetadatapb.ID, newCohort []*clustermetadatapb.ID, newDP *clustermetadatapb.DurabilityPolicy, incomingPWC consensus.PolicyWithCohort, err error) {
+) (newRuleValues, error) {
 	// Outside of a promotion, an existing leader can't be replaced: the current leader
 	// is the one issuing this write, and it has no way to instantaneously stop accepting
 	// transactions the moment the row changes — only a promotion (which goes through
 	// revocation/fencing on the outgoing leader first) can safely hand off leadership.
 	// Establishing the very first leader (currentRule has none yet) has no such risk and
 	// is allowed either way.
-	newLeader = currentRule.GetLeaderId()
+	newLeader := currentRule.GetLeaderId()
 	if update.leaderID != nil {
 		if !isPromotion && currentRule.GetLeaderId() != nil && !proto.Equal(update.leaderID, currentRule.GetLeaderId()) {
-			return nil, nil, nil, consensus.PolicyWithCohort{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 				"UpdateRule cannot change leader outside of a promotion: current leader %v, requested %v",
 				currentRule.GetLeaderId(), update.leaderID)
 		}
 		newLeader = update.leaderID
 	}
-	newCohort = currentRule.GetCohortMembers()
+	newCohort := currentRule.GetCohortMembers()
 	if update.cohortMembers != nil {
 		newCohort = update.cohortMembers
 	}
-	newDP = currentRule.GetDurabilityPolicy()
+	newDP := currentRule.GetDurabilityPolicy()
 	if update.durabilityPolicy != nil {
 		dp := update.durabilityPolicy
 		if dp.QuorumType == clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN || dp.RequiredCount <= 0 {
-			return nil, nil, nil, consensus.PolicyWithCohort{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
 				"durability policy has missing or invalid fields: quorum_type=%v required_count=%d",
 				dp.QuorumType, dp.RequiredCount)
 		}
@@ -352,82 +358,56 @@ func resolveNewRuleValues(
 	if len(newCohort) > 0 {
 		policy, policyErr := consensus.NewPolicyFromProto(newDP)
 		if policyErr != nil {
-			return nil, nil, nil, consensus.PolicyWithCohort{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid durability policy: %v", policyErr)
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid durability policy: %v", policyErr)
 		}
 		if achievableErr := policy.SatisfiedBy(newCohort); achievableErr != nil {
-			return nil, nil, nil, consensus.PolicyWithCohort{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "cohort cannot achieve durability policy: %v", achievableErr)
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "cohort cannot achieve durability policy: %v", achievableErr)
 		}
 	}
 
-	incomingPWC, err = consensus.NewPolicyWithCohort(newCohort, newDP)
+	policyWithCohort, err := consensus.NewPolicyWithCohort(newCohort, newDP)
 	if err != nil {
-		return nil, nil, nil, consensus.PolicyWithCohort{}, err
+		return newRuleValues{}, err
 	}
-	return newLeader, newCohort, newDP, incomingPWC, nil
+	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
 }
 
-// maybeFinalizeStuckProposal implements propagation: when current carries an
-// undecided proposal, finish deciding it exactly as it already stands — same
-// leader, cohort, and policy the proposal names — before doing anything else
-// with it. Returns current unchanged (and promoted=false) if current is
-// already decided.
+// finishStuckProposal decides the undecided proposal in current exactly as it stands: same
+// leader, cohort and policy, even if that leader may now be unreachable. If update is a
+// promotion, it promotes postgres first. The caller then makes its own change as an ordinary
+// rule change, so neither write claims that a different leader wrote it.
 //
-// Both quorum modes propagate here, differing only in which policy backs the
-// finalize commit:
-//
-//   - requireOutgoingQuorum: the "Both" policy of the previous decision and
-//     the stuck proposal. That commit's synchronous ack is the quorum
-//     proof — it can't succeed unless the position it finalizes was already
-//     durable.
-//   - skipOutgoingQuorum: the incoming (new) policy directly, the same one
-//     the ordinary (non-propagated) skipOutgoingQuorum write also uses.
-//     There's no quorum to prove here — the cert is a separate, independent
-//     safety mechanism that already covers an arbitrary transition — so
-//     there's no reason to require an ack from the old (possibly
-//     unreachable) cohort.
-//
-// Either way this keeps two concerns cleanly separated instead of conflating
-// them into one write: "finish what the stuck write already committed to"
-// (an honest historical record — decision.leader_id stays whoever the
-// proposal named, even though that leader may now be unreachable) from
-// "apply the caller's requested change" (an entirely ordinary write from a
-// clean decided baseline, handled by the rest of UpdateRule, free to change
-// leader/cohort/policy like any other rule change). Neither write ever
-// claims a different leader wrote something it didn't — the exact bug this
-// design avoids.
-func (rs *ruleStore) maybeFinalizeStuckProposal(
+// The standbys that must hold the proposal are those that satisfy:
+//   - normally, both the previous decision and the proposal, as for any rule change.
+//   - with skipOutgoingQuorum, only incoming, the policy of the caller's own change. The
+//     certificate already covers the change from the old cohort, which may be unreachable.
+func (rs *ruleStore) finishStuckProposal(
 	ctx, lockedCtx context.Context,
 	current *clustermetadatapb.PoolerPosition,
 	update *RuleUpdateBuilder,
-	incomingPWC consensus.PolicyWithCohort,
-) (*clustermetadatapb.PoolerPosition, bool, error) {
-	if consensus.IsRuleDecided(current.GetPosition()) {
-		return current, false, nil
-	}
-
+	incoming consensus.PolicyWithCohort,
+) error {
 	stuckProposal := current.GetPosition().GetProposal()
 	stuckRuleNumber := stuckProposal.GetRuleNumber()
 
 	var finalizePolicy consensus.PolicyWithCohort
 	if update.skipOutgoingQuorum {
-		finalizePolicy = incomingPWC
+		finalizePolicy = incoming
 	} else {
 		var err error
 		finalizePolicy, err = expectedSyncStandbyPolicy(current.GetPosition())
 		if err != nil {
-			return nil, false, fmt.Errorf("propagation: computing decision->proposal transition: %w", err)
+			return fmt.Errorf("propagation: computing decision->proposal transition: %w", err)
 		}
 	}
 	if err := rs.syncStandby.SetPolicy(lockedCtx, finalizePolicy); err != nil {
-		return nil, false, fmt.Errorf("propagation: pre-promote GUC: %w", err)
+		return fmt.Errorf("propagation: pre-promote GUC: %w", err)
 	}
 
-	promoted := false
 	if update.promotionHook != nil {
 		if err := update.promotionHook(lockedCtx); err != nil {
-			return nil, false, fmt.Errorf("propagation: promotion hook: %w", err)
+			return fmt.Errorf("propagation: promotion hook: %w", err)
 		}
-		promoted = true
 		// A position kept from before the promotion was read on an earlier timeline.
 		rs.quorum.forget()
 	}
@@ -437,38 +417,34 @@ func (rs *ruleStore) maybeFinalizeStuckProposal(
 	// decideProposalOnceDurable then checks what they hold. Waiting longer in that check
 	// (quorumProver.prove) might do instead, and wouldn't keep the row lock on a timeout.
 	if err := rs.writeAndAwaitQuorum(lockedCtx, stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm()); err != nil {
-		return nil, false, fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
+		return fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
 	}
 
-	decidedPos, err := rs.decideAsProposed(ctx, stuckProposal, update.coordinatorID, finalizePolicy)
-	if err != nil {
-		return nil, false, fmt.Errorf("propagation: failed to finish deciding stuck proposal: %w", err)
+	if _, err := rs.decideAsProposed(ctx, stuckProposal, update.coordinatorID, finalizePolicy); err != nil {
+		return fmt.Errorf("propagation: failed to finish deciding stuck proposal: %w", err)
 	}
-
-	return decidedPos, promoted, nil
+	return nil
 }
 
-// UpdateRule writes a new rule to current_rule and rule_history.
+// UpdateRule replaces the current rule with the one that update describes, in these steps:
 //
-// The leader_subterm is assigned as:
-//   - 0 if termNumber is greater than the current coordinator_term (new term)
-//   - current leader_subterm + 1 if termNumber equals the current coordinator_term
+//  1. Read the current rule, and check that update may replace it.
+//  2. If the current rule was left undecided, decide it (finishStuckProposal).
+//  3. Make postgres wait for standbys that satisfy both the old and the new rule. For a
+//     promotion, then promote it.
+//  4. Write the new rule as a proposal.
+//  5. Once enough standbys are seen to hold the proposal, decide it.
+//  6. Make postgres wait only for standbys that satisfy the new rule.
 //
-// Fields not set via the builder (leaderID, cohortMembers, durabilityPolicy) retain
-// their current values from current_rule.
+// Stopping partway is safe. Until step 5 the rule is at most a proposal, which a later
+// coordinator can find and finish, and it is never decided before a quorum holds it.
 //
-// GUC transition: the outgoing ("both") policy is applied before the WAL write so that
-// writes issued during the transition satisfy both the old and new replication requirements.
-// The incoming (new) policy is applied after the write commits. On a promotion the outgoing
-// GUC is applied while still a standby (before pg_promote); on a primary-side rule change
-// it is applied immediately before the write CTE.
+// Fields that update leaves unset (leader, cohort, durability policy) keep their current
+// values. The new rule number is described at nextRuleNumber.
 //
-// Returns the node's position (rule + WAL LSN) at the time of the write,
-// or nil if force mode skipped the write.
-//
-// This operation uses the remote-operation-timeout and will fail if it cannot
-// complete within that time. A timeout typically indicates that synchronous
-// replication is not functioning.
+// It returns the node's position (rule + WAL LSN) at the time of the decision, or nil if
+// force mode skipped the write. If the standbys don't acknowledge the writes in time, it
+// fails with a timeout.
 //
 // TODO: a promotion (propagated or not) that fails partway through — e.g. the
 // caller retries after a timeout — cannot currently be retried safely if
@@ -495,253 +471,133 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		return nil, nil
 	}
 
-	// Identity and timing must be supplied by the caller. ClusterIDString(nil)
-	// silently returns "" and the coordinator_id column is TEXT NOT NULL (not
-	// rejected by postgres because "" != NULL), so without these checks a nil
-	// coordinatorID would write a corrupt row instead of failing. createdAt
-	// has the same property: a zero time.Time inserts as a zero timestamp.
-	// Failing fast here also avoids leaving partial work in the caller, which
-	// often touches postgres GUCs around this write.
-	if update.coordinatorID == nil {
-		return nil, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
-			"UpdateRule requires a non-nil coordinator_id")
-	}
-	if update.createdAt.IsZero() {
-		return nil, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
-			"UpdateRule requires a non-zero created_at")
+	if err := update.validate(); err != nil {
+		return nil, err
 	}
 
 	isPromotion := update.promotionHook != nil
 
-	// Read the current rule to establish the CAS baseline and drain any in-flight
-	// rule writes from a previous action lock holder.
+	// This also waits out any rule write left over from a previous action lock holder.
 	current, lockedCtx, err := rs.readCurrentRuleLocked(ctx, isPromotion)
 	if err != nil {
 		return nil, err
 	}
+	stuck := !consensus.IsRuleDecided(current.GetPosition())
 
-	// A write with no independent safety backing (no cert, not a promotion)
-	// has no way to know whether an existing undecided proposal reflects
-	// durable, quorum-verified work — silently overwriting it could discard
-	// something a later coordinator needed to discover and recover from, so
-	// it fails closed here. Past this guard, at least one of skipOutgoingQuorum
-	// (externally-certified) or isPromotion (ordinary automatic failover) is
-	// always true — see finalizeStuckProposal below.
-	if !consensus.IsRuleDecided(current.GetPosition()) && !update.skipOutgoingQuorum && !isPromotion {
+	// A quorum may already hold the stuck proposal, so overwriting it could lose a rule that
+	// took effect. Only a promotion or an externally certified change may finish it here.
+	if stuck && !update.skipOutgoingQuorum && !isPromotion {
 		return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 			"current rule has an undecided proposal; propagation is not yet supported")
 	}
 
-	// currentRule/currentTerm/currentSubterm reflect the position as read,
-	// undecided or not: propagation below never changes a proposal's own
-	// content (leader/cohort/policy/rule number), only whether it's marked
-	// decided — so resolving values against the pre-finalize read here gives
-	// the same answer as resolving them post-finalize would.
+	// This stays accurate if the rule is stuck, because finishing it only marks it decided.
 	currentRule := consensus.PossiblyUndecidedRule(current.GetPosition())
-	currentTerm := currentRule.GetRuleNumber().GetCoordinatorTerm()
-	currentSubterm := currentRule.GetRuleNumber().GetLeaderSubterm()
-
-	// Optional explicit CAS: verify the caller's expected version matches what we read.
-	if update.previousRule != nil {
-		if currentTerm != update.previousRule.coordinatorTerm || currentSubterm != update.previousRule.leaderSubterm {
-			return nil, errRuleConflict
-		}
+	currentNumber := ruleNumber{currentRule.GetRuleNumber().GetCoordinatorTerm(), currentRule.GetRuleNumber().GetLeaderSubterm()}
+	newNumber, err := nextRuleNumber(currentNumber, update)
+	if err != nil {
+		return nil, err
 	}
-
-	// Compute the next leader_subterm.
-	var nextSubterm int64
-	if update.termNumber > currentTerm {
-		nextSubterm = 0
-	} else if update.termNumber < currentTerm {
-		return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL,
-			"rule update rejected for term %d: current rule is at term %d",
-			update.termNumber, currentTerm)
-	} else {
-		nextSubterm = currentSubterm + 1
-	}
-
-	newLeader, newCohort, newDP, incomingPWC, err := resolveNewRuleValues(currentRule, update, isPromotion)
+	values, err := resolveNewRuleValues(currentRule, update, isPromotion)
 	if err != nil {
 		return nil, err
 	}
 
-	// Propagation: whenever the read position is undecided, finish deciding
-	// it exactly as it already stands — same leader, cohort, and policy the
-	// proposal names — before doing anything else with it. See
-	// maybeFinalizeStuckProposal's doc comment for the full design rationale.
-	// promoted tracks whether promotionHook already ran there, so the
-	// ordinary isPromotion branch further below doesn't call it a second
-	// time — pg_promote() only needs to happen once before either write.
-	// The returned position isn't needed here: currentRule/currentTerm/
-	// currentSubterm above already reflect it (finalize never changes a
-	// proposal's own content, only whether it's marked decided).
-	_, promoted, err := rs.maybeFinalizeStuckProposal(ctx, lockedCtx, current, update, incomingPWC)
-	if err != nil {
-		return nil, err
-	}
-
-	// Compute the GUC transition. The Both policy satisfies the old and new durability
-	// requirements simultaneously and is applied before the WAL write. The Incoming
-	// (new) policy is applied after the write commits.
-	var transition *consensus.PolicyTransition
-	if update.skipOutgoingQuorum {
-		// Skip BuildPolicyTransition and apply the incoming cohort directly.
-		// Used when the outgoing cohort is empty (bootstrap) or the coordinator
-		// has already verified the transition is safe.
-		transition = &consensus.PolicyTransition{Both: incomingPWC, Incoming: incomingPWC}
-	} else {
-		outgoingPWC, err := consensus.NewPolicyWithCohort(currentRule.GetCohortMembers(), currentRule.GetDurabilityPolicy())
-		if err != nil {
+	if stuck {
+		if err := rs.finishStuckProposal(ctx, lockedCtx, current, update, values.policyWithCohort); err != nil {
 			return nil, err
 		}
-		transition, err = consensus.BuildPolicyTransition(outgoingPWC, incomingPWC)
-		if err != nil {
-			return nil, fmt.Errorf("compute GUC transition: %w", err)
-		}
 	}
 
-	// Convert values to SQL parameters.
-	var newLeaderStr string
-	if newLeader != nil {
-		pid, err := NewReplicaID(newLeader)
-		if err != nil {
-			return nil, mterrors.Wrap(err, "invalid leader ID")
-		}
-		newLeaderStr = pid.appName
-	}
-
-	cohortPIDs, err := ToReplicaIDs(newCohort)
+	transition, err := policyTransition(currentRule, values.policyWithCohort, update.skipOutgoingQuorum)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "invalid cohort member ID")
+		return nil, err
 	}
-	newCohortParam := ReplicaIDsToAppNames(cohortPIDs)
-	if newCohortParam == nil {
-		newCohortParam = []string{}
-	}
-
-	var acceptedParam []string
-	if len(update.acceptedMembers) > 0 {
-		pids, err := ToReplicaIDs(update.acceptedMembers)
-		if err != nil {
-			return nil, mterrors.Wrap(err, "invalid accepted member ID")
-		}
-		acceptedParam = ReplicaIDsToAppNames(pids)
+	params, err := newRuleProposalWriteParams(update, currentNumber, newNumber, values)
+	if err != nil {
+		return nil, err
 	}
 
-	coordinatorIDStr := topoclient.ClusterIDString(update.coordinatorID)
-	// newDP is always non-nil: UpdateRule falls back to the current rule's policy when
-	// the caller omits WithDurabilityPolicy(), so these values are always present.
-	dpName := newDP.PolicyName
-	dpQuorumType := newDP.QuorumType.String()
-	dpRequiredCount := int64(newDP.RequiredCount)
-
-	// Apply the transition GUC before writing the rule. The transition (Both) policy
-	// satisfies both old and new durability requirements simultaneously.
-	// Promotion path: set GUC while still a standby, then call pg_promote().
-	// Primary path: set GUC immediately before the write CTE.
+	// Before promoting, so that postgres never accepts writes under a weaker policy.
+	stage := "pre-write"
 	if isPromotion {
-		if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Both); err != nil {
-			return nil, fmt.Errorf("pre-promote GUC: %w", err)
-		}
-		// promoted means propagation's finalize step above already ran
-		// promotionHook (pg_promote only needs to happen once).
-		if !promoted {
-			if err := update.promotionHook(lockedCtx); err != nil {
-				return nil, fmt.Errorf("promotion hook: %w", err)
-			}
-		}
-	} else {
-		if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Both); err != nil {
-			return nil, fmt.Errorf("pre-write GUC: %w", err)
+		stage = "pre-promote"
+	}
+	if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Both); err != nil {
+		return nil, fmt.Errorf("%s GUC: %w", stage, err)
+	}
+	if isPromotion && !stuck { // finishStuckProposal has already promoted it
+		if err := update.promotionHook(lockedCtx); err != nil {
+			return nil, fmt.Errorf("promotion hook: %w", err)
 		}
 	}
 
-	// Write the rule. This write blocks until a sync-standby WAL ack arrives.
-	// For promotions the ack only arrives after the full SetPrimary round-trip
-	// (Recruit clears all replication; standbys reconnect only after SetPrimary,
-	// including optional pg_rewind). For primary-side cohort changes standbys are
-	// already streaming and the ack is nearly immediate. RuleWriteTimeout covers
-	// both cases.
-	//
-	// Propose: write the proposal, not the decision. Writing the proposal first
-	// means a crash or a context timeout between this commit and the finalize
-	// step below leaves a durably observable trace (Position.Proposal, and a
-	// decided=false rule_history row) instead of the change being silently
-	// lost or a fresh coordinator having no record of it to discover and
-	// recover from.
-	// writeRuleProposal caches the resulting position itself, so its return
-	// value isn't needed here.
-	proposeEvent := eventlog.ConsensusRulePropose{
-		Rule: consensus.FormatRuleNumber(&clustermetadatapb.RuleNumber{
-			CoordinatorTerm: update.termNumber,
-			LeaderSubterm:   nextSubterm,
-		}),
+	if err := rs.proposeRule(ctx, params); err != nil {
+		return nil, err
 	}
-	eventlog.Emit(ctx, rs.logger, eventlog.Started, proposeEvent)
-	_, writeErr := rs.writeRuleProposal(ctx, ruleProposalWriteParams{
-		casTerm:          currentTerm,
-		casSubterm:       currentSubterm,
-		newTerm:          update.termNumber,
-		newSubterm:       nextSubterm,
-		newLeaderStr:     newLeaderStr,
-		newCohort:        newCohortParam,
-		dpName:           dpName,
-		dpQuorumType:     dpQuorumType,
-		dpRequiredCount:  dpRequiredCount,
-		createdAt:        update.createdAt,
-		eventType:        update.eventType,
-		walPosition:      update.walPosition,
-		operation:        update.operation,
-		reason:           update.reason,
-		acceptedMembers:  acceptedParam,
-		coordinatorIDStr: coordinatorIDStr,
-		isPromotion:      isPromotion,
-	})
-	if writeErr != nil {
-		eventlog.Emit(ctx, rs.logger, eventlog.Failed, proposeEvent, "error", writeErr)
-		return nil, writeErr
-	}
-	eventlog.Emit(ctx, rs.logger, eventlog.Success, proposeEvent)
 
-	// Finalize: promote the just-written proposal to decision.
-	//
-	// TODO: apply transition.Incoming before this finalize, not after. Once the proposal is
+	// TODO: apply transition.Incoming before deciding, not after. Once the proposal is
 	// durable under the combined policy, the decision only needs the incoming cohort's acks;
 	// an outgoing member that holds just the proposal makes multiorch push it forward and find
-	// the decided rule on the incoming side. That would also let freshenQuorumProof wait on
+	// the decided rule on the incoming side. That would also let quorumProver.refresh wait on
 	// the incoming cohort alone. Needs a safety review of how recruit and
 	// propagation treat an undecided proposal on the outgoing cohort.
-	pos, err := rs.decideProposalOnceDurable(ctx, update.termNumber, nextSubterm, coordinatorIDStr, update.createdAt,
+	pos, err := rs.decideProposalOnceDurable(ctx, newNumber.coordinatorTerm, newNumber.leaderSubterm, params.coordinatorIDStr, update.createdAt,
 		transition.Both)
 	if err != nil {
 		return nil, err
 	}
 
-	// Apply the incoming (new) GUC after the write commits.
 	if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Incoming); err != nil {
 		return nil, fmt.Errorf("post-write GUC: %w", err)
 	}
-
 	return pos, nil
 }
 
-// decideProposalOnceDurable waits until the proposal is durable (quorumProver.prove),
-// then promotes the current_rule row's proposal_* columns to decision_*, clears
-// proposal_*, and flips the matching rule_history row (keyed by
-// expectedTerm/expectedSubterm) from decided=false to decided=true. It is
-// the finalize step of every rule write: UpdateRule calls it immediately
-// after writing the matching proposal in the propose step, passing
-// coordinatorIDStr/createdAt as that same propose write's own fields.
-// decideAsProposed also calls it, for a stuck proposal: there createdAt is the
-// proposal's own, and coordinatorIDStr names whoever is now finishing it.
+// policyTransition returns the policies to write the new rule under. Both satisfies the old
+// and new durability requirements at once and applies until the rule is decided; Incoming
+// applies after. With skipOutgoing the outgoing cohort is empty (bootstrap) or the
+// coordinator has already verified that the change is safe, so both are the new policy.
+func policyTransition(currentRule *clustermetadatapb.ShardRule, incoming consensus.PolicyWithCohort, skipOutgoing bool) (*consensus.PolicyTransition, error) {
+	if skipOutgoing {
+		return &consensus.PolicyTransition{Both: incoming, Incoming: incoming}, nil
+	}
+	outgoing, err := consensus.NewPolicyWithCohort(currentRule.GetCohortMembers(), currentRule.GetDurabilityPolicy())
+	if err != nil {
+		return nil, err
+	}
+	transition, err := consensus.BuildPolicyTransition(outgoing, incoming)
+	if err != nil {
+		return nil, fmt.Errorf("compute GUC transition: %w", err)
+	}
+	return transition, nil
+}
+
+// proposeRule writes the proposal (see writeRuleProposal) and logs the attempt as an event.
+func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWriteParams) error {
+	event := eventlog.ConsensusRulePropose{
+		Rule: consensus.FormatRuleNumber(&clustermetadatapb.RuleNumber{
+			CoordinatorTerm: params.newTerm,
+			LeaderSubterm:   params.newSubterm,
+		}),
+	}
+	eventlog.Emit(ctx, rs.logger, eventlog.Started, event)
+	if err := rs.writeRuleProposal(ctx, params); err != nil {
+		eventlog.Emit(ctx, rs.logger, eventlog.Failed, event, "error", err)
+		return err
+	}
+	eventlog.Emit(ctx, rs.logger, eventlog.Success, event)
+	return nil
+}
+
+// decideProposalOnceDurable waits until the proposal is durable (quorumProver.prove), then
+// decides it (writeRuleDecision). It is the last step of every rule write: UpdateRule calls it
+// immediately after writing the matching proposal, passing coordinatorIDStr/createdAt as that
+// same write's own fields. decideAsProposed also calls it, for a stuck proposal: there
+// createdAt is the proposal's own, and coordinatorIDStr names whoever is now finishing it.
 //
 // policy is the one the proposal's WAL must satisfy. The proposal is not decided unless
 // the standbys are seen to hold that WAL.
-//
-// The CAS key is the proposal itself (expectedTerm/expectedSubterm), not the
-// prior decision: by the time this is called the proposal is the source of
-// truth for what's being decided, and matching it also guards against a
-// concurrent writer having raced in since the proposal was written.
 func (rs *ruleStore) decideProposalOnceDurable(
 	ctx context.Context,
 	expectedTerm, expectedSubterm int64,
@@ -759,118 +615,7 @@ func (rs *ruleStore) decideProposalOnceDurable(
 		rs.onProposalAcked(ctx, proof.lsn, proof.readAt)
 	}
 
-	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
-	defer cancel()
-
-	result, err := rs.queryService.QueryAdminArgs(execCtx, `
-		WITH
-		  params AS (
-		    SELECT $1::bytea       AS shard_id,
-		           $2::bigint      AS expected_term,
-		           $3::bigint      AS expected_subterm,
-		           $4::text        AS new_coordinator_id,
-		           $5::timestamptz AS created_at
-		  ),
-		  locked AS (
-		    -- NOWAIT returns an error immediately if another transaction holds the row lock
-		    -- rather than blocking; callers that see an error should retry.
-		    -- CAS: only proceed if the pending proposal is exactly the one we expect.
-		    SELECT current_rule.shard_id
-		    FROM multigres.current_rule, params
-		    WHERE current_rule.shard_id     = params.shard_id
-		      AND proposal_coordinator_term = params.expected_term
-		      AND proposal_leader_subterm   = params.expected_subterm
-		    FOR UPDATE NOWAIT
-		  ),
-		  updated AS (
-		    UPDATE multigres.current_rule
-		    SET decision_coordinator_term        = proposal_coordinator_term,
-		        decision_leader_subterm          = proposal_leader_subterm,
-		        leader_id                        = proposal_leader_id,
-		        coordinator_id                   = params.new_coordinator_id,
-		        cohort_members                   = proposal_cohort_members,
-		        durability_policy_name           = proposal_durability_policy_name,
-		        durability_quorum_type           = proposal_durability_quorum_type,
-		        durability_required_count        = proposal_durability_required_count,
-		        created_at                       = params.created_at,
-		        proposal_coordinator_term          = NULL,
-		        proposal_leader_subterm            = NULL,
-		        proposal_leader_id                 = NULL,
-		        proposal_cohort_members            = NULL,
-		        proposal_durability_policy_name    = NULL,
-		        proposal_durability_quorum_type    = NULL,
-		        proposal_durability_required_count = NULL,
-		        proposal_created_at                = NULL
-		    FROM locked, params
-		    WHERE current_rule.shard_id = params.shard_id
-		    RETURNING decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members,
-		              durability_policy_name, durability_quorum_type, durability_required_count,
-		              params.created_at
-		  ),
-		  history_updated AS (
-		    UPDATE multigres.rule_history
-		    SET decided = true
-		    FROM params
-		    WHERE rule_history.coordinator_term = params.expected_term
-		      AND rule_history.leader_subterm   = params.expected_subterm
-		    RETURNING coordinator_term
-		  )
-		-- Cross-joining history_updated ensures a missing history row (a bug) also
-		-- returns zero rows here, causing the caller to surface an error rather than
-		-- silently succeeding.
-		SELECT updated.decision_coordinator_term, updated.decision_leader_subterm,
-		       updated.leader_id, updated.coordinator_id, updated.cohort_members,
-		       updated.durability_policy_name, updated.durability_quorum_type,
-		       updated.durability_required_count,
-		       updated.created_at,
-		       CASE
-		         WHEN pg_is_in_recovery()
-		           THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)
-		         ELSE pg_current_wal_lsn()
-		       END::text AS current_lsn
-		FROM updated, history_updated`,
-		[]byte("0"), // shard_id
-		expectedTerm,
-		expectedSubterm,
-		coordinatorIDStr,
-		createdAt,
-	)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to promote rule proposal to decision")
-	}
-
-	// Zero rows means either the CAS check failed (the expected proposal is no
-	// longer there — a concurrent writer raced in) or the shard row is missing
-	// (should never happen after initialisation).
-	if len(result.StructuredRows()) == 0 {
-		return nil, errRuleConflict
-	}
-
-	var decision unvalidatedRuleRow
-	var coordinatorIDStrResult string
-	var lsn string
-	if err := executor.ScanSingleRow(result,
-		&decision.coordinatorTerm,
-		&decision.leaderSubterm,
-		&decision.leaderIDStr,
-		&coordinatorIDStrResult,
-		&decision.cohortNames,
-		&decision.durabilityPolicyName,
-		&decision.durabilityQuorumType,
-		&decision.durabilityRequiredCount,
-		&decision.createdAt,
-		&lsn,
-	); err != nil {
-		return nil, mterrors.Wrap(err, "failed to scan written rule position")
-	}
-
-	// Marking a decision always clears the proposal it came from.
-	pos, err := buildPoolerPosition(decision, coordinatorIDStrResult, unvalidatedRuleRow{}, lsn)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to parse written rule position")
-	}
-	rs.cacheRuleObservation(pos)
-	return pos, nil
+	return rs.writeRuleDecision(ctx, expectedTerm, expectedSubterm, coordinatorIDStr, createdAt)
 }
 
 // priorRuleWritesDrainedKey is a context key proving that any in-flight rule

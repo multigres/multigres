@@ -43,7 +43,7 @@ import (
 // The initial row is written at RuleNumber{0,1} rather than the zero value
 // {0,0}: proto3 cannot distinguish an unset ShardRule from one explicitly
 // written with all-zero fields, so {0,0} is reserved codebase-wide as the
-// "no rule recorded" sentinel (see ruleNumberIsZero) and must never be a
+// "no rule recorded" sentinel (see ruleNumberIsUnset) and must never be a
 // real rule number. {0,1} means "no leader has been elected yet" while still
 // being an unambiguous, real rule. policy is written into the initial row so
 // all subsequent rule reads have a non-nil DurabilityPolicy; operations that
@@ -113,8 +113,7 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 	// and proposal fields simultaneously, since it's one row per rule number whose lifecycle is
 	// tracked by decided instead of by which column group is populated. decided starts false
 	// when a proposal is first written and is later UPDATEd to true once confirmed, rather than
-	// getting a second row — that's Step 3's two-phase write; every write today still inserts
-	// decided=true directly, since there is no proposal phase yet.
+	// getting a second row.
 	if _, err := rs.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.rule_history (
 		coordinator_term          BIGINT NOT NULL,
 		leader_subterm            BIGINT NOT NULL,
@@ -274,6 +273,57 @@ type ruleProposalWriteParams struct {
 	isPromotion         bool
 }
 
+// newRuleProposalWriteParams converts a rule change to SQL parameters. The write replaces the
+// rule numbered current, which must still be the decision by then.
+func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next ruleNumber, values newRuleValues) (ruleProposalWriteParams, error) {
+	var leaderStr string
+	if values.leader != nil {
+		pid, err := NewReplicaID(values.leader)
+		if err != nil {
+			return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid leader ID")
+		}
+		leaderStr = pid.appName
+	}
+
+	cohortPIDs, err := ToReplicaIDs(values.cohort)
+	if err != nil {
+		return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid cohort member ID")
+	}
+	cohort := ReplicaIDsToAppNames(cohortPIDs)
+	if cohort == nil {
+		cohort = []string{}
+	}
+
+	var accepted []string
+	if len(update.acceptedMembers) > 0 {
+		pids, err := ToReplicaIDs(update.acceptedMembers)
+		if err != nil {
+			return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid accepted member ID")
+		}
+		accepted = ReplicaIDsToAppNames(pids)
+	}
+
+	return ruleProposalWriteParams{
+		casTerm:          current.coordinatorTerm,
+		casSubterm:       current.leaderSubterm,
+		newTerm:          next.coordinatorTerm,
+		newSubterm:       next.leaderSubterm,
+		newLeaderStr:     leaderStr,
+		newCohort:        cohort,
+		dpName:           values.durabilityPolicy.PolicyName,
+		dpQuorumType:     values.durabilityPolicy.QuorumType.String(),
+		dpRequiredCount:  int64(values.durabilityPolicy.RequiredCount),
+		createdAt:        update.createdAt,
+		eventType:        update.eventType,
+		walPosition:      update.walPosition,
+		operation:        update.operation,
+		reason:           update.reason,
+		acceptedMembers:  accepted,
+		coordinatorIDStr: topoclient.ClusterIDString(update.coordinatorID),
+		isPromotion:      update.promotionHook != nil,
+	}, nil
+}
+
 // writeRuleProposal performs the propose step of a rule write: it writes the
 // proposal (not the decision) to current_rule and inserts the matching
 // decided=false rule_history row. Writing the proposal first means a crash
@@ -288,7 +338,7 @@ type ruleProposalWriteParams struct {
 // replication; standbys reconnect only after SetPrimary, including optional
 // pg_rewind). For primary-side cohort changes standbys are already streaming
 // and the ack is nearly immediate. RuleWriteTimeout covers both cases.
-func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteParams) (*clustermetadatapb.PoolerPosition, error) {
+func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteParams) error {
 	rs.quorum.forget()
 
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
@@ -416,13 +466,13 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		p.coordinatorIDStr,
 	)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to write rule proposal")
+		return mterrors.Wrap(err, "failed to write rule proposal")
 	}
 
 	// Zero rows means either the CAS check failed (concurrent write between our read
 	// and write) or the shard row is missing (should never happen after initialisation).
 	if len(result.StructuredRows()) == 0 {
-		return nil, errRuleConflict
+		return errRuleConflict
 	}
 
 	var proposalWriteDecision, proposalWriteProposal unvalidatedRuleRow
@@ -447,19 +497,147 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		&proposalWriteProposal.createdAt,
 		&proposalWriteLSN,
 	); err != nil {
-		return nil, mterrors.Wrap(err, "failed to scan written rule proposal")
+		return mterrors.Wrap(err, "failed to scan written rule proposal")
 	}
 
 	pos, err := buildPoolerPosition(
 		proposalWriteDecision, proposalWriteCoordinatorIDStr, proposalWriteProposal, proposalWriteLSN,
 	)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to parse proposal row into memory")
+		return mterrors.Wrap(err, "failed to parse proposal row into memory")
 	}
 
 	// Cache immediately: it's now durable (this write blocked on the
 	// sync-standby ack), so a reader must be able to observe it even if this
 	// process dies before the finalize step runs.
+	rs.cacheRuleObservation(pos)
+	return nil
+}
+
+// writeRuleDecision promotes the current_rule row's proposal_* columns to decision_*, clears
+// proposal_*, and flips the matching rule_history row (keyed by expectedTerm/expectedSubterm)
+// from decided=false to decided=true. The caller must have proved that the proposal is durable.
+//
+// The CAS key is the proposal itself (expectedTerm/expectedSubterm), not the
+// prior decision: by the time this is called the proposal is the source of
+// truth for what's being decided, and matching it also guards against a
+// concurrent writer having raced in since the proposal was written.
+func (rs *ruleStore) writeRuleDecision(
+	ctx context.Context,
+	expectedTerm, expectedSubterm int64,
+	coordinatorIDStr string,
+	createdAt time.Time,
+) (*clustermetadatapb.PoolerPosition, error) {
+	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
+	defer cancel()
+
+	result, err := rs.queryService.QueryAdminArgs(execCtx, `
+		WITH
+		  params AS (
+		    SELECT $1::bytea       AS shard_id,
+		           $2::bigint      AS expected_term,
+		           $3::bigint      AS expected_subterm,
+		           $4::text        AS new_coordinator_id,
+		           $5::timestamptz AS created_at
+		  ),
+		  locked AS (
+		    -- NOWAIT returns an error immediately if another transaction holds the row lock
+		    -- rather than blocking; callers that see an error should retry.
+		    -- CAS: only proceed if the pending proposal is exactly the one we expect.
+		    SELECT current_rule.shard_id
+		    FROM multigres.current_rule, params
+		    WHERE current_rule.shard_id     = params.shard_id
+		      AND proposal_coordinator_term = params.expected_term
+		      AND proposal_leader_subterm   = params.expected_subterm
+		    FOR UPDATE NOWAIT
+		  ),
+		  updated AS (
+		    UPDATE multigres.current_rule
+		    SET decision_coordinator_term        = proposal_coordinator_term,
+		        decision_leader_subterm          = proposal_leader_subterm,
+		        leader_id                        = proposal_leader_id,
+		        coordinator_id                   = params.new_coordinator_id,
+		        cohort_members                   = proposal_cohort_members,
+		        durability_policy_name           = proposal_durability_policy_name,
+		        durability_quorum_type           = proposal_durability_quorum_type,
+		        durability_required_count        = proposal_durability_required_count,
+		        created_at                       = params.created_at,
+		        proposal_coordinator_term          = NULL,
+		        proposal_leader_subterm            = NULL,
+		        proposal_leader_id                 = NULL,
+		        proposal_cohort_members            = NULL,
+		        proposal_durability_policy_name    = NULL,
+		        proposal_durability_quorum_type    = NULL,
+		        proposal_durability_required_count = NULL,
+		        proposal_created_at                = NULL
+		    FROM locked, params
+		    WHERE current_rule.shard_id = params.shard_id
+		    RETURNING decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members,
+		              durability_policy_name, durability_quorum_type, durability_required_count,
+		              params.created_at
+		  ),
+		  history_updated AS (
+		    UPDATE multigres.rule_history
+		    SET decided = true
+		    FROM params
+		    WHERE rule_history.coordinator_term = params.expected_term
+		      AND rule_history.leader_subterm   = params.expected_subterm
+		    RETURNING coordinator_term
+		  )
+		-- Cross-joining history_updated ensures a missing history row (a bug) also
+		-- returns zero rows here, causing the caller to surface an error rather than
+		-- silently succeeding.
+		SELECT updated.decision_coordinator_term, updated.decision_leader_subterm,
+		       updated.leader_id, updated.coordinator_id, updated.cohort_members,
+		       updated.durability_policy_name, updated.durability_quorum_type,
+		       updated.durability_required_count,
+		       updated.created_at,
+		       CASE
+		         WHEN pg_is_in_recovery()
+		           THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)
+		         ELSE pg_current_wal_lsn()
+		       END::text AS current_lsn
+		FROM updated, history_updated`,
+		[]byte("0"), // shard_id
+		expectedTerm,
+		expectedSubterm,
+		coordinatorIDStr,
+		createdAt,
+	)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to promote rule proposal to decision")
+	}
+
+	// Zero rows means either the CAS check failed (the expected proposal is no
+	// longer there — a concurrent writer raced in) or the shard row is missing
+	// (should never happen after initialisation).
+	if len(result.StructuredRows()) == 0 {
+		return nil, errRuleConflict
+	}
+
+	var decision unvalidatedRuleRow
+	var coordinatorIDStrResult string
+	var lsn string
+	if err := executor.ScanSingleRow(result,
+		&decision.coordinatorTerm,
+		&decision.leaderSubterm,
+		&decision.leaderIDStr,
+		&coordinatorIDStrResult,
+		&decision.cohortNames,
+		&decision.durabilityPolicyName,
+		&decision.durabilityQuorumType,
+		&decision.durabilityRequiredCount,
+		&decision.createdAt,
+		&lsn,
+	); err != nil {
+		return nil, mterrors.Wrap(err, "failed to scan written rule position")
+	}
+
+	// Marking a decision always clears the proposal it came from.
+	pos, err := buildPoolerPosition(decision, coordinatorIDStrResult, unvalidatedRuleRow{}, lsn)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to parse written rule position")
+	}
 	rs.cacheRuleObservation(pos)
 	return pos, nil
 }

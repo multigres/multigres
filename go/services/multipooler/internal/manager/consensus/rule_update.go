@@ -18,7 +18,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 )
 
 // ruleNumber identifies a specific rule version by coordinator term and subterm.
@@ -151,4 +153,38 @@ func (b *RuleUpdateBuilder) WithSkipOutgoingQuorum() *RuleUpdateBuilder {
 func (b *RuleUpdateBuilder) WithPreviousRule(coordinatorTerm, leaderSubterm int64) *RuleUpdateBuilder {
 	b.previousRule = &ruleNumber{coordinatorTerm: coordinatorTerm, leaderSubterm: leaderSubterm}
 	return b
+}
+
+// validate checks that the caller supplied who made the change and when. Without this, a nil
+// coordinatorID would be written as "", which NOT NULL accepts, and a zero createdAt as a
+// zero timestamp.
+func (b *RuleUpdateBuilder) validate() error {
+	if b.coordinatorID == nil {
+		return mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
+			"UpdateRule requires a non-nil coordinator_id")
+	}
+	if b.createdAt.IsZero() {
+		return mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT,
+			"UpdateRule requires a non-zero created_at")
+	}
+	return nil
+}
+
+// nextRuleNumber returns the number of the rule that update makes out of current: the next
+// subterm in the same term, or subterm 0 in a newer one. It fails if WithPreviousRule named
+// another rule than current, or if current's term is already newer.
+func nextRuleNumber(current ruleNumber, update *RuleUpdateBuilder) (ruleNumber, error) {
+	if update.previousRule != nil && current != *update.previousRule {
+		return ruleNumber{}, errRuleConflict
+	}
+	switch {
+	case update.termNumber > current.coordinatorTerm:
+		return ruleNumber{update.termNumber, 0}, nil
+	case update.termNumber < current.coordinatorTerm:
+		return ruleNumber{}, mterrors.Errorf(mtrpcpb.Code_INTERNAL,
+			"rule update rejected for term %d: current rule is at term %d",
+			update.termNumber, current.coordinatorTerm)
+	default:
+		return ruleNumber{current.coordinatorTerm, current.leaderSubterm + 1}, nil
+	}
 }
