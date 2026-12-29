@@ -842,6 +842,8 @@ func (rs *ruleStore) maybeFinalizeStuckProposal(
 			return nil, false, fmt.Errorf("propagation: promotion hook: %w", err)
 		}
 		promoted = true
+		// A position kept from before the promotion was read on an earlier timeline.
+		rs.forgetPositionPastProposal()
 	}
 
 	// After a promotion, standbys reconnect only once they get SetPrimary. Writing a proposal
