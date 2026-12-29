@@ -48,17 +48,17 @@ func (f *fakeCohortRuleStore) CachedPosition() *clustermetadatapb.PoolerPosition
 	return f.pos
 }
 
-func (f *fakeCohortRuleStore) HasInconsistentGUC(context.Context) bool { return false }
+func (f *fakeCohortRuleStore) StandbyPolicyNeedsUpdate(context.Context) bool { return false }
 
-func (f *fakeCohortRuleStore) ReconcileGUC(context.Context, bool) error { return nil }
+func (f *fakeCohortRuleStore) ReapplyStandbyPolicy(context.Context, bool) error { return nil }
 
 func (f *fakeCohortRuleStore) CheckProposalDurable(context.Context) error { return nil }
 
-func (f *fakeCohortRuleStore) CheckFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
+func (f *fakeCohortRuleStore) CheckQuorumFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
 	return nil
 }
 
-func (f *fakeCohortRuleStore) DecideStuckProposal(context.Context) error { return nil }
+func (f *fakeCohortRuleStore) DecideOwnStuckProposal(context.Context) error { return nil }
 
 func (f *fakeCohortRuleStore) ClearSyncStandby(context.Context) error { return nil }
 

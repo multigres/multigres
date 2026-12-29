@@ -35,6 +35,30 @@ import (
 	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
+// How a rule is stored and changed
+//
+// A shard's rule says who leads it, which poolers are in its cohort, and how many of them must
+// hold a write before it counts as durable (the durability policy). Its number is a term and a
+// subterm, and a higher number wins. The rule lives in one row of multigres.current_rule, so
+// standbys receive it like any other write.
+//
+// A rule changes in two writes, both made by the shard's leader:
+//
+//  1. Propose: write the new rule next to the current one. It is now undecided.
+//  2. Decide: once enough poolers are seen to hold the proposal (quorumProver), make it the
+//     current rule.
+//
+// If the second write never happens, the proposal is stuck. A quorum may already hold it, so
+// it must be decided as it stands, not discarded. The leader that wrote it does that
+// (DecideOwnStuckProposal), or else the next one does while it takes over (UpdateRule).
+//
+// The standby policy is what postgres waits for on each COMMIT: synchronous_standby_names and
+// synchronous_commit. It follows the rule. During a change it covers both the old rule and the
+// new one.
+//
+// See docs/ha/rule-change.md and docs/ha/propagation.md for the whole protocol. The statements
+// themselves are in rule_sql.go.
+
 // RuleStorer is the interface for reading and writing the current shard rule.
 // *ruleStore implements this; tests use fakeRuleStore.
 type RuleStorer interface {
@@ -54,32 +78,29 @@ type RuleStorer interface {
 	// cached yet (e.g. before the first ObservePosition or UpdateRule call).
 	CachedPosition() *clustermetadatapb.PoolerPosition
 
-	// HasInconsistentGUC returns true if the cached rule's policy would produce
-	// different GUC strings than what postgres currently has. Safe to call
-	// without the action lock.
-	HasInconsistentGUC(ctx context.Context) bool
+	// StandbyPolicyNeedsUpdate reports whether postgres waits for other standbys than the
+	// cached rule requires. Safe to call without the action lock.
+	StandbyPolicyNeedsUpdate(ctx context.Context) bool
 
-	// ReconcileGUC re-reads the current rule (under SELECT FOR UPDATE when
-	// inRecovery is false) and re-applies the GUC if needed. Requires the
-	// action lock.
-	ReconcileGUC(ctx context.Context, inRecovery bool) error
+	// ReapplyStandbyPolicy re-reads the current rule and makes postgres wait for the standbys
+	// it requires. Requires the action lock.
+	ReapplyStandbyPolicy(ctx context.Context, inRecovery bool) error
 
-	// CheckProposalDurable returns nil if a quorum holds the WAL of the outstanding
+	// CheckProposalDurable returns nil if a quorum holds the WAL of the undecided
 	// proposal, or if the rule is already decided, and otherwise an error saying what is
 	// missing. It looks once and does not wait. The first look can fail only because the
 	// standbys are a moment behind, so ask again. Only meaningful on the primary that wrote
 	// the proposal. Safe to call without the action lock.
 	CheckProposalDurable(ctx context.Context) error
 
-	// DecideStuckProposal decides the current proposal exactly as it stands, if a
-	// quorum holds its WAL, waiting for one for up to proposalFlushTimeout. It does
-	// nothing if the rule is already decided.
-	// Requires the action lock, and that this primary leads the proposed rule.
-	DecideStuckProposal(ctx context.Context) error
+	// DecideOwnStuckProposal decides the current proposal exactly as it stands, once a quorum
+	// holds its WAL. It waits only briefly for that. It does nothing if the rule is already
+	// decided. Requires the action lock, and that this primary leads the proposed rule.
+	DecideOwnStuckProposal(ctx context.Context) error
 
-	// CheckFlushed is SyncStandbyManager.CheckFlushed. Only meaningful on a primary.
+	// CheckQuorumFlushed is SyncStandbyManager.CheckQuorumFlushed. Only meaningful on a primary.
 	// Safe to call without the action lock.
-	CheckFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error
+	CheckQuorumFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error
 
 	// ClearSyncStandby clears synchronous_standby_names via SyncStandbyManager so
 	// the manager's cache stays coherent (it is the sole writer). Used when a node
@@ -98,8 +119,8 @@ type ruleStore struct {
 	syncStandby  SyncStandbyManager
 	quorum       *quorumProver
 
-	// onProposalAcked, if set, is called just before a quorum-acked proposal is finalized
-	// as a decision, with an LSN that a quorum holds and when this server read it as its
+	// onProposalAcked, if set, is called just before a proposal that a quorum holds is
+	// decided, with an LSN that a quorum holds and when this server read it as its
 	// flushed position (see quorumProof).
 	// It must be quick and must not fail the write.
 	onProposalAcked func(ctx context.Context, lsn pgutil.LSN, readAt time.Time)
@@ -109,7 +130,7 @@ type ruleStore struct {
 }
 
 // NewRuleStore creates a ruleStore. ssm must not be nil; tests that do not
-// need GUC verification should pass noopSyncStandbyManager{}.
+// need a standby policy should pass noopSyncStandbyManager{}.
 func NewRuleStore(
 	logger *slog.Logger,
 	qs executor.InternalQueryService,
@@ -126,7 +147,7 @@ func NewRuleStore(
 // UpdateRule replaces the current rule with the one that update describes, in these steps:
 //
 //  1. Read the current rule, and check that update may replace it.
-//  2. If the current rule was left undecided, decide it (finishStuckProposal).
+//  2. If the current rule was left undecided, decide it (decideStuckProposal).
 //  3. Make postgres wait for standbys that satisfy both the old and the new rule. For a
 //     promotion, then promote it.
 //  4. Write the new rule as a proposal.
@@ -142,15 +163,9 @@ func NewRuleStore(
 // It returns the node's position (rule + WAL LSN) at the time of the decision. If the
 // standbys don't acknowledge the writes in time, it fails with a timeout.
 //
-// TODO: a promotion (propagated or not) that fails partway through — e.g. the
-// caller retries after a timeout — cannot currently be retried safely if
-// postgres already left recovery: isPromotion is derived from
-// update.promotionHook != nil, so a retry would call promotionHook (pg_promote)
-// again on a node that's no longer a standby. Making this idempotent would
-// mean only invoking promotionHook when postgres is actually still in
-// recovery (checked directly here, not inferred from the caller's builder),
-// so a retry that finds itself already promoted but not yet at a decided
-// leader can safely skip straight to finishing the write.
+// TODO: make it safe to retry a promotion that failed after postgres left recovery. A retry
+// calls promotionHook, and so pg_promote, again. Checking here whether postgres is still in
+// recovery, instead of relying on the caller, would let the retry go straight to the writes.
 func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) (*clustermetadatapb.PoolerPosition, error) {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return nil, fmt.Errorf("UpdateRule: %w", err)
@@ -176,7 +191,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 			"current rule has an undecided proposal; propagation is not yet supported")
 	}
 
-	// This stays accurate if the rule is stuck, because finishing it only marks it decided.
+	// This stays accurate if the rule is stuck, because step 2 only marks it decided.
 	currentRule := consensus.PossiblyUndecidedRule(current.GetPosition())
 	currentNumber := ruleNumberFromProto(currentRule.GetRuleNumber())
 	newNumber, err := nextRuleNumber(currentNumber, update)
@@ -190,17 +205,17 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 
 	promote := update.promotionHook
 	if stuck {
-		policy, err := stuckProposalPolicy(current, update, values.policyWithCohort)
+		policy, err := policyForStuckProposal(current, update, values.policyWithCohort)
 		if err != nil {
 			return nil, fmt.Errorf("propagation: %w", err)
 		}
-		if err := rs.finishStuckProposal(ctx, lockedCtx, current.GetPosition().GetProposal(), update.coordinatorID, policy, promote); err != nil {
+		if err := rs.decideStuckProposal(ctx, lockedCtx, current.GetPosition().GetProposal(), update.coordinatorID, policy, promote); err != nil {
 			return nil, fmt.Errorf("propagation: %w", err)
 		}
 		promote = nil // that has already promoted it
 	}
 
-	transition, err := policyTransition(currentRule, values.policyWithCohort, update.skipOutgoingQuorum)
+	transition, err := standbyPoliciesForChange(currentRule, values.policyWithCohort, update.skipOutgoingQuorum)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +224,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		return nil, err
 	}
 
-	if err := rs.applyPolicyAndPromote(lockedCtx, transition.Both, promote); err != nil {
+	if err := rs.setStandbyPolicyAndPromote(lockedCtx, transition.Both, promote); err != nil {
 		return nil, err
 	}
 	if err := rs.proposeRule(ctx, params); err != nil {
@@ -228,7 +243,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	}
 
 	if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Incoming); err != nil {
-		return nil, fmt.Errorf("post-write GUC: %w", err)
+		return nil, fmt.Errorf("setting the standby policy after the change: %w", err)
 	}
 	return pos, nil
 }
@@ -298,20 +313,20 @@ func resolveNewRuleValues(
 	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
 }
 
-// finishStuckProposal decides an earlier, undecided proposal exactly as it stands: same
+// decideStuckProposal decides an earlier, undecided proposal exactly as it stands: same
 // leader, cohort and policy, even if that leader may now be unreachable. decidedBy is recorded
 // as the decision's coordinator; rule_history still names who proposed it.
 //
 // Its leader calls this to finish its own rule. A promotion calls it before making its own
 // change, passing promote.
-func (rs *ruleStore) finishStuckProposal(
+func (rs *ruleStore) decideStuckProposal(
 	ctx, lockedCtx context.Context,
 	proposal *clustermetadatapb.ShardRule,
 	decidedBy *clustermetadatapb.ID,
 	policy consensus.PolicyWithCohort,
 	promote promotionFn,
 ) error {
-	if err := rs.applyPolicyAndPromote(lockedCtx, policy, promote); err != nil {
+	if err := rs.setStandbyPolicyAndPromote(lockedCtx, policy, promote); err != nil {
 		return err
 	}
 	number := ruleNumberFromProto(proposal.GetRuleNumber())
@@ -327,27 +342,27 @@ func (rs *ruleStore) finishStuckProposal(
 	return err
 }
 
-// stuckProposalPolicy returns the policy that the undecided proposal in current must satisfy
+// policyForStuckProposal returns the policy that the undecided proposal in current must satisfy
 // before update may finish it. Normally that is both the previous decision's and the
 // proposal's own, as for any rule change. With skipOutgoingQuorum it is only incoming, the
 // policy of update's own change: the certificate already covers the change from the old
 // cohort, which may be unreachable.
-func stuckProposalPolicy(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
+func policyForStuckProposal(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
 	if update.skipOutgoingQuorum {
 		return incoming, nil
 	}
-	policy, err := expectedSyncStandbyPolicy(current.GetPosition())
+	policy, err := requiredStandbyPolicy(current.GetPosition())
 	if err != nil {
 		return consensus.PolicyWithCohort{}, fmt.Errorf("computing decision->proposal transition: %w", err)
 	}
 	return policy, nil
 }
 
-// policyTransition returns the policies to write the new rule under. Both satisfies the old
+// standbyPoliciesForChange returns the policies to write the new rule under. Both satisfies the old
 // and new durability requirements at once and applies until the rule is decided; Incoming
 // applies after. With skipOutgoing the outgoing cohort is empty (bootstrap) or the
 // coordinator has already verified that the change is safe, so both are the new policy.
-func policyTransition(currentRule *clustermetadatapb.ShardRule, incoming consensus.PolicyWithCohort, skipOutgoing bool) (*consensus.PolicyTransition, error) {
+func standbyPoliciesForChange(currentRule *clustermetadatapb.ShardRule, incoming consensus.PolicyWithCohort, skipOutgoing bool) (*consensus.PolicyTransition, error) {
 	if skipOutgoing {
 		return &consensus.PolicyTransition{Both: incoming, Incoming: incoming}, nil
 	}
@@ -357,20 +372,20 @@ func policyTransition(currentRule *clustermetadatapb.ShardRule, incoming consens
 	}
 	transition, err := consensus.BuildPolicyTransition(outgoing, incoming)
 	if err != nil {
-		return nil, fmt.Errorf("compute GUC transition: %w", err)
+		return nil, fmt.Errorf("computing the standby policies for the change: %w", err)
 	}
 	return transition, nil
 }
 
-// applyPolicyAndPromote makes postgres wait for standbys that satisfy policy, then promotes it
+// setStandbyPolicyAndPromote makes postgres wait for standbys that satisfy policy, then promotes it
 // if promote is set. In that order, postgres never accepts writes under a weaker policy.
-func (rs *ruleStore) applyPolicyAndPromote(lockedCtx context.Context, policy consensus.PolicyWithCohort, promote promotionFn) error {
-	stage := "pre-write"
+func (rs *ruleStore) setStandbyPolicyAndPromote(lockedCtx context.Context, policy consensus.PolicyWithCohort, promote promotionFn) error {
+	stage := "write"
 	if promote != nil {
-		stage = "pre-promote"
+		stage = "promotion"
 	}
 	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
-		return fmt.Errorf("%s GUC: %w", stage, err)
+		return fmt.Errorf("setting the standby policy before the %s: %w", stage, err)
 	}
 	if promote == nil {
 		return nil
@@ -421,30 +436,30 @@ func (rs *ruleStore) decideProposalOnceDurable(
 	return rs.writeRuleDecision(ctx, proposal, decidedBy, createdAt)
 }
 
-// DecideStuckProposal implements RuleStorer.
+// DecideOwnStuckProposal implements RuleStorer.
 //
 // The row doesn't say whether the proposal was externally certified, so this asks for the
 // combined policy, which such a proposal may never meet. It then stays undecided until a
 // new externally certified change replaces it. See the TODO in CreateRuleTables.
-func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
+func (rs *ruleStore) DecideOwnStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
+		return fmt.Errorf("DecideOwnStuckProposal: %w", err)
 	}
 	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, false /* inRecovery */)
 	if err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
+		return fmt.Errorf("DecideOwnStuckProposal: %w", err)
 	}
 	if consensus.IsRuleDecided(pos.GetPosition()) {
 		return nil
 	}
-	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
+	policy, err := requiredStandbyPolicy(pos.GetPosition())
 	if err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
+		return fmt.Errorf("DecideOwnStuckProposal: %w", err)
 	}
 	// This pooler leads the proposed rule, so it records itself as the one finishing it.
 	proposal := pos.GetPosition().GetProposal()
-	if err := rs.finishStuckProposal(ctx, lockedCtx, proposal, proposal.GetLeaderId(), policy, nil /* promote */); err != nil {
-		return fmt.Errorf("DecideStuckProposal: %w", err)
+	if err := rs.decideStuckProposal(ctx, lockedCtx, proposal, proposal.GetLeaderId(), policy, nil /* promote */); err != nil {
+		return fmt.Errorf("DecideOwnStuckProposal: %w", err)
 	}
 	return nil
 }
@@ -458,29 +473,20 @@ func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 	if consensus.IsRuleDecided(pos.GetPosition()) {
 		return nil
 	}
-	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
+	policy, err := requiredStandbyPolicy(pos.GetPosition())
 	if err != nil {
 		return err
 	}
 	return rs.quorum.check(ctx, policy, ruleNumberFromProto(pos.GetPosition().GetProposal().GetRuleNumber()))
 }
 
-// ObservePosition reads the current rule and WAL LSN from postgres and returns
-// the observed position. Always returns a non-nil position when err is nil.
+// ObservePosition implements RuleStorer. It fails if postgres is unreachable, or if
+// current_rule has no row because the tables are not initialized.
 //
-// Returns an error if postgres is unreachable or if the current_rule sentinel
-// row is missing (which indicates the tables are not initialized).
-//
-// TODO: a position observation is how a node first learns its committed rule was
-// superseded by a higher one — a consensus change that flips the routing role
-// with no revoke/promote to carry it. Ideally observing such a change would
-// trigger a state recalc here too (like the revoke path does), so the routing
-// role converges immediately instead of on the monitor's next drift tick. The
-// obstacle is layering + locking: ObservePosition is a hot read path called
-// without the action lock, and it lives below the manager's StateManager, so it
-// cannot call Recalc directly. Figure out if/how to surface "the observed rule
-// moved" to the StateManager (a lock-free recalc, or an observer the manager
-// wires up) without coupling this layer to serving state.
+// TODO: tell the StateManager when the observed rule has moved. This is how a node first
+// learns that a higher rule replaced its own, but its routing role only follows on the
+// monitor's next tick. This runs without the action lock and below the StateManager, so it
+// can't call Recalc itself; it would need a lock-free recalc or an observer.
 func (rs *ruleStore) ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
 	defer cancel()
@@ -492,8 +498,7 @@ func (rs *ruleStore) ObservePosition(ctx context.Context) (*clustermetadatapb.Po
 	return pos, nil
 }
 
-// CachedPosition returns the most recently observed or written PoolerPosition
-// from memory. Returns nil if no position has been cached yet.
+// CachedPosition implements RuleStorer.
 func (rs *ruleStore) CachedPosition() *clustermetadatapb.PoolerPosition {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -511,17 +516,13 @@ func (rs *ruleStore) cacheRuleObservation(pos *clustermetadatapb.PoolerPosition)
 	rs.lastPos = pos
 }
 
-// readCurrentRuleLocked reads the current_rule row and returns a lockedCtx that
-// carries proof that prior rule writes from any previous action lock holder have
-// been drained (withPriorRuleWritesDrained). The timeout is managed internally;
-// lockedCtx is derived from ctx (not the internal timeout context) and remains
-// valid for subsequent operations after the read completes.
+// readCurrentRuleLocked reads the current rule and checks that no earlier rule write is still
+// running in postgres. The returned lockedCtx is ctx marked with that fact, which
+// SyncStandbyManager.SetPolicy requires. The caller must hold the action lock.
 //
-// When inRecovery is false (primary path): uses FOR UPDATE NOWAIT, which
-// succeeds immediately if no other transaction holds the row lock, or fails
-// fast if the row is locked. Callers that receive an error should retry.
-// When inRecovery is true (standby/promotion path): omits FOR UPDATE since the
-// node is read-only and no concurrent writes to current_rule are possible.
+// Such a write can outlast the action lock holder that started it, if that holder timed out.
+// On a primary the read asks for the row lock without waiting, so it fails if a write still
+// holds it, and the caller should retry. In recovery nothing can be writing.
 func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool) (*clustermetadatapb.PoolerPosition, context.Context, error) {
 	readCtx, readCancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
 	defer readCancel()
@@ -533,30 +534,16 @@ func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool)
 	return pos, lockedCtx, nil
 }
 
-// priorRuleWritesDrainedKey is a context key proving that any in-flight rule
-// writes from a previous action lock holder have been resolved before
-// SyncStandbyManager.SetPolicy is called. This is established in one of two ways:
-//
-//   - Primary path: a SELECT FOR UPDATE on current_rule blocks until any
-//     in-progress transaction from the prior holder commits or rolls back, after
-//     which our row lock prevents new writers from interposing.
-//   - Recovery path (standby before pg_promote): the node is read-only, so no
-//     concurrent writes to current_rule are possible.
-//
-// The action lock (checked separately via actionlock.AssertActionLockHeld) ensures no
-// concurrent goroutine in this process can also hold this proof.
+// priorRuleWritesDrainedKey marks a context whose holder knows that no earlier rule write is
+// still running (see readCurrentRuleLocked). The action lock keeps new ones from starting.
 type priorRuleWritesDrainedKey struct{}
 
-// withPriorRuleWritesDrained returns a derived context carrying proof that any
-// in-flight rule writes from the previous action lock holder have been resolved.
-// Called by readCurrentRuleLocked; callers must not stamp the context themselves.
+// withPriorRuleWritesDrained marks ctx. Only readCurrentRuleLocked and tests may call it.
 func withPriorRuleWritesDrained(ctx context.Context) context.Context {
 	return context.WithValue(ctx, priorRuleWritesDrainedKey{}, struct{}{})
 }
 
-// assertPriorRuleWritesDrained returns an error if the context does not carry
-// proof that prior rule writes have been drained. Called automatically via
-// readCurrentRuleLocked; callers must not stamp the context themselves.
+// assertPriorRuleWritesDrained returns an error unless ctx came from readCurrentRuleLocked.
 func assertPriorRuleWritesDrained(ctx context.Context) error {
 	if _, ok := ctx.Value(priorRuleWritesDrainedKey{}).(struct{}); !ok {
 		return errors.New("SetPolicy requires prior rule writes to be drained (call readCurrentRuleLocked first)")
@@ -564,20 +551,15 @@ func assertPriorRuleWritesDrained(ctx context.Context) error {
 	return nil
 }
 
-// expectedSyncStandbyPolicy returns the PolicyWithCohort that should currently
-// be applied for position: the policy a write under it must satisfy (see
-// consensus.RuleTransition.WritePolicy), which is the Both policy the
-// two-phase UpdateRule write applies before its own WAL write while a
-// proposal is outstanding.
-func expectedSyncStandbyPolicy(position *clustermetadatapb.RulePosition) (consensus.PolicyWithCohort, error) {
+// requiredStandbyPolicy returns the standby policy that a write at position must satisfy.
+// While a proposal is undecided, that covers both it and the decision.
+func requiredStandbyPolicy(position *clustermetadatapb.RulePosition) (consensus.PolicyWithCohort, error) {
 	return consensus.NewRuleTransition(position).WritePolicy()
 }
 
-// HasInconsistentGUC returns true if the cached position's expected policy
-// (see expectedSyncStandbyPolicy) would produce different GUC strings than
-// what postgres currently has. Safe to call without the action lock.
-func (rs *ruleStore) HasInconsistentGUC(ctx context.Context) bool {
-	policy, err := expectedSyncStandbyPolicy(rs.CachedPosition().GetPosition())
+// StandbyPolicyNeedsUpdate implements RuleStorer.
+func (rs *ruleStore) StandbyPolicyNeedsUpdate(ctx context.Context) bool {
+	policy, err := requiredStandbyPolicy(rs.CachedPosition().GetPosition())
 	if err != nil || policy.Policy == nil {
 		return false
 	}
@@ -588,20 +570,18 @@ func (rs *ruleStore) HasInconsistentGUC(ctx context.Context) bool {
 	return needs
 }
 
-// ReconcileGUC re-reads the current rule under SELECT FOR UPDATE to drain prior
-// writers, then re-applies the GUC if the cached values are stale. Requires the
-// action lock.
-func (rs *ruleStore) ReconcileGUC(ctx context.Context, inRecovery bool) error {
+// ReapplyStandbyPolicy implements RuleStorer.
+func (rs *ruleStore) ReapplyStandbyPolicy(ctx context.Context, inRecovery bool) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
-		return fmt.Errorf("ReconcileGUC: %w", err)
+		return fmt.Errorf("ReapplyStandbyPolicy: %w", err)
 	}
 	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, inRecovery)
 	if err != nil {
-		return fmt.Errorf("ReconcileGUC: %w", err)
+		return fmt.Errorf("ReapplyStandbyPolicy: %w", err)
 	}
-	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
+	policy, err := requiredStandbyPolicy(pos.GetPosition())
 	if err != nil {
-		return fmt.Errorf("ReconcileGUC: %w", err)
+		return fmt.Errorf("ReapplyStandbyPolicy: %w", err)
 	}
 	if policy.Policy == nil {
 		return nil
@@ -609,13 +589,12 @@ func (rs *ruleStore) ReconcileGUC(ctx context.Context, inRecovery bool) error {
 	return rs.syncStandby.SetPolicy(lockedCtx, policy)
 }
 
-// CheckFlushed implements RuleStorer.
-func (rs *ruleStore) CheckFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
-	return rs.syncStandby.CheckFlushed(ctx, policy, lsn)
+// CheckQuorumFlushed implements RuleStorer.
+func (rs *ruleStore) CheckQuorumFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	return rs.syncStandby.CheckQuorumFlushed(ctx, policy, lsn)
 }
 
-// ClearSyncStandby clears synchronous_standby_names via SyncStandbyManager so the
-// manager's cache stays coherent. See SyncStandbyManager.Clear.
+// ClearSyncStandby implements RuleStorer.
 func (rs *ruleStore) ClearSyncStandby(ctx context.Context) error {
 	return rs.syncStandby.Clear(ctx)
 }

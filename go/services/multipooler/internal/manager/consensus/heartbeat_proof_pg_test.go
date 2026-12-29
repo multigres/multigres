@@ -152,7 +152,7 @@ func TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat(t *testing.T) {
 	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
 	*lsns = nil // only the decision below matters
 
-	require.NoError(t, rs.DecideStuckProposal(ctx))
+	require.NoError(t, rs.DecideOwnStuckProposal(ctx))
 	require.Len(t, *lsns, 1)
 	assert.Equal(t, (*lsns)[0], query(`SELECT quorum_commit_lsn::text FROM multigres.heartbeat`))
 	pos, err := rs.ObservePosition(ctx)

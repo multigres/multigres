@@ -474,7 +474,7 @@ func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 			mockQS.AddQueryPattern("FROM .* pg_stat_replication", mock.MakeQueryResult(columns, tt.rows))
 			ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
-			err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), 0x200)
+			err := ssm.CheckQuorumFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), 0x200)
 			if tt.want == "" {
 				require.NoError(t, err)
 				return
@@ -493,8 +493,8 @@ func TestCheckFlushed_QueryAndScanFailures(t *testing.T) {
 	mockQS.AddQueryPatternOnce("FROM .* pg_stat_replication", mock.MakeQueryResult([]string{"in_recovery"}, [][]any{{false}}))
 	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
-	require.ErrorContains(t, ssm.CheckFlushed(t.Context(), pc, 0x200), "postgres is down")
-	require.ErrorContains(t, ssm.CheckFlushed(t.Context(), pc, 0x200), "not enough columns")
+	require.ErrorContains(t, ssm.CheckQuorumFlushed(t.Context(), pc, 0x200), "postgres is down")
+	require.ErrorContains(t, ssm.CheckQuorumFlushed(t.Context(), pc, 0x200), "not enough columns")
 }
 
 // TestCheckFlushed_InRecovery: a standby cannot vouch for WAL, even under a policy that a
@@ -507,7 +507,7 @@ func TestCheckFlushed_InRecovery(t *testing.T) {
 	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
 	for _, required := range []int32{1, 2} {
-		err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, required, "leader", "standby-1"), 0x200)
+		err := ssm.CheckQuorumFlushed(t.Context(), flushTestPolicy(t, required, "leader", "standby-1"), 0x200)
 		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 	}
 }

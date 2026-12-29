@@ -123,7 +123,7 @@ func (q *quorumProver) check(ctx context.Context, policy consensus.PolicyWithCoh
 	if err != nil {
 		return err
 	}
-	return q.syncStandby.CheckFlushed(ctx, policy, past.lsn)
+	return q.syncStandby.CheckQuorumFlushed(ctx, policy, past.lsn)
 }
 
 // forget drops the remembered position. A position from before a proposal
@@ -178,7 +178,7 @@ func (q *quorumProver) readFlushedPosition(ctx context.Context) (flushedPosition
 func (q *quorumProver) awaitQuorum(ctx context.Context, policy consensus.PolicyWithCohort, position flushedPosition) (quorumProof, error) {
 	var shortfall error // what the standbys last lacked
 	for {
-		err := q.syncStandby.CheckFlushed(ctx, policy, position.lsn)
+		err := q.syncStandby.CheckQuorumFlushed(ctx, policy, position.lsn)
 		switch {
 		case err == nil:
 			return quorumProof(position), nil

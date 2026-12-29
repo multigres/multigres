@@ -41,7 +41,7 @@ func (f *flushedRuleStore) ObservePosition(context.Context) (*clustermetadatapb.
 	return f.pos, f.observeErr
 }
 
-func (f *flushedRuleStore) CheckFlushed(_ context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+func (f *flushedRuleStore) CheckQuorumFlushed(_ context.Context, policy commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 	if lsn > f.flushed {
 		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "not flushed")
 	}

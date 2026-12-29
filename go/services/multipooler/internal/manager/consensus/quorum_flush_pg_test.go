@@ -130,16 +130,16 @@ func TestCheckFlushed_PG(t *testing.T) {
 	_, ssm := newTestRuleStoreWithRealSSM(t, testPoolerID(t, "zone1", "leader"))
 	eventually := func(pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) {
 		t.Helper()
-		require.Eventually(t, func() bool { return ssm.CheckFlushed(ctx, pc, lsn) == nil }, 10*time.Second, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return ssm.CheckQuorumFlushed(ctx, pc, lsn) == nil }, 10*time.Second, 10*time.Millisecond)
 	}
 	refused := func(pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) {
 		t.Helper()
-		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(ssm.CheckFlushed(ctx, pc, lsn)))
+		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(ssm.CheckQuorumFlushed(ctx, pc, lsn)))
 	}
 	pair := flushTestPolicy(t, 2, "leader", "standby-1")
 
 	refused(pair, writeWAL(t)) // no standby at all
-	require.NoError(t, ssm.CheckFlushed(ctx, flushTestPolicy(t, 1, "leader", "standby-1"), writeWAL(t)),
+	require.NoError(t, ssm.CheckQuorumFlushed(ctx, flushTestPolicy(t, 1, "leader", "standby-1"), writeWAL(t)),
 		"the primary alone satisfies a policy of one")
 
 	standby := startWALReceiver(t, "zone1_standby-1")
@@ -156,7 +156,7 @@ func TestCheckFlushed_PG(t *testing.T) {
 	standby.pause()
 	missing := writeWAL(t)
 	refused(pair, missing)
-	require.NoError(t, ssm.CheckFlushed(ctx, pair, held), "what it flushed before still counts")
+	require.NoError(t, ssm.CheckQuorumFlushed(ctx, pair, held), "what it flushed before still counts")
 	standby.resume()
 	eventually(pair, missing)
 }
@@ -173,7 +173,7 @@ func TestCheckFlushed_PG_NoFlushReportedYet(t *testing.T) {
 		return queryText(t, "SELECT count(*)::text FROM pg_stat_replication WHERE state = 'streaming' AND flush_lsn IS NULL AND sent_lsn >= '"+lsn.String()+"'") == "1"
 	}, 10*time.Second, 20*time.Millisecond, "the receiver was never sent the WAL")
 
-	err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), lsn)
+	err := ssm.CheckQuorumFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), lsn)
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 }
 
@@ -235,7 +235,7 @@ func TestCheckFlushed_PG_DivergedStandby(t *testing.T) {
 	pair := flushTestPolicy(t, 2, "leader", "standby-1")
 	seen := 0
 	require.Eventually(t, func() bool {
-		err := ssm.CheckFlushed(t.Context(), pair, lsn)
+		err := ssm.CheckQuorumFlushed(t.Context(), pair, lsn)
 		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
 		if strings.Contains(err.Error(), "was not sent that WAL") {
 			seen++
@@ -298,17 +298,17 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	assert.Equal(t, int64(2), pos.GetPosition().GetProposal().GetRuleNumber().GetLeaderSubterm(), "the proposal is visible")
 	assert.Equal(t, int64(1), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
 	require.ErrorContains(t, rs.CheckProposalDurable(ctx), "zone1_standby-1 has flushed only up to")
-	require.ErrorContains(t, rs.DecideStuckProposal(ctx), "stays undecided")
+	require.ErrorContains(t, rs.DecideOwnStuckProposal(ctx), "stays undecided")
 
 	standby.resume()
 	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
-	require.NoError(t, rs.DecideStuckProposal(ctx))
+	require.NoError(t, rs.DecideOwnStuckProposal(ctx))
 	pos, err = rs.ObservePosition(ctx)
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
 	assert.Equal(t, int64(2), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
 	require.NoError(t, rs.CheckProposalDurable(ctx), "nothing is outstanding")
-	require.NoError(t, rs.DecideStuckProposal(ctx), "deciding a decided rule does nothing")
+	require.NoError(t, rs.DecideOwnStuckProposal(ctx), "deciding a decided rule does nothing")
 	require.NoError(t, update(), "the leader can change the rule again")
 }
 
@@ -358,14 +358,14 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	// The standby receives the proposal, then falls behind again.
 	proposalFlushed := writeWAL(t)
 	standby.resume()
-	require.Eventually(t, func() bool { return rs.CheckFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return rs.CheckQuorumFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
 	standby.pause()
 	newest := writeWAL(t)
-	require.Error(t, rs.CheckFlushed(ctx, policy, newest), "the standby trails the newest WAL")
+	require.Error(t, rs.CheckQuorumFlushed(ctx, policy, newest), "the standby trails the newest WAL")
 
 	require.NoError(t, rs.CheckProposalDurable(ctx), "the standby holds the proposal")
 	decided := make(chan error, 1)
-	go func() { decided <- rs.DecideStuckProposal(ctx) }()
+	go func() { decided <- rs.DecideOwnStuckProposal(ctx) }()
 	// The decision's own commit still needs the standby.
 	time.Sleep(3 * rs.quorum.waitTimeout)
 	standby.resume()
@@ -430,7 +430,7 @@ func TestRuleStorePG_LagLongerThanTheProofRefresh(t *testing.T) {
 	writeWAL(t)
 
 	decided := make(chan error, 1)
-	go func() { decided <- rs.DecideStuckProposal(ctx) }()
+	go func() { decided <- rs.DecideOwnStuckProposal(ctx) }()
 	time.Sleep(3 * rs.quorum.refreshTimeout) // longer than the refresh waits
 	standby.resume()
 	require.NoError(t, <-decided)

@@ -1275,18 +1275,18 @@ func resetGUCSettings(t *testing.T) {
 	qs.Query(ctx, "SELECT pg_reload_conf()")                      //nolint:errcheck
 }
 
-// TestRuleStorePG_HasInconsistentGUC_FalseBeforeAnyObservation verifies that
-// HasInconsistentGUC returns false when no position has been observed yet.
+// TestRuleStorePG_StandbyPolicyNeedsUpdate_FalseBeforeAnyObservation verifies that
+// StandbyPolicyNeedsUpdate returns false when no position has been observed yet.
 // A nil cache means we cannot compute the desired GUC, so we should not
 // report inconsistency — the monitor will call ObservePosition first.
-func TestRuleStorePG_HasInconsistentGUC_FalseBeforeAnyObservation(t *testing.T) {
+func TestRuleStorePG_StandbyPolicyNeedsUpdate_FalseBeforeAnyObservation(t *testing.T) {
 	skipIfNoPG(t)
 	resetRuleStoreTables(t.Context(), t)
 
 	localID := testPoolerID(t, "zone1", "primary-1")
 	rs, _ := newTestRuleStoreWithRealSSM(t, localID)
 
-	assert.False(t, rs.HasInconsistentGUC(t.Context()), "nil cache should not report inconsistency before any ObservePosition call")
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()), "nil cache should not report inconsistency before any ObservePosition call")
 }
 
 // TestRuleStorePG_GUCReconciliation verifies the full detect-and-fix cycle:
@@ -1295,9 +1295,9 @@ func TestRuleStorePG_HasInconsistentGUC_FalseBeforeAnyObservation(t *testing.T) 
 //     (simulating a prior process that committed a rule without updating GUC cache).
 //  2. Create a fresh ruleStore with a real postgresqlSyncStandbyManager (cold cache).
 //  3. After ObservePosition() the cache has the rule but SSM has no cached GUC,
-//     so HasInconsistentGUC() should return true.
-//  4. ReconcileGUC() should succeed and apply the GUC.
-//  5. HasInconsistentGUC() should return false afterwards.
+//     so StandbyPolicyNeedsUpdate() should return true.
+//  4. ReapplyStandbyPolicy() should succeed and apply the GUC.
+//  5. StandbyPolicyNeedsUpdate() should return false afterwards.
 func TestRuleStorePG_GUCReconciliation(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
@@ -1330,31 +1330,31 @@ func TestRuleStorePG_GUCReconciliation(t *testing.T) {
 
 	// Cold SSM cache: postgres has the correct values but cache is empty, so
 	// NeedsApply queries postgres and returns true (cache != desired).
-	assert.True(t, rs.HasInconsistentGUC(ctx), "cold SSM cache with a committed rule should be inconsistent")
+	assert.True(t, rs.StandbyPolicyNeedsUpdate(ctx), "cold SSM cache with a committed rule should be inconsistent")
 
-	// ReconcileGUC should apply the GUC and populate the SSM cache.
-	require.NoError(t, rs.ReconcileGUC(ctx, false /* inRecovery */))
+	// ReapplyStandbyPolicy should apply the GUC and populate the SSM cache.
+	require.NoError(t, rs.ReapplyStandbyPolicy(ctx, false /* inRecovery */))
 
-	// After ReconcileGUC, NeedsApply queries postgres and finds it already matches.
+	// After ReapplyStandbyPolicy, NeedsApply queries postgres and finds it already matches.
 	needs, err := ssm.NeedsApply(ctx, commonconsensus.PolicyWithCohort{
 		Policy: mustNewPolicyFromProto(t, policy),
 		Cohort: cohort,
 	})
 	require.NoError(t, err)
-	assert.False(t, needs, "postgres should already have desired GUC after ReconcileGUC")
+	assert.False(t, needs, "postgres should already have desired GUC after ReapplyStandbyPolicy")
 
-	// HasInconsistentGUC should now return false — no spurious re-applies.
-	assert.False(t, rs.HasInconsistentGUC(ctx), "HasInconsistentGUC should be false after ReconcileGUC")
+	// StandbyPolicyNeedsUpdate should now return false — no spurious re-applies.
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(ctx), "StandbyPolicyNeedsUpdate should be false after ReapplyStandbyPolicy")
 }
 
 // TestRuleStorePG_GUCDriftDetectedAndHealed verifies the full detect-and-fix cycle
 // when the GUC is changed outside the manager (e.g. manual ALTER SYSTEM + reload):
 //
-//  1. Establish a known-good GUC state via ReconcileGUC.
+//  1. Establish a known-good GUC state via ReapplyStandbyPolicy.
 //  2. Corrupt the live GUC via a separate connection.
-//  3. HasInconsistentGUC detects the drift by querying postgres.
-//  4. ReconcileGUC restores the correct values.
-//  5. HasInconsistentGUC returns false.
+//  3. StandbyPolicyNeedsUpdate detects the drift by querying postgres.
+//  4. ReapplyStandbyPolicy restores the correct values.
+//  5. StandbyPolicyNeedsUpdate returns false.
 func TestRuleStorePG_GUCDriftDetectedAndHealed(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
@@ -1379,11 +1379,11 @@ func TestRuleStorePG_GUCDriftDetectedAndHealed(t *testing.T) {
 	rs, _ := newTestRuleStoreWithRealSSM(t, localID)
 	_, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
-	require.NoError(t, rs.ReconcileGUC(ctx, false))
-	require.False(t, rs.HasInconsistentGUC(ctx), "precondition: GUC should be consistent after initial reconcile")
+	require.NoError(t, rs.ReapplyStandbyPolicy(ctx, false))
+	require.False(t, rs.StandbyPolicyNeedsUpdate(ctx), "precondition: GUC should be consistent after initial reconcile")
 
 	// Corrupt the live GUC behind the manager's back.
-	// Also reset synchronous_commit to 'local' so the ReconcileGUC healing step can
+	// Also reset synchronous_commit to 'local' so the ReapplyStandbyPolicy healing step can
 	// commit without blocking — in production actual standbys are present, but in
 	// tests we have none.
 	corruptConn, err := pgTestFixture.newClientConn(t.Context())
@@ -1397,19 +1397,19 @@ func TestRuleStorePG_GUCDriftDetectedAndHealed(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	require.NoError(t, ReloadPostgresConfig(t.Context(), logger, corruptQS))
 
-	// HasInconsistentGUC queries postgres and detects the drift.
-	assert.True(t, rs.HasInconsistentGUC(ctx), "drift should be detected after external GUC change")
+	// StandbyPolicyNeedsUpdate queries postgres and detects the drift.
+	assert.True(t, rs.StandbyPolicyNeedsUpdate(ctx), "drift should be detected after external GUC change")
 
-	// ReconcileGUC restores the correct value.
-	require.NoError(t, rs.ReconcileGUC(ctx, false))
+	// ReapplyStandbyPolicy restores the correct value.
+	require.NoError(t, rs.ReapplyStandbyPolicy(ctx, false))
 
-	assert.False(t, rs.HasInconsistentGUC(ctx), "GUC should be consistent after ReconcileGUC heals the drift")
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(ctx), "GUC should be consistent after ReapplyStandbyPolicy heals the drift")
 }
 
-// TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked verifies that ReconcileGUC
+// TestRuleStorePG_ReapplyStandbyPolicy_FailsWhenRuleIsLocked verifies that ReapplyStandbyPolicy
 // fails immediately (FOR UPDATE NOWAIT) when another transaction holds the
 // current_rule row lock, leaving the SSM cache unchanged.
-func TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked(t *testing.T) {
+func TestRuleStorePG_ReapplyStandbyPolicy_FailsWhenRuleIsLocked(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -1445,10 +1445,10 @@ func TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked(t *testing.T) {
 
 	// FOR UPDATE NOWAIT should fail immediately rather than blocking.
 	start := time.Now()
-	err = rs.ReconcileGUC(ctx, false /* inRecovery */)
+	err = rs.ReapplyStandbyPolicy(ctx, false /* inRecovery */)
 	elapsed := time.Since(start)
 
-	require.Error(t, err, "ReconcileGUC should fail when current_rule is locked")
+	require.Error(t, err, "ReapplyStandbyPolicy should fail when current_rule is locked")
 	assert.Less(t, elapsed, 500*time.Millisecond, "NOWAIT should fail fast, not block (got %v)", elapsed)
 
 	// SSM cache must be unchanged: no GUC should have been applied.
@@ -1457,7 +1457,7 @@ func TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked(t *testing.T) {
 		Cohort: cohort,
 	})
 	require.NoError(t, err2)
-	assert.True(t, needs, "SSM cache must remain cold after a failed ReconcileGUC")
+	assert.True(t, needs, "SSM cache must remain cold after a failed ReapplyStandbyPolicy")
 }
 
 // TestRuleStorePG_UpdateRule_FailsWhenRuleIsLocked verifies that UpdateRule
@@ -1488,18 +1488,18 @@ func TestRuleStorePG_UpdateRule_FailsWhenRuleIsLocked(t *testing.T) {
 	assert.EqualError(t, err, "failed to read current_rule: ERROR: could not obtain lock on row in relation \"current_rule\"")
 }
 
-// TestRuleStorePG_ReconcileGUC_RequiresActionLock verifies that ReconcileGUC
+// TestRuleStorePG_ReapplyStandbyPolicy_RequiresActionLock verifies that ReapplyStandbyPolicy
 // returns an error when called without the action lock.
-func TestRuleStorePG_ReconcileGUC_RequiresActionLock(t *testing.T) {
+func TestRuleStorePG_ReapplyStandbyPolicy_RequiresActionLock(t *testing.T) {
 	skipIfNoPG(t)
 	resetRuleStoreTables(t.Context(), t)
 
 	localID := testPoolerID(t, "zone1", "primary-1")
 	rs, _ := newTestRuleStoreWithRealSSM(t, localID)
 
-	err := rs.ReconcileGUC(t.Context(), false)
+	err := rs.ReapplyStandbyPolicy(t.Context(), false)
 	require.Error(t, err)
-	assert.EqualError(t, err, "ReconcileGUC: context does not hold an action lock")
+	assert.EqualError(t, err, "ReapplyStandbyPolicy: context does not hold an action lock")
 }
 
 // TestRuleStorePG_UpdateRule_RequiresActionLock verifies that UpdateRule returns
@@ -1541,7 +1541,7 @@ func TestRuleStorePG_UpdateRule_PreWriteGUCFails(t *testing.T) {
 	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
 	_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pre-write GUC")
+	assert.Contains(t, err.Error(), "setting the standby policy before the write")
 	assert.Contains(t, err.Error(), "alter system failed")
 }
 
@@ -1561,7 +1561,7 @@ func TestRuleStorePG_UpdateRule_PrePromoteGUCFails(t *testing.T) {
 			}),
 	)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pre-promote GUC")
+	assert.Contains(t, err.Error(), "setting the standby policy before the promotion")
 	assert.Contains(t, err.Error(), "alter system failed")
 	assert.False(t, hookCalled, "promotion hook must not run after pre-promote GUC fails")
 }
@@ -1594,7 +1594,7 @@ func TestRuleStorePG_UpdateRule_PostWriteGUCFails(t *testing.T) {
 	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
 	_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "post-write GUC")
+	assert.Contains(t, err.Error(), "setting the standby policy after the change")
 	assert.Contains(t, err.Error(), "post-write alter failed")
 
 	// Both writes (the propose step's proposal, the finalize step's decision) already committed to
@@ -1680,7 +1680,7 @@ func TestRuleStorePG_UpdateRule_InvalidCohortID(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid cohort member ID")
 }
 
-func TestRuleStorePG_ReconcileGUC_InvalidPolicy(t *testing.T) {
+func TestRuleStorePG_ReapplyStandbyPolicy_InvalidPolicy(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -1690,16 +1690,16 @@ func TestRuleStorePG_ReconcileGUC_InvalidPolicy(t *testing.T) {
 
 	// Bypass UpdateRule (which validates) and write QUORUM_TYPE_UNKNOWN
 	// directly. The string is a valid enum entry so buildPoolerPosition
-	// accepts it, but NewPolicyFromProto rejects it inside ReconcileGUC.
+	// accepts it, but NewPolicyFromProto rejects it inside ReapplyStandbyPolicy.
 	qs := &connQueryService{conn: conn}
 	_, err := qs.QueryArgs(ctx,
 		"UPDATE multigres.current_rule SET durability_quorum_type = 'QUORUM_TYPE_UNKNOWN' WHERE shard_id = $1",
 		[]byte("0"))
 	require.NoError(t, err)
 
-	err = rs.ReconcileGUC(ctx, false /* inRecovery */)
+	err = rs.ReapplyStandbyPolicy(ctx, false /* inRecovery */)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "ReconcileGUC: invalid decision durability policy")
+	assert.Contains(t, err.Error(), "ReapplyStandbyPolicy: invalid decision durability policy")
 }
 
 func TestRuleStorePG_ReadCurrentRule_ParseFailureFromBogusQuorumType(t *testing.T) {

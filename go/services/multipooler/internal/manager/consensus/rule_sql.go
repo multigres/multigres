@@ -325,7 +325,7 @@ func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next ruleNum
 // writeRuleProposal performs the propose step of a rule write: it writes the
 // proposal (not the decision) to current_rule and inserts the matching
 // decided=false rule_history row. Writing the proposal first means a crash
-// or a context timeout between this commit and the finalize step
+// or a context timeout between this commit and the decision
 // (decideProposalOnceDurable) leaves a durably observable trace
 // (Position.Proposal, and a decided=false rule_history row) instead of the
 // change being silently lost or a fresh coordinator having no record of it
@@ -375,10 +375,8 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		    -- NOWAIT returns an error immediately if another transaction holds the row lock
 		    -- rather than blocking; callers that see an error should retry.
 		    -- CAS: only proceed if the decision we read hasn't changed since we
-		    -- read it. Always decision, never proposal: propagation above
-		    -- (unconditionally, in every mode) finalizes any undecided position
-		    -- before this write ever runs, so the row we're CASing against here
-		    -- is always already decided.
+		    -- read it. UpdateRule decides any stuck proposal before this write,
+		    -- so the row is always already decided.
 		    SELECT current_rule.shard_id
 		    FROM multigres.current_rule, params
 		    WHERE current_rule.shard_id = params.shard_id
@@ -414,7 +412,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		  ),
 		  inserted AS (
 		    -- decided starts false: this proposal isn't the decision yet. The
-		    -- finalize step (decideProposalOnceDurable) UPDATEs this exact row to decided=true rather
+		    -- decision (writeRuleDecision) UPDATEs this exact row to decided=true rather
 		    -- than inserting a second one — one row per rule number, always.
 		    INSERT INTO multigres.rule_history
 		      (coordinator_term, leader_subterm, event_type, leader_id, coordinator_id,
@@ -507,7 +505,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 
 	// Cache immediately: it's now durable (this write blocked on the
 	// sync-standby ack), so a reader must be able to observe it even if this
-	// process dies before the finalize step runs.
+	// process dies before the decision.
 	rs.cacheRuleObservation(pos)
 	return nil
 }

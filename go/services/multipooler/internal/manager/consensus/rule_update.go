@@ -59,12 +59,12 @@ type RuleUpdateBuilder struct {
 	operation       string
 	acceptedMembers []*clustermetadatapb.ID
 
-	skipOutgoingQuorum bool        // skip BuildPolicyTransition; apply incoming GUC directly
+	skipOutgoingQuorum bool        // see WithSkipOutgoingQuorum
 	previousRule       *ruleNumber // for compare-and-swap; nil means no check
 	promotionHook      promotionFn // non-nil iff postgres is known to be in recovery
 }
 
-// promotionFn is called by UpdateRule after the pre-promote GUC is applied and
+// promotionFn is called by UpdateRule after the standby policy is set and
 // before the rule history write. It must call pg_promote() and wait for promotion
 // to complete. It is provided iff the caller has already verified that postgres
 // is in recovery.
@@ -142,10 +142,9 @@ func (b *RuleUpdateBuilder) WithDurabilityPolicy(policy *clustermetadatapb.Durab
 	return b
 }
 
-// WithSkipOutgoingQuorum instructs UpdateRule to skip BuildPolicyTransition and apply
-// the incoming cohort GUC directly (Both = Incoming). Used for coordinator-directed
-// changes where the outgoing cohort is empty (bootstrap) or the coordinator has already
-// verified the transition is safe, so no dual-ack window is needed.
+// WithSkipOutgoingQuorum makes the change need only the new cohort's acknowledgement, not the
+// old one's. It is for changes a coordinator has certified as safe, or whose old cohort is
+// empty (bootstrap).
 func (b *RuleUpdateBuilder) WithSkipOutgoingQuorum() *RuleUpdateBuilder {
 	b.skipOutgoingQuorum = true
 	return b

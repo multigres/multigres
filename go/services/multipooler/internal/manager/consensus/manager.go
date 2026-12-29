@@ -162,7 +162,7 @@ type Deps struct {
 	// ConsensusManager.staticLeader).
 	StaticLeader bool
 	// OnProposalAcked, if set, is called before a quorum-acked rule proposal is
-	// finalized as a decision, with the acked write's LSN and when it started. See
+	// decided, with an LSN that a quorum holds and when it was read. See
 	// ruleStore.onProposalAcked.
 	OnProposalAcked func(ctx context.Context, lsn pgutil.LSN, startedAt time.Time)
 }
@@ -244,7 +244,7 @@ func (cm *ConsensusManager) CheckDurable(ctx context.Context, lsn pgutil.LSN) er
 	if err != nil {
 		return mterrors.WithCode(mterrors.Wrap(err, "cannot tell which durability policy applies"), mtrpcpb.Code_UNAVAILABLE)
 	}
-	if err := cm.rules.CheckFlushed(ctx, policy, lsn); err != nil {
+	if err := cm.rules.CheckQuorumFlushed(ctx, policy, lsn); err != nil {
 		return mterrors.WithCode(err, mtrpcpb.Code_UNAVAILABLE)
 	}
 	return nil

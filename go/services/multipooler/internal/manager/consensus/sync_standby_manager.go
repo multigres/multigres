@@ -45,9 +45,8 @@ type SyncStandbyManager interface {
 	// pc.Cohort is the full participant set (leader included). Returns an error if
 	// the policy produces no eligible standbys; use Clear instead in that case.
 	//
-	// ctx must carry either a ruleRowLock token (from lockCurrentRule on a
-	// primary) or a prePromote token (from lockCurrentRule on a standby), both
-	// of which are set automatically by ruleStore.UpdateRule.
+	// ctx must be the lockedCtx from ruleStore.readCurrentRuleLocked, which shows that no
+	// earlier rule write is still running.
 	SetPolicy(ctx context.Context, pc commonconsensus.PolicyWithCohort) error
 
 	// Clear resets synchronous_standby_names to its default (empty) value and
@@ -63,7 +62,7 @@ type SyncStandbyManager interface {
 	// Safe to call without holding the action lock.
 	NeedsApply(ctx context.Context, pc commonconsensus.PolicyWithCohort) (bool, error)
 
-	// CheckFlushed returns nil if enough of pc's cohort to satisfy its policy has
+	// CheckQuorumFlushed returns nil if enough of pc's cohort to satisfy its policy has
 	// flushed this primary's WAL up to lsn, and a FAILED_PRECONDITION error saying what
 	// each other member lacks if not. It fails with UNAVAILABLE in recovery.
 	// It asks which standbys hold the WAL, not whether a COMMIT returned: COMMIT also
@@ -73,7 +72,7 @@ type SyncStandbyManager interface {
 	// a standby, and that a standby stops replicating before it promises a new term.
 	// A standby whose WAL diverged before lsn doesn't count, unless it did so on a timeline
 	// with the same number as this primary's.
-	CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
+	CheckQuorumFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
 }
 
 // postgresqlSyncStandbyManager implements SyncStandbyManager against a live
@@ -284,8 +283,8 @@ func (w standbyWAL) shortfall() string {
 	return ""
 }
 
-// CheckFlushed implements SyncStandbyManager.
-func (s *postgresqlSyncStandbyManager) CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+// CheckQuorumFlushed implements SyncStandbyManager.
+func (s *postgresqlSyncStandbyManager) CheckQuorumFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 	// The usual limit here for a quick query to the local postgres.
 	queryCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()

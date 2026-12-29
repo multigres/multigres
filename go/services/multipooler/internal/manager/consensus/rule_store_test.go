@@ -42,7 +42,7 @@ func newMockRuleStore(qs *mock.QueryService) *ruleStore {
 }
 
 // errSyncStandbyManager is a SyncStandbyManager test double whose NeedsApply
-// always returns the configured error. Used to exercise HasInconsistentGUC's
+// always returns the configured error. Used to exercise StandbyPolicyNeedsUpdate's
 // NeedsApply error path.
 type errSyncStandbyManager struct {
 	noopSyncStandbyManager
@@ -186,16 +186,16 @@ func TestCacheRuleObservation_StaleRuleIgnored(t *testing.T) {
 	assert.Equal(t, int64(1), rs.CachedPosition().GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
 }
 
-func TestHasInconsistentGUC_FalseWhenCacheCold(t *testing.T) {
+func TestStandbyPolicyNeedsUpdate_FalseWhenCacheCold(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 	// No position observed yet — CachedPosition returns nil, no policy to check.
-	assert.False(t, rs.HasInconsistentGUC(t.Context()))
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-func TestHasInconsistentGUC_FalseWhenPolicyInvalid(t *testing.T) {
+func TestStandbyPolicyNeedsUpdate_FalseWhenPolicyInvalid(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 	// Pre-seed a position whose durability policy fails NewPolicyFromProto
-	// (UNKNOWN quorum type). HasInconsistentGUC must swallow the error and
+	// (UNKNOWN quorum type). StandbyPolicyNeedsUpdate must swallow the error and
 	// return false rather than crash or report drift.
 	rs.lastPos = &clustermetadatapb.PoolerPosition{
 		Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
@@ -206,10 +206,10 @@ func TestHasInconsistentGUC_FalseWhenPolicyInvalid(t *testing.T) {
 			},
 		}},
 	}
-	assert.False(t, rs.HasInconsistentGUC(t.Context()))
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-func TestHasInconsistentGUC_FalseWhenNeedsApplyErrors(t *testing.T) {
+func TestStandbyPolicyNeedsUpdate_FalseWhenNeedsApplyErrors(t *testing.T) {
 	rs := NewRuleStore(
 		slog.New(slog.DiscardHandler),
 		mock.NewQueryService(),
@@ -222,10 +222,10 @@ func TestHasInconsistentGUC_FalseWhenNeedsApplyErrors(t *testing.T) {
 		}},
 	}
 	// NeedsApply errors → treat as "no known inconsistency" rather than reporting drift.
-	assert.False(t, rs.HasInconsistentGUC(t.Context()))
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-// TestExpectedSyncStandbyPolicy covers expectedSyncStandbyPolicy directly,
+// TestExpectedSyncStandbyPolicy covers requiredStandbyPolicy directly,
 // including the proposal-present branch (a leader-led rule change in
 // flight): the decision and proposal's policies must be combined via
 // BuildPolicyTransition, not just read off the decision alone.
@@ -244,21 +244,21 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	invalidPolicy := &clustermetadatapb.DurabilityPolicy{QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN}
 
 	t.Run("no decision durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{},
 		})
 		require.ErrorContains(t, err, "no decision durability policy")
 	})
 
 	t.Run("invalid decision durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{DurabilityPolicy: invalidPolicy},
 		})
 		require.ErrorContains(t, err, "invalid decision durability policy")
 	})
 
 	t.Run("no proposal returns decision policy directly", func(t *testing.T) {
-		got, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		got, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -269,7 +269,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("proposal present with no durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -282,7 +282,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("invalid proposal durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -296,7 +296,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("proposal present with same cohort and N returns that policy", func(t *testing.T) {
-		got, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		got, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -316,7 +316,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 		// proposal already AT_LEAST_3): the effective sync_standby_names GUC
 		// must satisfy both until the proposal is decided, so Both uses the
 		// larger N.
-		got, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		got, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2, member3},
 				DurabilityPolicy: atLeastN(2),
@@ -332,7 +332,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("unsupported transition (both N and cohort change) errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -672,13 +672,13 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 	})
 }
 
-// flushCheckSSM is a SyncStandbyManager whose CheckFlushed calls check.
+// flushCheckSSM is a SyncStandbyManager whose CheckQuorumFlushed calls check.
 type flushCheckSSM struct {
 	noopSyncStandbyManager
 	check func(ctx context.Context, lsn pgutil.LSN) error
 }
 
-func (s flushCheckSSM) CheckFlushed(ctx context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+func (s flushCheckSSM) CheckQuorumFlushed(ctx context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 	return s.check(ctx, lsn)
 }
 
@@ -722,14 +722,14 @@ func TestStuckProposal_ReportsWhatItCannotRead(t *testing.T) {
 			tt.prepare(m)
 			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
 			require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), tt.want)
-			require.ErrorContains(t, rs.DecideStuckProposal(withTestActionLock(t)), tt.want)
+			require.ErrorContains(t, rs.DecideOwnStuckProposal(withTestActionLock(t)), tt.want)
 		})
 	}
 }
 
 func TestDecideStuckProposal_RequiresActionLock(t *testing.T) {
 	rs := NewRuleStore(slog.New(slog.DiscardHandler), mock.NewQueryService(), noopSyncStandbyManager{})
-	require.ErrorContains(t, rs.DecideStuckProposal(t.Context()), "DecideStuckProposal")
+	require.ErrorContains(t, rs.DecideOwnStuckProposal(t.Context()), "DecideOwnStuckProposal")
 }
 
 // TestCheckProposalDurable_LooksOnce: the monitor calls it on every tick, so it must not wait.
@@ -767,7 +767,7 @@ func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 	require.Error(t, rs.CheckProposalDurable(t.Context()))
 	standbyHolds = true
 	require.NoError(t, rs.CheckProposalDurable(t.Context()))
-	require.NoError(t, rs.DecideStuckProposal(withTestActionLock(t)))
+	require.NoError(t, rs.DecideOwnStuckProposal(withTestActionLock(t)))
 	assert.Equal(t, []string{"0/200", "0/200", "0/200"}, asked)
 }
 
@@ -815,13 +815,13 @@ func TestDecideStuckProposal_WriteFailures(t *testing.T) {
 			rs := newMockRuleStore(m)
 			m.AddQueryPatternOnce(readPattern, mockProposeWriteResult("0/100"))
 			m.AddQueryPatternOnce(expectedTermPattern, tt.result)
-			require.ErrorContains(t, rs.DecideStuckProposal(withTestActionLock(t)), tt.want)
+			require.ErrorContains(t, rs.DecideOwnStuckProposal(withTestActionLock(t)), tt.want)
 			assert.NoError(t, m.ExpectationsWereMet())
 		})
 	}
 }
 
-// orderedSSM is a SyncStandbyManager with its own SetPolicy and CheckFlushed.
+// orderedSSM is a SyncStandbyManager with its own SetPolicy and CheckQuorumFlushed.
 type orderedSSM struct {
 	noopSyncStandbyManager
 	setPolicy func() error
@@ -832,7 +832,7 @@ func (s orderedSSM) SetPolicy(context.Context, commonconsensus.PolicyWithCohort)
 	return s.setPolicy()
 }
 
-func (s orderedSSM) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+func (s orderedSSM) CheckQuorumFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 	return s.check(lsn)
 }
 
@@ -853,7 +853,7 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 		{name: "a recent check is the proof", wantSteps: []string{"set policy", "heartbeat 0/90", "decide"}},
 		{name: "an old one is refreshed", age: old, wantSteps: []string{"set policy", "heartbeat 0/100", "decide"}},
 		{name: "if the standbys lag too much for that, the old one stands", age: old, lag: true, wantSteps: []string{"set policy", "heartbeat 0/90", "decide"}},
-		{name: "the standby policy can't be set", policyErr: boom, wantErr: "pre-write GUC", wantSteps: []string{"set policy"}},
+		{name: "the standby policy can't be set", policyErr: boom, wantErr: "setting the standby policy before the write", wantSteps: []string{"set policy"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var steps []string
@@ -884,7 +884,7 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 			m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
 			m.AddQueryPatternWithCallback(expectedTermPattern, mockFinalizeResult(), func(string) { step("decide") })
 
-			err := rs.DecideStuckProposal(withTestActionLock(t))
+			err := rs.DecideOwnStuckProposal(withTestActionLock(t))
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -922,7 +922,7 @@ func TestUpdateRule_FinishingAnEarlierProposalFails(t *testing.T) {
 		prepare func(m *mock.QueryService)
 		want    string
 	}{
-		{name: "the standby policy can't be set", policy: boom, want: "propagation: pre-promote GUC"},
+		{name: "the standby policy can't be set", policy: boom, want: "propagation: setting the standby policy before the promotion"},
 		{name: "the promotion fails", hook: boom, want: "propagation: promotion hook"},
 		{name: "the standbys never acknowledge", want: "propagation: failed to wait for the standbys", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnceWithError(confirmPattern, boom)

@@ -1485,7 +1485,7 @@ func TestTakeRemedialAction_ReconcileGUC(t *testing.T) {
 
 	_ = pm.takeRemedialAction(lockCtx, remedialActionReconcileGUC, postgresState{pgMode: pgmode.Primary})
 
-	assert.True(t, frs.reconcileGUCCalled, "ReconcileGUC should have been called")
+	assert.True(t, frs.reconcileGUCCalled, "ReapplyStandbyPolicy should have been called")
 	assert.Equal(t, "postgres_running", pm.pgMonitorLastLoggedReason)
 }
 

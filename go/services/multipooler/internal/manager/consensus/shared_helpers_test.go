@@ -47,7 +47,7 @@ func (noopSyncStandbyManager) NeedsApply(_ context.Context, _ commonconsensus.Po
 	return false, nil
 }
 
-func (noopSyncStandbyManager) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+func (noopSyncStandbyManager) CheckQuorumFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
 	return nil
 }
 
@@ -86,7 +86,7 @@ func (f *failingSyncStandbyManager) NeedsApply(_ context.Context, _ commonconsen
 	return false, nil
 }
 
-func (f *failingSyncStandbyManager) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+func (f *failingSyncStandbyManager) CheckQuorumFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
 	return nil
 }
 
