@@ -78,6 +78,22 @@ type ApplySessionState struct {
 	//
 	// Set automatically by NewApplySessionStateFromBind.
 	BindRefs *BoundSetConfigRefs
+
+	// FlatValue is set when VariableStmt was synthesized from a set_config()
+	// call, whose value argument is already the flat string PostgreSQL stores.
+	// It is then tracked as written. The arguments of a real SET are
+	// flattened as PostgreSQL flattens them (see FlattenSetArgs), which quotes
+	// the elements of a list setting such as search_path.
+	//
+	// Set automatically by NewApplySessionStateFromBind. The planner sets it
+	// on the primitive of a set_config() call with literal arguments.
+	FlatValue bool
+}
+
+// setValue returns the value the statement assigns, as PostgreSQL stores it.
+func (s *ApplySessionState) setValue() string {
+	quote := !s.FlatValue && pgsettings.IsListQuoteGUC(s.VariableStmt.Name)
+	return flattenArgs(s.VariableStmt.Args, quote)
 }
 
 // BoundSetConfigRefs carries the ParamRef-to-portal-bind mapping for a
@@ -127,13 +143,15 @@ func NewApplySessionStateSilent(sql string, stmt *ast.VariableSetStmt) *ApplySes
 //
 // Always silent: a bound set_config is only emitted as part of the
 // Sequence[Route, ApplySessionState] plan, where the Route owns the
-// client-facing CommandComplete.
+// client-facing CommandComplete. Its value is set_config's flat string
+// (FlatValue).
 func NewApplySessionStateFromBind(sql string, stmt *ast.VariableSetStmt, refs *BoundSetConfigRefs) *ApplySessionState {
 	return &ApplySessionState{
 		VariableStmt:   stmt,
 		Query:          sql,
 		SilentTracking: true,
 		BindRefs:       refs,
+		FlatValue:      true,
 	}
 }
 
@@ -335,7 +353,7 @@ func (s *ApplySessionState) resolveSetConfig(resolver setConfigParamResolver) (r
 	// name or value this is the first point where both are known, and an error
 	// aborts the Sequence before the paired Route reaches the backend.
 	if strings.EqualFold(name, "search_path") {
-		value := extractVariableValue(s.VariableStmt.Args)
+		value := s.setValue()
 		valueIsNull := false
 		if s.BindRefs.ValueParam != nil {
 			v, isNull, err := resolver.resolveText(s.BindRefs.ValueParam, "set_config value argument")
@@ -364,7 +382,7 @@ func (s *ApplySessionState) resolveSetConfig(resolver setConfigParamResolver) (r
 		return resolvedSetConfig{shouldTrack: false}, nil
 	}
 
-	value := extractVariableValue(s.VariableStmt.Args)
+	value := s.setValue()
 	if s.BindRefs.ValueParam != nil {
 		v, isNull, err := resolver.resolveText(s.BindRefs.ValueParam, "set_config value argument")
 		if err != nil {
@@ -457,7 +475,7 @@ func (s *ApplySessionState) prepareStreamSilentTrackingAction(
 		}
 		return resolvedSetConfig{
 			name:        s.VariableStmt.Name,
-			value:       extractVariableValue(s.VariableStmt.Args),
+			value:       s.setValue(),
 			isLocal:     s.VariableStmt.IsLocal,
 			shouldTrack: true,
 		}, nil
@@ -479,7 +497,7 @@ func (s *ApplySessionState) preparePortalSilentTrackingAction(
 		}
 		return resolvedSetConfig{
 			name:        s.VariableStmt.Name,
-			value:       extractVariableValue(s.VariableStmt.Args),
+			value:       s.setValue(),
 			isLocal:     s.VariableStmt.IsLocal,
 			shouldTrack: true,
 		}, nil
@@ -592,7 +610,7 @@ func (s *ApplySessionState) executeSet(
 	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	value := extractVariableValue(s.VariableStmt.Args)
+	value := s.setValue()
 	if info.Exchange != nil && info.Exchange.HasConfirmedValue {
 		value = info.Exchange.ConfirmedValue
 	}
@@ -842,24 +860,46 @@ func (s *ApplySessionState) String() string {
 	return fmt.Sprintf("ApplySessionState(%s)", s.VariableStmt.SqlString())
 }
 
-// extractVariableValue converts AST NodeList arguments to a string value.
-func extractVariableValue(args *ast.NodeList) string {
+// FlattenSetArgs converts the arguments of SET name = args to the flat string
+// PostgreSQL stores for the setting, as its flatten_set_variable_args does:
+// the arguments joined with ", ". For a setting whose value is a list of
+// identifiers (pgsettings.IsListQuoteGUC: search_path and a few others), each
+// argument is quoted as an identifier where it needs it, so that
+// SET search_path = "MySchema", public is stored as "MySchema", public and
+// SET search_path = 'a, b' as the one schema "a, b". Without the quotes
+// PostgreSQL, splitting the stored string again, would fold MySchema to
+// myschema and read 'a, b' as two schemas.
+func FlattenSetArgs(name string, args *ast.NodeList) string {
+	return flattenArgs(args, pgsettings.IsListQuoteGUC(name))
+}
+
+// flattenArgs joins SET arguments with ", ". With quote, each string or
+// identifier argument is quoted as one element of a list of identifiers.
+func flattenArgs(args *ast.NodeList, quote bool) string {
 	if args == nil || args.Len() == 0 {
 		return ""
 	}
 
 	var values []string
 	for _, arg := range args.Items {
+		var value string
+		isString := false
 		switch v := arg.(type) {
 		case *ast.A_Const:
-			values = append(values, extractConstValue(v))
+			value = extractConstValue(v)
+			_, isString = v.Val.(*ast.String)
 		case *ast.String:
-			values = append(values, v.SVal)
+			value, isString = v.SVal, true
 		case *ast.Integer:
-			values = append(values, strconv.Itoa(v.IVal))
+			value = strconv.Itoa(v.IVal)
 		default:
-			values = append(values, arg.SqlString())
+			value = arg.SqlString()
 		}
+		// Only a string or identifier argument is quoted; a number is not.
+		if quote && isString {
+			value = pgsettings.QuoteListElement(value)
+		}
+		values = append(values, value)
 	}
 
 	return strings.Join(values, ", ")

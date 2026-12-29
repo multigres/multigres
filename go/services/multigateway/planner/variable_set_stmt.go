@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -96,7 +95,7 @@ func (p *Planner) planVariableSetStmt(
 	if isGatewayManagedVariable(stmt.Name) {
 		value := ""
 		if stmt.Kind == ast.VAR_SET_VALUE {
-			value = extractVariableValue(stmt.Args)
+			value = engine.FlattenSetArgs(stmt.Name, stmt.Args)
 		}
 		primitive, err := p.planGatewayManagedVariable(sql, stmt, value)
 		if err != nil {
@@ -159,7 +158,7 @@ func (p *Planner) planVariableSetStmt(
 		// child's error, so a rejected SET never reaches the tracker. On success
 		// the trailing ApplySessionState records the setting for pool-rotation
 		// replay and emits CommandComplete("SET").
-		value := extractVariableValue(stmt.Args)
+		value := engine.FlattenSetArgs(stmt.Name, stmt.Args)
 		validate := engine.NewValidateSetting(p.defaultTableGroup, constants.DefaultShard, stmt.Name, value, sql)
 		track := engine.NewApplySessionState(sql, stmt)
 		plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{validate, track}))
@@ -375,7 +374,7 @@ func (p *Planner) planUnsafeConnectionSet(sql string, stmt *ast.VariableSetStmt)
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSFeatureNotSupported,
 			stmt.Name+" cannot be reset once set", "")
 	}
-	on, valid := sqltypes.ParseBool(extractVariableValue(stmt.Args))
+	on, valid := sqltypes.ParseBool(engine.FlattenSetArgs(stmt.Name, stmt.Args))
 	if !valid {
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSInvalidParameterValue,
 			"parameter "+stmt.Name+" requires a Boolean value", "")
@@ -429,54 +428,6 @@ func (p *Planner) planGatewayManagedVariable(
 	default:
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSSyntaxError,
 			fmt.Sprintf("unsupported operation for parameter %q", name), "")
-	}
-}
-
-// extractVariableValue converts AST NodeList arguments to a string value.
-// Handles: single values, multiple values, integers, strings, etc.
-func extractVariableValue(args *ast.NodeList) string {
-	if args == nil || args.Len() == 0 {
-		return ""
-	}
-
-	// Handle multiple args (e.g., search_path = 'schema1', 'schema2')
-	var values []string
-	for _, arg := range args.Items {
-		switch v := arg.(type) {
-		case *ast.A_Const:
-			// A_Const wraps the actual value - unwrap it
-			values = append(values, extractConstValue(v))
-		case *ast.String:
-			// Direct String literal - SVal is already unquoted
-			values = append(values, v.SVal)
-		case *ast.Integer:
-			// Direct Integer literal
-			values = append(values, strconv.Itoa(v.IVal))
-		default:
-			// For complex types, use SqlString() as fallback
-			values = append(values, arg.SqlString())
-		}
-	}
-
-	// Join multiple values with ", " (PostgreSQL format)
-	return strings.Join(values, ", ")
-}
-
-// extractConstValue extracts string value from A_Const node.
-func extractConstValue(aConst *ast.A_Const) string {
-	if aConst == nil || aConst.Val == nil {
-		return ""
-	}
-
-	switch val := aConst.Val.(type) {
-	case *ast.String:
-		return val.SVal
-	case *ast.Integer:
-		return strconv.Itoa(val.IVal)
-	case *ast.Float:
-		return val.FVal
-	default:
-		return aConst.SqlString()
 	}
 }
 

@@ -690,3 +690,51 @@ func TestStartupRestoreStatement_ScsIndependentQuoting(t *testing.T) {
 	require.Len(t, restores, 1)
 	assert.Equal(t, `SET application_name = E'a\\''b'`, restores[0])
 }
+
+// SET search_path validates and tracks its arguments quoted as PostgreSQL
+// stores them, so the value replayed onto a pooled backend names the same
+// schemas the client's SET did. A set_config value is already flat and is
+// tracked as written.
+func TestPlanSetSearchPath_KeepsIdentifierQuotes(t *testing.T) {
+	p := NewPlanner("default", slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)), nil)
+	conn := server.NewTestConn(&bytes.Buffer{}).Conn
+
+	for sql, want := range map[string]string{
+		`SET search_path = "MySchema", public`: `"MySchema", public`,
+		`SET search_path TO 'a, b'`:            `"a, b"`,
+		`SET search_path = "$user", public`:    `"$user", public`,
+		`SET search_path = app, public`:        `app, public`,
+		`SET application_name = 'My App'`:      `My App`,
+	} {
+		plan, err := p.Plan(sql, parseOne(t, sql), conn, PlanOptions{State: handler.NewMultigatewayConnectionState()})
+		require.NoError(t, err, sql)
+		seq, ok := plan.Primitive.(*engine.Sequence)
+		require.True(t, ok, "%s: expected Sequence, got %T", sql, plan.Primitive)
+		require.Len(t, seq.Primitives, 2, sql)
+		validate, ok := seq.Primitives[0].(*engine.ValidateSetting)
+		require.True(t, ok, "%s: expected ValidateSetting, got %T", sql, seq.Primitives[0])
+		assert.Equal(t, want, validate.Value, sql)
+		track, ok := seq.Primitives[1].(*engine.ApplySessionState)
+		require.True(t, ok, "%s: expected ApplySessionState, got %T", sql, seq.Primitives[1])
+		assert.False(t, track.FlatValue, sql)
+	}
+
+	const viaSetConfig = `SELECT set_config('search_path', 'MySchema, public', false)`
+	plan, err := p.Plan(viaSetConfig, parseOne(t, viaSetConfig), conn, PlanOptions{})
+	require.NoError(t, err)
+	var tracks int
+	var walk func(prim engine.Primitive)
+	walk = func(prim engine.Primitive) {
+		switch v := prim.(type) {
+		case *engine.Sequence:
+			for _, child := range v.Primitives {
+				walk(child)
+			}
+		case *engine.ApplySessionState:
+			tracks++
+			assert.True(t, v.FlatValue, "a set_config value is tracked as written")
+		}
+	}
+	walk(plan.Primitive)
+	assert.Equal(t, 1, tracks, "plan: %s", plan.String())
+}

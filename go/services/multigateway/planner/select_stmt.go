@@ -137,7 +137,11 @@ func (p *Planner) planSelectStmt(
 			}
 			primitives = append(primitives, engine.NewApplySessionStateFromBind(sql, base, refs))
 		} else {
-			primitives = append(primitives, engine.NewApplySessionStateSilent(sql, base))
+			// A set_config value is already the flat string PostgreSQL
+			// stores, unlike the arguments of a SET.
+			track := engine.NewApplySessionStateSilent(sql, base)
+			track.FlatValue = true
+			primitives = append(primitives, track)
 		}
 	}
 	plan := engine.NewPlan(sql, engine.NewSequence(primitives))
