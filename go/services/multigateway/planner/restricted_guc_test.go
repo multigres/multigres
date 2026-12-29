@@ -122,7 +122,7 @@ func TestSearchPathPgTempRejected(t *testing.T) {
 // TestSetFromCurrentRejected pins the blanket refusal of SET ... FROM CURRENT.
 //
 // The value is resolved on the backend and never appears in the statement, so
-// a value-restricted GUC cannot be vetted: extractVariableValue returns "" for
+// a value-restricted GUC cannot be vetted: engine.FlattenSetArgs returns "" for
 // the empty arg list and both pgsettings guards pass unconditionally. It is
 // not sufficient that the session's current value once passed a guard — it may
 // have been inherited from a more lenient surface (ALTER DATABASE, where a
