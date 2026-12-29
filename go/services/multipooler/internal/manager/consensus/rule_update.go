@@ -59,7 +59,6 @@ type RuleUpdateBuilder struct {
 	operation       string
 	acceptedMembers []*clustermetadatapb.ID
 
-	force              bool
 	skipOutgoingQuorum bool        // skip BuildPolicyTransition; apply incoming GUC directly
 	previousRule       *ruleNumber // for compare-and-swap; nil means no check
 	promotionHook      promotionFn // non-nil iff postgres is known to be in recovery
@@ -140,11 +139,6 @@ func (b *RuleUpdateBuilder) WithAcceptedMembers(members []*clustermetadatapb.ID)
 
 func (b *RuleUpdateBuilder) WithDurabilityPolicy(policy *clustermetadatapb.DurabilityPolicy) *RuleUpdateBuilder {
 	b.durabilityPolicy = policy
-	return b
-}
-
-func (b *RuleUpdateBuilder) WithForce() *RuleUpdateBuilder {
-	b.force = true
 	return b
 }
 

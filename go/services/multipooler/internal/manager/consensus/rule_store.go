@@ -437,9 +437,8 @@ func (rs *ruleStore) finishStuckProposal(
 // Fields that update leaves unset (leader, cohort, durability policy) keep their current
 // values. The new rule number is described at nextRuleNumber.
 //
-// It returns the node's position (rule + WAL LSN) at the time of the decision, or nil if
-// force mode skipped the write. If the standbys don't acknowledge the writes in time, it
-// fails with a timeout.
+// It returns the node's position (rule + WAL LSN) at the time of the decision. If the
+// standbys don't acknowledge the writes in time, it fails with a timeout.
 //
 // TODO: a promotion (propagated or not) that fails partway through — e.g. the
 // caller retries after a timeout — cannot currently be retried safely if
@@ -453,17 +452,6 @@ func (rs *ruleStore) finishStuckProposal(
 func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) (*clustermetadatapb.PoolerPosition, error) {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return nil, fmt.Errorf("UpdateRule: %w", err)
-	}
-
-	if update.force {
-		// Force mode skips history recording entirely. Force operations are emergency
-		// operations that must configure replication GUCs regardless. The write would
-		// block on sync replication with unreachable standbys, consuming the parent
-		// context's deadline and causing subsequent GUC changes to fail.
-		rs.logger.InfoContext(ctx, "skipping rule update in force mode",
-			"coordinator_term", update.termNumber,
-			"event_type", update.eventType)
-		return nil, nil
 	}
 
 	if err := update.validate(); err != nil {
