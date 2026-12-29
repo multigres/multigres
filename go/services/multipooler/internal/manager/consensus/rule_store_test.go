@@ -65,111 +65,6 @@ func makePoolerPosition(coordinatorTerm, leaderSubterm int64) *clustermetadatapb
 	}
 }
 
-func TestQueryRuleHistory(t *testing.T) {
-	t.Run("returns records ordered newest first", func(t *testing.T) {
-		mockQueryService := mock.NewQueryService()
-		rs := NewRuleStore(slog.New(slog.DiscardHandler), mockQueryService, noopSyncStandbyManager{})
-
-		leaderAppName := "zone1_leader-1"
-		coordID := "zone1_coordinator-1"
-		walPos := "0/1234567"
-		operation := "promotion"
-		createdAt := "2026-03-24 09:00:17.000000+00"
-
-		mockQueryService.AddQueryPatternOnce(
-			"SELECT coordinator_term, leader_subterm, event_type",
-			mock.MakeQueryResult(
-				[]string{
-					"coordinator_term", "leader_subterm", "event_type", "leader_id", "coordinator_id",
-					"wal_position", "operation", "reason", "cohort_members", "accepted_members",
-					"durability_policy_name", "durability_quorum_type", "durability_required_count",
-					"decided", "created_at",
-				},
-				[][]any{
-					{
-						int64(2), int64(1), "promotion", leaderAppName, coordID, walPos, operation,
-						"manual failover", "{zone1_pooler-2,zone1_pooler-3}", "{zone1_pooler-2}",
-						nil, nil, nil, true, createdAt,
-					},
-					{
-						int64(1), int64(0), "replication_config", leaderAppName, coordID, nil, nil,
-						"initial bootstrap", "{zone1_pooler-1,zone1_pooler-2}", nil,
-						nil, nil, nil, true, createdAt,
-					},
-				},
-			),
-		)
-
-		records, err := rs.queryRuleHistory(t.Context(), 10)
-		require.NoError(t, err)
-		require.Len(t, records, 2)
-
-		// First record: term 2, subterm 1 (newest)
-		assert.Equal(t, int64(2), records[0].CoordinatorTerm)
-		assert.Equal(t, int64(1), records[0].LeaderSubterm)
-		assert.Equal(t, "promotion", records[0].EventType)
-		require.NotNil(t, records[0].LeaderID)
-		assert.Equal(t, leaderAppName, records[0].LeaderID.appName)
-		require.NotNil(t, records[0].WALPosition)
-		assert.Equal(t, walPos, *records[0].WALPosition)
-		require.NotNil(t, records[0].Operation)
-		assert.Equal(t, operation, *records[0].Operation)
-		assert.Equal(t, "manual failover", records[0].Reason)
-		require.Len(t, records[0].CohortMembers, 2)
-		assert.Equal(t, "zone1_pooler-2", records[0].CohortMembers[0].appName)
-		assert.Equal(t, "zone1_pooler-3", records[0].CohortMembers[1].appName)
-		require.Len(t, records[0].AcceptedMembers, 1)
-		assert.Equal(t, "zone1_pooler-2", records[0].AcceptedMembers[0].appName)
-		assert.False(t, records[0].CreatedAt.IsZero())
-
-		// Second record: term 1, subterm 0; nullable fields are nil/empty
-		assert.Equal(t, int64(1), records[1].CoordinatorTerm)
-		assert.Nil(t, records[1].WALPosition)
-		assert.Nil(t, records[1].Operation)
-		assert.Empty(t, records[1].AcceptedMembers)
-		assert.NoError(t, mockQueryService.ExpectationsWereMet())
-	})
-
-	t.Run("returns empty slice when no records exist", func(t *testing.T) {
-		mockQueryService := mock.NewQueryService()
-		rs := NewRuleStore(slog.New(slog.DiscardHandler), mockQueryService, noopSyncStandbyManager{})
-
-		mockQueryService.AddQueryPatternOnce(
-			"SELECT coordinator_term, leader_subterm, event_type",
-			mock.MakeQueryResult(
-				[]string{
-					"coordinator_term", "leader_subterm", "event_type", "leader_id", "coordinator_id",
-					"wal_position", "operation", "reason", "cohort_members", "accepted_members",
-					"durability_policy_name", "durability_quorum_type", "durability_required_count",
-					"decided", "created_at",
-				},
-				[][]any{},
-			),
-		)
-
-		records, err := rs.queryRuleHistory(t.Context(), 10)
-		require.NoError(t, err)
-		assert.Empty(t, records)
-		assert.NoError(t, mockQueryService.ExpectationsWereMet())
-	})
-
-	t.Run("propagates query error", func(t *testing.T) {
-		mockQueryService := mock.NewQueryService()
-		rs := NewRuleStore(slog.New(slog.DiscardHandler), mockQueryService, noopSyncStandbyManager{})
-
-		mockQueryService.AddQueryPatternOnceWithError(
-			"SELECT coordinator_term, leader_subterm, event_type",
-			errors.New("connection refused"),
-		)
-
-		_, err := rs.queryRuleHistory(t.Context(), 10)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to query rule_history")
-		assert.Contains(t, err.Error(), "connection refused")
-		assert.NoError(t, mockQueryService.ExpectationsWereMet())
-	})
-}
-
 func TestCacheRuleObservation_StaleRuleIgnored(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 
@@ -353,42 +248,6 @@ func TestAppNamesToIDs_InvalidName(t *testing.T) {
 	assert.Contains(t, err.Error(), `invalid ID "noseparator"`)
 }
 
-func TestParsePoolerIDStrings(t *testing.T) {
-	t.Run("nil input returns nil", func(t *testing.T) {
-		ids, err := ParseReplicaIDStrings(nil)
-		require.NoError(t, err)
-		assert.Nil(t, ids)
-	})
-
-	t.Run("invalid name surfaces parse error", func(t *testing.T) {
-		_, err := ParseReplicaIDStrings([]string{"noseparator"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid cell_name format")
-	})
-}
-
-func TestScanRuleHistoryRow_LeaderIDInvalid(t *testing.T) {
-	bad := "noseparator"
-	rec := &ruleHistoryRecord{}
-	err := scanRuleHistoryRow(rec, &bad, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse leader_id")
-}
-
-func TestScanRuleHistoryRow_CohortInvalid(t *testing.T) {
-	rec := &ruleHistoryRecord{}
-	err := scanRuleHistoryRow(rec, nil, []string{"noseparator"}, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse cohort_members")
-}
-
-func TestScanRuleHistoryRow_AcceptedInvalid(t *testing.T) {
-	rec := &ruleHistoryRecord{}
-	err := scanRuleHistoryRow(rec, nil, []string{"zone1_valid"}, []string{"noseparator"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse accepted_members")
-}
-
 // mkDecisionRow builds an unvalidatedRuleRow with all core columns set, as a
 // real decision row always has.
 func mkDecisionRow(coordinatorTerm, leaderSubterm int64, leaderIDStr *string, cohortNames []string, durabilityPolicyName, durabilityQuorumType string, durabilityRequiredCount int64) unvalidatedRuleRow {
@@ -428,6 +287,108 @@ func TestBuildPoolerPosition_UnknownQuorumType(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown quorum_type")
 }
 
+// TestBuildPoolerPosition_CorruptRow: a row that can't be a real one is an error. It must not
+// read as a decided rule, or as one with no proposal.
+func TestBuildPoolerPosition_CorruptRow(t *testing.T) {
+	good := mkDecisionRow(1, 0, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2)
+	partial := mkDecisionRow(1, 1, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2)
+	partial.durabilityQuorumType = nil
+	for _, tt := range []struct {
+		name               string
+		decision, proposal unvalidatedRuleRow
+		want               string
+	}{
+		{"no decision", unvalidatedRuleRow{}, unvalidatedRuleRow{}, "current_rule row has no decision"},
+		{"part of a proposal", good, partial, "failed to parse proposal: partially populated rule row (4/5 core columns set)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := buildPoolerPosition(tt.decision, "", tt.proposal, "0/0")
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+// TestCreateRuleTables_RequiresPolicyAndBootstrapID: nothing is created without them.
+func TestCreateRuleTables_RequiresPolicyAndBootstrapID(t *testing.T) {
+	unset := testBootstrapPolicy()
+	unset.QuorumType = clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN
+	for _, tt := range []struct {
+		name   string
+		policy *clustermetadatapb.DurabilityPolicy
+		id     *clustermetadatapb.ID
+		want   string
+	}{
+		{"no policy", nil, testBootstrapID(), "durability policy required"},
+		{"policy without a quorum type", unset, testBootstrapID(), "invalid durability policy"},
+		{"no bootstrap ID", testBootstrapPolicy(), nil, "bootstrapID is required"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := mock.NewQueryService()
+			err := newMockRuleStore(m).CreateRuleTables(t.Context(), tt.policy, tt.id)
+			require.ErrorContains(t, err, tt.want)
+			assert.Zero(t, m.AdminQueryCount())
+		})
+	}
+}
+
+// TestUpdateRule_RefusedBeforeAnyWrite: these changes are refused after the current rule is
+// read, before the standby policy or the rule is touched.
+func TestUpdateRule_RefusedBeforeAnyWrite(t *testing.T) {
+	policy := func(quorumType clustermetadatapb.QuorumType, count int32) *clustermetadatapb.DurabilityPolicy {
+		return &clustermetadatapb.DurabilityPolicy{PolicyName: "test", QuorumType: quorumType, RequiredCount: count}
+	}
+	const atLeastN = clustermetadatapb.QuorumType_QUORUM_TYPE_AT_LEAST_N
+	const multiCell = clustermetadatapb.QuorumType_QUORUM_TYPE_MULTI_CELL_AT_LEAST_N
+	twoCells := []*clustermetadatapb.ID{{Cell: "zone1", Name: "member-1"}, {Cell: "zone2", Name: "member-2"}}
+	invalidCurrent := mockDecidedReadResult()
+	invalidCurrent.Rows[0].Values[6] = []byte("QUORUM_TYPE_UNKNOWN")
+	for _, tt := range []struct {
+		name    string
+		current *sqltypes.Result
+		change  func(*RuleUpdateBuilder)
+		want    string
+	}{
+		{"new policy requires nobody", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(atLeastN, 0))
+		}, "durability policy has missing or invalid fields"},
+		{"new policy is not supported", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(multiCell, 3))
+		}, "invalid durability policy: MULTI_CELL_AT_LEAST_N requires RequiredCount == 2"},
+		{"no standby policy covers both rules", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(multiCell, 2)).WithCohort(twoCells)
+		}, "computing the standby policies for the change"},
+		{"current policy is invalid", invalidCurrent, func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(atLeastN, 2))
+		}, "invalid durability policy"},
+		{"accepted member has no valid name", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithAcceptedMembers([]*clustermetadatapb.ID{{Cell: "zone1", Name: "bad_name"}})
+		}, "invalid accepted member ID"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := mock.NewQueryService() // a write would fail as an unexpected query
+			rs := newMockRuleStore(m)
+			ssm := &failingSyncStandbyManager{}
+			rs.syncStandby = ssm
+			m.AddQueryPatternOnce(readPattern, tt.current)
+			update := NewRuleUpdate(1, &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}, "config_change", "test", time.Now())
+			tt.change(update)
+			_, err := rs.UpdateRule(withTestActionLock(t), update)
+			require.ErrorContains(t, err, tt.want)
+			assert.Zero(t, ssm.setPolicyCalls)
+		})
+	}
+}
+
+// TestUpdateRule_CannotLockTheRule: without a transaction to check the row lock in, an earlier
+// write may still be running, so the change must not start.
+func TestUpdateRule_CannotLockTheRule(t *testing.T) {
+	m := mock.NewQueryService()
+	m.SetBeginError(errors.New("connection reset"))
+	_, err := newMockRuleStore(m).UpdateRule(withTestActionLock(t),
+		NewRuleUpdate(1, &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}, "config_change", "test", time.Now()))
+	require.ErrorContains(t, err, "failed to read current_rule: connection reset")
+}
+
 // TestUpdateRule_UnknownPreviousRuleConflicts: a caller that says it knows the current rule but
 // has no number for it must not skip the check.
 func TestUpdateRule_UnknownPreviousRuleConflicts(t *testing.T) {
@@ -464,23 +425,16 @@ func TestUpdateRule_RequiresCreatedAt(t *testing.T) {
 // Used to get UpdateRule past its initial read so tests can target a
 // specific failure in the write path that follows.
 func mockDecidedReadResult() *sqltypes.Result {
-	return mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id", "cohort_members",
-			"durability_policy_name", "durability_quorum_type", "durability_required_count", "created_at",
-			"proposal_coordinator_term", "proposal_leader_subterm", "proposal_leader_id", "proposal_cohort_members",
-			"proposal_durability_policy_name", "proposal_durability_quorum_type", "proposal_durability_required_count",
-			"proposal_created_at", "current_lsn",
-		},
-		[][]any{
-			{
-				int64(1), int64(0), "zone1_leader-1", "zone1_coordinator-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", int64(2), "2026-01-01 00:00:00+00",
-				nil, nil, nil, nil, nil, nil, nil, nil,
-				"0/100",
-			},
-		},
-	)
+	result := mockProposeWriteResult("0/100")
+	clearProposal(result)
+	return result
+}
+
+// clearProposal sets the proposal columns of a mocked current_rule row to NULL.
+func clearProposal(result *sqltypes.Result) {
+	for i := 9; i <= 16; i++ {
+		result.Rows[0].Values[i] = nil
+	}
 }
 
 // readPattern matches readCurrentRule's SELECT; proposeWritePattern and
@@ -533,23 +487,9 @@ func TestUpdateRule_ProposeParseErrorPropagated(t *testing.T) {
 	// The propose query succeeds and scans cleanly, but the decision it
 	// returns carries a durability_quorum_type buildShardRule can't parse —
 	// malformed content, not a malformed row shape.
-	mockQueryService.AddQueryPatternOnce(proposeWritePattern, mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id", "cohort_members",
-			"durability_policy_name", "durability_quorum_type", "durability_required_count", "created_at",
-			"proposal_coordinator_term", "proposal_leader_subterm", "proposal_leader_id", "proposal_cohort_members",
-			"proposal_durability_policy_name", "proposal_durability_quorum_type", "proposal_durability_required_count",
-			"proposal_created_at", "current_lsn",
-		},
-		[][]any{
-			{
-				int64(1), int64(1), "zone1_leader-1", "zone1_coordinator-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_BOGUS", int64(2), "2026-01-01 00:00:00+00",
-				nil, nil, nil, nil, nil, nil, nil, nil,
-				"0/100",
-			},
-		},
-	))
+	malformed := mockDecidedReadResult()
+	malformed.Rows[0].Values[6] = []byte("QUORUM_TYPE_BOGUS")
+	mockQueryService.AddQueryPatternOnce(proposeWritePattern, malformed)
 
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
@@ -563,24 +503,7 @@ func TestUpdateRule_DecideErrorPropagated(t *testing.T) {
 	rs := newMockRuleStore(mockQueryService)
 
 	mockQueryService.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
-	mockQueryService.AddQueryPatternOnce(proposeWritePattern, mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id", "cohort_members",
-			"durability_policy_name", "durability_quorum_type", "durability_required_count", "created_at",
-			"proposal_coordinator_term", "proposal_leader_subterm", "proposal_leader_id", "proposal_cohort_members",
-			"proposal_durability_policy_name", "proposal_durability_quorum_type", "proposal_durability_required_count",
-			"proposal_created_at", "current_lsn",
-		},
-		[][]any{
-			{
-				int64(1), int64(0), "zone1_leader-1", "zone1_coordinator-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", int64(2), "2026-01-01 00:00:00+00",
-				int64(1), int64(1), "zone1_leader-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", int64(2), "2026-01-01 00:01:00+00",
-				"0/100",
-			},
-		},
-	))
+	mockQueryService.AddQueryPatternOnce(proposeWritePattern, mockProposeWriteResult("0/100"))
 	mockQueryService.AddQueryPatternOnceWithError(expectedTermPattern, errors.New("connection reset"))
 
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
@@ -984,8 +907,6 @@ func mockDecisionResult() *sqltypes.Result {
 	result := mockProposeWriteResult("0/100")
 	row := result.Rows[0].Values
 	row[0], row[1], row[8] = row[9], row[10], row[16]
-	for i := 9; i <= 16; i++ {
-		row[i] = nil
-	}
+	clearProposal(result)
 	return result
 }

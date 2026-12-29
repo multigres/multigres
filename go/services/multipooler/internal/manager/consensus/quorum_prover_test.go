@@ -95,6 +95,20 @@ func TestProve_SaysWhatWasMissing(t *testing.T) {
 	}
 }
 
+// TestProve_KeepsTheOlderProofIfTheRefreshFails: a quorum still holds the proposal, so failing to
+// read a newer position must not stop the decision.
+func TestProve_KeepsTheOlderProofIfTheRefreshFails(t *testing.T) {
+	m := mock.NewQueryService()
+	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
+	m.AddQueryPatternOnceWithError(flushedPattern, errors.New("connection reset"))
+	q := newQuorumProver(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
+	q.refreshAfter = 0 // every proof is old enough to refresh
+	proof, err := q.prove(t.Context(), commonconsensus.PolicyWithCohort{}, testRuleNumber(5, 1))
+	require.NoError(t, err)
+	assert.Equal(t, "0/100", proof.lsn.String())
+	assert.NoError(t, m.ExpectationsWereMet())
+}
+
 // TestPositionPastProposal_FailedReadKeepsNothing: a failed read must not be remembered.
 func TestPositionPastProposal_FailedReadKeepsNothing(t *testing.T) {
 	m := mock.NewQueryService()

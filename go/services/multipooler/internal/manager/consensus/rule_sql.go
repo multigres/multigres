@@ -295,9 +295,6 @@ func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next *cluste
 		return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid cohort member ID")
 	}
 	cohort := ReplicaIDsToAppNames(cohortPIDs)
-	if cohort == nil {
-		cohort = []string{}
-	}
 
 	var accepted []string
 	if len(update.acceptedMembers) > 0 {
@@ -603,56 +600,4 @@ func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal *clusterm
 		return errRuleConflict
 	}
 	return nil
-}
-
-// queryRuleHistory returns the most recent rule history records in descending
-// order by (coordinator_term, leader_subterm). Returns at most limit records.
-func (rs *ruleStore) queryRuleHistory(ctx context.Context, limit int) ([]ruleHistoryRecord, error) {
-	queryCtx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
-	defer cancel()
-
-	result, err := rs.queryService.QueryAdminArgs(queryCtx, `
-		SELECT coordinator_term, leader_subterm, event_type, leader_id, coordinator_id,
-		       wal_position, operation, reason, cohort_members, accepted_members,
-		       durability_policy_name, durability_quorum_type, durability_required_count,
-		       decided, created_at
-		FROM multigres.rule_history
-		ORDER BY coordinator_term DESC, leader_subterm DESC
-		LIMIT $1`, limit)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to query rule_history")
-	}
-
-	records := make([]ruleHistoryRecord, 0, len(result.StructuredRows()))
-	for _, row := range result.StructuredRows() {
-		var rec ruleHistoryRecord
-		var leaderIDStr *string
-		var cohortNames, acceptedNames []string
-		var durabilityRequiredCount int64
-		if err := executor.ScanRow(row,
-			&rec.CoordinatorTerm,
-			&rec.LeaderSubterm,
-			&rec.EventType,
-			&leaderIDStr,
-			&rec.CoordinatorID,
-			&rec.WALPosition,
-			&rec.Operation,
-			&rec.Reason,
-			&cohortNames,
-			&acceptedNames,
-			&rec.DurabilityPolicyName,
-			&rec.DurabilityQuorumType,
-			&durabilityRequiredCount,
-			&rec.Decided,
-			&rec.CreatedAt,
-		); err != nil {
-			return nil, mterrors.Wrap(err, "failed to parse rule_history row")
-		}
-		rec.DurabilityRequiredCount = int32(durabilityRequiredCount)
-		if err := scanRuleHistoryRow(&rec, leaderIDStr, cohortNames, acceptedNames); err != nil {
-			return nil, mterrors.Wrap(err, "failed to parse rule_history row")
-		}
-		records = append(records, rec)
-	}
-	return records, nil
 }

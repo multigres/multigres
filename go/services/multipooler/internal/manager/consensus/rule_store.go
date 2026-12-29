@@ -309,20 +309,14 @@ func resolveNewRuleValues(
 		newDP = dp
 	}
 
-	// Validate that the new cohort can satisfy the new durability policy.
-	if len(newCohort) > 0 {
-		policy, policyErr := consensus.NewPolicyFromProto(newDP)
-		if policyErr != nil {
-			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "invalid durability policy: %v", policyErr)
-		}
-		if achievableErr := policy.SatisfiedBy(newCohort); achievableErr != nil {
-			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "cohort cannot achieve durability policy: %v", achievableErr)
-		}
-	}
-
 	policyWithCohort, err := consensus.NewPolicyWithCohort(newCohort, newDP)
 	if err != nil {
-		return newRuleValues{}, err
+		return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "%v", err)
+	}
+	if len(newCohort) > 0 {
+		if err := policyWithCohort.SatisfiedBy(newCohort); err != nil {
+			return newRuleValues{}, mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "cohort cannot achieve durability policy: %v", err)
+		}
 	}
 	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
 }
@@ -582,7 +576,7 @@ func requiredStandbyPolicy(position *clustermetadatapb.RulePosition) (consensus.
 // StandbyPolicyNeedsUpdate implements RuleStorer.
 func (rs *ruleStore) StandbyPolicyNeedsUpdate(ctx context.Context) bool {
 	policy, err := requiredStandbyPolicy(rs.CachedPosition().GetPosition())
-	if err != nil || policy.Policy == nil {
+	if err != nil {
 		return false
 	}
 	needs, err := rs.syncStandby.NeedsApply(ctx, policy)
@@ -604,9 +598,6 @@ func (rs *ruleStore) ReapplyStandbyPolicy(ctx context.Context, inRecovery bool) 
 	policy, err := requiredStandbyPolicy(pos.GetPosition())
 	if err != nil {
 		return fmt.Errorf("ReapplyStandbyPolicy: %w", err)
-	}
-	if policy.Policy == nil {
-		return nil
 	}
 	return rs.syncStandby.SetPolicy(lockedCtx, policy)
 }

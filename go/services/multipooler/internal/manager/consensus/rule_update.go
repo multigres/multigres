@@ -59,7 +59,6 @@ type promotionFn func(ctx context.Context) error
 // Accessors for the builder's fields. Exposed so callers and tests in other
 // packages can inspect a constructed update.
 func (b *RuleUpdateBuilder) GetEventType() string                      { return b.eventType }
-func (b *RuleUpdateBuilder) GetReason() string                         { return b.reason }
 func (b *RuleUpdateBuilder) GetTermNumber() int64                      { return b.termNumber }
 func (b *RuleUpdateBuilder) GetCoordinatorID() *clustermetadatapb.ID   { return b.coordinatorID }
 func (b *RuleUpdateBuilder) GetLeaderID() *clustermetadatapb.ID        { return b.leaderID }
