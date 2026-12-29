@@ -15,6 +15,7 @@
 package consensus
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/tools/pgutil"
+	"github.com/multigres/multigres/go/tools/retry"
 )
 
 const (
@@ -43,7 +45,10 @@ const (
 	// defaultQuorumWaitTimeout bounds the wait for standbys to be seen holding a
 	// proposal. Its commit has already waited for them, so they are normally there.
 	defaultQuorumWaitTimeout = 2 * time.Second
-	quorumCheckInterval      = 10 * time.Millisecond
+	// Between looks at the standbys. The first retry is quick, because the first look often misses
+	// only by other sessions' newest WAL, which takes the standbys one more round trip.
+	quorumCheckBaseDelay = time.Millisecond
+	quorumCheckMaxDelay  = 100 * time.Millisecond
 )
 
 // quorumProver proves that a quorum holds a rule proposal, which does not always make it
@@ -179,7 +184,10 @@ func (q *quorumProver) readFlushedPosition(ctx context.Context) (flushedPosition
 // proves it. If ctx ends first, the error says what they still lacked.
 func (q *quorumProver) awaitQuorum(ctx context.Context, policy consensus.PolicyWithCohort, position flushedPosition) (quorumProof, error) {
 	var shortfall error // what the standbys last lacked
-	for {
+	for _, ctxErr := range retry.New(quorumCheckBaseDelay, quorumCheckMaxDelay).Attempts(ctx) {
+		if ctxErr != nil {
+			return quorumProof{}, cmp.Or(shortfall, ctxErr) // time ran out between looks
+		}
 		err := q.syncStandby.CheckQuorumFlushed(ctx, policy, position.lsn)
 		switch {
 		case err == nil:
@@ -193,12 +201,9 @@ func (q *quorumProver) awaitQuorum(ctx context.Context, policy consensus.PolicyW
 			// means postgres is in trouble, and the monitor can finish the rule later.
 			return quorumProof{}, err
 		}
-		select {
-		case <-ctx.Done():
-			return quorumProof{}, shortfall
-		case <-time.After(quorumCheckInterval):
-		}
 	}
+	// Unreachable: Attempts ends only with an error.
+	return quorumProof{}, mterrors.New(mtrpcpb.Code_INTERNAL, "waiting for the standbys ended unexpectedly")
 }
 
 // refresh returns proof, or a newer one if proof is old enough that the decided rule would
