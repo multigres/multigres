@@ -548,9 +548,22 @@ func TestApplySessionState_String(t *testing.T) {
 	assert.Contains(t, result, "ApplySessionState")
 }
 
-func TestExtractVariableValue(t *testing.T) {
+// FlattenSetArgs joins SET arguments as PostgreSQL flattens them. For a
+// setting whose value is a list of identifiers, each string or identifier
+// argument is quoted where it needs it; other settings are joined as written.
+func TestFlattenSetArgs(t *testing.T) {
+	str := func(values ...string) *ast.NodeList {
+		list := &ast.NodeList{}
+		for _, v := range values {
+			list.Items = append(list.Items, &ast.A_Const{Val: &ast.String{SVal: v}})
+		}
+		return list
+	}
 	tests := []struct {
-		name     string
+		name string
+		// guc is the setting being SET; empty for one that is not a list of
+		// identifiers.
+		guc      string
 		args     *ast.NodeList
 		expected string
 	}{
@@ -614,14 +627,125 @@ func TestExtractVariableValue(t *testing.T) {
 			}},
 			expected: "2.5",
 		},
+		{
+			name:     "plain names stay bare",
+			guc:      "search_path",
+			args:     str("app", "public"),
+			expected: "app, public",
+		},
+		{
+			name:     "a mixed-case name keeps its quotes",
+			guc:      "search_path",
+			args:     str("MySchema", "public"),
+			expected: `"MySchema", public`,
+		},
+		{
+			name:     "$user is quoted, as PostgreSQL stores it",
+			guc:      "search_path",
+			args:     str("$user", "public"),
+			expected: `"$user", public`,
+		},
+		{
+			name:     "one literal holding a comma is one schema",
+			guc:      "search_path",
+			args:     str("a, b"),
+			expected: `"a, b"`,
+		},
+		{
+			name:     "an inner quote is doubled",
+			guc:      "search_path",
+			args:     str(`we"ird`),
+			expected: `"we""ird"`,
+		},
+		{
+			name:     "the empty string is an empty quoted name",
+			guc:      "search_path",
+			args:     str(""),
+			expected: `""`,
+		},
+		{
+			name:     "a reserved word is quoted",
+			guc:      "search_path",
+			args:     str("select"),
+			expected: `"select"`,
+		},
+		{
+			name:     "the setting name is matched in any case",
+			guc:      "Search_Path",
+			args:     str("MySchema"),
+			expected: `"MySchema"`,
+		},
+		{
+			name:     "another list-quote setting",
+			guc:      "temp_tablespaces",
+			args:     str("Fast", "slow"),
+			expected: `"Fast", slow`,
+		},
+		{
+			name:     "a number is not quoted",
+			guc:      "search_path",
+			args:     &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.Integer{IVal: 7}}}},
+			expected: "7",
+		},
+		{
+			name:     "a list setting that is not quoted",
+			guc:      "datestyle",
+			args:     str("ISO", "MDY"),
+			expected: "ISO, MDY",
+		},
+		{
+			name:     "an ordinary setting",
+			guc:      "application_name",
+			args:     str("My App"),
+			expected: "My App",
+		},
+		{
+			name:     "a setting given no name is not a list of identifiers",
+			guc:      "",
+			args:     str("MySchema, public"),
+			expected: "MySchema, public",
+		},
+		{
+			name:     "no arguments",
+			guc:      "search_path",
+			args:     nil,
+			expected: "",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			result := extractVariableValue(tc.args)
+			result := FlattenSetArgs(tc.guc, tc.args)
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+// What ApplySessionState tracks for search_path: a SET's arguments quoted as
+// PostgreSQL stores them, and a set_config value, which is already the flat
+// string, as written.
+func TestApplySessionState_SearchPathValue(t *testing.T) {
+	stmt := func(values ...string) *ast.VariableSetStmt {
+		list := &ast.NodeList{}
+		for _, v := range values {
+			list.Items = append(list.Items, &ast.A_Const{Val: &ast.String{SVal: v}})
+		}
+		return &ast.VariableSetStmt{BaseNode: ast.BaseNode{Tag: ast.T_VariableSetStmt}, Kind: ast.VAR_SET_VALUE, Name: "search_path", Args: list}
+	}
+
+	set := NewApplySessionState(`SET search_path = "MySchema", public`, stmt("MySchema", "public"))
+	assert.Equal(t, `"MySchema", public`, set.setValue())
+
+	// SELECT set_config('search_path', 'MySchema, public', false): PostgreSQL
+	// splits the string itself and folds MySchema, so nothing is quoted here.
+	fromSetConfig := NewApplySessionStateSilent("SELECT set_config(...)", stmt("MySchema, public"))
+	fromSetConfig.FlatValue = true
+	assert.Equal(t, "MySchema, public", fromSetConfig.setValue())
+
+	// The already-quoted form a client or pg_dump passes to set_config stays.
+	quoted := NewApplySessionStateSilent("SELECT set_config(...)", stmt(`"MySchema", public`))
+	quoted.FlatValue = true
+	assert.Equal(t, `"MySchema", public`, quoted.setValue())
 }
 
 func TestExtractConstValue(t *testing.T) {
