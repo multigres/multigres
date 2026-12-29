@@ -122,6 +122,30 @@ func flushTestPolicy(t *testing.T, required int32, names ...string) commonconsen
 	return pc
 }
 
+// cancelStandbyWaits runs update, cancelling every wait for the standbys until it returns.
+// That leaves the rule it writes a proposal. A decision written without checking the standbys
+// would wait too, and be cancelled the same way.
+func cancelStandbyWaits(t *testing.T, update func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- update() }()
+	cancelled := false
+	var updateErr error
+	require.Eventually(t, func() bool {
+		select {
+		case updateErr = <-done:
+			return true
+		default:
+		}
+		if queryText(t, "SELECT count(pg_cancel_backend(pid))::text FROM pg_stat_activity WHERE wait_event = 'SyncRep'") != "0" {
+			cancelled = true
+		}
+		return false
+	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
+	require.True(t, cancelled, "the proposal never waited for the standby")
+	return updateErr
+}
+
 // TestCheckFlushed_PG: only cohort members that have flushed the WAL count, however
 // many standbys are connected.
 func TestCheckFlushed_PG(t *testing.T) {
@@ -274,23 +298,7 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	require.NoError(t, update(), "with a working standby the rule is decided")
 
 	standby.pause()
-	done := make(chan error, 1)
-	go func() { done <- update() }()
-	cancelled := 0
-	var updateErr error
-	// Keep cancelling: a decision written without the check would wait here too.
-	require.Eventually(t, func() bool {
-		select {
-		case updateErr = <-done:
-			return true
-		default:
-		}
-		if queryText(t, "SELECT count(pg_cancel_backend(pid))::text FROM pg_stat_activity WHERE wait_event = 'SyncRep'") != "0" {
-			cancelled++
-		}
-		return false
-	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
-	require.Positive(t, cancelled, "the proposal never waited for the standby")
+	updateErr := cancelStandbyWaits(t, update)
 	require.ErrorContains(t, updateErr, "rule 1.2 stays undecided")
 
 	pos, err := rs.ObservePosition(ctx)
@@ -337,21 +345,10 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 
 	// Leave a proposal undecided: its commit's wait is cancelled while the standby is paused.
 	standby.pause()
-	done := make(chan error, 1)
-	go func() {
+	updateErr := cancelStandbyWaits(t, func() error {
 		_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "config_change", "test", time.Now()))
-		done <- err
-	}()
-	var updateErr error
-	require.Eventually(t, func() bool {
-		select {
-		case updateErr = <-done:
-			return true
-		default:
-		}
-		queryText(t, "SELECT count(pg_cancel_backend(pid))::text FROM pg_stat_activity WHERE wait_event = 'SyncRep'")
-		return false
-	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
+		return err
+	})
 	require.ErrorContains(t, updateErr, "stays undecided")
 	require.Error(t, rs.CheckProposalHeldByQuorum(ctx), "the standby does not hold the proposal yet")
 
@@ -373,6 +370,63 @@ func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
 	pos, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+}
+
+// TestCheckDurable_PG_WhileAMemberIsBeingAdded: the leader's change to add a standby is stuck,
+// but writes go on. Those are durable once the old cohort's quorum holds them too, before
+// anyone decides the change.
+func TestCheckDurable_PG_WhileAMemberIsBeingAdded(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	leader, old, added := idAt("leader"), idAt("old"), idAt("added")
+	coordinator := testPoolerID(t, "zone1", "coordinator-1")
+
+	// Decide a first rule without synchronous replication in the way.
+	noStandbys, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	_, err := noStandbys.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "promotion", "bootstrap", time.Now()).
+		WithLeader(leader).WithCohort([]*clustermetadatapb.ID{leader, old}).WithSkipOutgoingQuorum())
+	require.NoError(t, err)
+
+	oldStandby := startWALReceiver(t, "zone1_old")
+	startWALReceiver(t, "zone1_added")
+	t.Cleanup(func() { resetGUCSettings(t) }) // before the receivers stop
+	rs, _ := newTestRuleStoreWithRealSSM(t, leader)
+	rs.quorum.waitTimeout = 200 * time.Millisecond
+	cm := newConsensusManager(leader, NewConsensusPromises(t.TempDir(), leader), rs, nil)
+
+	oldStandby.pause()
+	err = cancelStandbyWaits(t, func() error {
+		_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "cohort_add", "test", time.Now()).
+			WithCohort([]*clustermetadatapb.ID{leader, old, added}))
+		return err
+	})
+	require.ErrorContains(t, err, "rule 1.1 stays undecided")
+	requireStuck := func() {
+		t.Helper()
+		pos, err := rs.ObservePosition(ctx)
+		require.NoError(t, err)
+		require.False(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+	}
+
+	// The added standby holds the later write, which would be enough under the new rule alone.
+	written := writeWAL(t)
+	require.Eventually(t, func() bool {
+		return rs.CheckQuorumFlushed(ctx, flushTestPolicy(t, 2, "leader", "old", "added"), written) == nil
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(cm.CheckDurable(ctx, written)))
+	require.Error(t, rs.CheckProposalHeldByQuorum(ctx))
+	requireStuck()
+
+	oldStandby.resume()
+	require.Eventually(t, func() bool { return cm.CheckDurable(ctx, written) == nil }, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, rs.CheckProposalHeldByQuorum(ctx), "it comes before the write in the WAL")
+	requireStuck()
+
+	require.NoError(t, rs.DecideOwnStuckProposal(ctx))
+	require.NoError(t, cm.CheckDurable(ctx, written), "deciding the rule changes nothing for it")
 }
 
 // hangUpQueryService runs each query on its own connection and drops that connection if the
