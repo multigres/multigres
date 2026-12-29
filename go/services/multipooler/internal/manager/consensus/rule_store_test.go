@@ -484,7 +484,7 @@ func mockDecidedReadResult() *sqltypes.Result {
 }
 
 // readPattern matches readCurrentRule's SELECT; proposeWritePattern and
-// expectedTermPattern match the propose and finalize queries respectively —
+// expectedTermPattern match the propose and decide queries respectively —
 // each names a params column unique to that query, so tests can target one
 // write phase without accidentally matching another.
 const (
@@ -558,7 +558,7 @@ func TestUpdateRule_ProposeParseErrorPropagated(t *testing.T) {
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
 }
 
-func TestUpdateRule_FinalizeErrorPropagated(t *testing.T) {
+func TestUpdateRule_DecideErrorPropagated(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	rs := newMockRuleStore(mockQueryService)
 
@@ -613,10 +613,10 @@ func mockProposeWriteResult(currentLSN string) *sqltypes.Result {
 	)
 }
 
-// TestUpdateRule_ProposalAckedHookRunsBeforeFinalize: once the standbys are seen to hold
+// TestUpdateRule_ProposalAckedHookRunsBeforeDeciding: once the standbys are seen to hold
 // the proposal, and before the decision is written, the hook receives the position they
 // were checked for and when it was read. A failure to decide must not undo it.
-func TestUpdateRule_ProposalAckedHookRunsBeforeFinalize(t *testing.T) {
+func TestUpdateRule_ProposalAckedHookRunsBeforeDeciding(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	mockQueryService.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/A00"}}))
 	rs := newMockRuleStore(mockQueryService)
@@ -638,8 +638,8 @@ func TestUpdateRule_ProposalAckedHookRunsBeforeFinalize(t *testing.T) {
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 
-	require.Error(t, err, "the finalize failed")
-	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the finalize, even though the finalize failed")
+	require.Error(t, err, "the decision failed")
+	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the decision, even though the decision failed")
 	assert.Equal(t, "0/A00", gotLSN.String(), "it receives the position the standbys were checked for")
 	assert.False(t, gotReadAt.Before(writeServedAt), "that position was read after the proposal was written")
 }
@@ -762,7 +762,7 @@ func TestCheckProposalHeldByQuorum_LooksOnce(t *testing.T) {
 func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 	m := mock.NewQueryService()
 	m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
-	m.AddQueryPatternOnce(expectedTermPattern, mockFinalizeResult())
+	m.AddQueryPatternOnce(expectedTermPattern, mockDecisionResult())
 	for _, flushed := range []string{"0/200", "0/300", "0/400"} {
 		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{flushed}}))
 	}
@@ -795,7 +795,7 @@ func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
 	m.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
 	m.AddQueryPatternOnce(proposeWritePattern, mockProposeWriteResult("0/900")) // writes rule 1.1
 	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/A00"}}))
-	m.AddQueryPatternOnce(expectedTermPattern, mockFinalizeResult())
+	m.AddQueryPatternOnce(expectedTermPattern, mockDecisionResult())
 
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
@@ -806,11 +806,11 @@ func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
 // TestDecideStuckProposal_WriteFailures: the decision is refused if the row no longer holds
 // the proposal that was checked, and an unreadable answer is an error.
 func TestDecideStuckProposal_WriteFailures(t *testing.T) {
-	short := mockFinalizeResult()
+	short := mockDecisionResult()
 	short.Rows[0].Values = short.Rows[0].Values[:3]
-	badCohort := mockFinalizeResult()
+	badCohort := mockDecisionResult()
 	badCohort.Rows[0].Values[4] = []byte("{not-an-id}")
-	none := mockFinalizeResult()
+	none := mockDecisionResult()
 	none.Rows = nil
 	for _, tt := range []struct {
 		name   string
@@ -893,7 +893,7 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 				}
 			}
 			m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
-			m.AddQueryPatternWithCallback(expectedTermPattern, mockFinalizeResult(), func(string) { step("decide") })
+			m.AddQueryPatternWithCallback(expectedTermPattern, mockDecisionResult(), func(string) { step("decide") })
 
 			err := rs.DecideOwnStuckProposal(withTestActionLock(t))
 			if tt.wantErr != "" {
@@ -978,9 +978,9 @@ func TestUpdateRule_EarlierProposalHasNoUsablePolicy(t *testing.T) {
 	assert.False(t, promoted)
 }
 
-// mockFinalizeResult is the row a decision write returns: the proposal has become the
+// mockDecisionResult is the row a decision write returns: the proposal has become the
 // decision, and its columns are NULL.
-func mockFinalizeResult() *sqltypes.Result {
+func mockDecisionResult() *sqltypes.Result {
 	result := mockProposeWriteResult("0/100")
 	row := result.Rows[0].Values
 	row[0], row[1], row[8] = row[9], row[10], row[16]

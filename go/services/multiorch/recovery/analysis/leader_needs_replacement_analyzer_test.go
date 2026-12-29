@@ -156,7 +156,7 @@ func TestLeaderNeedsReplacementAnalyzer_Analyze(t *testing.T) {
 	// reflected in the decision; if it were, it would BE decided.
 	// sa.HighestIntendedRule().IsDecided() is false throughout,
 	// simulating a leader whose promotion hasn't yet demonstrated a
-	// quorum-acked commit (the finalize/decide commit itself is
+	// quorum-acked commit (the commit that decides it is itself
 	// quorum-gated, so it can't complete while a required standby is still
 	// catching up).
 	setRuleUndecided := func(sa *snapshot.Shard) {
@@ -632,7 +632,7 @@ func TestLeaderNeedsReplacementAnalyzer_Analyze(t *testing.T) {
 
 	t.Run("LeaderQuorumWritesStalled fires despite LSN still advancing once the rule is decided", func(t *testing.T) {
 		// A DECIDED rule is itself proof a quorum-acked commit already
-		// succeeded under this leadership (the finalize commit is quorum-gated
+		// succeeded under this leadership (the commit that decides it is quorum-gated
 		// like any other write), so the backlog-draining excuse no longer
 		// applies -- unlike the undecided case above, this must convict.
 		sa := deadLeaderShard(func(sa *snapshot.Shard) {

@@ -53,7 +53,7 @@ type RecruitmentResult struct {
 	// (WAL-backed, authoritative) rather than an undecided proposal. An
 	// undecided OutgoingRule is trusted without a separate quorum-proof step
 	// (see buildProposalCore) — that's safe because UpdateRule always
-	// finalizes it (deciding it exactly as it already stands, under its own
+	// decides it (exactly as it already stands, under its own
 	// Both policy) before applying anything new, regardless of whether the
 	// new proposal changes cohort or policy.
 	OutgoingRuleDecided bool
@@ -64,17 +64,17 @@ type RecruitmentResult struct {
 	EligibleLeaders []*clustermetadatapb.ConsensusStatus
 
 	// outgoing is the typed outgoing rule that OutgoingRule exposes to builders:
-	// revoked, and finalizable by the recruits. EligibleLeaders rest on
+	// revoked, and decidable by the recruits. EligibleLeaders rest on
 	// it, and validateProposal reads the revocation basis from it.
-	outgoing finalizableOutgoingRule
+	outgoing decidableOutgoingRule
 }
 
 // newRecruitmentResult derives the eligible leaders from an outgoing rule that is
-// revoked and finalizable. Production code builds a RecruitmentResult only with
+// revoked and decidable. Production code builds a RecruitmentResult only with
 // it, so its recruits are backed by that proof.
 func newRecruitmentResult(
 	revocation *clustermetadatapb.TermRevocation,
-	outgoing finalizableOutgoingRule,
+	outgoing decidableOutgoingRule,
 ) (RecruitmentResult, error) {
 	eligible, err := outgoing.eligibleLeaders()
 	if err != nil {
@@ -171,7 +171,7 @@ func newCertBasis(
 // outgoing baseline either way. Safety is judged against the decision's cohort,
 // the one every competing coordinator recruits (see
 // observedOutgoingRule.proveRevokedByRecruitment). An undecided proposal must also be
-// finalizable by the recruits (see revokedOutgoingRule.checkRecruitsCanFinalizeProposal), and
+// decidable by the recruits (see revokedOutgoingRule.checkRecruitsCanDecideProposal), and
 // the new proposal may then change only its leader (see validateProposal).
 func BuildSafeProposal(
 	revocation *clustermetadatapb.TermRevocation,
@@ -350,11 +350,11 @@ func buildProposalCore(
 	if err != nil {
 		return nil, err
 	}
-	finalizable, err := revoked.checkRecruitsCanFinalizeProposal()
+	decidable, err := revoked.checkRecruitsCanDecideProposal()
 	if err != nil {
 		return nil, err
 	}
-	result, err := newRecruitmentResult(revocation, finalizable)
+	result, err := newRecruitmentResult(revocation, decidable)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +479,7 @@ func validateProposal(
 
 	// Promote's second write, the new rule, needs the recruits to satisfy the
 	// proposed policy. The first write, deciding an undecided outgoing proposal,
-	// was checked before the builder ran (see checkRecruitsCanFinalizeProposal).
+	// was checked before the builder ran (see checkRecruitsCanDecideProposal).
 	if err := p.SatisfiedBy(recruitedInProposedCohort); err != nil {
 		return fmt.Errorf("recruited proposed cohort cannot achieve durability: %w", err)
 	}

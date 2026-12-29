@@ -33,7 +33,7 @@ type observedOutgoingRule struct {
 	// transition is the highest rule position the recruits record, read as a
 	// transition. The outgoing rule is its PossiblyUndecidedRule(): the decision, or
 	// the undecided proposal on top of it. Trusting an undecided rule needs no
-	// separate verification: UpdateRule always finalizes it, exactly as it stands,
+	// separate verification: UpdateRule always decides it, exactly as it stands,
 	// before applying anything new.
 	transition RuleTransition
 	// basis is how this rule is to be revoked; see proveRevoked.
@@ -262,7 +262,7 @@ func (o observedOutgoingRule) proveProposalFrozen(decisionPolicy DurabilityPolic
 	)
 	if err != nil {
 		// Promote can never decide such a proposal, so nothing can commit under it.
-		// A RecruitmentResult can only be built through checkRecruitsCanFinalizeProposal,
+		// A RecruitmentResult can only be built through checkRecruitsCanDecideProposal,
 		// which rejects it.
 		return nil //nolint:nilerr // rejected as undecidable, not by this safety check
 	}
@@ -287,20 +287,16 @@ func (o observedOutgoingRule) proposalMayBeDecided(both PolicyWithCohort) bool {
 	return both.Policy.SatisfiedBy(possible) == nil
 }
 
-// finalizableOutgoingRule is a revokedOutgoingRule that the recruits can also
+// decidableOutgoingRule is a revokedOutgoingRule that the recruits can also
 // finish: Promote can decide it, if it is an undecided proposal. It can only be
-// built by checkRecruitsCanFinalizeProposal, and a RecruitmentResult can only be
+// built by checkRecruitsCanDecideProposal, and a RecruitmentResult can only be
 // built from one, so no proposal is built on a stuck proposal that could never be
 // decided.
-//
-// TODO: "finalize" here means "decide". Rename this and
-// checkRecruitsCanFinalizeProposal to decidableOutgoingRule and
-// checkRecruitsCanDecideProposal, with the other "finalize" names.
-type finalizableOutgoingRule struct {
+type decidableOutgoingRule struct {
 	revokedOutgoingRule
 }
 
-// checkRecruitsCanFinalizeProposal predicts that Promote can finish a
+// checkRecruitsCanDecideProposal predicts that Promote can finish a
 // coordinator-led change through an undecided outgoing rule. This is about
 // liveness, not safety.
 //
@@ -317,17 +313,17 @@ type finalizableOutgoingRule struct {
 // rule: the pooler then decides the proposal under the incoming policy instead.
 // A decided outgoing rule can still be undecided on the leader that is chosen;
 // see checkLeaderCanDecideProposal.
-func (r revokedOutgoingRule) checkRecruitsCanFinalizeProposal() (finalizableOutgoingRule, error) {
+func (r revokedOutgoingRule) checkRecruitsCanDecideProposal() (decidableOutgoingRule, error) {
 	if r.transition.IsDecided() || r.basis.cert != nil {
-		return finalizableOutgoingRule{r}, nil
+		return decidableOutgoingRule{r}, nil
 	}
 	if err := r.canDecide(r.transition); err != nil {
-		return finalizableOutgoingRule{}, err
+		return decidableOutgoingRule{}, err
 	}
-	return finalizableOutgoingRule{r}, nil
+	return decidableOutgoingRule{r}, nil
 }
 
-// checkLeaderCanDecideProposal is checkRecruitsCanFinalizeProposal for the
+// checkLeaderCanDecideProposal is checkRecruitsCanDecideProposal for the
 // rule as the chosen leader records it. A recruit can lead while recording the
 // outgoing rule as an undecided proposal even though another recruit knows it is
 // decided, and Promote on that leader must finish deciding it first.
@@ -357,11 +353,11 @@ func (r revokedOutgoingRule) canDecide(t RuleTransition) error {
 		PolicyWithCohort{Policy: proposalPolicy, Cohort: proposal.GetCohortMembers()},
 	)
 	if err != nil {
-		return fmt.Errorf("outgoing proposal cannot be finalized: %w", err)
+		return fmt.Errorf("outgoing proposal cannot be decided: %w", err)
 	}
 	reachable := statusesToIDs(filterCohortStatuses(transition.Both.Cohort, r.recruited))
 	if err := transition.Both.Policy.SatisfiedBy(reachable); err != nil {
-		return fmt.Errorf("outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: %w", err)
+		return fmt.Errorf("outgoing proposal cannot be decided: recruited members cannot satisfy its policy: %w", err)
 	}
 	return nil
 }
