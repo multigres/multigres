@@ -143,6 +143,57 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 // write changed the rule between our read and our write.
 var errRuleConflict = errors.New("rule conflict: current rule version changed since last read")
 
+// currentRuleColumns lists a whole current_rule row, and this server's WAL position, in the
+// order that scanCurrentRule reads them. Every statement that returns the row uses both.
+const currentRuleColumns = `decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members,
+		       durability_policy_name, durability_quorum_type, durability_required_count, created_at,
+		       proposal_coordinator_term, proposal_leader_subterm, proposal_leader_id, proposal_cohort_members,
+		       proposal_durability_policy_name, proposal_durability_quorum_type, proposal_durability_required_count,
+		       proposal_created_at,
+		       CASE
+		         WHEN pg_is_in_recovery()
+		           THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)
+		         ELSE pg_current_wal_lsn()
+		       END::text AS current_lsn`
+
+// scanCurrentRule reads the single row of a statement that returns currentRuleColumns.
+func scanCurrentRule(result *sqltypes.Result) (*clustermetadatapb.PoolerPosition, error) {
+	var decision, proposal unvalidatedRuleRow
+	var coordinatorID *string
+	var lsn string
+	if err := executor.ScanSingleRow(result,
+		&decision.coordinatorTerm,
+		&decision.leaderSubterm,
+		&decision.leaderIDStr,
+		&coordinatorID,
+		&decision.cohortNames,
+		&decision.durabilityPolicyName,
+		&decision.durabilityQuorumType,
+		&decision.durabilityRequiredCount,
+		&decision.createdAt,
+		&proposal.coordinatorTerm,
+		&proposal.leaderSubterm,
+		&proposal.leaderIDStr,
+		&proposal.cohortNames,
+		&proposal.durabilityPolicyName,
+		&proposal.durabilityQuorumType,
+		&proposal.durabilityRequiredCount,
+		&proposal.createdAt,
+		&lsn,
+	); err != nil {
+		return nil, mterrors.Wrap(err, "failed to scan current_rule")
+	}
+	var decidedBy string
+	if coordinatorID != nil {
+		decidedBy = *coordinatorID
+	}
+	pos, err := buildPoolerPosition(decision, decidedBy, proposal, lsn)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to parse current_rule")
+	}
+	return pos, nil
+}
+
 // readCurrentRule reads the current_rule row for the default shard. If forUpdate
 // is true, appends FOR UPDATE NOWAIT to acquire a row-level lock; the NOWAIT
 // clause causes an immediate error if the row is already locked rather than
@@ -152,19 +203,7 @@ var errRuleConflict = errors.New("rule conflict: current rule version changed si
 //
 // The caller is responsible for adding an appropriate context timeout.
 func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clustermetadatapb.PoolerPosition, error) {
-	query := `
-		SELECT decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members,
-		       durability_policy_name, durability_quorum_type, durability_required_count,
-		       created_at,
-		       proposal_coordinator_term, proposal_leader_subterm, proposal_leader_id,
-		       proposal_cohort_members, proposal_durability_policy_name,
-		       proposal_durability_quorum_type, proposal_durability_required_count,
-		       proposal_created_at,
-		       CASE
-		         WHEN pg_is_in_recovery()
-		           THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)
-		         ELSE pg_current_wal_lsn()
-		       END::text AS current_lsn
+	query := `SELECT ` + currentRuleColumns + `
 		FROM multigres.current_rule
 		WHERE shard_id = $1`
 
@@ -186,41 +225,7 @@ func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clus
 		return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "current_rule initial row missing for shard 0: tables may not be initialized")
 	}
 
-	var decision, proposal unvalidatedRuleRow
-	var coordinatorIDStr *string
-	var lsn string
-	if err := executor.ScanRow(result.StructuredRows()[0],
-		&decision.coordinatorTerm,
-		&decision.leaderSubterm,
-		&decision.leaderIDStr,
-		&coordinatorIDStr,
-		&decision.cohortNames,
-		&decision.durabilityPolicyName,
-		&decision.durabilityQuorumType,
-		&decision.durabilityRequiredCount,
-		&decision.createdAt,
-		&proposal.coordinatorTerm,
-		&proposal.leaderSubterm,
-		&proposal.leaderIDStr,
-		&proposal.cohortNames,
-		&proposal.durabilityPolicyName,
-		&proposal.durabilityQuorumType,
-		&proposal.durabilityRequiredCount,
-		&proposal.createdAt,
-		&lsn,
-	); err != nil {
-		return nil, mterrors.Wrap(err, "failed to scan current_rule")
-	}
-
-	var coordinatorIDStrVal string
-	if coordinatorIDStr != nil {
-		coordinatorIDStrVal = *coordinatorIDStr
-	}
-	pos, err := buildPoolerPosition(decision, coordinatorIDStrVal, proposal, lsn)
-	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to parse current_rule")
-	}
-	return pos, nil
+	return scanCurrentRule(result)
 }
 
 // wrapInRollback runs query in its own transaction and always rolls back, so
@@ -396,19 +401,9 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		        proposal_created_at                = params.created_at
 		    FROM locked, params
 		    WHERE current_rule.shard_id = params.shard_id
-		    -- The decision_*/leader_id/coordinator_id/etc. columns below are
-		    -- unchanged by this UPDATE (only proposal_* is SET above) — returned
-		    -- anyway so the caller can build the full resulting PoolerPosition
-		    -- (decision + proposal + a fresh current_lsn) from one round trip,
-		    -- rather than reusing a pre-write LSN that's already stale by the
-		    -- time this write commits.
-		    RETURNING decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id,
-		              cohort_members, durability_policy_name, durability_quorum_type,
-		              durability_required_count, current_rule.created_at,
-		              proposal_coordinator_term, proposal_leader_subterm, proposal_leader_id,
-		              proposal_cohort_members, proposal_durability_policy_name,
-		              proposal_durability_quorum_type, proposal_durability_required_count,
-		              proposal_created_at
+		    -- The whole row, so that the caller learns the resulting position without
+		    -- another round trip.
+		    RETURNING current_rule.*
 		  ),
 		  inserted AS (
 		    -- decided starts false: this proposal isn't the decision yet. The
@@ -429,19 +424,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		  )
 		-- Cross-joining inserted ensures a zero-row history insert (a bug) also returns zero
 		-- rows here, causing the caller to surface an error rather than silently succeeding.
-		SELECT updated.decision_coordinator_term, updated.decision_leader_subterm,
-		       updated.leader_id, updated.coordinator_id, updated.cohort_members,
-		       updated.durability_policy_name, updated.durability_quorum_type,
-		       updated.durability_required_count, updated.created_at,
-		       updated.proposal_coordinator_term, updated.proposal_leader_subterm,
-		       updated.proposal_leader_id, updated.proposal_cohort_members,
-		       updated.proposal_durability_policy_name, updated.proposal_durability_quorum_type,
-		       updated.proposal_durability_required_count, updated.proposal_created_at,
-		       CASE
-		         WHEN pg_is_in_recovery()
-		           THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)
-		         ELSE pg_current_wal_lsn()
-		       END::text AS current_lsn
+		SELECT `+currentRuleColumns+`
 		FROM updated, inserted`,
 		[]byte("0"), // shard_id
 		p.current.GetCoordinatorTerm(),
@@ -471,41 +454,13 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		return errRuleConflict
 	}
 
-	var proposalWriteDecision, proposalWriteProposal unvalidatedRuleRow
-	var proposalWriteCoordinatorIDStr, proposalWriteLSN string
-	if err := executor.ScanSingleRow(result,
-		&proposalWriteDecision.coordinatorTerm,
-		&proposalWriteDecision.leaderSubterm,
-		&proposalWriteDecision.leaderIDStr,
-		&proposalWriteCoordinatorIDStr,
-		&proposalWriteDecision.cohortNames,
-		&proposalWriteDecision.durabilityPolicyName,
-		&proposalWriteDecision.durabilityQuorumType,
-		&proposalWriteDecision.durabilityRequiredCount,
-		&proposalWriteDecision.createdAt,
-		&proposalWriteProposal.coordinatorTerm,
-		&proposalWriteProposal.leaderSubterm,
-		&proposalWriteProposal.leaderIDStr,
-		&proposalWriteProposal.cohortNames,
-		&proposalWriteProposal.durabilityPolicyName,
-		&proposalWriteProposal.durabilityQuorumType,
-		&proposalWriteProposal.durabilityRequiredCount,
-		&proposalWriteProposal.createdAt,
-		&proposalWriteLSN,
-	); err != nil {
-		return mterrors.Wrap(err, "failed to scan written rule proposal")
-	}
-
-	pos, err := buildPoolerPosition(
-		proposalWriteDecision, proposalWriteCoordinatorIDStr, proposalWriteProposal, proposalWriteLSN,
-	)
+	pos, err := scanCurrentRule(result)
 	if err != nil {
-		return mterrors.Wrap(err, "failed to parse proposal row into memory")
+		return mterrors.Wrap(err, "failed to read the written rule proposal")
 	}
 
-	// Cache immediately: it's now durable (this write blocked on the
-	// sync-standby ack), so a reader must be able to observe it even if this
-	// process dies before the decision.
+	// Cache it now, so that readers see it even if this process never gets to decide it. It
+	// may not be on a quorum yet: a COMMIT also returns if its wait for standbys is cancelled.
 	rs.cacheRuleObservation(pos)
 	return nil
 }
@@ -566,9 +521,7 @@ func (rs *ruleStore) writeRuleDecision(
 		        proposal_created_at                = NULL
 		    FROM locked, params
 		    WHERE current_rule.shard_id = params.shard_id
-		    RETURNING decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members,
-		              durability_policy_name, durability_quorum_type, durability_required_count,
-		              params.created_at
+		    RETURNING current_rule.*
 		  ),
 		  history_updated AS (
 		    UPDATE multigres.rule_history
@@ -581,16 +534,7 @@ func (rs *ruleStore) writeRuleDecision(
 		-- Cross-joining history_updated ensures a missing history row (a bug) also
 		-- returns zero rows here, causing the caller to surface an error rather than
 		-- silently succeeding.
-		SELECT updated.decision_coordinator_term, updated.decision_leader_subterm,
-		       updated.leader_id, updated.coordinator_id, updated.cohort_members,
-		       updated.durability_policy_name, updated.durability_quorum_type,
-		       updated.durability_required_count,
-		       updated.created_at,
-		       CASE
-		         WHEN pg_is_in_recovery()
-		           THEN COALESCE(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), '0/0'::pg_lsn)
-		         ELSE pg_current_wal_lsn()
-		       END::text AS current_lsn
+		SELECT `+currentRuleColumns+`
 		FROM updated, history_updated`,
 		[]byte("0"), // shard_id
 		proposal.GetCoordinatorTerm(),
@@ -609,28 +553,9 @@ func (rs *ruleStore) writeRuleDecision(
 		return nil, errRuleConflict
 	}
 
-	var decision unvalidatedRuleRow
-	var coordinatorIDStrResult string
-	var lsn string
-	if err := executor.ScanSingleRow(result,
-		&decision.coordinatorTerm,
-		&decision.leaderSubterm,
-		&decision.leaderIDStr,
-		&coordinatorIDStrResult,
-		&decision.cohortNames,
-		&decision.durabilityPolicyName,
-		&decision.durabilityQuorumType,
-		&decision.durabilityRequiredCount,
-		&decision.createdAt,
-		&lsn,
-	); err != nil {
-		return nil, mterrors.Wrap(err, "failed to scan written rule position")
-	}
-
-	// Marking a decision always clears the proposal it came from.
-	pos, err := buildPoolerPosition(decision, coordinatorIDStrResult, unvalidatedRuleRow{}, lsn)
+	pos, err := scanCurrentRule(result)
 	if err != nil {
-		return nil, mterrors.Wrap(err, "failed to parse written rule position")
+		return nil, mterrors.Wrap(err, "failed to read the written rule decision")
 	}
 	rs.cacheRuleObservation(pos)
 	return pos, nil

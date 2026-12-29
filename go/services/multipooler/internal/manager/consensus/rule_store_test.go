@@ -488,7 +488,7 @@ func mockDecidedReadResult() *sqltypes.Result {
 // each names a params column unique to that query, so tests can target one
 // write phase without accidentally matching another.
 const (
-	readPattern         = "SELECT decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members"
+	readPattern         = "^SELECT decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members"
 	proposeWritePattern = "AS new_subterm"
 	expectedTermPattern = "AS expected_term"
 )
@@ -521,7 +521,7 @@ func TestUpdateRule_ProposeScanErrorPropagated(t *testing.T) {
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to scan written rule proposal")
+	assert.Contains(t, err.Error(), "failed to read the written rule proposal: failed to scan")
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
 }
 
@@ -554,7 +554,7 @@ func TestUpdateRule_ProposeParseErrorPropagated(t *testing.T) {
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse proposal row into memory")
+	assert.Contains(t, err.Error(), "failed to read the written rule proposal: failed to parse")
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
 }
 
@@ -818,8 +818,8 @@ func TestDecideStuckProposal_WriteFailures(t *testing.T) {
 		want   string
 	}{
 		{"another write replaced the proposal", none, errRuleConflict.Error()},
-		{"the answer lacks columns", short, "failed to scan written rule position"},
-		{"the answer names no valid cohort", badCohort, "failed to parse written rule position"},
+		{"the answer lacks columns", short, "failed to read the written rule decision: failed to scan"},
+		{"the answer names no valid cohort", badCohort, "failed to read the written rule decision: failed to parse"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m := mock.NewQueryService()
@@ -978,18 +978,14 @@ func TestUpdateRule_EarlierProposalHasNoUsablePolicy(t *testing.T) {
 	assert.False(t, promoted)
 }
 
-// mockFinalizeResult is the row a decision write returns.
+// mockFinalizeResult is the row a decision write returns: the proposal has become the
+// decision, and its columns are NULL.
 func mockFinalizeResult() *sqltypes.Result {
-	return mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id",
-			"cohort_members", "durability_policy_name", "durability_quorum_type",
-			"durability_required_count", "created_at", "current_lsn",
-		},
-		[][]any{{
-			int64(1), int64(1), "zone1_leader-1", "zone1_coordinator-1",
-			"{zone1_member-1,zone1_member-2}", "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N",
-			int64(2), "2026-01-01 00:01:00+00", "0/100",
-		}},
-	)
+	result := mockProposeWriteResult("0/100")
+	row := result.Rows[0].Values
+	row[0], row[1], row[8] = row[9], row[10], row[16]
+	for i := 9; i <= 16; i++ {
+		row[i] = nil
+	}
+	return result
 }
