@@ -729,9 +729,9 @@ func (e *Executor) prepareTarget(ctx context.Context, conn *server.Conn, state *
 	if err != nil {
 		return "", "", info, err
 	}
+	info.PlanEpoch = routing.PlanEpoch()
 	var stmt ast.Stmt
 	if !routing.SingleDestination() {
-		info.PlanEpoch = routing.PlanEpoch()
 		// Unparsable text is left to the backend to report.
 		if stmts, _ := parser.ParseSQL(queryStr); len(stmts) == 1 {
 			stmt = stmts[0]
