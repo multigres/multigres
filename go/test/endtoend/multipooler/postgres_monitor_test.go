@@ -137,7 +137,7 @@ func TestPostgresMonitorControl(t *testing.T) {
 
 // TestGUCSelfHealing verifies that the pooler's postgres monitor detects and repairs
 // externally-corrupted synchronous_standby_names without any orchestrator intervention.
-// This test exercises the remedialActionReconcileGUC path in the monitor loop.
+// This test exercises the remedialActionReapplyStandbyPolicy path in the monitor loop.
 func TestGUCSelfHealing(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping end-to-end tests in short mode")

@@ -509,7 +509,7 @@ func TestDetermineRemedialAction(t *testing.T) {
 			poolerType:      clustermetadatapb.PoolerType_PRIMARY,
 			cachedPos:       selfPos(5, selfID),
 			inconsistentGUC: true,
-			expectedAction:  remedialActionReconcileGUC,
+			expectedAction:  remedialActionReapplyStandbyPolicy,
 		},
 		{
 			// Intended REPLICA, postgres standby, label already REPLICA, in sync:
@@ -1483,7 +1483,7 @@ func TestTakeRemedialAction_ReconcileGUC(t *testing.T) {
 	require.NoError(t, err)
 	defer pm.actionLock.Release(lockCtx)
 
-	_ = pm.takeRemedialAction(lockCtx, remedialActionReconcileGUC, postgresState{pgMode: pgmode.Primary})
+	_ = pm.takeRemedialAction(lockCtx, remedialActionReapplyStandbyPolicy, postgresState{pgMode: pgmode.Primary})
 
 	assert.True(t, frs.reconcileGUCCalled, "ReapplyStandbyPolicy should have been called")
 	assert.Equal(t, "postgres_running", pm.pgMonitorLastLoggedReason)

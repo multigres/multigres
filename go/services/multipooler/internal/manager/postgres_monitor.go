@@ -245,7 +245,7 @@ const (
 	remedialActionStartPostgres
 	remedialActionRestoreFromBackup
 	remedialActionCreateFirstBackup
-	remedialActionReconcileGUC
+	remedialActionReapplyStandbyPolicy
 	// remedialActionFixPrimaryConnInfo means postgres is in recovery and the
 	// topology says REPLICA, but primary_conninfo doesn't match the primary
 	// recorded in consensus.ConsensusPromises.ReplicationPrimary (the most recent
@@ -358,8 +358,8 @@ func (a remedialAction) String() string {
 		return "restore-from-backup"
 	case remedialActionCreateFirstBackup:
 		return "create-first-backup"
-	case remedialActionReconcileGUC:
-		return "reconcile-guc"
+	case remedialActionReapplyStandbyPolicy:
+		return "reconcile-guc" // in logs and traces, so kept
 	case remedialActionFixPrimaryConnInfo:
 		return "fix-primary-conninfo"
 	case remedialActionDemoteStalePrimary:
@@ -1166,7 +1166,7 @@ func (pm *MultipoolerManager) determineReplicationSettingsAction(ctx context.Con
 	// synchronous_standby_names is a primary concern: it has no effect on a
 	// standby, and setting it there leaks state.
 	if state.pgMode.OutOfRecovery() && pm.consensusMgr.Rules().StandbyPolicyNeedsUpdate(ctx) {
-		return remedialActionReconcileGUC
+		return remedialActionReapplyStandbyPolicy
 	}
 
 	return remedialActionNone
@@ -1733,11 +1733,11 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to stop in-flight restore_command", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
 
-	case remedialActionReconcileGUC:
+	case remedialActionReapplyStandbyPolicy:
 		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
-		pm.logger.InfoContext(ctx, "MonitorPostgres: re-applying stale GUC") //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		pm.logger.InfoContext(ctx, "MonitorPostgres: re-applying the standby policy") //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		if err := pm.consensusMgr.Rules().ReapplyStandbyPolicy(ctx, !state.pgMode.OutOfRecovery()); err != nil {
-			pm.logger.ErrorContext(ctx, "MonitorPostgres: GUC reconciliation failed", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to re-apply the standby policy", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
 
 	case remedialActionDecideStuckProposal:
