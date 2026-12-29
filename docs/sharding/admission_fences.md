@@ -277,10 +277,18 @@ A fence closes only the poolers of its own scope.
 
 When a statement is refused with `MTF02`, the gateway
 (`go/services/multigateway/executor/fence.go`) waits until its cached catalog
-snapshot no longer fences the tablegroup and shard that refused it, then plans
-and runs the statement again. The first retry runs at once; a pooler that
-refuses again hasn't caught up with the snapshot yet (it hasn't read its
-fences since it started, or hasn't been refreshed since the unfence), so each
+snapshot no longer fences the tablegroup and shard that refused it, or until
+the snapshot's `plan_epoch` is past the one the statement was planned under,
+then plans and runs the statement again. The newer `plan_epoch` ends the wait
+while the target stays fenced: an operation that moved the rows leaves where
+it moved them from fenced until its cleanup, so a gateway behind its snapshot
+reaches only poolers that refuse it, and the snapshot that gateway installs
+next routes the statement to where the rows moved. A newer snapshot of the
+same `plan_epoch` plans the statement the same way and does not end the wait.
+The first retry runs at once. A pooler that refuses again hasn't caught up
+with a snapshot that shows the fence lifted (it hasn't read its fences since
+it started, or hasn't been refreshed since the unfence), or the plan of the
+newer `plan_epoch` still routes the statement to the fenced target, so each
 later retry backs off, from 10 ms doubling to 250 ms. The total wait of one
 statement is bounded by `--buffer-window`, whether or not failover buffering
 is enabled; when it runs out, the client gets the `MTF02`. A statement in a

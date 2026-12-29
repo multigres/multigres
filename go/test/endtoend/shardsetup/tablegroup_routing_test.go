@@ -31,6 +31,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/utils"
 )
 
@@ -98,7 +99,7 @@ func TestGatewayRoutesStatementsBetweenTablegroups(t *testing.T) {
 
 	// A foreign tablegroup: an external PostgreSQL behind an unmanaged pooler.
 	ext := startStoppableExternalPostgres(t)
-	foreignID, _ := seedExternalTablegroup(t, s, "tgroute-foreign", "tgroute-foreign-conn", &backingconn.Conn{
+	foreignID, creation := seedExternalTablegroup(t, s, "tgroute-foreign", "tgroute-foreign-conn", &backingconn.Conn{
 		Hosts: []string{"127.0.0.1"}, Ports: []int{ext.port}, Database: "postgres", User: "postgres",
 		Password: externalPostgresPassword, SSLMode: "disable",
 	})
@@ -107,6 +108,25 @@ func TestGatewayRoutesStatementsBetweenTablegroups(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { poolerClient.Close() })
 	requireServesQueries(t, poolerClient, "the unmanaged pooler never served a query")
+
+	// The tablegroup's shard is active only once its creation completes: the
+	// catalog primary completes it in a later pass of its operations loop,
+	// after the topology records the pooler as serving. The gateway refuses
+	// a statement on a table of a tablegroup with no active shard, so wait
+	// before placing a table in it.
+	catalog := s.NewPrimaryClient(t)
+	t.Cleanup(func() { catalog.Close() })
+	var last *multipoolermanagerdata.Operation
+	if !assert.Eventually(t, func() bool {
+		resp, err := catalog.Manager.GetOperation(ctx, &multipoolermanagerdata.GetOperationRequest{OperationId: creation})
+		if err != nil {
+			return false
+		}
+		last = resp.GetOperation()
+		return last.GetState() == multipoolermanagerdata.OperationState_OPERATION_STATE_DONE
+	}, utils.ScaleTimeout(provisionTimeout), 200*time.Millisecond) {
+		t.Fatalf("creation of the foreign tablegroup never completed; last operation state: %v", last)
+	}
 
 	// The same three tables on every shard, each with the row naming its shard.
 	tables := []string{"tgroute_in_managed", "tgroute_in_foreign", "tgroute_unplaced"}

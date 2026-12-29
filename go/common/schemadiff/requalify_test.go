@@ -103,6 +103,16 @@ func TestRequalify(t *testing.T) {
 			want: "CREATE FUNCTION b.f (INT) RETURNS INT LANGUAGE sql SUPPORT b.s AS $$SELECT 1$$",
 		},
 		{
+			name: "foreign key added to a table",
+			stmt: "ALTER TABLE a.t ADD CONSTRAINT t_p_fkey FOREIGN KEY (p) REFERENCES a.p (id) NOT VALID",
+			want: "ALTER TABLE b.t ADD CONSTRAINT t_p_fkey FOREIGN KEY (p) REFERENCES b.p(id) NOT VALID",
+		},
+		{
+			name: "check and exclusion added to a table",
+			stmt: "ALTER TABLE a.t ADD CONSTRAINT c CHECK (a.f(x) > 0) NOT VALID, ADD CONSTRAINT e EXCLUDE USING gist (r WITH OPERATOR(a.&&))",
+			want: "ALTER TABLE b.t ADD CONSTRAINT c CHECK (b.f(x) > 0) NOT VALID, ADD CONSTRAINT e EXCLUDE USING gist (r WITH OPERATOR(b.&&))",
+		},
+		{
 			name: "revoke",
 			stmt: "REVOKE EXECUTE ON FUNCTION a.f(uuid) FROM PUBLIC",
 			want: "REVOKE EXECUTE ON FUNCTION b.f(UUID) FROM PUBLIC",
@@ -142,6 +152,10 @@ func TestRequalify_RefusesWhatItDoesNotRewrite(t *testing.T) {
 		"CREATE DOMAIN a.d AS integer CHECK (VALUE > 0)",
 		"CREATE TRIGGER tr BEFORE INSERT ON a.t FOR EACH ROW EXECUTE FUNCTION a.tf()",
 		"GRANT USAGE ON SCHEMA a TO PUBLIC",
+		"ALTER TABLE a.t SET SCHEMA a",
+		"ALTER TABLE a.t ADD COLUMN c a.ty",
+		"ALTER TABLE a.t ADD CONSTRAINT c CHECK (x > 0), DROP COLUMN y",
+		"ALTER INDEX a.i RENAME TO j",
 		"GRANT SELECT ON ALL TABLES IN SCHEMA a TO PUBLIC",
 		"CREATE TABLE a.t (id bigint); CREATE TYPE a.e AS ENUM ('x')",
 	} {

@@ -231,8 +231,13 @@ func (a *A_Expr) SqlString() string {
 			if op == "NOT" {
 				return "NOT " + a.Rexpr.SqlString()
 			}
-			// Unary + or -
-			return fmt.Sprintf("%s%s", op, a.Rexpr.SqlString())
+			// Without a space, an operand that starts with an operator joins with
+			// this one: "- -a" becomes a "--" comment, "@ -5" the operator "@-".
+			operand := a.Rexpr.SqlString()
+			if operand != "" && strings.ContainsRune(operatorNameChars, rune(operand[0])) {
+				return op + " " + operand
+			}
+			return op + operand
 		}
 
 		// Binary operators

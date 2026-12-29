@@ -366,7 +366,12 @@ AND l.mode='AccessExclusiveLock' AND NOT l.granted AND s.subname='mt_sub_%d'`, i
 	require.Equal(t, "t", mustScalar(tc, markerSQL), "live handoff must not start recovery")
 	require.Equal(t, "f", mustScalar(tc, stateSQL))
 	require.Equal(t, originalPublication, mustScalar(sc, publicationSQL))
-	require.Equal(t, "t", mustScalar(tc, "SELECT coalesce(bool_and(pg_terminate_backend(pid)),false) FROM pg_stat_subscription WHERE relid='public.recovery_stuck'::regclass AND pid IS NOT NULL"), "held synchronization worker must terminate")
+	// SIGTERM is asynchronous. If the DROP reply reaches the worker before it
+	// handles the signal, the worker reads the reply, commits SYNCDONE and only
+	// then exits. No slot is lost, so no repair runs. The timeout makes
+	// pg_terminate_backend wait until the worker has exited and its SYNCDONE
+	// transaction has rolled back, before the proxy releases the reply.
+	require.Equal(t, "t", mustScalar(tc, "SELECT coalesce(bool_and(pg_terminate_backend(pid, 30000)),false) FROM pg_stat_subscription WHERE relid='public.recovery_stuck'::regclass AND pid IS NOT NULL"), "held synchronization worker must exit")
 	proxy.releaseDrop()
 	checkpointSQL := fmt.Sprintf("SELECT coalesce(copy_recovery->>'stage','') FROM multigres.migration WHERE migration_id=%d", id)
 	repairStarted := make(chan struct{})
