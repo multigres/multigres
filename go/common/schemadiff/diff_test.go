@@ -388,6 +388,28 @@ func TestDiff_VirtualGeneratedColumn(t *testing.T) {
 	assert.Equal(t, []string{"CREATE TABLE t (\n\ta integer,\n\tb integer GENERATED ALWAYS AS (a + 1) VIRTUAL\n)"}, sqls(changes))
 }
 
+// A generated column may read a column declared after it, which ADD COLUMN
+// refuses until that column exists, so the generated columns Diff adds come
+// after the table's other column changes.
+func TestDiff_AddsGeneratedColumnsAfterTheColumnsTheyRead(t *testing.T) {
+	from := schema(table("t", []*Column{{Name: "a", Type: "integer"}, {Name: "c", Type: "integer"}}, nil, nil))
+	to := schema(table("t", []*Column{
+		{Name: "a", Type: "integer"},
+		{Name: "total", Type: "integer", Default: "(a + b)", Generated: ast.ATTRIBUTE_GENERATED_STORED},
+		{Name: "next", Type: "bigint", Default: "(c + 1)", Generated: ast.ATTRIBUTE_GENERATED_VIRTUAL},
+		{Name: "b", Type: "integer", Default: "1"},
+		{Name: "c", Type: "bigint"},
+	}, nil, nil))
+	changes, err := Diff(from, to, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"ALTER TABLE t ADD COLUMN b integer DEFAULT 1",
+		"ALTER TABLE t ALTER COLUMN c TYPE bigint",
+		"ALTER TABLE t ADD COLUMN total integer GENERATED ALWAYS AS ((a + b)) STORED",
+		"ALTER TABLE t ADD COLUMN next bigint GENERATED ALWAYS AS ((c + 1)) VIRTUAL",
+	}, sqls(changes))
+}
+
 func view(name, query string, uses ...Use) *View {
 	return &View{Name: name, Query: query, Uses: uses}
 }
