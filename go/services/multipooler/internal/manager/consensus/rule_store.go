@@ -256,7 +256,7 @@ func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 //
 // The row doesn't say whether the proposal was externally certified, so this asks for the
 // combined policy, which such a proposal may never meet. It then stays undecided until a
-// coordinator resolves it.
+// new externally certified change replaces it. See the TODO in CreateRuleTables.
 func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
@@ -480,6 +480,11 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 	execCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
+	// TODO: consider two more proposal columns, so that a stuck proposal can be finished as it
+	// was meant to be. Existing clusters would need a migration, and NULL must mean "unknown".
+	//   - its coordinator, which only rule_history records today;
+	//   - whether it skips the outgoing quorum (externally certified). Without this, finishing
+	//     it can wait forever for an outgoing cohort that is gone, or empty at bootstrap.
 	if _, err := rs.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.current_rule (
 		shard_id                           BYTEA PRIMARY KEY,
 		decision_coordinator_term          BIGINT NOT NULL,
