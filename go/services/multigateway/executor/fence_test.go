@@ -766,3 +766,29 @@ func TestFence_PrepareInTransactionRunsAgain(t *testing.T) {
 	require.NoError(t, e.PrepareInTransaction(t.Context(), conn, handler.NewMultigatewayConnectionState(), "SELECT $1", []uint32{23}))
 	assert.Equal(t, 2, exec.calls())
 }
+
+// A Parse in a transaction claims its snapshot's plan_epoch also when the
+// snapshot has one destination, so one refused as fenced is retried on a
+// snapshot of a newer plan_epoch, which may send it elsewhere, while the
+// target stays fenced.
+func TestFence_PrepareInTransactionRunsAgainOnANewerPlanEpoch(t *testing.T) {
+	exec := newFencedExec(mterrors.MTF02.New())
+	snapshots := newFakeCatalog(true)
+	snapshots.setPlanEpoch(epochDB, 5) // only the default tablegroup: one destination
+	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
+	conn := testConnWithDB(epochDB)
+	conn.SetTxnStatus(protocol.TxnStatusInBlock)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- e.PrepareInTransaction(t.Context(), conn, handler.NewMultigatewayConnectionState(), "SELECT $1", []uint32{23})
+	}()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 1, exec.calls(), "no retry on the snapshot it was routed on")
+	assert.Equal(t, []int64{5}, snapshots.waitedFrom(), "the Parse claimed its snapshot's plan_epoch")
+
+	snapshots.setPlanEpoch(epochDB, 6) // still fenced
+	require.NoError(t, <-done)
+	assert.Equal(t, []int64{5, 6}, exec.sentPlanEpochs())
+}
