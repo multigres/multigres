@@ -201,7 +201,10 @@ two-phase GUC transition in
 2. Write the rule change. This write **blocks until a synchronous-standby
    acknowledges** it. That ack is the checkpoint: once enough nodes confirm the
    rule-change LSN, the new policy has provably taken effect for every
-   subsequent transaction.
+   subsequent transaction. A successful `COMMIT` is not enough by itself: it
+   also succeeds when its wait was cancelled. So before recording the rule as
+   decided, the leader checks in `pg_stat_replication` that enough standbys have
+   flushed it.
 3. Apply the **`Incoming`** (new) policy _after_ the write commits.
 
 On a promotion the ack only arrives after the full `SetPrimary` round-trip
@@ -214,6 +217,13 @@ committed and irreversible.**
 Combined with the revocation pledges from step 1, this is what makes split brain
 impossible: revocation eliminates rogue cohorts, and committing only on a
 quorum ack ensures no future coordinator can miss that the transition happened.
+
+If the write is interrupted but the leader survives, for example because it timed
+out waiting for a standby, the leader finishes the change itself: its postgres
+monitor records the rule as decided once enough standbys hold it
+(`remedialActionDecideStuckProposal` in
+[`postgres_monitor.go`](../../go/services/multipooler/internal/manager/postgres_monitor.go)).
+It doesn't do this after pledging a later term, or for a shard's first rule.
 
 If the leader dies _between_ writing the rule and reaching that quorum ack, the
 change is left in-flight — neither committed nor safe to discard. Completing such

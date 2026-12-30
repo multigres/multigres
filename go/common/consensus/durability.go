@@ -167,6 +167,12 @@ func NewPolicyWithCohort(cohort []*clustermetadatapb.ID, dp *clustermetadatapb.D
 	return PolicyWithCohort{Policy: policy, Cohort: cohort}, nil
 }
 
+// SatisfiedBy returns nil if the cohort members among poolers could satisfy the
+// policy. Poolers outside the cohort count for nothing.
+func (p PolicyWithCohort) SatisfiedBy(poolers []*clustermetadatapb.ID) error {
+	return p.Policy.SatisfiedBy(intersectStandbys(p.Cohort, poolers))
+}
+
 // PolicyTransition holds the computed GUC policies for a leader-led rule change.
 // Both is applied before the WAL write, satisfying both the old and new policy
 // simultaneously. Incoming is applied after the WAL write.

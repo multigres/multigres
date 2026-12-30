@@ -337,6 +337,12 @@ const (
 	// rewind_sentinel.go.
 	remedialActionQuarantineTaintedRewind
 
+	// remedialActionDecideStuckProposal means the rule this primary leads is still a
+	// proposal although a quorum holds it: whoever wrote it stopped before recording
+	// the decision, for instance because its commit's wait was cancelled. Until it is
+	// decided, no other rule change can be made without a promotion.
+	remedialActionDecideStuckProposal
+
 	// numRemedialActions must stay last; tests use it to cover every action.
 	numRemedialActions
 )
@@ -376,6 +382,8 @@ func (a remedialAction) String() string {
 		return "mark-rewind-interrupted"
 	case remedialActionQuarantineTaintedRewind:
 		return "quarantine-tainted-rewind"
+	case remedialActionDecideStuckProposal:
+		return "decide-stuck-proposal"
 	default:
 		return fmt.Sprintf("unknown-%d", int(a))
 	}
@@ -1216,6 +1224,9 @@ func (pm *MultipoolerManager) determineRemedialAction(ctx context.Context, curre
 		if action := pm.determineReplicationSettingsAction(ctx, currentState); action != remedialActionNone {
 			return action
 		}
+		if pm.shouldDecideStuckProposal(ctx, currentState, role) {
+			return remedialActionDecideStuckProposal
+		}
 		if pm.shouldMarkRewindReady(currentState, role) {
 			return remedialActionMarkRewindReady
 		}
@@ -1225,6 +1236,51 @@ func (pm *MultipoolerManager) determineRemedialAction(ctx context.Context, curre
 	// Postgres is not running: start it, rewind-then-start (on suspected
 	// divergence), restore from backup, or bootstrap.
 	return pm.determinePostgresNotRunningAction(currentState)
+}
+
+// shouldDecideStuckProposal reports whether this pooler leads a rule that is still a
+// proposal although a quorum holds it.
+func (pm *MultipoolerManager) shouldDecideStuckProposal(ctx context.Context, state postgresState, role commonconsensus.ConsensusRole) bool {
+	if role != commonconsensus.ConsensusRoleLeader || !state.pgMode.OutOfRecovery() {
+		return false
+	}
+	status := pm.consensusMgr.CachedConsensusStatus()
+	position := status.GetCurrentPosition().GetPosition()
+	// Nearly every tick ends here, without a query: this tick already read the position.
+	if commonconsensus.IsRuleDecided(position) {
+		return false
+	}
+	// A crash during Recruit can leave a primary that has already promised a later term.
+	// It must not write under the rule it gave up.
+	if commonconsensus.IsRuleRevoked(position, status.GetTermRevocation()) {
+		return false
+	}
+	if err := pm.consensusMgr.Rules().CheckProposalDurable(ctx); err != nil {
+		pm.logger.InfoContext(ctx, "MonitorPostgres: a rule proposal is still undecided", "rule", stuckRuleNumber(position), "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		return false
+	}
+	return true
+}
+
+// stuckRuleNumber formats the number of position's outstanding proposal for a log line.
+func stuckRuleNumber(position *clustermetadatapb.RulePosition) string {
+	return commonconsensus.FormatRuleNumber(position.GetProposal().GetRuleNumber())
+}
+
+// updateSlotsForStuckCohort makes the slot updates that a timed-out cohort change skipped:
+// UpdateConsensusRule makes them only after its rule write returns. Without this,
+// synchronized_standby_slots would still name a removed standby, and logical decoding would
+// wait for it. A stuck promotion set its slots before pg_promote, so this changes nothing
+// for one. Best-effort, as in UpdateConsensusRule: it must not hold up the decision.
+func (pm *MultipoolerManager) updateSlotsForStuckCohort(ctx context.Context, cohort []*clustermetadatapb.ID) {
+	// The slots must exist before synchronized_standby_slots names them.
+	if err := pm.ensureFollowerPhysicalSlots(ctx, cohort); err != nil {
+		pm.logger.WarnContext(ctx, "failed to create physical slots for a stuck rule (non-fatal)", "error", err)
+	}
+	// A removed standby's own slot is left to multiorch, which drops it (ReconcileFollowers).
+	if err := pm.setSynchronizedStandbySlots(ctx, cohort); err != nil {
+		pm.logger.WarnContext(ctx, "failed to update synchronized_standby_slots for a stuck rule (non-fatal)", "error", err)
+	}
 }
 
 // standbyStuckDiverged reports whether this up standby has been unable to stream
@@ -1683,6 +1739,24 @@ func (pm *MultipoolerManager) takeRemedialAction(ctx context.Context, action rem
 		if err := pm.consensusMgr.Rules().ReconcileGUC(ctx, !state.pgMode.OutOfRecovery()); err != nil {
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: GUC reconciliation failed", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
+
+	case remedialActionDecideStuckProposal:
+		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
+		position := pm.consensusMgr.Rules().CachedPosition().GetPosition()
+		pm.logger.InfoContext(ctx, "MonitorPostgres: deciding a stuck rule proposal that a quorum holds", "rule", stuckRuleNumber(position)) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+		// Before the decision: a quorum holds the proposal, so it can only be decided. If the
+		// decision's write times out here, it can still complete later, and no tick would then
+		// see a stuck rule to update the slots for.
+		pm.updateSlotsForStuckCohort(ctx, commonconsensus.PossiblyUndecidedRule(position).GetCohortMembers())
+		if err := pm.consensusMgr.Rules().DecideStuckProposal(ctx); err != nil {
+			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to decide the stuck rule proposal, will retry", "rule", stuckRuleNumber(position), "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			return nil
+		}
+		// Tell orchestrators now, not at their next periodic snapshot.
+		pm.broadcastHealth()
+		// TODO: a promotion that timed out marked this leader as resigned, and nothing here
+		// clears that. It would go away if "prefers not to lead" were kept apart from "is not
+		// leading".
 
 	case remedialActionMarkRewindReady:
 		pm.setMonitorReason(ctx, reasonPostgresRunning, "MonitorPostgres: PostgreSQL is running")
