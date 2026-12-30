@@ -216,6 +216,14 @@ func TestGatewayFollowsTheHomeTablegroup(t *testing.T) {
 		assert.Equal(t, "2345kB", servedBy(t, conn, "SELECT current_setting('work_mem') FROM tghome_unplaced WHERE id = 1"))
 		exec("RESET work_mem")
 
+		// A transaction on the home cannot be prepared: prepared transactions
+		// are concluded on default. The refusal ends the transaction, as a
+		// failed PREPARE TRANSACTION does in PostgreSQL.
+		exec("BEGIN", "UPDATE tghome_unplaced SET served_by = 'changed' WHERE id = 1")
+		requireFails(mterrors.PgSSFeatureNotSupported, "PREPARE TRANSACTION 'tghome_gid'")
+		assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tghome_unplaced WHERE id = 1"),
+			"the refused PREPARE TRANSACTION rolled the transaction back and left the session idle")
+
 		// A temporary table is created on the home, where DISCARD TEMP drops
 		// it.
 		exec("CREATE TEMP TABLE tghome_scratch (v text)", "INSERT INTO tghome_scratch VALUES ('kept')")
