@@ -359,7 +359,7 @@ func (a remedialAction) String() string {
 	case remedialActionCreateFirstBackup:
 		return "create-first-backup"
 	case remedialActionReapplyStandbyPolicy:
-		return "reconcile-guc" // in logs and traces, so kept
+		return "reapply-standby-policy"
 	case remedialActionFixPrimaryConnInfo:
 		return "fix-primary-conninfo"
 	case remedialActionDemoteStalePrimary:

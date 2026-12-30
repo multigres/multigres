@@ -1467,7 +1467,7 @@ func TestTakeRemedialAction_ResignationSignal(t *testing.T) {
 	}
 }
 
-func TestTakeRemedialAction_ReconcileGUC(t *testing.T) {
+func TestTakeRemedialAction_ReapplyStandbyPolicy(t *testing.T) {
 	ctx := t.Context()
 
 	frs := &fakeRuleStore{}

@@ -44,11 +44,11 @@ import (
 //
 // A rule changes in two writes, both made by the shard's leader:
 //
-//  1. Propose: write the new rule next to the current one. It is now undecided.
-//  2. Decide: once enough poolers are seen to hold the proposal (quorumProver), make it the
+//   - Propose: write the new rule next to the current one. It is now undecided.
+//   - Decide: once enough poolers are seen to hold the proposal (quorumProver), make it the
 //     current rule.
 //
-// If the second write never happens, the proposal is stuck. A quorum may already hold it, so
+// A proposal that is never decided is stuck. A quorum may already hold it, so
 // it must be decided as it stands, not discarded. The leader that wrote it does that
 // (DecideOwnStuckProposal), or else the next one does while it takes over (UpdateRule).
 //
@@ -155,19 +155,17 @@ func NewRuleStore(
 	}
 }
 
-// UpdateRule replaces the current rule with the one that update describes, in these steps:
+// UpdateRule replaces the current rule with the one that update describes: it proposes the new
+// rule, then decides it once enough standbys are seen to hold it. If a promotion finds the
+// current rule undecided, it decides that one first (decideStuckProposal).
 //
-//  1. Read the current rule, and check that update may replace it.
-//  2. If the current rule was left undecided, decide it (decideStuckProposal).
-//  3. Make postgres wait for standbys that satisfy both the old and the new rule, or only
-//     the new one with skipOutgoingQuorum. For a promotion, then promote it.
-//  4. Write the new rule as a proposal.
-//  5. Once enough standbys are seen to hold the proposal, decide it.
-//  6. Make postgres wait only for standbys that satisfy the new rule.
+// Until the new rule is decided, postgres waits for standbys that satisfy both the old and the
+// new rule, or only the new one with skipOutgoingQuorum. A promotion happens only after that is
+// set, so postgres never accepts writes under a weaker policy.
 //
-// Stopping partway loses no acknowledged write. Until step 5 the new rule is at most a
+// Stopping partway loses no acknowledged write. Until the new rule is decided it is at most a
 // proposal, which a later coordinator can find and finish. In a takeover nothing written here
-// is durable before step 5, and a stuck rule decided in step 2 may not be either. So the new
+// is durable before then, and a stuck rule decided along the way may not be either. So the new
 // leader must not serve clients until this returns.
 //
 // Fields that update leaves unset (leader, cohort, durability policy) keep their current
@@ -198,13 +196,14 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	stuck := !consensus.IsRuleDecided(current.GetPosition())
 
 	// A quorum may already hold the stuck proposal, so overwriting it could lose a rule that
-	// took effect. Only a promotion or an externally certified change may finish it here.
-	if stuck && !update.skipOutgoingQuorum && !isPromotion {
+	// took effect. Only a promotion may finish it here, even if the change is certified.
+	if stuck && !isPromotion {
 		return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-			"current rule has an undecided proposal, which must be decided before another change")
+			"current rule has an undecided proposal (rule %s), which must be decided before another change",
+			consensus.FormatRuleNumber(current.GetPosition().GetProposal().GetRuleNumber()))
 	}
 
-	// This stays accurate if the rule is stuck, because step 2 only marks it decided.
+	// This stays accurate if the rule is stuck, because deciding it keeps its number, leader, cohort and policy.
 	currentRule := consensus.PossiblyUndecidedRule(current.GetPosition())
 	currentNumber := currentRule.GetRuleNumber()
 	newNumber, err := nextRuleNumber(currentNumber, update)
@@ -218,12 +217,14 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 
 	promote := update.promotionHook
 	if stuck {
+		stuckProposal := current.GetPosition().GetProposal()
+		stuckNumber := consensus.FormatRuleNumber(stuckProposal.GetRuleNumber())
 		policy, err := policyForStuckProposal(current, update, values.policyWithCohort)
 		if err != nil {
-			return nil, fmt.Errorf("propagation: %w", err)
+			return nil, fmt.Errorf("deciding the stuck rule %s: %w", stuckNumber, err)
 		}
-		if err := rs.decideStuckProposal(ctx, lockedCtx, current.GetPosition().GetProposal(), update.coordinatorID, policy, promote); err != nil {
-			return nil, fmt.Errorf("propagation: %w", err)
+		if err := rs.decideStuckProposal(ctx, lockedCtx, stuckProposal, update.coordinatorID, policy, promote); err != nil {
+			return nil, fmt.Errorf("deciding the stuck rule %s: %w", stuckNumber, err)
 		}
 		promote = nil // that has already promoted it
 	}

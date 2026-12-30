@@ -860,12 +860,12 @@ func TestUpdateRule_FinishingAnEarlierProposalFails(t *testing.T) {
 		prepare func(m *mock.QueryService)
 		want    string
 	}{
-		{name: "the standby policy can't be set", policy: boom, want: "propagation: setting the standby policy before the promotion"},
-		{name: "the promotion fails", hook: boom, want: "propagation: promotion hook"},
-		{name: "the standbys never acknowledge", want: "propagation: failed to wait for the standbys", prepare: func(m *mock.QueryService) {
+		{name: "the standby policy can't be set", policy: boom, want: "deciding the stuck rule 1.1: setting the standby policy before the promotion"},
+		{name: "the promotion fails", hook: boom, want: "deciding the stuck rule 1.1: promotion hook"},
+		{name: "the standbys never acknowledge", want: "deciding the stuck rule 1.1: failed to wait for the standbys", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnceWithError(confirmPattern, boom)
 		}},
-		{name: "the decision fails", want: "propagation: failed to promote rule proposal to decision", prepare: func(m *mock.QueryService) {
+		{name: "the decision fails", want: "deciding the stuck rule 1.1: failed to promote rule proposal to decision", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnce(confirmPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
 			m.AddQueryPatternOnceWithError("AS new_coordinator_id", boom)
 		}},
@@ -901,7 +901,7 @@ func TestUpdateRule_EarlierProposalHasNoUsablePolicy(t *testing.T) {
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(2, leader, "promotion", "test", time.Now()).
 		WithLeader(leader).WithDurabilityPolicy(testBootstrapPolicy()).
 		WithPromotionHook(func(context.Context) error { promoted = true; return nil }))
-	require.ErrorContains(t, err, "propagation: computing decision->proposal transition")
+	require.ErrorContains(t, err, "deciding the stuck rule 1.1: computing decision->proposal transition")
 	assert.False(t, promoted)
 }
 

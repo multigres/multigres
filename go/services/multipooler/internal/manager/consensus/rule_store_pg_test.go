@@ -593,10 +593,9 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 	return &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: 0}
 }
 
-// TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck verifies that an
-// ordinary (non-skipOutgoingQuorum) write refuses to proceed while a stuck
-// proposal is present: it has no independent safety backing (no cert, no
-// verified quorum) to know whether overwriting it would discard durable work.
+// TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck verifies that only a promotion may
+// replace a stuck proposal. Overwriting it could discard a rule that a quorum already holds.
+// An externally certified change is no exception: it always comes with a promotion.
 func TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
@@ -620,12 +619,15 @@ func TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck(t *testing.T) {
 
 	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
 
-	_, err = rs.UpdateRule(ctx, NewRuleUpdate(3, coordinatorID, "config_change", "test", time.Now()))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "undecided proposal")
-	assert.Contains(t, err.Error(), "must be decided before another change")
+	for name, update := range map[string]*RuleUpdateBuilder{
+		"ordinary":             NewRuleUpdate(4, coordinatorID, "config_change", "test", time.Now()),
+		"externally certified": NewRuleUpdate(4, coordinatorID, "config_change", "test", time.Now()).WithSkipOutgoingQuorum(),
+	} {
+		_, err = rs.UpdateRule(ctx, update)
+		require.ErrorContains(t, err, "undecided proposal (rule 4.0), which must be decided before another change", name)
+	}
 
-	// The rejected write must not have partially applied — decision and
+	// The rejected writes must not have partially applied — decision and
 	// proposal are exactly as seeded.
 	pos, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
