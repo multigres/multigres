@@ -37,6 +37,70 @@ type State struct {
 
 	// ServingStatus is the serving intent (SERVING / DISABLED / DRAINING).
 	ServingStatus clustermetadatapb.PoolerServingStatus
+
+	// Hold names what is holding serving back, when a hold is what produced
+	// ServingStatus. HoldNone means the status stands on its own: nothing is
+	// holding the pooler, it is simply disabled or draining for a failover.
+	Hold ServingHold
+}
+
+// ServingHold names a condition that holds a pooler back from serving. Several
+// of them produce the same DRAINING status, so the status alone cannot say
+// which one refuses a request. It travels with the state so the query gate can
+// tell the client what is actually refusing it instead of guessing.
+type ServingHold int
+
+const (
+	// HoldNone is the zero value: no hold. The serving status speaks for itself.
+	HoldNone ServingHold = iota
+	// HoldSuspectedDivergence means this standby's WAL is suspected to have
+	// diverged from the leader's, so it is held until a rewind repairs it.
+	HoldSuspectedDivergence
+	// HoldMigrationImport means a migration is importing into this shard, so the
+	// target must not serve a half-copied dataset.
+	HoldMigrationImport
+	// HoldPostgresRestart means postgres is being restarted, so serving is
+	// retracted until its role and WAL safety are known again.
+	HoldPostgresRestart
+	// HoldPlannedFailover means this pooler is resigning leadership for a
+	// planned failover, so it stops serving before the election starts. Only
+	// the planned path sets it: a forced demotion drains without a hold.
+	HoldPlannedFailover
+)
+
+// String names the hold for logs and metric tags.
+func (h ServingHold) String() string {
+	switch h {
+	case HoldNone:
+		return "none"
+	case HoldSuspectedDivergence:
+		return "suspected-divergence"
+	case HoldMigrationImport:
+		return "migration-import"
+	case HoldPostgresRestart:
+		return "postgres-restart"
+	case HoldPlannedFailover:
+		return "planned-failover"
+	default:
+		return "invalid"
+	}
+}
+
+// Reason phrases the hold for a client-facing error message, or returns the
+// empty string for HoldNone, where the serving status is the whole story.
+func (h ServingHold) Reason() string {
+	switch h {
+	case HoldSuspectedDivergence:
+		return "this standby's WAL is suspected to have diverged and is held until a rewind repairs it"
+	case HoldMigrationImport:
+		return "a migration is importing into this shard"
+	case HoldPostgresRestart:
+		return "postgres is restarting"
+	case HoldPlannedFailover:
+		return "a planned failover is in progress"
+	default:
+		return ""
+	}
 }
 
 // Writable reports whether this pooler may accept user transactions (writes) —

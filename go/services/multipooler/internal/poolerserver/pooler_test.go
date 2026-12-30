@@ -100,7 +100,7 @@ func newStartRequestTestServer() *QueryPoolerServer {
 	}
 }
 
-// requireMTF01 asserts that err is the MTF01 (planned-failover) gateway-buffering signal.
+// requireMTF01 asserts that err is the MTF01 not-serving gateway-buffering signal.
 func requireMTF01(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
@@ -296,6 +296,10 @@ type drainMockPoolManager struct {
 	unsealCalls int
 	sealed      bool
 	sealErr     error // the error the pools were last sealed with
+
+	// drainWaits counts the waits a drain makes, one per stage, so a test can
+	// tell a transition that drained from one that did not.
+	drainWaits int
 }
 
 func newDrainMockPoolManager() *drainMockPoolManager {
@@ -341,6 +345,7 @@ func (m *drainMockPoolManager) reservedAdd(n int64) {
 
 func (m *drainMockPoolManager) WaitForDrain(ctx context.Context) error {
 	m.mu.Lock()
+	m.drainWaits++
 	ch := m.zeroCh
 	m.mu.Unlock()
 
@@ -354,6 +359,7 @@ func (m *drainMockPoolManager) WaitForDrain(ctx context.Context) error {
 
 func (m *drainMockPoolManager) WaitForReservedDrain(ctx context.Context) error {
 	m.mu.Lock()
+	m.drainWaits++
 	ch := m.reservedZeroCh
 	m.mu.Unlock()
 
@@ -389,6 +395,12 @@ func (m *drainMockPoolManager) UnsealPools() {
 	defer m.mu.Unlock()
 	m.unsealCalls++
 	m.sealed = false
+}
+
+func (m *drainMockPoolManager) drainWaitCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.drainWaits
 }
 
 func (m *drainMockPoolManager) killCallCount() int {

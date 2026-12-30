@@ -730,7 +730,8 @@ func (pm *MultipoolerManager) openLocked(ctx context.Context, targetServingStatu
 		go pm.runCatalogVersionRefresh(telemetry.WithTask(pm.ctx, "catalog-version-refresh"), catalogVersionRefreshInterval)
 	}
 	if err := pm.stateManager.Mutate(ctx, func(s *servingStateMutation) {
-		s.ServingStatus = reconciledServingStatus(targetServingStatus, pm.migrationServingHold())
+		s.ServingStatus = targetServingStatus
+		s.applyHold(observedHold(false, pm.migrationServingHold()))
 	}); err != nil {
 		pm.logger.ErrorContext(ctx, "failed to transition serving status on open", "target", targetServingStatus, "error", err)
 	}
