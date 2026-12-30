@@ -54,10 +54,11 @@ type Executor struct {
 	logger    *slog.Logger
 	planCache *plancache.PlanCache
 
-	// routingSnapshots and fenceWaitWindow drive the retry of a statement a
-	// fenced pooler refused (see runFenced and SetFenceRetry).
-	routingSnapshots RoutingSnapshots
-	fenceWaitWindow  time.Duration
+	// catalog and fenceWaitWindow drive the retry of a statement a pooler
+	// refused (see runFenced and SetCatalog); plans record the plan_epoch of
+	// the catalog's DatabaseSchema.
+	catalog         Catalog
+	fenceWaitWindow time.Duration
 
 	metrics *executorMetrics
 }
@@ -92,10 +93,36 @@ func (e *Executor) SetTableGroupAdmin(admin engine.TableGroupAdmin) {
 	e.planner.SetTableGroupAdmin(admin)
 }
 
+// SetCatalog sets the catalog statements are routed against, a refused
+// statement waits on and plans record the plan_epoch of, and window, which
+// bounds the total wait of one statement, including its wait for the
+// database's first snapshot (see routing), and has the catalog invalidate the plan cache on every
+// plan_epoch change (InvalidatePlanCache). A window that is not positive
+// means a refused statement is retried once, and only when the installed
+// snapshot already shows its fence lifted, or its plan_epoch caught up. Must
+// be called before connections are accepted. Without it statements run once
+// and plans record plan_epoch 0: a gateway with a single pooler (minigres)
+// has nothing an operation could fence or move.
+func (e *Executor) SetCatalog(catalog Catalog, window time.Duration) {
+	e.catalog = catalog
+	e.fenceWaitWindow = window
+	catalog.OnPlanEpochChange(e.InvalidatePlanCache)
+}
+
 // InvalidatePlanCache discards every cached plan, so the next request for
 // any statement is re-planned from scratch. Call this whenever a dynamic
 // flag that affects planning decisions (e.g. enable-slot-based-replication)
 // changes value — see SetSlotBasedReplicationEnabled.
+//
+// The catalog also calls it when a database's plan_epoch changes, once the
+// database's DatabaseSchema with the new plan_epoch is current (SetCatalog
+// registers it, Catalog.OnPlanEpochChange): every cached plan of the database
+// was built under another plan_epoch, and a change is rare enough that the
+// other databases' plans can go too. A plan built before the invalidation
+// never enters the cache after it: the planner reads the cache's epoch, then
+// the plan_epoch, and Put drops a plan read under an older cache epoch. If
+// the planner read the invalidated epoch, the DatabaseSchema it was
+// invalidated for was already current, so it read that plan_epoch too.
 func (e *Executor) InvalidatePlanCache() {
 	e.planCache.Invalidate()
 }
@@ -207,11 +234,21 @@ func (e *Executor) resolvePlan(
 	// the ReasonUnsafeConnection pin), so a plan built for it must never be served to
 	// another connection. Route it through the non-cacheable path with State, like
 	// any other statement whose plan depends on live connection state.
+	//
+	// Both epochs are read before planning, the cache's first (see
+	// InvalidatePlanCache for why that order).
+	epochAtPlan := e.planCache.Epoch()
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return nil, nil, false, "", "", err
+	}
+	planEpoch := routing.PlanEpoch()
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
-		plan, err := e.planner.Plan(queryStr, astStmt, conn, planner.PlanOptions{State: state})
+		plan, err := e.planner.Plan(queryStr, astStmt, conn, planner.PlanOptions{State: state, Routing: routing})
 		if err != nil {
 			return nil, nil, false, "", "", err
 		}
+		plan.ExecInfo.PlanEpoch = planEpoch
 		e.logger.DebugContext(ctx, "query plan created (non-cacheable)",
 			"plan", plan.String(),
 			"tablegroup", plan.GetTableGroup())
@@ -224,14 +261,14 @@ func (e *Executor) resolvePlan(
 	normResult := ast.Normalize(astStmt)
 	normalizedSQL := normResult.NormalizedSQL
 	fingerprint := normResult.Fingerprint()
-	cacheKey := buildCacheKey(conn.Database(), normalizedSQL)
+	cacheKey := buildCacheKey(conn.Database(), normalizedSQL, routing)
 	var bindVars []*ast.A_Const
 	if normResult.WasNormalized() {
 		bindVars = normResult.BindValues
 	}
 
 	// Cache hit
-	if cachedPlan, ok := e.planCache.Get(ctx, cacheKey); ok {
+	if cachedPlan, ok := e.cachedPlan(ctx, cacheKey, planEpoch); ok {
 		e.logger.DebugContext(ctx, "plan cache hit",
 			"normalized_query", normalizedSQL)
 		return cachedPlan, bindVars, true, normalizedSQL, fingerprint, nil
@@ -246,12 +283,15 @@ func (e *Executor) resolvePlan(
 	// (built under the pre-reload state) is still in flight, stamping with
 	// the captured epoch — now behind the current one — means the entry is
 	// immediately stale on the next Get, instead of Put silently caching a
-	// decision made under a policy that no longer holds.
-	epochAtPlan := e.planCache.Epoch()
-	plan, err := e.planner.Plan(normalizedSQL, normResult.NormalizedAST, conn, planner.PlanOptions{})
+	// decision made under a policy that no longer holds. A plan_epoch change
+	// invalidates the cache the same way (InvalidatePlanCache), and the plan
+	// carries the plan_epoch read before planning, so its pooler calls are
+	// refused with MTF03 if one changed while it was built.
+	plan, err := e.planner.Plan(normalizedSQL, normResult.NormalizedAST, conn, planner.PlanOptions{Routing: routing})
 	if err != nil {
 		return nil, nil, false, normalizedSQL, fingerprint, err
 	}
+	plan.ExecInfo.PlanEpoch = planEpoch
 
 	e.planCache.Put(cacheKey, plan, epochAtPlan)
 	e.logger.DebugContext(ctx, "plan cache miss, planned and cached",
@@ -395,32 +435,42 @@ func (e *Executor) resolvePortalPlan(
 	// must never enter the shared cache where a normal connection could receive it
 	// as a database-wide hit — that would bypass analyzeStatement's function
 	// blocklist (e.g. a cached SELECT dblink(...) served to another client).
+	//
+	// Both epochs are read before planning, the cache's first — see the
+	// matching comment in resolvePlan.
+	epochAtPlan := e.planCache.Epoch()
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return nil, false, "", "", err
+	}
+	planEpoch := routing.PlanEpoch()
 	if !isCacheable(astStmt) || conn.UnsafeConnection() {
-		plan, err := e.planner.Plan(portalInfo.PreparedStatementInfo.Query, astStmt, conn, planner.PlanOptions{State: state})
+		plan, err := e.planner.Plan(portalInfo.PreparedStatementInfo.Query, astStmt, conn, planner.PlanOptions{State: state, Routing: routing})
 		if err != nil {
 			return nil, false, "", "", err
 		}
+		plan.ExecInfo.PlanEpoch = planEpoch
 		e.logger.DebugContext(ctx, "portal plan created (non-cacheable)",
 			"plan", plan.String())
 		return plan, false, "", "", nil
 	}
 
 	normalizedSQL, fingerprint := portalInfo.PreparedStatementInfo.CanonicalSQLAndFingerprint()
-	cacheKey := buildCacheKey(conn.Database(), normalizedSQL)
+	cacheKey := buildCacheKey(conn.Database(), normalizedSQL, routing)
 
-	if cachedPlan, ok := e.planCache.Get(ctx, cacheKey); ok {
+	if cachedPlan, ok := e.cachedPlan(ctx, cacheKey, planEpoch); ok {
 		e.logger.DebugContext(ctx, "portal plan cache hit", "query", normalizedSQL)
 		return cachedPlan, true, normalizedSQL, fingerprint, nil
 	}
 
-	// Cacheable DML is planned with zero-value PlanOptions, same as the simple
-	// path, so the cached entry is shared safely across protocols.
-	// Epoch captured before planning — see the matching comment in resolvePlan.
-	epochAtPlan := e.planCache.Epoch()
-	plan, err := e.planner.Plan(normalizedSQL, astStmt, conn, planner.PlanOptions{})
+	// Cacheable DML is planned with the same PlanOptions as on the simple path
+	// (no session state, only what it is routed against), so the cached entry
+	// is shared safely across protocols.
+	plan, err := e.planner.Plan(normalizedSQL, astStmt, conn, planner.PlanOptions{Routing: routing})
 	if err != nil {
 		return nil, false, normalizedSQL, fingerprint, err
 	}
+	plan.ExecInfo.PlanEpoch = planEpoch
 
 	e.planCache.Put(cacheKey, plan, epochAtPlan)
 	e.logger.DebugContext(ctx, "portal plan cache miss, planned and cached",
@@ -428,15 +478,38 @@ func (e *Executor) resolvePortalPlan(
 	return plan, false, normalizedSQL, fingerprint, nil
 }
 
-// buildCacheKey constructs the plan cache key from the database name and
-// normalized SQL. Including the database prevents cross-database plan reuse
-// (different databases may have different schemas and routing).
+// buildCacheKey constructs the plan cache key from the database name, the
+// normalized SQL, and how the session's search path resolves unqualified table
+// names (planner.Routing.CacheKey). Including the database prevents
+// cross-database plan reuse (different databases may have different schemas
+// and routing). The search path part keeps two sessions whose paths resolve a
+// name to different tablegroups from sharing a plan; it is empty while the
+// catalog places no table outside the default tablegroup, when every plan
+// routes there whatever the path.
 //
-// TODO(GuptaManan100): When shard-aware routing is introduced and the planner
-// starts resolving table names for shard selection, search_path will need to
-// be included in the cache key as well, since it affects table name resolution.
-func buildCacheKey(database, normalizedSQL string) string {
-	return database + "\x00" + normalizedSQL
+// The key does not say which catalog snapshot a plan was built against: that
+// is checked when a plan is read (see cachedPlan).
+func buildCacheKey(database, normalizedSQL string, routing planner.Routing) string {
+	return database + "\x00" + normalizedSQL + routing.CacheKey()
+}
+
+// cachedPlan returns the cached plan under key, when it was built under
+// planEpoch, the plan_epoch of the snapshot this statement is routed against.
+//
+// A plan depends on where the catalog places the tables it names, and every
+// catalog write that changes a plan-time input advances plan_epoch. So a plan
+// built under another plan_epoch is never served: it is treated as a miss, and
+// the plan built in its place replaces it. The catalog empties the cache when
+// a database's plan_epoch changes (see SetCatalog), but only after the
+// snapshot with the new plan_epoch is readable here; this check covers the
+// time in between, and a statement that read its snapshot just before a newer
+// one was installed and would otherwise be handed a plan of the newer one.
+func (e *Executor) cachedPlan(ctx context.Context, key string, planEpoch int64) (*engine.Plan, bool) {
+	plan, ok := e.planCache.Get(ctx, key)
+	if !ok || plan.ExecInfo.PlanEpoch != planEpoch {
+		return nil, false
+	}
+	return plan, true
 }
 
 // Describe returns metadata about a prepared statement or portal.
@@ -530,12 +603,23 @@ func (e *Executor) Describe(
 		}
 	}
 
-	// TODO: We will need to plan the query to find whether it can
-	// be served by a single shard or not. For now, since we only
-	// support unsharded, we don't have to do much.
-	// We just send the query to the default table group.
-
-	return e.exec.Describe(ctx, e.planner.GetDefaultTableGroup(), constants.DefaultShard, conn, state, portalInfo, preparedStatementInfo)
+	// Describe goes to the tablegroup the statement's tables are in, as its
+	// Execute does, and a statement Execute would refuse is refused here.
+	// Without a statement (an empty one) that is the home tablegroup. Inside a
+	// transaction it is described on the transaction's shard, or refused, by
+	// the rule its Execute follows (engine.TransactionTarget).
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return nil, err
+	}
+	tableGroup, shard, namesTables, err := e.planner.RouteTarget(stmt, conn, routing)
+	if err != nil {
+		return nil, err
+	}
+	if tableGroup, shard, err = engine.TransactionTarget(conn, state, tableGroup, shard, namesTables); err != nil {
+		return nil, err
+	}
+	return e.exec.Describe(ctx, tableGroup, shard, conn, state, portalInfo, preparedStatementInfo)
 }
 
 // clusterViewPrepareSQL returns sql with every cluster view folded over an
@@ -620,11 +704,41 @@ func (e *Executor) PrepareInTransaction(
 	// refused at admission, ran nowhere. A parse on a target the transaction
 	// already holds a reserved connection on runs on that connection, which
 	// is always admitted and never refused as fenced.
+	//
+	// The statement is prepared on the tablegroup its tables are in, where its
+	// Execute will run. Each attempt routes it again, against the snapshot
+	// installed then, and claims that snapshot's plan_epoch.
 	ps := &query.PreparedStatement{Query: queryStr, ParamTypes: paramTypes, ForceReparse: true}
 	return e.runFenced(ctx, conn, state, func(context.Context, *sqltypes.Result) error { return nil },
 		func(exec engine.IExecute, callback func(context.Context, *sqltypes.Result) error) error {
-			return exec.StreamExecute(ctx, conn, DefaultTableGroup, constants.DefaultShard, "", ps, state, engine.PlanExecInfo{}, false, callback)
+			tableGroup, shard, info, err := e.prepareTarget(ctx, conn, state, queryStr)
+			if err != nil {
+				return err
+			}
+			return exec.StreamExecute(ctx, conn, tableGroup, shard, "", ps, state, info, false, callback)
 		})
+}
+
+// prepareTarget returns where the statement text of a Parse inside a
+// transaction is prepared, and the PlanExecInfo of that request. The text is
+// parsed only when its tables can send it somewhere; text that is not exactly
+// one statement goes where a statement naming no table does, and the backend
+// there reports it.
+func (e *Executor) prepareTarget(ctx context.Context, conn *server.Conn, state *handler.MultigatewayConnectionState, queryStr string) (tableGroup, shard string, info engine.PlanExecInfo, err error) {
+	routing, err := e.routing(ctx, conn, state)
+	if err != nil {
+		return "", "", info, err
+	}
+	info.PlanEpoch = routing.PlanEpoch()
+	var stmt ast.Stmt
+	if !routing.SingleDestination() {
+		// Unparsable text is left to the backend to report.
+		if stmts, _ := parser.ParseSQL(queryStr); len(stmts) == 1 {
+			stmt = stmts[0]
+		}
+	}
+	tableGroup, shard, info.BoundTarget, err = e.planner.RouteTarget(stmt, conn, routing)
+	return tableGroup, shard, info, err
 }
 
 // isTableGroupDDLText reports whether queryStr is a single tablegroup DDL

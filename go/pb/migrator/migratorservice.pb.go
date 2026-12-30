@@ -47,9 +47,10 @@ const (
 	MigrationPhase_MIGRATION_PHASE_SCHEMA_COPY        MigrationPhase = 3
 	MigrationPhase_MIGRATION_PHASE_CREATE_PUBLICATION MigrationPhase = 4
 	MigrationPhase_MIGRATION_PHASE_COPYING            MigrationPhase = 5
-	MigrationPhase_MIGRATION_PHASE_DROPPED            MigrationPhase = 6
-	MigrationPhase_MIGRATION_PHASE_FAILED             MigrationPhase = 7
-	MigrationPhase_MIGRATION_PHASE_COMPLETING         MigrationPhase = 8
+	// DROPPED is never returned: dropping a migration deletes it.
+	MigrationPhase_MIGRATION_PHASE_DROPPED    MigrationPhase = 6
+	MigrationPhase_MIGRATION_PHASE_FAILED     MigrationPhase = 7
+	MigrationPhase_MIGRATION_PHASE_COMPLETING MigrationPhase = 8
 	// IMPORTING/EXPORTING are the caught-up steady states (importing from / serving
 	// and exporting to the external database). SWITCHING_TO_* are the transient
 	// cutover (to export) and roll-back (to import). STREAMING/SWITCHING (the
@@ -186,29 +187,45 @@ const (
 	MigrationEvent_MIGRATION_EVENT_DEACTIVATE  MigrationEvent = 5
 	MigrationEvent_MIGRATION_EVENT_DROP        MigrationEvent = 6
 	MigrationEvent_MIGRATION_EVENT_FAILED      MigrationEvent = 7
+	// RESEED: the EXPORT reverse link was dropped and recreated with a fresh
+	// full copy (ReseedReverseLink). detail carries the reason.
+	MigrationEvent_MIGRATION_EVENT_RESEED MigrationEvent = 8
+	// REVERSE_LINK_DEGRADED: the EXPORT reverse link was found unusable and
+	// recorded as degraded; ReseedReverseLink repairs it. detail carries the
+	// reason.
+	MigrationEvent_MIGRATION_EVENT_REVERSE_LINK_DEGRADED MigrationEvent = 9
+	// QUIESCE_RESTORE_FAILED: restoring the CONNECT privileges that the cutover
+	// revoked failed, so a manual GRANT may be needed. detail carries the error.
+	MigrationEvent_MIGRATION_EVENT_QUIESCE_RESTORE_FAILED MigrationEvent = 10
 )
 
 // Enum value maps for MigrationEvent.
 var (
 	MigrationEvent_name = map[int32]string{
-		0: "MIGRATION_EVENT_UNSPECIFIED",
-		1: "MIGRATION_EVENT_CREATE",
-		2: "MIGRATION_EVENT_START",
-		3: "MIGRATION_EVENT_PHASE",
-		4: "MIGRATION_EVENT_ACTIVATE",
-		5: "MIGRATION_EVENT_DEACTIVATE",
-		6: "MIGRATION_EVENT_DROP",
-		7: "MIGRATION_EVENT_FAILED",
+		0:  "MIGRATION_EVENT_UNSPECIFIED",
+		1:  "MIGRATION_EVENT_CREATE",
+		2:  "MIGRATION_EVENT_START",
+		3:  "MIGRATION_EVENT_PHASE",
+		4:  "MIGRATION_EVENT_ACTIVATE",
+		5:  "MIGRATION_EVENT_DEACTIVATE",
+		6:  "MIGRATION_EVENT_DROP",
+		7:  "MIGRATION_EVENT_FAILED",
+		8:  "MIGRATION_EVENT_RESEED",
+		9:  "MIGRATION_EVENT_REVERSE_LINK_DEGRADED",
+		10: "MIGRATION_EVENT_QUIESCE_RESTORE_FAILED",
 	}
 	MigrationEvent_value = map[string]int32{
-		"MIGRATION_EVENT_UNSPECIFIED": 0,
-		"MIGRATION_EVENT_CREATE":      1,
-		"MIGRATION_EVENT_START":       2,
-		"MIGRATION_EVENT_PHASE":       3,
-		"MIGRATION_EVENT_ACTIVATE":    4,
-		"MIGRATION_EVENT_DEACTIVATE":  5,
-		"MIGRATION_EVENT_DROP":        6,
-		"MIGRATION_EVENT_FAILED":      7,
+		"MIGRATION_EVENT_UNSPECIFIED":            0,
+		"MIGRATION_EVENT_CREATE":                 1,
+		"MIGRATION_EVENT_START":                  2,
+		"MIGRATION_EVENT_PHASE":                  3,
+		"MIGRATION_EVENT_ACTIVATE":               4,
+		"MIGRATION_EVENT_DEACTIVATE":             5,
+		"MIGRATION_EVENT_DROP":                   6,
+		"MIGRATION_EVENT_FAILED":                 7,
+		"MIGRATION_EVENT_RESEED":                 8,
+		"MIGRATION_EVENT_REVERSE_LINK_DEGRADED":  9,
+		"MIGRATION_EVENT_QUIESCE_RESTORE_FAILED": 10,
 	}
 )
 
@@ -556,7 +573,8 @@ type MigrationStatus struct {
 	CreatedAt        *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	// active_direction is which side is currently the publisher.
 	ActiveDirection MigrationDirection `protobuf:"varint,10,opt,name=active_direction,json=activeDirection,proto3,enum=migrator.MigrationDirection" json:"active_direction,omitempty"`
-	// streaming_since is set when the migration first reaches STREAMING.
+	// streaming_since is set when the migration first catches up and reaches
+	// IMPORTING.
 	StreamingSince *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=streaming_since,json=streamingSince,proto3" json:"streaming_since,omitempty"`
 	// lag_bytes / lag_seconds are the live replication lag measured on the current
 	// publisher (the external source in IMPORT, the Multigres target in EXPORT):
@@ -919,7 +937,12 @@ type GetMigrationJournalRequest struct {
 	// empty on the CLI/multiadmin path, which has no SQL-authenticated
 	// identity to set it from; the check is skipped in that case, unchanged
 	// from before this field existed.
-	CallerRole    string `protobuf:"bytes,3,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,3,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose migrations the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,4,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -971,6 +994,13 @@ func (x *GetMigrationJournalRequest) GetName() string {
 func (x *GetMigrationJournalRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *GetMigrationJournalRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -1248,7 +1278,8 @@ func (*MigrationRef_Name) isMigrationRef_Ref() {}
 // catch-up) — there is no separate start action, since there is nothing yet
 // to resume. Otherwise this performs the symmetric cutover/rollback: drain
 // the current publisher, flip direction, establish the reverse link.
-// Requires a caught-up STREAMING state for an already-running migration.
+// A migration that is already running must be caught up (IMPORTING or
+// EXPORTING).
 type SetMigrationDirectionRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Ref       *MigrationRef          `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
@@ -1287,7 +1318,12 @@ type SetMigrationDirectionRequest struct {
 	// Left empty on the CLI/multiadmin path, which has no SQL-authenticated
 	// identity to set it from; both checks are skipped in that case, unchanged
 	// from before this field existed.
-	CallerRole    string `protobuf:"bytes,5,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,5,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose migrations the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,6,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1353,6 +1389,13 @@ func (x *SetMigrationDirectionRequest) GetWaitTimeoutSeconds() int64 {
 func (x *SetMigrationDirectionRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *SetMigrationDirectionRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -1424,7 +1467,12 @@ type GetMigrationRequest struct {
 	// on the CLI/multiadmin path, which has no SQL-authenticated identity to
 	// set it from; the check is skipped in that case, unchanged from before
 	// this field existed.
-	CallerRole    string `protobuf:"bytes,2,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,2,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose migrations the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,3,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1469,6 +1517,13 @@ func (x *GetMigrationRequest) GetRef() *MigrationRef {
 func (x *GetMigrationRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *GetMigrationRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -1540,7 +1595,12 @@ type ListMigrationsRequest struct {
 	// ids. Left empty on the CLI/multiadmin path, which has no
 	// SQL-authenticated identity to set it from; every id is then returned
 	// unfiltered, unchanged from before this field existed.
-	CallerRole    string `protobuf:"bytes,1,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,1,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose migrations the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,2,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1578,6 +1638,13 @@ func (*ListMigrationsRequest) Descriptor() ([]byte, []int) {
 func (x *ListMigrationsRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *ListMigrationsRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -1650,7 +1717,12 @@ type DropMigrationRequest struct {
 	// CLI/multiadmin path, which has no SQL-authenticated identity to set it
 	// from; the check is skipped in that case, unchanged from before this
 	// field existed.
-	CallerRole    string `protobuf:"bytes,5,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,5,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose migrations the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,6,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1720,6 +1792,13 @@ func (x *DropMigrationRequest) GetCallerRole() string {
 	return ""
 }
 
+func (x *DropMigrationRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
 type DropMigrationResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Migration     *MigrationRecord       `protobuf:"bytes,1,opt,name=migration,proto3" json:"migration,omitempty"`
@@ -1779,8 +1858,13 @@ func (x *DropMigrationResponse) GetStatus() *MigrationStatus {
 // slot fresh, and resubscribes with a full copy — the only
 // correctness-preserving recovery once the old slot's position is gone.
 type ReseedReverseLinkRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Ref           *MigrationRef          `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Ref   *MigrationRef          `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
+	// database is the database whose migrations the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,2,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1820,6 +1904,13 @@ func (x *ReseedReverseLinkRequest) GetRef() *MigrationRef {
 		return x.Ref
 	}
 	return nil
+}
+
+func (x *ReseedReverseLinkRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
 }
 
 type ReseedReverseLinkResponse struct {
@@ -1881,9 +1972,9 @@ func (x *ReseedReverseLinkResponse) GetStatus() *MigrationStatus {
 // CreateConnection, GetConnection, ListConnections, DropConnection and
 // CreateMigration fail with FAILED_PRECONDITION. Every migration
 // references one by id via Migration.connection_name. Connections are
-// immutable once created: there is no in-place update, only create/drop —
-// so a migration's resolved source never changes underneath it except by
-// pointing it at a different, newly-created connection.
+// immutable once created: there is no in-place update, only create/drop.
+// A migration's connection is fixed when the migration is created, so its
+// source never changes underneath it.
 type Connection struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    int64                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -2076,7 +2167,12 @@ type CreateConnectionRequest struct {
 	// it from — the connection is then created with no owner, and the
 	// ownership check is skipped for every migration that later uses it,
 	// unchanged from before this field existed.
-	CallerRole    string `protobuf:"bytes,2,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,2,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose connections the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,3,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2121,6 +2217,13 @@ func (x *CreateConnectionRequest) GetConnection() *Connection {
 func (x *CreateConnectionRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *CreateConnectionRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -2185,7 +2288,12 @@ type GetConnectionRequest struct {
 	// empty on the CLI/multiadmin path, which has no SQL-authenticated
 	// identity to set it from; the check is skipped in that case, unchanged
 	// from before this field existed.
-	CallerRole    string `protobuf:"bytes,2,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,2,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose connections the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,3,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2230,6 +2338,13 @@ func (x *GetConnectionRequest) GetRef() *ConnectionRef {
 func (x *GetConnectionRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *GetConnectionRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -2292,7 +2407,12 @@ type ListConnectionsRequest struct {
 	// source host/dbname/user. Left empty on the CLI/multiadmin path, which has
 	// no SQL-authenticated identity to set it from; every connection is then
 	// returned unfiltered, unchanged from before this field existed.
-	CallerRole    string `protobuf:"bytes,1,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,1,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose connections the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,2,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2330,6 +2450,13 @@ func (*ListConnectionsRequest) Descriptor() ([]byte, []int) {
 func (x *ListConnectionsRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *ListConnectionsRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -2379,8 +2506,8 @@ func (x *ListConnectionsResponse) GetConnections() []*Connection {
 }
 
 // DropConnectionRequest is addressed by ref (id or name). Dropping a
-// connection still referenced by a migration (migration.connection_id) fails
-// with a foreign-key-violation error; point those migrations elsewhere first.
+// connection that a migration or a foreign tablegroup still references fails
+// with FAILED_PRECONDITION; drop those first.
 type DropConnectionRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Ref      *ConnectionRef         `protobuf:"bytes,1,opt,name=ref,proto3" json:"ref,omitempty"`
@@ -2398,7 +2525,12 @@ type DropConnectionRequest struct {
 	// CLI/multiadmin path, which has no SQL-authenticated identity to set it
 	// from; the check is skipped in that case, unchanged from before this field
 	// existed.
-	CallerRole    string `protobuf:"bytes,3,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	CallerRole string `protobuf:"bytes,3,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
+	// database is the database whose connections the call addresses. multiadmin
+	// forwards the call to that database's catalog shard, the leader of its
+	// default tablegroup; empty means the cluster's only database. The
+	// Migrator ignores it.
+	Database      string `protobuf:"bytes,4,opt,name=database,proto3" json:"database,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2450,6 +2582,13 @@ func (x *DropConnectionRequest) GetIfExists() bool {
 func (x *DropConnectionRequest) GetCallerRole() string {
 	if x != nil {
 		return x.CallerRole
+	}
+	return ""
+}
+
+func (x *DropConnectionRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
 	}
 	return ""
 }
@@ -2548,12 +2687,13 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\n" +
 	"last_error\x18\n" +
 	" \x01(\tR\tlastError\x12\x16\n" +
-	"\x06detail\x18\v \x01(\tR\x06detail\"a\n" +
+	"\x06detail\x18\v \x01(\tR\x06detail\"}\n" +
 	"\x1aGetMigrationJournalRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1f\n" +
 	"\vcaller_role\x18\x03 \x01(\tR\n" +
-	"callerRole\"X\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x04 \x01(\tR\bdatabase\"X\n" +
 	"\x1bGetMigrationJournalResponse\x129\n" +
 	"\aentries\x18\x01 \x03(\v2\x1f.migrator.MigrationJournalEntryR\aentries\"\xcd\x01\n" +
 	"\x16CreateMigrationRequest\x127\n" +
@@ -2569,43 +2709,48 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\fMigrationRef\x12\x10\n" +
 	"\x02id\x18\x01 \x01(\x03H\x00R\x02id\x12\x14\n" +
 	"\x04name\x18\x02 \x01(\tH\x00R\x04nameB\x05\n" +
-	"\x03ref\"\xb0\x02\n" +
+	"\x03ref\"\xcc\x02\n" +
 	"\x1cSetMigrationDirectionRequest\x12(\n" +
 	"\x03ref\x18\x01 \x01(\v2\x16.migrator.MigrationRefR\x03ref\x12:\n" +
 	"\tdirection\x18\x02 \x01(\x0e2\x1c.migrator.MigrationDirectionR\tdirection\x12'\n" +
 	"\rmax_lag_bytes\x18\x03 \x01(\x04H\x00R\vmaxLagBytes\x88\x01\x01\x125\n" +
 	"\x14wait_timeout_seconds\x18\x04 \x01(\x03H\x01R\x12waitTimeoutSeconds\x88\x01\x01\x12\x1f\n" +
 	"\vcaller_role\x18\x05 \x01(\tR\n" +
-	"callerRoleB\x10\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x06 \x01(\tR\bdatabaseB\x10\n" +
 	"\x0e_max_lag_bytesB\x17\n" +
 	"\x15_wait_timeout_seconds\"\x8b\x01\n" +
 	"\x1dSetMigrationDirectionResponse\x127\n" +
 	"\tmigration\x18\x01 \x01(\v2\x19.migrator.MigrationRecordR\tmigration\x121\n" +
-	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"`\n" +
+	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"|\n" +
 	"\x13GetMigrationRequest\x12(\n" +
 	"\x03ref\x18\x01 \x01(\v2\x16.migrator.MigrationRefR\x03ref\x12\x1f\n" +
 	"\vcaller_role\x18\x02 \x01(\tR\n" +
-	"callerRole\"\x82\x01\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x03 \x01(\tR\bdatabase\"\x82\x01\n" +
 	"\x14GetMigrationResponse\x127\n" +
 	"\tmigration\x18\x01 \x01(\v2\x19.migrator.MigrationRecordR\tmigration\x121\n" +
-	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"8\n" +
+	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"T\n" +
 	"\x15ListMigrationsRequest\x12\x1f\n" +
 	"\vcaller_role\x18\x01 \x01(\tR\n" +
-	"callerRole\"*\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x02 \x01(\tR\bdatabase\"*\n" +
 	"\x16ListMigrationsResponse\x12\x10\n" +
-	"\x03ids\x18\x01 \x03(\x03R\x03ids\"\xbd\x01\n" +
+	"\x03ids\x18\x01 \x03(\x03R\x03ids\"\xd9\x01\n" +
 	"\x14DropMigrationRequest\x12(\n" +
 	"\x03ref\x18\x01 \x01(\v2\x16.migrator.MigrationRefR\x03ref\x12\x12\n" +
 	"\x04wait\x18\x02 \x01(\bR\x04wait\x120\n" +
 	"\x14wait_timeout_seconds\x18\x03 \x01(\x03R\x12waitTimeoutSeconds\x12\x14\n" +
 	"\x05force\x18\x04 \x01(\bR\x05force\x12\x1f\n" +
 	"\vcaller_role\x18\x05 \x01(\tR\n" +
-	"callerRole\"\x83\x01\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x06 \x01(\tR\bdatabase\"\x83\x01\n" +
 	"\x15DropMigrationResponse\x127\n" +
 	"\tmigration\x18\x01 \x01(\v2\x19.migrator.MigrationRecordR\tmigration\x121\n" +
-	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"D\n" +
+	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"`\n" +
 	"\x18ReseedReverseLinkRequest\x12(\n" +
-	"\x03ref\x18\x01 \x01(\v2\x16.migrator.MigrationRefR\x03ref\"\x87\x01\n" +
+	"\x03ref\x18\x01 \x01(\v2\x16.migrator.MigrationRefR\x03ref\x12\x1a\n" +
+	"\bdatabase\x18\x02 \x01(\tR\bdatabase\"\x87\x01\n" +
 	"\x19ReseedReverseLinkResponse\x127\n" +
 	"\tmigration\x18\x01 \x01(\v2\x19.migrator.MigrationRecordR\tmigration\x121\n" +
 	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"\x9c\x01\n" +
@@ -2621,35 +2766,39 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\rConnectionRef\x12\x10\n" +
 	"\x02id\x18\x01 \x01(\x03H\x00R\x02id\x12\x14\n" +
 	"\x04name\x18\x02 \x01(\tH\x00R\x04nameB\x05\n" +
-	"\x03ref\"p\n" +
+	"\x03ref\"\x8c\x01\n" +
 	"\x17CreateConnectionRequest\x124\n" +
 	"\n" +
 	"connection\x18\x01 \x01(\v2\x14.migrator.ConnectionR\n" +
 	"connection\x12\x1f\n" +
 	"\vcaller_role\x18\x02 \x01(\tR\n" +
-	"callerRole\"P\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x03 \x01(\tR\bdatabase\"P\n" +
 	"\x18CreateConnectionResponse\x124\n" +
 	"\n" +
 	"connection\x18\x01 \x01(\v2\x14.migrator.ConnectionR\n" +
-	"connection\"b\n" +
+	"connection\"~\n" +
 	"\x14GetConnectionRequest\x12)\n" +
 	"\x03ref\x18\x01 \x01(\v2\x17.migrator.ConnectionRefR\x03ref\x12\x1f\n" +
 	"\vcaller_role\x18\x02 \x01(\tR\n" +
-	"callerRole\"M\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x03 \x01(\tR\bdatabase\"M\n" +
 	"\x15GetConnectionResponse\x124\n" +
 	"\n" +
 	"connection\x18\x01 \x01(\v2\x14.migrator.ConnectionR\n" +
-	"connection\"9\n" +
+	"connection\"U\n" +
 	"\x16ListConnectionsRequest\x12\x1f\n" +
 	"\vcaller_role\x18\x01 \x01(\tR\n" +
-	"callerRole\"Q\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x02 \x01(\tR\bdatabase\"Q\n" +
 	"\x17ListConnectionsResponse\x126\n" +
-	"\vconnections\x18\x01 \x03(\v2\x14.migrator.ConnectionR\vconnections\"\x80\x01\n" +
+	"\vconnections\x18\x01 \x03(\v2\x14.migrator.ConnectionR\vconnections\"\x9c\x01\n" +
 	"\x15DropConnectionRequest\x12)\n" +
 	"\x03ref\x18\x01 \x01(\v2\x17.migrator.ConnectionRefR\x03ref\x12\x1b\n" +
 	"\tif_exists\x18\x02 \x01(\bR\bifExists\x12\x1f\n" +
 	"\vcaller_role\x18\x03 \x01(\tR\n" +
-	"callerRole\"\x18\n" +
+	"callerRole\x12\x1a\n" +
+	"\bdatabase\x18\x04 \x01(\tR\bdatabase\"\x18\n" +
 	"\x16DropConnectionResponse*\xbd\x03\n" +
 	"\x0eMigrationPhase\x12\x1f\n" +
 	"\x1bMIGRATION_PHASE_UNSPECIFIED\x10\x00\x12\x1b\n" +
@@ -2669,7 +2818,7 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\x12MigrationDirection\x12#\n" +
 	"\x1fMIGRATION_DIRECTION_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aMIGRATION_DIRECTION_IMPORT\x10\x01\x12\x1e\n" +
-	"\x1aMIGRATION_DIRECTION_EXPORT\x10\x02*\xf7\x01\n" +
+	"\x1aMIGRATION_DIRECTION_EXPORT\x10\x02*\xea\x02\n" +
 	"\x0eMigrationEvent\x12\x1f\n" +
 	"\x1bMIGRATION_EVENT_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16MIGRATION_EVENT_CREATE\x10\x01\x12\x19\n" +
@@ -2678,7 +2827,11 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\x18MIGRATION_EVENT_ACTIVATE\x10\x04\x12\x1e\n" +
 	"\x1aMIGRATION_EVENT_DEACTIVATE\x10\x05\x12\x18\n" +
 	"\x14MIGRATION_EVENT_DROP\x10\x06\x12\x1a\n" +
-	"\x16MIGRATION_EVENT_FAILED\x10\a2\xde\a\n" +
+	"\x16MIGRATION_EVENT_FAILED\x10\a\x12\x1a\n" +
+	"\x16MIGRATION_EVENT_RESEED\x10\b\x12)\n" +
+	"%MIGRATION_EVENT_REVERSE_LINK_DEGRADED\x10\t\x12*\n" +
+	"&MIGRATION_EVENT_QUIESCE_RESTORE_FAILED\x10\n" +
+	"2\xde\a\n" +
 	"\bMigrator\x12V\n" +
 	"\x0fCreateMigration\x12 .migrator.CreateMigrationRequest\x1a!.migrator.CreateMigrationResponse\x12M\n" +
 	"\fGetMigration\x12\x1d.migrator.GetMigrationRequest\x1a\x1e.migrator.GetMigrationResponse\x12S\n" +

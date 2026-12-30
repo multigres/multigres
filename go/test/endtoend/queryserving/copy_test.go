@@ -468,6 +468,23 @@ func TestMultigateway_CopyCommands(t *testing.T) {
 				verifyTableData(t, conn, ctx, tableName, data)
 			})
 
+			// A client may send its COPY data without waiting to be told that
+			// the COPY has started, as pgx's PgConn.CopyFrom does. When the
+			// COPY fails to start, that data (and the CopyDone after it)
+			// arrives once the statement is over. PostgreSQL ignores it.
+			t.Run("COPY initiation error with data already sent", func(t *testing.T) {
+				_, err := conn.PgConn().CopyFrom(ctx, strings.NewReader("1\tAlice\n2\tBob\n"),
+					"COPY copy_no_such_table FROM STDIN")
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, err, &pgErr, "COPY to nonexistent table should fail")
+				assert.Equal(t, "42P01", pgErr.Code, "got: %v", err)
+
+				var result int
+				err = conn.QueryRow(ctx, "SELECT 1").Scan(&result)
+				require.NoError(t, err, "connection should still be usable after the failed COPY's data")
+				assert.Equal(t, 1, result)
+			})
+
 			// Test: COPY with invalid data validation error recovery (Bug 3)
 			t.Run("COPY with invalid data error recovery", func(t *testing.T) {
 				tableName := "copy_invalid_data"

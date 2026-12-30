@@ -41,4 +41,10 @@ const (
 	// RequiredPostgresMajor is the only supported PostgreSQL major version.
 	// Keep in sync with docs/building.md.
 	RequiredPostgresMajor = 17
+
+	// TestPostgresMajorEnvVar names a test-only hook. When set, the local
+	// provisioner requires this PostgreSQL major instead of
+	// RequiredPostgresMajor, so CI can run the endtoend tests against a
+	// major that isn't supported yet. It is not meant for users.
+	TestPostgresMajorEnvVar = "MULTIGRES_TEST_POSTGRES_MAJOR"
 )

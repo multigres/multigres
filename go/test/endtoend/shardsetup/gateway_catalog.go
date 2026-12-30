@@ -49,7 +49,6 @@ type GatewayCatalog struct {
 			Name  string `json:"name"`
 			State string `json:"state"`
 		} `json:"shards"`
-		ShardRules int `json:"shard_rules"`
 	} `json:"tablegroups"`
 }
 

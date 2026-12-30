@@ -101,6 +101,7 @@ jobs:
         env:
           TRUNK_TEST_COLLECTION_ID: ${{ vars.TRUNK_TEST_COLLECTION_ID }}
         with:
+          token: ${{ secrets.TRUNK_UPLOAD_TOKEN }}
           junit-paths: short-test-results.xml
           previous-step-outcome: ${{ steps.short-tests.outcome }}
           allow-quarantine: "true"

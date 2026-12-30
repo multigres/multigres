@@ -39,12 +39,12 @@ import (
 )
 
 // Conn is a connection to a PostgreSQL, decoded from a libpq connection string (ParseDSN) and
-// stored as JSON in the connections table. It carries the parameters a backing connection needs,
-// and keeps every other libpq parameter in Params, so that a connection written for the migrator
-// loses nothing.
+// stored as JSON in the connections table. It carries the parameters a pooler honors in
+// fields of their own, and keeps every other libpq parameter in Params, so that a connection
+// written for the migrator loses nothing.
 //
-// The host and the port are lists, as in libpq's host=a,b port=1,2. A backing connection is not
-// given more than one server; ForPooler is where that is refused.
+// The host and the port are lists, as in libpq's host=a,b port=1,2. A pooler is not given more
+// than one server; ForPooler is where that is refused.
 //
 // The password is in the struct, and in its JSON. Formatting a Conn, with %v, %+v, %#v or as a
 // slog value, never prints it.
@@ -62,7 +62,7 @@ type Conn struct {
 	SSLRootCert    string   `json:"sslrootcert,omitempty"`
 	SSLNegotiation string   `json:"sslnegotiation,omitempty"`
 
-	// Params are the libpq parameters a connection may carry that a backing connection does not
+	// Params are the libpq parameters a connection may carry that have no field of their own
 	// (hostaddr, connect_timeout, application_name, ...), by their libpq names. The table in
 	// params.go says which there are, and Validate checks their values.
 	Params map[string]string `json:"params,omitempty"`
@@ -265,7 +265,7 @@ func (c *Conn) ForPooler() error {
 	if len(c.Params) > 0 {
 		// Every key is a libpq parameter name (Validate), never text of the string, so it is
 		// safe to name.
-		return fmt.Errorf("parameter %s is not supported; a backing connection carries only %s", slices.Sorted(maps.Keys(c.Params))[0],
+		return fmt.Errorf("parameter %s is not supported; a foreign tablegroup's connection carries only %s", slices.Sorted(maps.Keys(c.Params))[0],
 			strings.Join(namesWhere(func(p param) bool { return p.class == classCarried }), ", "))
 	}
 	if len(c.Hosts) > 1 {

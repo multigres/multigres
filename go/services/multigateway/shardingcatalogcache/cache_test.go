@@ -85,7 +85,7 @@ func (f *fakePrimary) setRule(term int64) {
 	f.rule = rule(term)
 }
 
-func (f *fakePrimary) fetch(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (f *fakePrimary) fetch(ctx context.Context, database string, since *Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, since)
 	gate := f.gate
@@ -104,9 +104,9 @@ func (f *fakePrimary) fetch(ctx context.Context, database string, since *Positio
 	}
 	v := f.catalog.GetRoutingVersion()
 	if since != nil && since.Compare(Position{Rule: f.rule, RoutingVersion: v}) == 0 {
-		return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{Unchanged: true, RoutingVersion: v, ConsensusRule: f.rule}, nil
+		return &multipoolermanagerdatapb.GetShardingCatalogResponse{Unchanged: true, RoutingVersion: v, ConsensusRule: f.rule}, nil
 	}
-	return &multipoolermanagerdatapb.GetRoutingSnapshotResponse{RoutingVersion: v, Snapshot: f.catalog, ConsensusRule: f.rule}, nil
+	return &multipoolermanagerdatapb.GetShardingCatalogResponse{RoutingVersion: v, Snapshot: f.catalog, ConsensusRule: f.rule}, nil
 }
 
 func (f *fakePrimary) callCount() int {
@@ -396,11 +396,17 @@ const (
 	testShard      = "0-inf"
 )
 
-// waitResult starts WaitForUnfenced on the test target in the background and
-// returns the channel its result arrives on.
+// waitResult starts WaitForUnfenced on the test target in the background, for
+// a call that claimed no plan_epoch, and returns the channel its result
+// arrives on.
 func waitResult(ctx context.Context, c *Cache, name string) <-chan error {
+	return waitResultFrom(ctx, c, name, 0)
+}
+
+// waitResultFrom is waitResult for a call that claimed plannedEpoch.
+func waitResultFrom(ctx context.Context, c *Cache, name string, plannedEpoch int64) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- c.WaitForUnfenced(ctx, name, testTableGroup, testShard) }()
+	go func() { done <- c.WaitForUnfenced(ctx, name, testTableGroup, testShard, plannedEpoch) }()
 	return done
 }
 
@@ -488,13 +494,13 @@ func TestWaitForUnfenced_AlreadyUnfencedReturnsAtOnceAndFetches(t *testing.T) {
 	waitForVersion(t, c, 6)
 	calls := settle(t, f)
 
-	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, testShard))
+	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, testShard, 0))
 	waitForCalls(t, f, calls+1)
 
 	// The fetch it triggered installs the fence it did not know of, and the
 	// next wait waits for the fence to lift.
 	f.set(fencedAt(7, true), nil)
-	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, testShard))
+	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, testShard, 0))
 	waitForVersion(t, c, 7)
 	done := waitResult(t.Context(), c, testDB)
 	requireBlocked(t, done)
@@ -527,7 +533,7 @@ func TestWaitForUnfenced_HonoursItsContext(t *testing.T) {
 
 	ctx, cancel = context.WithTimeout(t.Context(), quietPeriod)
 	defer cancel()
-	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard), context.DeadlineExceeded)
+	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard, 0), context.DeadlineExceeded)
 }
 
 // Many waiters on one database are all released by the install that lifts the
@@ -560,10 +566,184 @@ func TestWaitForUnfenced_OtherTargetsAreUnfenced(t *testing.T) {
 	c.ObserveCatalogShard(testDB, true, nil, 4)
 	waitForVersion(t, c, 4)
 
-	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, "80-inf"), "another shard")
-	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, "commerce", testShard), "an unknown tablegroup")
+	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, "80-inf", 0), "another shard")
+	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, "commerce", testShard, 0), "an unknown tablegroup")
 
 	ctx, cancel := context.WithTimeout(t.Context(), quietPeriod)
 	defer cancel()
-	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard), context.DeadlineExceeded, "the fenced shard")
+	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard, 0), context.DeadlineExceeded, "the fenced shard")
+}
+
+// epochAt is snapshotAt with plan_epoch planEpoch.
+// fencedEpochAt is fencedAt, on the shard, with a plan_epoch.
+func fencedEpochAt(routingVersion, planEpoch int64) *shardingcatalogpb.Snapshot {
+	s := fencedAt(routingVersion, true)
+	s.PlanEpoch = planEpoch
+	return s
+}
+
+// A snapshot with a plan_epoch past the one the refused call claimed ends the
+// wait while the target stays fenced. One of the same plan_epoch does not,
+// whatever its routing_version; and no snapshot does for a call that claimed
+// no plan_epoch.
+func TestWaitForUnfenced_ANewerPlanEpochEndsTheWaitWhileFenced(t *testing.T) {
+	f := &fakePrimary{catalog: fencedEpochAt(3, 5)}
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	planned := waitResultFrom(t.Context(), c, testDB, 5)
+	ahead := waitResultFrom(t.Context(), c, testDB, 6)
+	unclaimed := waitResultFrom(t.Context(), c, testDB, 0)
+	requireBlocked(t, planned, ahead, unclaimed)
+
+	f.set(fencedEpochAt(4, 5), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4)
+	requireBlocked(t, planned, ahead, unclaimed)
+
+	f.set(fencedEpochAt(5, 6), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 5)
+	require.NoError(t, requireReturned(t, planned))
+	assert.True(t, fenced(snapshotOf(c, testDB), testTableGroup, testShard), "the target is still fenced")
+	requireBlocked(t, ahead, unclaimed)
+
+	// A call planned under an older plan_epoch than the installed one does
+	// not wait at all.
+	require.NoError(t, c.WaitForUnfenced(t.Context(), testDB, testTableGroup, testShard, 4))
+
+	// The snapshot that lifts the fence ends every wait.
+	f.set(epochAt(6, 6), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 6)
+	require.NoError(t, requireReturned(t, ahead))
+	require.NoError(t, requireReturned(t, unclaimed))
+}
+
+// A newer plan_epoch counts for the wait only once its install function has
+// returned, as for WaitForPlanEpoch: the statement plans again on the
+// snapshot the install function made current, against a plan cache it
+// invalidated.
+func TestWaitForUnfenced_ANewerPlanEpochWaitsForTheInstallFunction(t *testing.T) {
+	f := &fakePrimary{catalog: fencedEpochAt(3, 1)}
+	release := make(chan struct{})
+	c := New(t.Context(), slog.New(slog.DiscardHandler), f.fetch, noPoll, func(_ string, snapshot *shardingcatalog.Snapshot) {
+		if snapshot.PlanEpoch() == 2 {
+			<-release
+		}
+	})
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	f.set(fencedEpochAt(4, 2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4) // stored; its install function is blocked
+
+	done := waitResultFrom(t.Context(), c, testDB, 1)
+	requireBlocked(t, done)
+
+	close(release)
+	require.NoError(t, requireReturned(t, done))
+}
+
+// The window of the caller bounds a wait no snapshot ends.
+func TestWaitForUnfenced_ANewerPlanEpochHonoursItsContext(t *testing.T) {
+	f := &fakePrimary{catalog: fencedEpochAt(3, 5)}
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	ctx, cancel := context.WithTimeout(t.Context(), quietPeriod)
+	defer cancel()
+	assert.ErrorIs(t, c.WaitForUnfenced(ctx, testDB, testTableGroup, testShard, 5), context.DeadlineExceeded)
+}
+
+func epochAt(routingVersion, planEpoch int64) *shardingcatalogpb.Snapshot {
+	s := snapshotAt(routingVersion)
+	s.PlanEpoch = planEpoch
+	return s
+}
+
+// PlanEpoch reports the installed snapshot's plan_epoch, and nothing for a
+// database with no snapshot, without starting a fetch loop for it.
+func TestPlanEpoch_ReportsTheInstalledSnapshots(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(3, 2)}
+	c := newTestCache(t, f, noPoll)
+	_, ok := c.PlanEpoch(testDB)
+	assert.False(t, ok)
+	assert.Empty(t, c.Databases(), "PlanEpoch starts no fetch loop")
+
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+	epoch, ok := c.PlanEpoch(testDB)
+	require.True(t, ok)
+	assert.Equal(t, int64(2), epoch)
+}
+
+// The wait fetches at once, holds while the installed snapshot's plan_epoch
+// is below the one asked for, and ends with the install that reaches it.
+func TestWaitForPlanEpoch_WaitsForTheSnapshotToCatchUp(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(3, 1)}
+	c := newTestCache(t, f, noPoll)
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+	calls := settle(t, f)
+
+	done := make(chan error, 1)
+	go func() { done <- c.WaitForPlanEpoch(t.Context(), testDB, 3) }()
+	waitForCalls(t, f, calls+1) // the wait fetched without a health update
+	requireBlocked(t, done)
+
+	f.set(epochAt(4, 2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4)
+	requireBlocked(t, done)
+
+	f.set(epochAt(5, 3), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 5)
+	require.NoError(t, requireReturned(t, done))
+}
+
+// A snapshot counts for the wait only once its install function has
+// returned: the executor's invalidates the plan cache there, and a statement
+// that returned on the stored snapshot alone could plan again from a cached
+// plan of the older plan_epoch.
+func TestWaitForPlanEpoch_WaitsForTheInstallFunction(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(3, 1)}
+	release := make(chan struct{})
+	c := New(t.Context(), slog.New(slog.DiscardHandler), f.fetch, noPoll, func(_ string, snapshot *shardingcatalog.Snapshot) {
+		if snapshot.PlanEpoch() == 2 {
+			<-release
+		}
+	})
+	c.ObserveCatalogShard(testDB, true, nil, 3)
+	waitForVersion(t, c, 3)
+
+	f.set(epochAt(4, 2), nil)
+	c.ObserveCatalogShard(testDB, true, nil, 4)
+	waitForVersion(t, c, 4) // stored; its install function is blocked
+
+	done := make(chan error, 1)
+	go func() { done <- c.WaitForPlanEpoch(t.Context(), testDB, 2) }()
+	requireBlocked(t, done)
+
+	close(release)
+	require.NoError(t, requireReturned(t, done))
+}
+
+// A snapshot already at or past the plan_epoch returns at once, and still
+// fetches; an unseen database starts its loop and returns with its first
+// install that reaches the plan_epoch; the wait honours its context.
+func TestWaitForPlanEpoch_AlreadyThereUnseenAndContext(t *testing.T) {
+	f := &fakePrimary{catalog: epochAt(6, 4)}
+	c := newTestCache(t, f, noPoll)
+	require.NoError(t, c.WaitForPlanEpoch(t.Context(), testDB, 4), "an unseen database")
+	assert.Equal(t, []string{testDB}, c.Databases())
+	calls := settle(t, f)
+
+	require.NoError(t, c.WaitForPlanEpoch(t.Context(), testDB, 3), "already past it")
+	waitForCalls(t, f, calls+1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, c.WaitForPlanEpoch(ctx, testDB, 5), context.DeadlineExceeded)
 }

@@ -30,8 +30,9 @@ import (
 // it fronts.
 type leadership struct {
 	mode clustermetadatapb.LeadershipMode
-	// backing is set exactly when the pooler is unmanaged.
-	backing *backingconn.Conn
+	// conn is the connection of the pooler's foreign tablegroup, set exactly when the pooler is
+	// unmanaged.
+	conn *backingconn.Conn
 }
 
 // resolveLeadership decides how this pooler is managed, in the order documented in
@@ -76,7 +77,7 @@ func (mp *Multipooler) resolveLeadership(ctx context.Context, logger *slog.Logge
 		}
 	}
 
-	backing, isManaged, err := mp.awaitConnection(ctx, logger)
+	conn, isManaged, err := mp.awaitConnection(ctx, logger)
 	switch {
 	case err != nil:
 		return leadership{}, err
@@ -87,7 +88,7 @@ func (mp *Multipooler) resolveLeadership(ctx context.Context, logger *slog.Logge
 	case isManaged:
 		return managed, nil
 	}
-	return leadership{mode: clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED, backing: backing}, nil
+	return leadership{mode: clustermetadatapb.LeadershipMode_LEADERSHIP_MODE_UNMANAGED, conn: conn}, nil
 }
 
 // readRecordedLeadershipMode returns the leadership mode of this pooler's topology record, if any.

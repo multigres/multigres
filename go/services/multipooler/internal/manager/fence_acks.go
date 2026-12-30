@@ -83,7 +83,7 @@ func (pm *MultipoolerManager) AckFences(ctx context.Context, req *multipoolerman
 	if err := pm.checkReady(); err != nil {
 		return nil, err
 	}
-	// As GetRoutingSnapshot: a pooler of the catalog shard that is not its
+	// As GetShardingCatalog: a pooler of the catalog shard that is not its
 	// elected primary answers UNAVAILABLE, so the sender finds the primary
 	// and asks again.
 	if err := pm.checkCatalogShard(); err != nil {

@@ -78,6 +78,7 @@ const (
 	PgSSWrongObjectType       = "42809" // wrong_object_type
 	PgSSCannotCoerce          = "42846" // cannot_coerce
 	PgSSTooManyArguments      = "54023" // too_many_arguments
+	PgSSTooManyColumns        = "54011" // too_many_columns
 )
 
 // NewQueryCanceled creates a PgDiagnostic for an explicit cancel request
@@ -100,6 +101,14 @@ func NewStatementTimeout() *PgDiagnostic {
 func NewIdleSessionTimeout() *PgDiagnostic {
 	return NewPgError("FATAL", PgSSIdleSessionTimeout,
 		"terminating connection due to idle-session timeout", "")
+}
+
+// NewAdminShutdown creates the PgDiagnostic that ends a client session because
+// the server is shutting down. SQLSTATE 57P01, severity FATAL, with the message
+// PostgreSQL sends when it terminates a backend.
+func NewAdminShutdown() *PgDiagnostic {
+	return NewPgError("FATAL", PgSSAdminShutdown,
+		"terminating connection due to administrator command", "")
 }
 
 // NewReservedConnectionTerminated creates a PgDiagnostic for a reserved
@@ -299,13 +308,20 @@ var (
 		Description: "The request was evicted because the gateway is shutting down.",
 	}
 
-	// MTF01 is returned by multipooler when a planned failover is in progress
-	// (servingStatus == SERVING_RDONLY). The gateway's classifyError uses this
-	// code to trigger failover buffering for PRIMARY queries.
+	// MTF01 is returned by multipooler when it refuses a new request because it
+	// is not serving. A planned failover is only one of the reasons: a
+	// suspected-divergence hold, an importing migration, a restarting postgres
+	// and a disabled pooler all refuse through this same code. Build it with
+	// NewNotServing so the message names which one, rather than leaving the
+	// reader to assume a failover. The gateway's classifyError uses the code,
+	// not the message, to trigger failover buffering for PRIMARY queries. Only
+	// those are buffered and retried: a replica returning MTF01 for a
+	// MODE_INCONSISTENT query is returned to the client as it is, so the
+	// description promises no retry.
 	MTF01 = &MTError{
 		ID: "MTF01", Severity: "ERROR",
-		Format:      "planned failover in progress",
-		Description: "The pooler is transitioning during a planned failover. The query will be retried automatically.",
+		Format:      "not accepting new queries",
+		Description: "The pooler is not serving. The message names what is holding it; if this error reaches the client, retry the query.",
 	}
 
 	// MTF02 is returned by multipooler when its target is fenced: an operation
@@ -324,7 +340,50 @@ var (
 		ID: MTF02.ID, Severity: "ERROR", Format: "admission fences have not yet been read",
 		Description: "The primary cannot admit application traffic until it reads its fences. Retry the query.",
 	}
+
+	// MTF03 is returned by multipooler when a request was planned under an
+	// older sharding catalog than the pooler knows: its target's plan_epoch
+	// is lower than the plan_epoch of the newest catalog snapshot the pooler
+	// applied, before any of the work ran. The gateway waits until its
+	// snapshot's plan_epoch is past the one the request claimed, plans the
+	// statement again and retries it. The code is the whole contract: the
+	// pooler's plan_epoch in the message is for people and logs, and nothing
+	// parses it.
+	MTF03 = &MTError{
+		ID: "MTF03", Severity: "ERROR",
+		Format:      "statement planned under an older catalog: the pooler is at plan epoch %d",
+		Description: "The statement was planned before a change to the sharding catalog that the pooler has already seen. The query is retried automatically once the gateway sees the change; if this error reaches the client, retry the query.",
+	}
+
+	// MTF04 is returned by multigateway when it has a sharding catalog but
+	// has not loaded the database's first snapshot of it, and the snapshot
+	// did not arrive within the wait window. Without the snapshot the gateway
+	// does not know which tablegroup serves the statement's tables, and it
+	// does not guess: nothing of the statement ran.
+	MTF04 = &MTError{
+		ID: "MTF04", Severity: "ERROR",
+		Format:      "the sharding catalog of database %q is not loaded yet",
+		Description: "The gateway has not loaded the database's sharding catalog yet, so it cannot tell which tablegroup serves the statement. Nothing ran. Retry the query.",
+	}
 )
+
+// NewNotServing builds the MTF01 a multipooler query gate returns when it
+// refuses a new request, with reason naming what is refusing it: a planned
+// failover, a suspected-divergence hold, an importing migration, a restarting
+// postgres. An empty reason leaves the bare message.
+//
+// The reason is for people reading logs and errors; nothing parses it, and the
+// code alone decides whether the gateway buffers and retries. It exists because
+// the gate fires for any non-serving status while the message used to assert a
+// planned failover, which sent at least one investigation after a failover that
+// never happened.
+func NewNotServing(reason string) *PgDiagnostic {
+	d := MTF01.New()
+	if reason != "" {
+		d.Message += ": " + reason
+	}
+	return d
+}
 
 // NewPgError creates a *PgDiagnostic with a real PostgreSQL SQLSTATE code.
 // Use this for errors that should present as native PostgreSQL errors to clients

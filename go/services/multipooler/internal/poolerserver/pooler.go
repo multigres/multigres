@@ -44,7 +44,7 @@ import (
 //
 // The lifecycle of the pooler is managed by the MultipoolerManager.
 // The connection pool manager (connpoolmanager) handles all database connections,
-// including per-user connection pools with trust/peer authentication.
+// including per-user connection pools that authenticate with SCRAM passthrough.
 type QueryPoolerServer struct {
 	logger      *slog.Logger
 	poolManager connpoolmanager.PoolManager
@@ -61,8 +61,16 @@ type QueryPoolerServer struct {
 	// non-revoked, highest-known — consensus leader). Both leader-bound query
 	// modes (WRITABLE and CONSISTENT) gate on it: writes and read-your-writes reads
 	// route to the writable leader, closing the pg_promote()→WAL-commit window.
-	routingRole    servingstate.RoutingRole
-	servingStatus  clustermetadatapb.PoolerServingStatus
+	routingRole   servingstate.RoutingRole
+	servingStatus clustermetadatapb.PoolerServingStatus
+
+	// hold is what is keeping this pooler from serving, from OnStateChange.
+	// servingStatus cannot say: a divergence hold, an importing migration and a
+	// restarting postgres all land on DRAINING, and so does a planned failover,
+	// which has no hold at all. It is what notServingReasonLocked tells a
+	// refused client. Guarded by mu.
+	hold servingstate.ServingHold
+
 	healthProvider HealthProvider
 
 	// pubsubListener is the shared LISTEN/NOTIFY listener, set by MultipoolerManager.
@@ -78,6 +86,12 @@ type QueryPoolerServer struct {
 	// fence_gate.go), a condition of its own: a fenced pooler stays SERVING.
 	// Guarded by mu.
 	fence fenceGate
+
+	// planEpoch is the plan_epoch of the newest catalog snapshot the fence
+	// gate applied (ApplyCatalogRead), by the gate's floor order; 0 until one is.
+	// StartRequest refuses a new request planned under a lower one
+	// (checkPlanEpochLocked). Guarded by mu.
+	planEpoch int64
 
 	// sealMu guards sealHolds and each drain's seal-hold bool (see
 	// holdSeal in drain.go). Never held while taking mu.
@@ -233,6 +247,19 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 
 	s.mu.Lock()
 
+	// Only the hold changed: same status, same routing role. The drain that put
+	// the pooler here has already run, and running it again would spend another
+	// grace period under the action lock. Record the new reason in place so
+	// refusals name it, and leave the transition alone.
+	if servingStatus == s.servingStatus && routingRole == s.routingRole && state.Hold != s.hold {
+		s.logger.InfoContext(ctx, "serving hold changed",
+			"hold_from", s.hold.String(), "hold_to", state.Hold.String(),
+			"status", servingStatus.String())
+		s.hold = state.Hold
+		s.mu.Unlock()
+		return nil
+	}
+
 	s.logger.InfoContext(ctx, "transitioning serving type",
 		"routing_from", s.routingRole.String(), "routing_to", routingRole.String(),
 		"status_from", s.servingStatus.String(), "status_to", servingStatus.String())
@@ -241,6 +268,7 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 	if servingStatus == clustermetadatapb.PoolerServingStatus_SERVING {
 		s.setRoutingRoleLocked(routingRole)
 		s.servingStatus = servingStatus
+		s.hold = state.Hold
 		s.drainPhase = drainNone
 		s.notServingDrainIncomplete = false
 		s.notifyStateChangedLocked()
@@ -263,9 +291,15 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 	if s.servingStatus != clustermetadatapb.PoolerServingStatus_SERVING {
 		s.drainPhase = drainRegular
 	}
+	// Recorded before the drain, not after it with the status: the drain refuses
+	// requests while it runs, and those refusals should already name the hold
+	// this transition carries rather than the one it replaced.
+	s.hold = state.Hold
 	s.mu.Unlock()
 
-	_ = s.runNotServingDrain(ctx, fromRole)
+	// Built from the status being moved to, which s.servingStatus only reaches
+	// once the drain below has finished.
+	_ = s.runNotServingDrain(ctx, fromRole, notServingRefusal(servingStatus, state.Hold))
 
 	// Complete the transition. The routing role is set here (after drain) so that
 	// in-flight requests saw the old role throughout the drain phase.
@@ -276,6 +310,33 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 	s.notifyStateChangedLocked()
 	s.mu.Unlock()
 	return nil
+}
+
+// notServingRefusal builds the refusal for a request the serving gate turns
+// away, naming what refuses it. It takes the status and hold rather than
+// reading the server so a drain can build its refusal from the state it is
+// transitioning to, which it reaches only once the drain it refuses for has
+// finished.
+//
+// DISABLED outranks the hold: the close path carries the previous hold forward,
+// and whatever held the pooler before, a disabled pooler needs reopening before
+// it serves again. A drain with no hold says only that it is draining — the
+// paths that drain without one, a forced demotion among them, are not a planned
+// failover, which sets HoldPlannedFailover.
+func notServingRefusal(status clustermetadatapb.PoolerServingStatus, hold servingstate.ServingHold) error {
+	if status == clustermetadatapb.PoolerServingStatus_DISABLED {
+		return mterrors.NewNotServing("the pooler is disabled")
+	}
+	if reason := hold.Reason(); reason != "" {
+		return mterrors.NewNotServing(reason)
+	}
+	return mterrors.NewNotServing("the pooler is draining")
+}
+
+// notServingLocked builds the refusal from the state the pooler is in now.
+// Caller must hold s.mu.
+func (s *QueryPoolerServer) notServingLocked() error {
+	return notServingRefusal(s.servingStatus, s.hold)
 }
 
 // EnsureDrained returns nil once the pooler, not serving, is drained: nothing
@@ -294,25 +355,27 @@ func (s *QueryPoolerServer) EnsureDrained(ctx context.Context) error {
 	s.mu.Lock()
 	drained := !s.notServingDrainIncomplete || s.servingStatus == clustermetadatapb.PoolerServingStatus_SERVING
 	role := s.routingRole
+	refusal := s.notServingLocked()
 	s.mu.Unlock()
 	if drained {
 		return nil
 	}
 	// A pooler that is not serving refuses everything new whatever its drain
 	// phase, so the drain's phase moves nothing here.
-	return s.runNotServingDrain(ctx, role)
+	return s.runNotServingDrain(ctx, role, refusal)
 }
 
-// runNotServingDrain runs the not-serving drain, recorded with role, and
-// records whether it drained the pooler (notServingDrainIncomplete).
-func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role servingstate.RoutingRole) error {
+// runNotServingDrain runs the not-serving drain, recorded with role, refusing
+// what it drains with refusal, and records whether it drained the pooler
+// (notServingDrainIncomplete).
+func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role servingstate.RoutingRole, refusal error) error {
 	err := s.runDrain(ctx, drainSpec{
 		reason:  drainReasonFailover,
 		role:    role,
 		timeout: s.gracePeriod,
 		phase:   &s.drainPhase,
 		seal:    &s.notServingSeal,
-		refusal: mterrors.MTF01.New(),
+		refusal: refusal,
 	})
 	s.mu.Lock()
 	s.notServingDrainIncomplete = err != nil
@@ -321,11 +384,13 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 }
 
 // StartRequest checks whether a request should be admitted, based on its
-// RequestKind, the current drain phase and, on a primary, the fence gate.
-// Returns nil if allowed, MTF01 (which the gateway buffers + retries on the
-// new primary) if the not-serving drain rejects it, or MTF02 (which the
-// gateway retries once its catalog snapshot lifts the fence) if the fence gate
-// does.
+// RequestKind, the current drain phase, on a primary the fence gate, and the
+// plan_epoch its target carries. Returns nil if allowed, MTF01 (which the
+// gateway buffers + retries on the new primary) if the not-serving drain
+// rejects it, MTF02 (which the gateway retries once its catalog snapshot lifts
+// the fence) if the fence gate does, or MTF03 (which the gateway retries once
+// its catalog snapshot is past the plan_epoch the request claimed) if the request was
+// planned under an older catalog than the pooler knows.
 //
 // Admission matrix:
 //
@@ -362,6 +427,23 @@ func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role serving
 //	SingleQuery       | allow | MTF02  | allow                  | MTF02        | MTF02
 //	NewReservation    | allow | MTF02  | MTF02                  | MTF02        | MTF02
 //
+// A request the fence gate admits is then checked against the pooler's known
+// plan_epoch (checkPlanEpochLocked), whatever the routing role, since a
+// replica serves plans as stale as a primary does:
+//
+//	kind \ target plan_epoch | 0     | >= known | < known
+//	-------------------------+-------+----------+--------
+//	ExistingReserved         | allow | allow    | allow
+//	SingleQuery              | allow | allow    | MTF03
+//	NewReservation           | allow | allow    | MTF03
+//
+// An existing reserved connection is exempt, as from the fence gate: the
+// statements of its transaction were admitted when it was reserved. A change
+// that moves where rows are written also fences the old location, whose drain
+// ends every reservation there before the cutover (see checkPlanEpochLocked).
+// A pooler that has learned no plan_epoch yet knows 0, and so refuses nothing;
+// one that is behind the gateway never refuses it.
+//
 // A drain waits for the work it refuses to have left the pooler, but the pool
 // counts only the connections it has lent, and an admitted request may still
 // be waiting for its connection. So StartRequest counts each request it admits
@@ -387,6 +469,9 @@ func (s *QueryPoolerServer) StartRequest(target *query.Target, kind RequestKind)
 		return Admission{}, err
 	}
 	if err := s.checkFenceLocked(kind); err != nil {
+		return Admission{}, err
+	}
+	if err := s.checkPlanEpochLocked(target); err != nil {
 		return Admission{}, err
 	}
 	if s.poolManager == nil {
@@ -441,16 +526,16 @@ func (s *QueryPoolerServer) checkDrainPhaseLocked(kind RequestKind) error {
 	case drainNone:
 		// Not draining: admit while serving, reject once not-serving.
 		if s.servingStatus != clustermetadatapb.PoolerServingStatus_SERVING {
-			return mterrors.MTF01.New()
+			return s.notServingLocked()
 		}
 	case drainReserved:
 		// Stage 1: keep serving single queries; reject new reservations.
 		if kind != RequestSingleQuery {
-			return mterrors.MTF01.New()
+			return s.notServingLocked()
 		}
 	default: // drainRegular
 		// Stage 2: reject everything new (single queries and reservations).
-		return mterrors.MTF01.New()
+		return s.notServingLocked()
 	}
 	return nil
 }
@@ -503,7 +588,7 @@ func (s *QueryPoolerServer) checkTargetLocked(target *query.Target, existingRese
 	switch target.GetMode() {
 	case query.Mode_MODE_WRITABLE, query.Mode_MODE_CONSISTENT:
 		if s.routingRole != servingstate.RoutingRolePrimary {
-			return mterrors.MTF01.New()
+			return mterrors.NewNotServing("this pooler is not the writable primary of its shard")
 		}
 	}
 

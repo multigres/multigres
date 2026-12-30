@@ -122,3 +122,21 @@ func TestBooleanInput(t *testing.T) {
 		assert.Equal(t, "invalid input syntax for type boolean: \""+input+"\"", diag.Message)
 	}
 }
+
+func TestTextIO(t *testing.T) {
+	t.Parallel()
+	for _, input := range []string{"", "abc", " padded ", "multi\nline", "naïve"} {
+		got, err := scalarCall(t, "textin", datum.BytesGetDatum([]byte(input)))
+		require.NoError(t, err)
+		assert.Equal(t, input, string(datum.DatumGetBytes(got.Value)), "textin %q", input)
+
+		got, err = scalarCall(t, "textout", got.Value)
+		require.NoError(t, err)
+		assert.Equal(t, input, string(datum.DatumGetBytes(got.Value)), "textout %q", input)
+	}
+
+	// Input ends at an embedded NUL, as PG_GETARG_CSTRING does.
+	got, err := scalarCall(t, "textin", datum.BytesGetDatum([]byte("ab\x00cd")))
+	require.NoError(t, err)
+	assert.Equal(t, "ab", string(datum.DatumGetBytes(got.Value)))
+}

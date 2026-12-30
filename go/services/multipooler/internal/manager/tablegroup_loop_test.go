@@ -543,6 +543,19 @@ func TestReconcileTableGroups_ADropErrorIsRecordedThenCleared(t *testing.T) {
 	assert.Len(t, env2.queriesMatching("SET last_error = NULL"), 1, "a drop now only waiting has its error cleared")
 }
 
+func TestStartTableGroupOperations_NotOnAStaticLeader(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.pm.config.StaticLeader = true
+	// A cancelled context, so a loop started by mistake exits at once.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	env.pm.ctx = ctx
+	env.pm.StartTableGroupOperations()
+	env.pm.mu.Lock()
+	defer env.pm.mu.Unlock()
+	assert.False(t, env.pm.tableGroupOpsEnabled, "a static leader never runs the completion loop")
+}
+
 func TestTableGroupOperationsPass_OnlyTheElectedPrimaryRuns(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.pm.stateManager = NewStateManager(env.pm.logger, env.pm.record, nilConsensusStatus)

@@ -906,7 +906,17 @@ type Target struct {
 	ShardRef *clustermetadata.ShardRef `protobuf:"bytes,4,opt,name=shard_ref,json=shardRef,proto3" json:"shard_ref,omitempty"`
 	// mode expresses the caller's writability / consistency needs.
 	// See Mode for the semantics of each value.
-	Mode          Mode `protobuf:"varint,5,opt,name=mode,proto3,enum=query.Mode" json:"mode,omitempty"`
+	Mode Mode `protobuf:"varint,5,opt,name=mode,proto3,enum=query.Mode" json:"mode,omitempty"`
+	// plan_epoch is the sharding catalog's plan_epoch that the gateway's plan
+	// for this request was built under: the plan_epoch of the database's
+	// catalog snapshot installed when planning began. A pooler that knows a
+	// higher plan_epoch refuses a new request with MTF03 before running any
+	// of it, and the gateway plans the statement again once its snapshot
+	// catches up. A catalog's plan_epoch starts at 1, so 0 makes no claim and
+	// is never refused: requests that plan nothing (credential lookups,
+	// LISTEN and notifications, control calls), a gateway with no snapshot
+	// for the database, and gateways that predate the field.
+	PlanEpoch     int64 `protobuf:"varint,6,opt,name=plan_epoch,json=planEpoch,proto3" json:"plan_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -953,6 +963,13 @@ func (x *Target) GetMode() Mode {
 		return x.Mode
 	}
 	return Mode_MODE_UNSPECIFIED
+}
+
+func (x *Target) GetPlanEpoch() int64 {
+	if x != nil {
+		return x.PlanEpoch
+	}
+	return 0
 }
 
 // PreparedStatement represents a prepared statement in the extended query protocol.
@@ -1614,10 +1631,12 @@ const file_query_proto_rawDesc = "" +
 	"\n" +
 	"has_fields\x18\x03 \x01(\bR\thasFields\":\n" +
 	"\x14ParameterDescription\x12\"\n" +
-	"\rdata_type_oid\x18\x01 \x01(\rR\vdataTypeOid\"a\n" +
+	"\rdata_type_oid\x18\x01 \x01(\rR\vdataTypeOid\"\x80\x01\n" +
 	"\x06Target\x126\n" +
 	"\tshard_ref\x18\x04 \x01(\v2\x19.clustermetadata.ShardRefR\bshardRef\x12\x1f\n" +
-	"\x04mode\x18\x05 \x01(\x0e2\v.query.ModeR\x04mode\"\x83\x01\n" +
+	"\x04mode\x18\x05 \x01(\x0e2\v.query.ModeR\x04mode\x12\x1d\n" +
+	"\n" +
+	"plan_epoch\x18\x06 \x01(\x03R\tplanEpoch\"\x83\x01\n" +
 	"\x11PreparedStatement\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05query\x18\x02 \x01(\tR\x05query\x12\x1f\n" +

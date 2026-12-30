@@ -76,6 +76,8 @@ jobs:
           sudo apt-get install -y \
             build-essential bison flex libreadline-dev zlib1g-dev \
             postgresql-17-postgis-3
+          dpkg-query -W -f='${Package} ${Version}\n' \
+            postgresql-17 postgresql-17-postgis-3
 
       - name: Build
         run: make build

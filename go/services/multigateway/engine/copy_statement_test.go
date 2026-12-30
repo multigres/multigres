@@ -144,6 +144,7 @@ func (m *mockIExecute) CopyInitiate(
 	tableGroup string,
 	shard string,
 	queryStr string,
+	_ int64,
 	state *handler.MultigatewayConnectionState,
 	callback func(ctx context.Context, result *sqltypes.Result) error,
 ) (format int16, columnFormats []int16, err error) {
@@ -193,6 +194,7 @@ func (m *mockIExecute) CopyOutInitiate(
 	string,
 	string,
 	string,
+	int64,
 	*handler.MultigatewayConnectionState,
 ) (int16, []int16, []*mterrors.PgDiagnostic, error) {
 	if m.copyOutInitiateErr != nil {

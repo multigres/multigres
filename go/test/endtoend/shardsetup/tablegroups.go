@@ -248,7 +248,7 @@ func (s *ShardSetup) AddTableGroups(t *testing.T, specs ...TableGroupSpec) []*Pr
 			t.Fatalf("creation of tablegroup %s never completed; last operation state: %v", name, last)
 		}
 	}
-	snap, err := primary.Manager.GetRoutingSnapshot(ctx, &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+	snap, err := primary.Manager.GetShardingCatalog(ctx, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	states := map[string]shardingcatalogpb.TableGroupState{}
 	for _, tg := range snap.GetSnapshot().GetTablegroups() {
@@ -609,6 +609,40 @@ func (sh *ProvisionedShard) WaitForServing(t *testing.T, timeout time.Duration) 
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// WaitForQuorumCommitAfter waits until every pooler of the shard reports a
+// quorum commit time later than since: the primary from its own heartbeat
+// writer, each replica from the heartbeat row it replicated.
+//
+// Call it between restarting the primary's pooler and starting the shard's
+// multiorch. The heartbeat writer stops with the pooler, so the shard's quorum
+// commit time is as old as the outage, and a restarted writer reports a new
+// one only on its second write. A multiorch that sees a quorum commit time
+// older than its staleness threshold replaces the leader, although the leader
+// is healthy.
+func (sh *ProvisionedShard) WaitForQuorumCommitAfter(t *testing.T, since time.Time, timeout time.Duration) {
+	t.Helper()
+	EventuallyPoolersCondition(t, sh.poolerList(), timeout, 500*time.Millisecond,
+		func(statuses []PoolerStatusResult) (struct{}, bool, string) {
+			for _, r := range statuses {
+				if r.Err != nil {
+					return struct{}{}, false, fmt.Sprintf("shard %s pooler %s: status: %v", sh, r.Name, r.Err)
+				}
+				ts := r.Status.GetPrimaryStatus().GetQuorumCommitTs()
+				if r.Status.GetPoolerType() != clustermetadatapb.PoolerType_PRIMARY {
+					ts = r.Status.GetReplicationStatus().GetQuorumCommitTs()
+				}
+				if ts == nil {
+					return struct{}{}, false, fmt.Sprintf("shard %s pooler %s reports no quorum commit time yet", sh, r.Name)
+				}
+				if !ts.AsTime().After(since) {
+					return struct{}{}, false, fmt.Sprintf("shard %s pooler %s reports quorum commit time %s, want one after %s",
+						sh, r.Name, ts.AsTime().Format(time.RFC3339Nano), since.UTC().Format(time.RFC3339Nano))
+				}
+			}
+			return struct{}{}, true, ""
+		}, "shard %s reported no quorum commit after %v within %s", sh, since, timeout)
 }
 
 // WaitForReplicasCaughtUp waits until every replica has replayed the primary's

@@ -35,8 +35,9 @@ const catalogSchemaLockKey int64 = 0x6d756c7469677273
 // catalogFormat1Columns are the catalog tables format 1 creates, each with its
 // columns in declaration order.
 var catalogFormat1Columns = map[string][]string{
-	// definition_hash is an additive column, not part of format 1.
-	"catalog_state":    {"singleton", "format_version", "routing_version", "plan_epoch", "definition_hash"},
+	// definition_hash is an additive column, not part of format 1, and
+	// home_tablegroup_id came with format 4.
+	"catalog_state":    {"singleton", "format_version", "routing_version", "plan_epoch", "definition_hash", "home_tablegroup_id"},
 	"tablegroup":       {"tablegroup_id", "name", "state", "created_at"},
 	"shard":            {"shard_id", "tablegroup_id", "shard_name", "range_start", "range_end", "state"},
 	"tablegroup_table": {"table_id", "schema_name", "table_name", "tablegroup_id"},
@@ -46,10 +47,6 @@ var catalogFormat1Columns = map[string][]string{
 	"operation": {
 		"operation_id", "kind", "state", "request", "initiating_role", "cancel_requested",
 		"last_error", "created_at", "updated_at",
-	},
-	"routing_rule": {
-		"rule_id", "operation_id", "scope", "from_tablegroup_id", "from_table_id", "to_tablegroup_id",
-		"to_shard_id", "to_shard_key_id", "created_at", "created_version",
 	},
 	"connections":        {"connection_id", "name", "dsn", "owner_role", "created_at", "conninfo"},
 	"admission_fence":    {"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version"},
@@ -62,7 +59,7 @@ const legacyCatalogSQL = `BEGIN;
 DROP VIEW IF EXISTS multigres.stat_migration, multigres.operations;
 DROP FUNCTION IF EXISTS multigres.cancel_operation(uuid);
 ALTER TABLE multigres.migration DROP CONSTRAINT IF EXISTS migration_connections_fkey;
-DROP TABLE multigres.shard_primary, multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.routing_rule, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
+DROP TABLE multigres.shard_primary, multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
 	multigres.tablegroup_table, multigres.shard, multigres.tablegroup, multigres.operation,
 	multigres.connections, multigres.catalog_state;
 CREATE TABLE multigres.tablegroup (
@@ -117,8 +114,10 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 }
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
-// rows only, so its tables keep the format 1 columns.
-const currentCatalogFormat = 2
+// rows only, format 3 changed a column default and format 4 added
+// catalog_state.home_tablegroup_id, so the other tables keep the format 1
+// columns.
+const currentCatalogFormat = 4
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column
@@ -136,6 +135,10 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 			FROM information_schema.columns WHERE table_schema = 'multigres' AND table_name = $1`, table).Scan(&cols))
 		assert.Equal(t, strings.Join(want, ","), cols.String, "multigres.%s columns", table)
 	}
+
+	var routingRule bool
+	require.NoError(t, db.QueryRow(`SELECT to_regclass('multigres.routing_rule') IS NOT NULL`).Scan(&routingRule))
+	assert.False(t, routingRule, "the declaration no longer creates multigres.routing_rule")
 
 	// multigres.migration references the connections table by a foreign key, which the
 	// migrator's schema ensure adds on this (the catalog) shard, right after the catalog.
@@ -160,12 +163,15 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 	}, foreignKeys)
 
 	var formatVersion int
-	var routingVersion, planEpoch int64
-	require.NoError(t, db.QueryRow(`SELECT format_version, routing_version, plan_epoch FROM multigres.catalog_state`).
-		Scan(&formatVersion, &routingVersion, &planEpoch))
+	var planEpoch int64
+	require.NoError(t, db.QueryRow(`SELECT format_version, plan_epoch FROM multigres.catalog_state`).
+		Scan(&formatVersion, &planEpoch))
 	assert.Equal(t, currentCatalogFormat, formatVersion)
-	assert.Zero(t, routingVersion)
-	assert.Zero(t, planEpoch)
+	// routing_version and plan_epoch are not part of the catalog's shape:
+	// a catalog migration that changes the snapshot advances them, so an
+	// upgraded catalog is past where a fresh one starts. plan_epoch is never
+	// 0, which a request's plan_epoch reserves for claiming none.
+	assert.GreaterOrEqual(t, planEpoch, int64(1), "a catalog's plan_epoch starts at 1, so 0 can mean no claim")
 
 	var tgName, tgState string
 	require.NoError(t, db.QueryRow(`SELECT name, state FROM multigres.tablegroup`).Scan(&tgName, &tgState))
@@ -191,7 +197,7 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 		  AND pg_get_constraintdef(oid) LIKE '%type%'`).Scan(&typeChecks))
 	assert.Zero(t, typeChecks, "shard_index.type must not be limited to a fixed list")
 
-	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "routing_rule", "admission_fence", "foreign_tablegroup"} {
+	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "admission_fence", "foreign_tablegroup"} {
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM multigres.`+table).Scan(&n))
 		assert.Zero(t, n, "multigres.%s should start empty", table)
@@ -415,23 +421,23 @@ func TestCatalogSchema_UpgradeFromLegacy(t *testing.T) {
 
 	// A catalog table missing from an existing catalog, last ensured by an
 	// older binary (no hash), is recreated on the next open, with no format
-	// change. routing_rule has no dependents.
-	_, err = primaryDB.Exec(`DROP TABLE multigres.routing_rule`)
+	// change. foreign_tablegroup has no dependents.
+	_, err = primaryDB.Exec(`DROP TABLE multigres.foreign_tablegroup`)
 	require.NoError(t, err)
 	forgetCatalogDefinition(t, primaryDB)
 	restartMultipooler(t, primary)
 	require.Eventually(t, func() bool {
 		var exists bool
-		err := primaryDB.QueryRow(`SELECT to_regclass('multigres.routing_rule') IS NOT NULL`).Scan(&exists)
+		err := primaryDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL`).Scan(&exists)
 		return err == nil && exists
-	}, 30*time.Second, 200*time.Millisecond, "open should recreate the missing routing_rule table")
+	}, 30*time.Second, 200*time.Millisecond, "open should recreate the missing foreign_tablegroup table")
 	waitForCatalogDefinition(t, primaryDB, "the ensure should record its definition hash again")
 	assert.Equal(t, currentCatalogFormat, catalogFormatVersion(t, primaryDB), "recreating a table must not change the format")
 	assert.Equal(t, upgraded, catalogSnapshot(t, primaryDB), "recreating a table must not touch the seeded rows")
 	requireCurrentCatalog(t, primaryDB)
 	require.Eventually(t, func() bool {
 		var exists bool
-		err := standbyDB.QueryRow(`SELECT to_regclass('multigres.routing_rule') IS NOT NULL`).Scan(&exists)
+		err := standbyDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL`).Scan(&exists)
 		return err == nil && exists
 	}, 30*time.Second, 200*time.Millisecond, "the recreated table should replicate to the standby")
 	requireCurrentCatalog(t, standbyDB)
@@ -491,4 +497,58 @@ SELECT '` + liveOp + `', tablegroup_id, NULL, 'FENCED', 1 FROM multigres.tablegr
 	var after int64
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT routing_version FROM multigres.catalog_state`).Scan(&after))
 	assert.Equal(t, before+1, after, "the deletion is a routing change")
+}
+
+// TestCatalogSchema_KeepsRoutingRule verifies against real postgres that a
+// full ensure keeps multigres.routing_rule, with its rows, on a catalog that
+// still has it: the declaration no longer has the table, and binaries from
+// before routing rules were removed read it.
+func TestCatalogSchema_KeepsRoutingRule(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping end-to-end tests in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("skipping: PostgreSQL binaries not found")
+	}
+
+	setup, cleanup := shardsetup.NewIsolated(t, shardsetup.WithMultipoolerCount(2))
+	defer cleanup()
+	primary := setup.GetPrimary(t)
+	db := connectToPostgresViaSocket(t, getPostgresSocketPath(primary.Pgctld.PoolerDir), primary.Pgctld.PgPort)
+	defer db.Close()
+	ctx := t.Context()
+
+	const op = "aaaaaaaa-0000-0000-0000-00000000c3d0"
+	// routing_rule as format 3 declared it, with one shard rule.
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS multigres.routing_rule (
+	rule_id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+	operation_id       uuid   NOT NULL REFERENCES multigres.operation (operation_id),
+	scope              text   NOT NULL CHECK (scope IN ('tablegroup', 'table')),
+	from_tablegroup_id bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
+	from_table_id      bigint REFERENCES multigres.tablegroup_table (table_id),
+	to_tablegroup_id   bigint NOT NULL REFERENCES multigres.tablegroup (tablegroup_id),
+	to_shard_id        bigint REFERENCES multigres.shard (shard_id),
+	to_shard_key_id    bigint REFERENCES multigres.shard_key (shard_key_id),
+	created_at         timestamptz NOT NULL DEFAULT now(),
+	created_version    bigint NOT NULL,
+	CHECK ((scope = 'table') = (from_table_id IS NOT NULL)),
+	CHECK ((scope = 'tablegroup') = (to_shard_id IS NOT NULL))
+)`,
+		`INSERT INTO multigres.operation (operation_id, kind, state) VALUES ('` + op + `', 'import', 'preparing')`,
+		`INSERT INTO multigres.routing_rule (operation_id, scope, from_tablegroup_id, to_tablegroup_id, to_shard_id, created_version)
+SELECT '` + op + `', 'tablegroup', tablegroup_id, tablegroup_id, shard_id, 1 FROM multigres.shard`,
+	} {
+		_, err := db.ExecContext(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+
+	// Without the recorded hash, the reopened pooler runs the full ensure.
+	forgetCatalogDefinition(t, db)
+	restartMultipooler(t, primary)
+	waitForCatalogDefinition(t, db, "the reopened pooler should run the full ensure")
+
+	var rules int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM multigres.routing_rule`).Scan(&rules))
+	assert.Positive(t, rules, "the full ensure keeps routing_rule and its rows")
 }

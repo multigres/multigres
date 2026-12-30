@@ -33,7 +33,7 @@ import (
 
 // UserPool manages connection pools for a specific user.
 // Each user gets their own RegularPool and ReservedPool that connect
-// directly as that user (using trust/peer auth), eliminating the need
+// directly as that user (with SCRAM passthrough), eliminating the need
 // for SET ROLE.
 type UserPool struct {
 	username     string
@@ -86,8 +86,8 @@ type UserPoolConfig struct {
 	// ReservedPoolConfig is the configuration for the reserved pool's underlying connection pool.
 	ReservedPoolConfig *connpool.Config
 
-	// ReservedInactivityTimeout is how long a reserved connection can be inactive (no client activity)
-	// before being killed. This is typically more aggressive (e.g., 30s) than pool idle timeout.
+	// ReservedInactivityTimeout is how long a reserved connection can stay idle (no operation
+	// running on it) before being killed. This is typically more aggressive (e.g., 30s) than pool idle timeout.
 	ReservedInactivityTimeout time.Duration
 
 	// DemandWindow is how far back to consider when calculating peak demand.
@@ -120,7 +120,7 @@ type UserPoolConfig struct {
 }
 
 // NewUserPool creates a new UserPool for the given user.
-// The pool connects directly as the user using trust/peer authentication.
+// The pool connects directly as the user, with SCRAM passthrough.
 // Returns an error if demand tracker configuration is invalid.
 func NewUserPool(ctx context.Context, config *UserPoolConfig) (*UserPool, error) {
 	logger := config.Logger
@@ -311,7 +311,8 @@ func (p *UserPool) GetRegularConnWithSettings(ctx context.Context, settings *con
 
 // NewReservedConn creates a new reserved connection for transactions or portal operations.
 // The connection is already authenticated as the pool's user. Optional
-// ReservedConnOption values configure validate-with-retry behavior.
+// ReservedConnOption values configure validate-with-retry behavior. The
+// connection is returned in use (see reserved.Pool.NewConn).
 func (p *UserPool) NewReservedConn(ctx context.Context, settings *connstate.Settings, opts ...reserved.ReservedConnOption) (*reserved.Conn, error) {
 	return acquire(p, func() (*reserved.Conn, error) { return p.reservedPool.NewConn(ctx, settings, opts...) })
 }
@@ -326,7 +327,8 @@ func (p *UserPool) NewLogicalReplicationConn(ctx context.Context) (*reserved.Con
 	return acquire(p, func() (*reserved.Conn, error) { return p.reservedPool.NewLogicalReplicationConn(ctx) })
 }
 
-// GetReservedConn retrieves an existing reserved connection by ID.
+// GetReservedConn retrieves an existing reserved connection by ID and marks it
+// in use until the caller calls EndUse on it (see reserved.Pool.Get).
 // Returns nil, false if the connection is not found or has timed out.
 func (p *UserPool) GetReservedConn(connID int64) (*reserved.Conn, bool) {
 	p.touchActivity()

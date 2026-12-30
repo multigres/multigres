@@ -133,7 +133,7 @@ func TestFenceGate(t *testing.T) {
 	// fenceRequest fences default, its primary drained within drainTimeout.
 	fenceRequest := func(t *testing.T, drainTimeout time.Duration) *mdpb.FenceScopesRequest {
 		return &mdpb.FenceScopesRequest{
-			Database: routingE2EDatabase, OperationId: fenceGateOp, ExpectedRoutingVersion: pc.snapshot(t).GetRoutingVersion(),
+			Database: routingE2EDatabase, OperationId: fenceGateOp, ExpectedRoutingVersion: pc.routingVersion(t),
 			Scopes: []*mdpb.FenceScopeSpec{fenceSpec("default", "")}, DrainTimeout: durationpb.New(drainTimeout),
 		}
 	}
@@ -440,7 +440,7 @@ func TestFenceGate(t *testing.T) {
 	t.Run("finishing an operation removes its fences from the snapshot", func(t *testing.T) {
 		created, err := pc.manager.CreateTableGroup(ctx, &mdpb.CreateTableGroupRequest{Name: "fencetg"})
 		require.NoError(t, err)
-		pc.fence(t, created.GetOperationId(), pc.snapshot(t).GetRoutingVersion(), fenceSpec("fencetg", ""))
+		pc.fence(t, created.GetOperationId(), pc.routingVersion(t), fenceSpec("fencetg", ""))
 		require.True(t, pc.hasFenceOf(t, created.GetOperationId()))
 
 		// Cancel the creation: the tablegroup loop fails it, which deletes its
@@ -461,7 +461,7 @@ func TestFenceGate(t *testing.T) {
 // hasFenceOf reports whether the pooler's snapshot holds a fence of op.
 func (c routingClients) hasFenceOf(t *testing.T, op string) bool {
 	t.Helper()
-	resp, err := c.manager.GetRoutingSnapshot(t.Context(), &mdpb.GetRoutingSnapshotRequest{})
+	resp, err := c.manager.GetShardingCatalog(t.Context(), &mdpb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	s, err := shardingcatalog.New(resp.GetSnapshot())
 	require.NoError(t, err)

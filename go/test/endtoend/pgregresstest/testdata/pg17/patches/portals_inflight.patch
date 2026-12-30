@@ -1,0 +1,92 @@
+# Known divergence (by design): cl_run runs a dynamic EXECUTE of the statement it
+# is given (CLOSE c, CLOSE ALL), so the gateway's PL/pgSQL body analysis rejects
+# its CREATE. It is not pre-seeded: closing portals is the session-state change
+# the gateway guards against, and on a pooled connection the cursors belong to
+# whichever backend runs the statement. cl_stab and every portal test that calls
+# it then fail with "function does not exist".
+--- a
++++ b
+@@ -22,10 +22,12 @@
+ END IF;
+ RETURN 1;
+ END $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ -- Stable function calling volatile function. That can be evaluated at planning.
+ CREATE FUNCTION cl_stab(stmt text, late bool) RETURNS int
+ LANGUAGE sql STABLE AS
+ $$ SELECT cl_run(stmt, late) $$;
++ERROR: function cl_run(text, boolean) does not exist at character 92
+ -- SPI, executor startup.
+ BEGIN;
+ DO $$
+@@ -33,7 +35,7 @@
+ BEGIN
+ OPEN r FOR SELECT * FROM cl_p WHERE a < cl_stab('CLOSE c', true) + 5;
+ END $$;
+-ERROR: cannot drop portal "c" while it is being set up
++ERROR: function cl_stab(unknown, boolean) does not exist at character 30
+ ROLLBACK;
+ BEGIN;
+ DO $$
+@@ -44,7 +46,7 @@
+ FETCH r INTO x;
+ RAISE NOTICE 'fetched %', x;
+ END $$;
+-NOTICE: fetched 0
++ERROR: function cl_stab(unknown, boolean) does not exist at character 30
+ ROLLBACK;
+ -- SPI, planning.
+ BEGIN;
+@@ -53,7 +55,7 @@
+ BEGIN
+ OPEN r FOR SELECT * FROM cl_p WHERE a < cl_stab('CLOSE c', false) + 5;
+ END $$;
+-ERROR: cannot drop portal "c" while it is being set up
++ERROR: function cl_stab(unknown, boolean) does not exist at character 30
+ ROLLBACK;
+ BEGIN;
+ DO $$
+@@ -64,7 +66,7 @@
+ FETCH r INTO x;
+ RAISE NOTICE 'fetched %', x;
+ END $$;
+-NOTICE: fetched 0
++ERROR: function cl_stab(unknown, boolean) does not exist at character 30
+ ROLLBACK;
+ -- SPI, failure after the portal is defined before being started.
+ CREATE FUNCTION cl_ro_open() RETURNS int
+@@ -98,30 +100,14 @@
+ COMMIT;
+ -- Extended protocol.
+ SELECT * FROM cl_p WHERE a < cl_stab('CLOSE ALL', true) + $1 \bind 5 \g
+-a
+----
+-0
+-1
+-2
+-3
+-4
+-5
+-(6 rows)
+-
++ERROR: function cl_stab(unknown, boolean) does not exist at character 30
+ SELECT * FROM cl_p WHERE a < cl_stab('CLOSE ALL', false) + $1 \bind 5 \g
+-a
+----
+-0
+-1
+-2
+-3
+-4
+-5
+-(6 rows)
+-
++ERROR: function cl_stab(unknown, boolean) does not exist at character 30
+ -- Cleanup
+ \set VERBOSITY default
+ DROP TABLE cl_p;
+ DROP FUNCTION cl_ro_open();
+ DROP FUNCTION cl_stab(text, bool);
++ERROR: function cl_stab(text, boolean) does not exist
+ DROP FUNCTION cl_run(text, bool);
++ERROR: function cl_run(text, boolean) does not exist

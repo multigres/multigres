@@ -195,26 +195,6 @@ func (s *managerService) SetPostgresRestartsEnabled(ctx context.Context, req *mu
 	return s.manager.SetPostgresRestartsEnabled(ctx, req)
 }
 
-// SetRoutingRules replaces every routing rule of an operation. Only the
-// catalog primary serves it.
-func (s *managerService) SetRoutingRules(ctx context.Context, req *multipoolermanagerdatapb.SetRoutingRulesRequest) (*multipoolermanagerdatapb.SetRoutingRulesResponse, error) {
-	resp, err := s.manager.SetRoutingRules(ctx, req)
-	if err != nil {
-		return nil, mterrors.ToGRPC(err)
-	}
-	return resp, nil
-}
-
-// DeleteRoutingRules deletes every routing rule of an operation. Only the
-// catalog primary serves it.
-func (s *managerService) DeleteRoutingRules(ctx context.Context, req *multipoolermanagerdatapb.DeleteRoutingRulesRequest) (*multipoolermanagerdatapb.DeleteRoutingRulesResponse, error) {
-	resp, err := s.manager.DeleteRoutingRules(ctx, req)
-	if err != nil {
-		return nil, mterrors.ToGRPC(err)
-	}
-	return resp, nil
-}
-
 // FenceScopes raises an operation's admission fences on a list of scopes.
 // Only the catalog primary serves it.
 func (s *managerService) FenceScopes(ctx context.Context, req *multipoolermanagerdatapb.FenceScopesRequest) (*multipoolermanagerdatapb.FenceScopesResponse, error) {
@@ -498,9 +478,9 @@ func (s *managerService) ListTableGroups(ctx context.Context, req *multipoolerma
 	return &multipoolermanagerdatapb.ListTableGroupsResponse{TableGroups: groups}, nil
 }
 
-// GetRoutingSnapshot returns the sharding catalog snapshot.
-func (s *managerService) GetRoutingSnapshot(ctx context.Context, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
-	resp, err := s.manager.GetRoutingSnapshot(ctx, req)
+// GetShardingCatalog returns the sharding catalog snapshot.
+func (s *managerService) GetShardingCatalog(ctx context.Context, req *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
+	resp, err := s.manager.GetShardingCatalog(ctx, req)
 	if err != nil {
 		return nil, mterrors.ToGRPC(err)
 	}

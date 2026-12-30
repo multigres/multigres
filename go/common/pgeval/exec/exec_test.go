@@ -259,10 +259,10 @@ func TestPrepareDeclines(t *testing.T) {
 		{"1 = ANY (ARRAY[1, 2])", "array values are not supported by the gateway evaluation engine"},
 		{"ARRAY[1, 2]::int8[]", "array values are not supported by the gateway evaluation engine"},
 		{"GREATEST(1, 2)", "GREATEST and LEAST are not supported by the gateway evaluation engine"},
-		// textin is not ported: declined before anything runs, even in a
+		// The int4-to-float8 cast (i4tod) is not ported: declined before anything runs, even in a
 		// branch that would never execute.
-		{"(1)::text", "function textin (OID 46) is not yet implemented in the gateway evaluation engine"},
-		{"CASE WHEN false THEN (1)::text ELSE (2)::text END", "function textin (OID 46) is not yet implemented in the gateway evaluation engine"},
+		{"(1)::float8", "function float8 (OID 316) is not yet implemented in the gateway evaluation engine"},
+		{"CASE WHEN false THEN (1)::float8 ELSE (2)::float8 END", "function float8 (OID 316) is not yet implemented in the gateway evaluation engine"},
 	} {
 		_, err := exec.Prepare(analyzeSQL(t, tc.sql))
 		diag := diagnostic(t, err)

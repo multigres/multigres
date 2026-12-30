@@ -16,8 +16,8 @@ This document describes _Multigres Migrator_: a shard-scoped coordinator, runnin
 process, that drives a single logical-replication stream per migration. It connects to the source using a plain DSN,
 so it can connect to any Postgres source reachable by a standard connection string.
 
-Multiadmin is a thin front door that resolves the target shard's current primary multipooler and forwards the
-operator's commands to its migration RPCs. The workflow runs through catch-up and a symmetric direction switch (a
+Multiadmin is a thin front door. It forwards the operator's commands to the migration RPCs on the current primary
+multipooler of the database's catalog shard, where the database's connections and migrations live. The workflow runs through catch-up and a symmetric direction switch (a
 data-consistency barrier plus a reverse stream that flips whichever direction is active, so re-running it is the
 undo).
 
@@ -118,27 +118,30 @@ barrier, and never on saving and restoring slot state.
 
 ## Design decisions
 
-1. **Multigres Migrator is a shard-scoped service** — one instance per shard / storage cluster, deployed as its own
-   Deployment, **not** a per-pod sidecar. It is decoupled from any single Postgres process, so a primary failover inside
-   a shard does not strand a migration.
-2. **Multigres Migrator drives the target through the target shard's primary multipooler**, calling new migration RPCs
-   on it. Multigres Migrator resolves the current primary from topo (and watches for changes), so failover is handled by
-   re-targeting the new primary — reusing multipooler's connection management, replication-connection primitive, and
+1. **Multigres Migrator runs inside the multipooler**, not as its own service or Deployment (see _[Component
+   summary](#component-summary-implementation)_). The coordinator runs on the primary multipooler of the target shard.
+   Its state is persisted in the target's Postgres, so a primary failover inside the shard does not strand a migration:
+   the new primary's coordinator picks it up.
+2. **Multigres Migrator drives the target through that primary multipooler's migration RPCs.** Callers reach it through
+   multiadmin, which routes each call to the database's catalog shard and finds that shard's current leader pooler
+   from topology (`findPoolerForMigration`), or through the gateway's SQL statements. It reuses multipooler's connection management, replication-connection primitive, and
    leader-election signals rather than pinning to a backend.
 3. **The source is always reached by a DSN, stored in a separate, named Connection.** A `Connection`
    (`multigres.connections` on the catalog shard — created with `CREATE CONNECTION <name> ...` over gateway SQL, or
    `CreateConnectionRequest` over gRPC) holds the source DSN; a migration references one by name
    (`connection_name`/`--connection`) rather than supplying source details itself, so the same Connection is reusable
-   across migrations and can be replaced by pointing
-   a migration at a newly-created one. For a **multigres-shard source** the stored DSN targets that shard's **gateway**,
+   across migrations. Connections are immutable, and a migration's connection is fixed when it is created. For a
+   **multigres-shard source** the stored DSN targets that shard's **gateway**,
    which routes to the current source primary and re-pins across a source-primary failover; for an **on-prem/standalone
    Postgres** (no shard/pooler) the DSN connects directly (incl. TLS) — the "logical replication between non-multinode
    instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
    failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The connection records an `owner_role` (the gateway
-   SQL-authenticated role that created it); enforcing that ownership against the migrations that reference it is a
-   separate, still-landing piece of work, not yet wired up.
-4. **multiadmin is a thin user-facing front door** that forwards operator operations to the owning (target-shard)
-   Multigres Migrator; it holds no workflow state and runs no phase engine.
+   SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
+   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration. `SHOW CONNECTION[S]`, `DROP CONNECTION` and
+   `multigres.stat_migration` do not check ownership yet. The gRPC path carries no SQL role and is not checked.
+4. **multiadmin is a thin user-facing front door** that forwards operator operations to the Multigres Migrator on
+   the database's catalog shard; it holds no workflow state and runs no phase engine. A migration's target is that
+   catalog shard today, so it is the same pooler that runs the migration.
 5. **Scope = stream + observe + a symmetric direction switch that gates serving**: quiesce → drain-to-lag-zero → journal
    handoff LSNs → `setval` sequences on the new source → tear down the current path → establish the reverse path
    (`copy_data=false`) → flip serving. One operator verb, `set-migration-direction` (EXPORT = go live, IMPORT = roll
@@ -147,8 +150,9 @@ barrier, and never on saving and restoring slot state.
    failure-resume are deferred (Roadmap).
 6. **`copy_data` is optional** at subscription setup — create a subscription without the initial copy so data can be
    seeded by other means. Shipped with documentation on how to use it.
-7. **The source connection supports the full range of Postgres connection options, including TLS/encryption** (`sslmode`
-   up to `verify-full`, client certs, etc.).
+7. **The source connection supports TLS/encryption** (`sslmode` up to `verify-full`, `sslrootcert`, `sslnegotiation`).
+   Other than `sslrootcert`, parameters that make the dialing side read a local file are refused, client certificates
+   and keys included (see `backingconn/params.go`).
 8. **Publication creation is unconditional today**: Multigres Migrator always creates the source publication itself;
    there is no option yet to skip it for a pre-created one.
 9. **Migration validation checks replica identity** at create/start time: reject tables with no usable replica identity
@@ -185,7 +189,6 @@ stateDiagram-v2
     state "Migration: SWITCHING_TO_EXPORT<br/>Gateway: NOT_SERVING" as SwitchingToExport
     state "Migration: SWITCHING_TO_IMPORT<br/>Gateway: NOT_SERVING" as SwitchingToImport
     state "Migration: COMPLETING<br/>Gateway: NOT_SERVING" as Completing
-    state "Migration: DROPPED<br/>Gateway: SERVING (standalone)" as Dropped
     state "Migration: FAILED<br/>Gateway: NOT_SERVING" as Failed
 
     [*] --> Created: CreateMigration
@@ -200,16 +203,15 @@ stateDiagram-v2
     SwitchingToImport --> Importing: drain barrier complete
     Exporting --> Completing: DropMigration
     Importing --> Completing: DropMigration
-    Completing --> Dropped
-    Exporting --> Dropped: DropMigration force
-    Importing --> Dropped: DropMigration force
-    Created --> Dropped: DropMigration force
+    Completing --> [*]: row deleted
+    Exporting --> [*]: DropMigration force
+    Importing --> [*]: DropMigration force
+    Created --> [*]: DropMigration force
     Validating --> Failed: error
     SchemaCopy --> Failed: error
     CreatePublication --> Failed: error
     Copying --> Failed: error
-    Failed --> Dropped: DropMigration force
-    Dropped --> [*]
+    Failed --> [*]: DropMigration force
 
     note right of Importing
         active_direction = IMPORT
@@ -250,11 +252,12 @@ EXISTS … CASCADE`) so a pre-existing table (a re-run after a partial migration
   (`SWITCHING_TO_EXPORT`→`EXPORTING`) turns serving **on** only after the drain barrier (step 2) confirms the target
   has every event; switching to IMPORT (`EXPORTING`→`SWITCHING_TO_IMPORT`) turns serving **off** first, then drains
   back.
-- **`DROPPED` / `FAILED`** — `drop-migration` drops sub/pub/slot idempotently on both sides and deletes the migration
-  row; journal retained for audit. The default drop first passes through a transient `COMPLETING` phase, a
+- **Drop (from any phase, including `FAILED`)** — `drop-migration` drops sub/pub/slot idempotently on both sides and
+  deletes the migration row; there is no `DROPPED` phase. The journal is retained for audit. The default drop first
+  passes through a transient `COMPLETING` phase, a
   **quiesce+drain barrier** so no in-flight change is lost: it requires the migration to be caught up
   (`IMPORTING`/`EXPORTING`), sets the current source read-only, waits for the target to reach the source's LSN,
-  advances the new writer's sequences, and only then tears down to `DROPPED` — leaving the shard standalone and
+  advances the new writer's sequences, and only then tears down and deletes the row — leaving the shard standalone and
   write-safe. A crash mid-`COMPLETING` resumes the same teardown on restart rather than reverting. `--wait` first
   blocks until the migration catches up (bounding the read-only window), then runs the same barrier. `--force` skips
   the whole barrier (no quiesce, no drain, no sequence advance, no `COMPLETING`) and removes the migration from any
@@ -353,9 +356,10 @@ Notes:
   added between PG14 and PG17, and every newer wire feature (parallel-apply protocol v4, binary initial sync, `origin`
   filtering) is gated so an old subscriber never receives it. The constraints to respect: (1) creating the reverse
   **subscription runs on the old server**, so it needs a superuser DSN there when that version predates the
-  `pg_create_subscription` role (PG16) — on PG14/PG15 this means IMPORT (the common direction, source as publisher only)
+  `pg_create_subscription` role (PG16) — on PG15 this means IMPORT (the common direction, source as publisher only)
   works with a plain `REPLICATION`-capable role, but arming the reverse EXPORT subscription needs a superuser DSN for
-  that source specifically. (2)
+  that source specifically. Applying as a superuser is unsafe there; see
+  _[Fail-back from a PostgreSQL 15 source](#fail-back-from-a-postgresql-15-source)_. (2)
   Use the default **text** format, not `binary` — no built-in type's binary `send` format changes across majors, but
   binary demands an exact type match, fails outright for any type the older subscriber lacks a binary `recv` for, and is
   fragile for OID-embedding composite/`record` columns; text is version-robust. (3) Sequences and DDL still do not
@@ -665,8 +669,8 @@ sequenceDiagram
     participant SRC as Source PG
     Note over POOL: pooler NOT-serving (active migration)
     OP->>MIG: DropMigration (via multiadmin)
-    alt default (graceful) requires STREAMING
-        MIG->>TGT: read status, require STREAMING (--wait blocks)
+    alt default (graceful) requires IMPORTING or EXPORTING
+        MIG->>TGT: read status, require caught up (--wait blocks)
         MIG->>TGT: UPDATE phase=COMPLETING
         MIG->>SRC: drain, quiesce publisher and wait lag-0
         MIG->>TGT: setval sequences (surviving writer)
@@ -682,7 +686,7 @@ sequenceDiagram
     Note over POOL: pooler SERVING (standalone)
 ```
 
-Graceful drop requires a caught-up `STREAMING` state (`--wait` blocks until then): it drains to lag-0 and advances the
+Graceful drop requires a caught-up state, `IMPORTING` or `EXPORTING` (`--wait` blocks until then): it drains to lag-0 and advances the
 surviving writer's sequences before teardown, leaving the standby consistent. `--force` skips the drain and tears down
 from any phase with `DROP … IF EXISTS` (source best-effort, as it may be unreachable during an abort) to abort a stuck
 migration. Either way, deleting the migration row clears the serving gate; on the next ~5s monitor tick the shard serves
@@ -724,6 +728,103 @@ OPTION`, so a non-superuser can confer those attributes.
 On **v2 / PG15** a non-superuser `CREATEROLE` cannot confer `REPLICATION`, so either reuse `supabase_etl_admin` or have
 the role provisioned out of band (platform-side, or as a superuser); the Migrator then only consumes its credentials.
 
+## Fail-back from a PostgreSQL 15 source
+
+While a migration is `EXPORTING`, the source keeps a subscription to the target, so it can take writes back. On
+PostgreSQL 15 that subscription has two properties that matter for security:
+
+- Only a superuser can create or own a subscription, so EXPORT needs a superuser DSN for the source.
+- The apply worker runs every change as the subscription's owner. Triggers, defaults and index expressions on the
+  migrated tables run with that role's privileges. If a superuser owns the subscription, the owner of any migrated table
+  can run code as a superuser.
+
+PostgreSQL 16 changed both. A member of `pg_create_subscription` can create a subscription, and apply runs as the table
+owner. On 16 and later the subscription stays with the source DSN's role.
+
+### Create, then demote
+
+On 15, Multigres hands the subscription to a dedicated apply role, `mt_failback_<migration id>`:
+
+1. Before a switch to EXPORT quiesces the source, and before a reseed drops the old link, Multigres checks the migrated
+   tables. They must all have one owner. That owner must not be a superuser or belong to one, directly or through other
+   roles. It must have `USAGE` on each table's schema and `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on each table,
+   because apply needs them. No table may force row-level security: the apply role is then subject to the table's
+   policies, and 15 refuses to copy or apply into it. Otherwise the request is refused and nothing changes. Creating the
+   migration runs the same check and logs a warning, since the switch can come long after the IMPORT.
+2. It creates the apply role, or resets an existing one: `LOGIN`, `NOSUPERUSER`, no other attributes, no password, and a
+   member of the table owner only. It grants the role `CONNECT` on the source database directly, because the quiesce
+   revokes it from `PUBLIC`.
+3. In one transaction it makes the role a superuser, creates the subscription, hands it to the role, and removes the
+   superuser attribute. The role is a superuser for the hand-over because 15 only lets a superuser own a subscription.
+   Multigres then checks that the role owns the subscription, cannot act as a superuser, including through a role it
+   belongs to, and can log in and connect. If the check fails, the transaction rolls back and nothing is created. No
+   other session ever sees the role as a superuser.
+4. The apply worker starts at commit and reads its owner then, so it starts as the demoted role. A crash before commit
+   leaves no subscription, and the reconcile creates it again.
+
+Apply then runs as a member of the table owner, so a trigger on a migrated table can do what the table owner can do and
+no more. Code that apply runs, such as triggers and the functions they call, has only the table owner's privileges, so it
+fails if it needs more. Multigres cannot check that in advance.
+
+The apply role belongs to Multigres. Changing it by hand can stop apply.
+
+A switch back to IMPORT drops the subscription and then the role, and so does dropping the migration. The role's
+remaining objects go to the table owner first, never to a superuser.
+
+### Tables that superusers own
+
+When superusers own every migrated table, directly or through a role they belong to, Multigres creates no apply role.
+The subscription stays with the superuser that Multigres connects as. Code on those tables can already run as a
+superuser, so applying as one gives it nothing new, and only a superuser can alter the subscription. This matches 16,
+where apply runs as the table owner. A migration whose tables are owned by superusers and by other roles is refused:
+applying as a superuser would run the other owners' code as one, and an apply role that belongs to a superuser can
+become one.
+
+### Subscriptions from earlier versions
+
+A reverse subscription created by an earlier Multigres version is owned by the superuser. Unless superusers own all the
+tables, Multigres logs a warning for it once. Switching to IMPORT and back to EXPORT recreates it under the apply role,
+without a copy.
+
+### Remaining risk: the subscription's connection
+
+The apply role owns the subscription, so SQL that runs as that role can issue `ALTER SUBSCRIPTION`. Apply runs as the
+role, so a trigger on a migrated table can do this, and so can a client that logs in as the role. On 15 nothing requires
+a subscription owned by a role that is not a superuser to use a password (`password_required` is 16+). The role can
+point the subscription's connection at any server and role, including a superuser on the source itself. If `pg_hba.conf`
+trusts local or loopback connections for a superuser, the subscription connects as that superuser with no password. With
+a publication and slot that already exist, it can then copy data the role cannot read.
+
+Multigres does not close this, because the trust lines are the source operator's configuration. Before enabling
+fail-back on PostgreSQL 15, the operator does one of the following:
+
+- Remove the `trust` lines for superusers from `pg_hba.conf`, both for local sockets and for loopback addresses.
+- Install, as a superuser, an event trigger that refuses `ALTER SUBSCRIPTION` and `DROP SUBSCRIPTION` from any role that
+  is not a superuser:
+
+```sql
+CREATE SCHEMA subscription_guard;
+REVOKE ALL ON SCHEMA subscription_guard FROM PUBLIC;
+CREATE FUNCTION subscription_guard.refuse_subscription_ddl() RETURNS event_trigger
+  LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+  IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+    RAISE EXCEPTION 'only a superuser may alter or drop a subscription'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+END $$;
+CREATE EVENT TRIGGER refuse_subscription_ddl ON ddl_command_start
+  WHEN TAG IN ('ALTER SUBSCRIPTION', 'DROP SUBSCRIPTION')
+  EXECUTE FUNCTION subscription_guard.refuse_subscription_ddl();
+ALTER EVENT TRIGGER refuse_subscription_ddl ENABLE ALWAYS;
+```
+
+The function must be `SECURITY INVOKER`. As `SECURITY DEFINER`, `current_user` inside it is the superuser that owns it,
+and the check never fires. `ENABLE ALWAYS` makes it fire inside the apply worker as well, which runs with
+`session_replication_role = replica`. Multigres connects as a superuser on 15, so the guard does not block it. A test
+runs this SQL on PostgreSQL 15 to check that it refuses the apply role, from a client and from a trigger during apply,
+and still lets Multigres create and drop the subscription.
+
 ## Architecture
 
 The source is always reached by a **DSN** — there is no source multipooler in the loop. When the **source is a multigres
@@ -741,7 +842,7 @@ consistent snapshot, so the gateway must not transaction-pool that session — s
 ```mermaid
 flowchart TD
     op[Operator or API client] -->|workflow ops| MA[multiadmin front door]
-    MA -->|resolve current primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
+    MA -->|resolve catalog shard primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
     MPt -->|owns and persists| ROW[(multigres.migration row<br/>on target Postgres)]
     MPt -->|manages connection| PGT[(target Postgres)]
     MPt -.->|source SQL via DSN — pg_dump, publication, quiesce, LSN| MGS[source multigateway]
@@ -756,7 +857,7 @@ straight to that source Postgres. Nothing is installed on the source host.
 ```mermaid
 flowchart TD
     op[Operator or API client] -->|workflow ops| MA[multiadmin front door]
-    MA -->|resolve current primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
+    MA -->|resolve catalog shard primary, forward migration RPC| MPt[target primary multipooler<br/>runs the Migrator service + coordinator]
     MPt -->|owns and persists| ROW[(multigres.migration row<br/>on target Postgres)]
     MPt -->|manages connection| PGT[(target Postgres)]
     MPt -.->|direct DSN incl TLS — publication lag quiesce pg_dump| PGS[(on-prem source Postgres)]
@@ -782,8 +883,8 @@ flowchart TD
   Either way the coordinator opens a libpq connection (incl. TLS) for `CREATE PUBLICATION`, lag, quiesce, sequence-max,
   and `pg_dump`, and the target subscription's `CONNECTION` uses the same source endpoint. Everything target-side is
   unchanged.
-- **multiadmin** stays a thin front door: it resolves the target shard's current primary multipooler and forwards the
-  migration RPC to its `Migrator` client; multiadmin itself holds no migration state
+- **multiadmin** stays a thin front door: it resolves the current primary multipooler of the database's catalog
+  shard and forwards the migration RPC to its `Migrator` client; multiadmin itself holds no migration state
   (`go/services/multiadmin/migration.go`).
 
 ### Deployment and call paths
@@ -1040,9 +1141,9 @@ multiadmin is the operator entry point. Command names follow the verb-first keba
 create and the first direction-set are split — create records config only; setting IMPORT begins moving data.
 
 **Where migration objects are persisted:** as rows in `multigres.migration`/`multigres.migration_journal`/
-`multigres.connections` on the target Postgres itself, written and owned by the coordinator running inside the
-target shard's current primary multipooler. multiadmin stores nothing — `GetMigration`/`ListMigrations` are forwards
-to the target shard's current primary, which reads its own local rows.
+`multigres.connections` on the Postgres of the database's catalog shard, written and owned by the coordinator running
+inside that shard's current primary multipooler. multiadmin stores nothing — `GetMigration`/`ListMigrations` are
+forwards to the catalog shard's current primary, which reads its own local rows.
 
 ### CLI commands
 
@@ -1066,7 +1167,7 @@ Each command forwards to the multiadmin RPC in parentheses; the trailing arrow i
 - **`drop-migration`** — drop sub/pub/slot both sides and delete the workflow (idempotent). Default performs a
   quiesce+drain barrier (requires caught-up; freezes the current source, drains to its LSN, advances sequences) leaving
   a standalone write-safe shard; `--wait` blocks until caught up first; `--force` skips the barrier and removes it from
-  any phase. (`DropMigration`) → `DROPPED`.
+  any phase. (`DropMigration`) → the migration row is deleted.
 
 Naming note: `set-migration-direction` is the one verb for every direction change — there is no separate
 start/cutover/rollback command, matching the single `SetMigrationDirection` RPC and the SQL surface's single
@@ -1081,9 +1182,10 @@ multiadmin is `ExpireBackups`/`expire-backups` — no `Delete`/`Drop`/`Remove` p
 
 ### RPCs
 
-`proto/multiadminservice.proto` (Connect plus Vanguard). Each is a thin forwarder: resolve the target shard's Multigres
-Migrator (`GetMigratorsByCell` plus shard filter, reusing `go/services/multiadmin/discovery.go` and the pattern in
-`server_connect.go`), forward, and return the same response message the Multigres Migrator RPC itself returns —
+`proto/multiadminservice.proto` (Connect plus Vanguard). Each is a thin forwarder: resolve the Multigres Migrator on
+the database's catalog shard (the shard's leader pooler, found by `findPoolerForMigration` in
+`go/services/multiadmin/backup.go`), forward, and return the same response message the Multigres Migrator RPC itself
+returns —
 multiadmin's forwarders mirror `migratorservice.proto` (`proto/migratorservice.proto`) one-to-one, they do not define
 their own request/response shapes:
 
@@ -1108,6 +1210,14 @@ GetConnectionResponse`, `ListConnections(ListConnectionsRequest) → ListConnect
   table selection, `sequence_margin`) and its live `MigrationStatus` (phase, `active_direction`, lag, `caught_up`,
   per-table copy progress, `last_error`); `serving` is not itself a field — it follows `active_direction`/phase (see
   _[Serving gate](#serving-gate)_) and `SetMigrationDirection` is the one operator verb that drives it.
+
+**Which shard multiadmin forwards to.** A database's connections and migrations live on its catalog shard: the single
+shard of its default tablegroup. multiadmin forwards every RPC there. `CreateMigration` takes the database from its
+target (`target.database`) and is forwarded with the resolved catalog shard as its target. Every other request carries
+a `database` field, which only multiadmin reads. An empty database means the cluster's only database. With several
+databases the request must name one, or it fails with `INVALID_ARGUMENT`. A named database that does not exist is
+`NOT_FOUND`, so clients do not retry a misspelled name. The CLI sets the field from `--database` on every command
+except `create-migration`, which uses `--target-database`.
 
 ## Multipooler changes
 

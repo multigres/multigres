@@ -92,11 +92,17 @@ func pgregressRunsIsolation() bool {
 	return os.Getenv(suiteutil.EnvRunExtendedQueryServingTests) == "1" || os.Getenv("RUN_PGISOLATION") == "1"
 }
 
-// pgregressIsolationStartsFirst reports whether the initial shared cluster
-// serves the isolation phase. If regression also runs, regression uses the
-// initial cluster and isolation gets a fresh cluster via ReinitializeCluster.
-func pgregressIsolationStartsFirst() bool {
-	return pgregressRunsIsolation() && !pgregressRunsRegression()
+// pgregressRunsPipeline reports whether this run includes the libpq_pipeline suite.
+func pgregressRunsPipeline() bool {
+	return os.Getenv(suiteutil.EnvRunExtendedQueryServingTests) == "1" || os.Getenv("RUN_PGPIPELINE") == "1"
+}
+
+// pgregressVpidSuiteStartsFirst reports whether the initial shared cluster
+// serves a suite that needs backend vpid tracking: isolation or
+// libpq_pipeline. If regression also runs, regression uses the initial cluster
+// and the next suite gets a fresh cluster via ReinitializeCluster.
+func pgregressVpidSuiteStartsFirst() bool {
+	return (pgregressRunsIsolation() || pgregressRunsPipeline()) && !pgregressRunsRegression()
 }
 
 // externalOnlySuite reports whether this run executes ONLY the external suite,
@@ -109,6 +115,7 @@ func externalOnlySuite() bool {
 	return os.Getenv("RUN_PGEXTERNAL") == "1" &&
 		os.Getenv("RUN_PGREGRESS") != "1" &&
 		os.Getenv("RUN_PGISOLATION") != "1" &&
+		os.Getenv("RUN_PGPIPELINE") != "1" &&
 		os.Getenv("RUN_PGCONTRIB") != "1"
 }
 
@@ -209,7 +216,7 @@ var setupManager = clustersetup.NewSharedSetupManager(func(t *testing.T) regress
 	// Generated PostgreSQL allows 60 connections. Keep pooled capacity below
 	// that ceiling so admin and monitoring connections retain headroom.
 	poolerArgs := []string{"--connpool-global-capacity=50"}
-	if pgregressIsolationStartsFirst() {
+	if pgregressVpidSuiteStartsFirst() {
 		poolerArgs = append(poolerArgs, backendVpidTrackingFlag)
 	}
 	// Force C locale on initdb so locale-sensitive expected outputs

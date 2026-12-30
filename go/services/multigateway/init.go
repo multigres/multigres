@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -96,16 +97,15 @@ type Multigateway struct {
 	// sharding catalog snapshot. nil with a single pooler, which has no
 	// catalog to follow.
 	shardingCatalogPollInterval viperutil.Value[time.Duration]
-	// shardingCatalog caches each database's sharding catalog snapshot. nil
-	// with a single pooler.
-	shardingCatalog *shardingcatalogcache.Cache
 	// schemaCatalogEnabled loads and follows the user schema of every
-	// tablegroup (schemacache). Off by default: nothing reads the cache yet.
+	// tablegroup (schemacache). Off by default: nothing reads the schemas
+	// yet.
 	// nil with a single pooler, whose manager service the gateway cannot
 	// call.
 	schemaCatalogEnabled viperutil.Value[bool]
-	// schemaCatalog caches each tablegroup's user relations. nil unless
-	// schemaCatalogEnabled is set.
+	// schemaCatalog caches each database's sharding catalog snapshot, in the
+	// sharding catalog cache it owns, and, with schemaCatalogEnabled, each
+	// tablegroup's user relations. nil with a single pooler.
 	schemaCatalog *schemacache.Cache
 	// poolerGateway manages connections to poolers and owns the lifecycle
 	// of the underlying pooler cache (topology watch + per-pooler health
@@ -389,8 +389,9 @@ func NewMultigateway(reg *viperutil.Registry, resources servenv.ProcessResources
 }
 
 // SchemaCatalog returns what the planner asks about user relations (their
-// schema, and where the sharding catalog places them), or nil unless
-// --enable-schema-catalog is set. Nothing on the query path reads it yet.
+// schema, and where the sharding catalog places them), or nil with a single
+// pooler. Without --enable-schema-catalog it holds no relations. Nothing on
+// the query path reads it yet.
 func (mg *Multigateway) SchemaCatalog() schemacache.SchemaInformation {
 	if mg.schemaCatalog == nil {
 		return nil
@@ -560,44 +561,42 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 		notifMgr.OnLeaderServing(sk)
 	}
 
-	// The schema catalog cache follows the schema tokens of primaries and loads
-	// through the pooler gateway. The sharding catalog cache gives it each
-	// snapshot it installs, which tells it which shard to load a tablegroup
-	// from and where each relation is placed.
-	var onShardingSnapshot shardingcatalogcache.InstallFunc
+	// The schema catalog cache holds each database's schema with its sharding
+	// catalog snapshot: the one catalog the executor reads (executor.Catalog).
+	// It owns the sharding catalog cache, which follows the catalog primary's
+	// health stream and fetches through the pooler gateway, which exists by
+	// the time the first health update arrives, and pushes every snapshot it
+	// installs to it. With --enable-schema-catalog it also follows the schema
+	// tokens of primaries and loads each tablegroup's schema through the
+	// pooler gateway; without it, it loads nothing. A gateway with no sharding
+	// catalog (minigres) has neither.
+	var onCatalogShardHealth func(string, bool, *clustermetadatapb.RuleNumber, int64)
 	var onSchemaTokenHealth func(*clustermetadatapb.ShardRef, string, bool, *clustermetadatapb.RuleNumber, string)
-	if mg.schemaCatalogEnabled != nil && mg.schemaCatalogEnabled.Get() {
+	if mg.shardingCatalogPollInterval != nil {
 		mg.schemaCatalog = schemacache.New(telemetry.WithTask(mg.shutdownCtx, "schema-catalog"), schemacache.Options{
 			Logger: logger,
 			Fetch: func(ctx context.Context, shard *clustermetadatapb.ShardRef) (schemacache.Fetched, error) {
 				return fetchSchemaCatalog(ctx, mg.poolerGateway, shard)
 			},
-		})
-		onSchemaTokenHealth = mg.schemaCatalog.Observe
-		onShardingSnapshot = mg.schemaCatalog.SetShardingSnapshot
-		logger.InfoContext(ctx, "schema catalog cache enabled")
-	}
-
-	// The sharding catalog cache follows the catalog primary's health stream
-	// and fetches through the pooler gateway, which exists by the time the
-	// first health update arrives.
-	var onCatalogShardHealth func(string, bool, *clustermetadatapb.RuleNumber, int64)
-	if mg.shardingCatalogPollInterval != nil {
-		mg.shardingCatalog = shardingcatalogcache.New(mg.shutdownCtx, logger,
-			func(ctx context.Context, database string, since *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+			ShardingFetch: func(ctx context.Context, database string, since *shardingcatalogcache.Position) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 				client, err := catalogPrimaryClient(mg.poolerGateway, database)
 				if err != nil {
 					return nil, err
 				}
-				req := &multipoolermanagerdatapb.GetRoutingSnapshotRequest{}
+				req := &multipoolermanagerdatapb.GetShardingCatalogRequest{}
 				if since != nil {
 					req.SinceVersion = &since.RoutingVersion
 					req.SinceConsensusRule = since.Rule
 				}
-				return client.GetRoutingSnapshot(ctx, req)
+				return client.GetShardingCatalog(ctx, req)
 			},
-			mg.shardingCatalogPollInterval.Get(), onShardingSnapshot)
-		onCatalogShardHealth = mg.shardingCatalog.ObserveCatalogShard
+			ShardingPollInterval: mg.shardingCatalogPollInterval.Get(),
+		})
+		onCatalogShardHealth = mg.schemaCatalog.Sharding().ObserveCatalogShard
+		if mg.schemaCatalogEnabled != nil && mg.schemaCatalogEnabled.Get() {
+			onSchemaTokenHealth = mg.schemaCatalog.Observe
+			logger.InfoContext(ctx, "schema catalog loading enabled")
+		}
 	}
 
 	mg.poolerGateway = poolergateway.NewPoolerGateway(poolergateway.PoolerGatewayOpts{
@@ -626,8 +625,11 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	// --buffer-window whether or not failover buffering is enabled: a fence is
 	// not a failover, and needs no buffer. A single pooler (minigres) has
 	// nothing to fence, and no retry.
-	if mg.shardingCatalog != nil {
-		mg.executor.SetFenceRetry(mg.shardingCatalog, mg.bufferConfig.Window.Get())
+	// A plan_epoch change invalidates the plan cache (SetCatalog). Snapshots
+	// the catalog installed before the executor existed invalidate nothing:
+	// the plan cache starts empty.
+	if mg.schemaCatalog != nil {
+		mg.executor.SetCatalog(mg.schemaCatalog, mg.bufferConfig.Window.Get())
 	}
 	mg.executor.SetSlotBasedReplicationEnabled(mg.slotBasedReplicationEnabled.Get)
 	if mg.clusterViewsEnabled.Get() {
@@ -877,11 +879,13 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	)
 
 	mg.senv.HTTPHandleFunc(mg.statusPath, mg.handleIndex)
-	if mg.shardingCatalog != nil {
-		mg.senv.HTTPHandleFunc("/debug/sharding-catalog", servenv.RequireBearerAuth(mg.grpcServer.AuthPlugin, mg.handleShardingCatalog))
-	}
 	if mg.schemaCatalog != nil {
-		mg.senv.HTTPHandleFunc("/debug/schema-catalog", servenv.RequireBearerAuth(mg.grpcServer.AuthPlugin, mg.handleSchemaCatalog))
+		mg.senv.HTTPHandleFunc("/debug/sharding-catalog", servenv.RequireBearerAuth(mg.grpcServer.AuthPlugin, mg.handleShardingCatalog))
+		// The schema catalog page shows loaded schemas, which only
+		// --enable-schema-catalog loads.
+		if mg.schemaCatalogEnabled != nil && mg.schemaCatalogEnabled.Get() {
+			mg.senv.HTTPHandleFunc("/debug/schema-catalog", servenv.RequireBearerAuth(mg.grpcServer.AuthPlugin, mg.handleSchemaCatalog))
+		}
 	}
 
 	// The gateway is ready only when all conditions are met:
@@ -907,8 +911,11 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 
 	if !mg.sequencedShutdown {
 		mg.senv.OnClose(func() {
-			// No deadline: servenv bounds the OnClose hooks.
-			mg.Shutdown(ctxutil.Detach(ctx))
+			// servenv stops waiting for this hook after --onclose-timeout and
+			// the process exits, so Shutdown has to be done by then.
+			closeCtx, cancel := context.WithTimeout(ctxutil.Detach(ctx), mg.senv.OnCloseTimeout())
+			defer cancel()
+			mg.Shutdown(closeCtx)
 		})
 	}
 	return nil
@@ -964,29 +971,53 @@ func (mg *Multigateway) CobraPreRunE(cmd *cobra.Command) error {
 	return nil
 }
 
+// shutdownReserve is the part of Shutdown's time kept for what comes after the
+// sessions' drain: server.ShutdownNoticeGrace, then closing the poolers'
+// connections.
+const shutdownReserve = server.ShutdownNoticeGrace + time.Second
+
+// drainContext returns the context that bounds the sessions' drain. It ends
+// shutdownReserve before ctx does, or halfway to ctx's deadline if that is
+// closer than twice the reserve.
+func drainContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-min(shutdownReserve, time.Until(deadline)/2)))
+}
+
 // Shutdown stops the multigateway. It stops accepting client connections and
-// waits for the open ones to end; when ctx ends first, it cuts them (see
-// server.Listener.Shutdown) and goes on.
+// ends the open sessions with admin_shutdown: idle ones at once, busy ones when
+// their query or transaction ends or, at the latest, shortly before ctx's
+// deadline (see server.Listener.Shutdown).
 func (mg *Multigateway) Shutdown(ctx context.Context) {
 	mg.senv.GetLogger().InfoContext(ctx, "multigateway shutting down")
 
-	// Stop PostgreSQL listener
+	// Stop both listeners at once, so that neither keeps accepting connections
+	// while the other drains.
+	drainCtx, cancel := drainContext(ctx)
+	defer cancel()
+	var listeners sync.WaitGroup
 	if mg.pgListener != nil {
-		if err := mg.pgListener.Shutdown(ctx); err != nil {
-			mg.senv.GetLogger().ErrorContext(ctx, "error closing Postgres listener", "error", err)
-		} else {
-			mg.senv.GetLogger().Info("Postgres listener stopped") //nolint:sloglint // message intentionally starts with an operation name or proper noun
-		}
+		listeners.Go(func() {
+			if err := mg.pgListener.Shutdown(drainCtx); err != nil {
+				mg.senv.GetLogger().ErrorContext(ctx, "error closing Postgres listener", "error", err)
+			} else {
+				mg.senv.GetLogger().InfoContext(ctx, "Postgres listener stopped") //nolint:sloglint // message intentionally starts with an operation name or proper noun
+			}
+		})
 	}
-
-	// Stop replica PostgreSQL listener (if running)
 	if mg.pgReplicaListener != nil {
-		if err := mg.pgReplicaListener.Shutdown(ctx); err != nil {
-			mg.senv.GetLogger().ErrorContext(ctx, "error closing replica Postgres listener", "error", err)
-		} else {
-			mg.senv.GetLogger().InfoContext(ctx, "replica Postgres listener stopped")
-		}
+		listeners.Go(func() {
+			if err := mg.pgReplicaListener.Shutdown(drainCtx); err != nil {
+				mg.senv.GetLogger().ErrorContext(ctx, "error closing replica Postgres listener", "error", err)
+			} else {
+				mg.senv.GetLogger().InfoContext(ctx, "replica Postgres listener stopped")
+			}
+		})
 	}
+	listeners.Wait()
 
 	// Cancel the service-lifetime context so health stream goroutines stop
 	// promptly, before we close the underlying gRPC connections. Only once

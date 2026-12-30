@@ -17,8 +17,8 @@ package manager
 import _ "embed"
 
 // catalogDeclaration is the catalog as plain DDL, one script of statements
-// in dependency order: the desired side of a diff of the catalog (see
-// pg_catalog_declared.sql). Nothing applies it yet.
+// in dependency order, which every full ensure converges the catalog to (see
+// pg_catalog_declared.sql and ensureCatalogSchema).
 //
 //go:embed pg_catalog_declared.sql
 var catalogDeclaration string

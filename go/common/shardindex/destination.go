@@ -101,9 +101,8 @@ func (d Destination) KeyRange() *clustermetadatapb.KeyRange { return d.keyRange 
 // first error from add. Resolving anything but KindNone against a tablegroup
 // with no active shards is an error.
 //
-// It reads only the tablegroup's own active shards. Routing rules and fences,
-// which redirect or hold traffic while an operation moves data, are the
-// caller's to apply.
+// It reads only the tablegroup's own active shards. Fences, which hold traffic
+// while an operation moves data, are the caller's to apply.
 func (d Destination) Resolve(tg *shardingcatalog.TableGroup, add func(*shardingcatalog.Shard) error) error {
 	if d.kind == KindNone {
 		return nil

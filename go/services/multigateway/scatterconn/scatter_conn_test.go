@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	pgClient "github.com/multigres/multigres/go/common/pgprotocol/client"
@@ -42,6 +43,10 @@ import (
 
 // mockGateway is a mock implementation of poolergateway.Gateway for testing.
 type mockGateway struct {
+	// targets records the target of every StreamExecute, PortalStreamExecute,
+	// CopyReady and CopyOutReady, in order.
+	targets []*querypb.Target
+
 	// StreamExecute tracking
 	streamExecuteCalled         bool
 	streamExecuteSQL            string
@@ -79,6 +84,7 @@ type mockGateway struct {
 	// CopyOutReady tracking
 	copyOutReadyReturnState    *querypb.ReservedState
 	copyOutReadyReservationOps *querypb.ReservationOptions
+	copyOutReadyErr            error
 
 	// CopyFinalize tracking
 	copyFinalizeResult      *sqltypes.Result
@@ -111,7 +117,8 @@ type mockGateway struct {
 }
 
 // StreamExecute implements queryservice.QueryService.
-func (m *mockGateway) StreamExecute(_ context.Context, _ *querypb.Target, sql string, opts *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+func (m *mockGateway) StreamExecute(_ context.Context, target *querypb.Target, sql string, opts *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.streamExecuteCalled = true
 	m.streamExecuteSQL = sql
 	m.streamExecuteOpts = opts
@@ -141,7 +148,8 @@ func (m *mockGateway) ExecuteQuery(context.Context, *querypb.Target, string, *qu
 	return nil, nil, nil
 }
 
-func (m *mockGateway) PortalStreamExecute(_ context.Context, _ *querypb.Target, _ *querypb.PreparedStatement, _ *querypb.Portal, opts *querypb.ExecuteOptions, _ *multipoolerpb.PortalExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+func (m *mockGateway) PortalStreamExecute(_ context.Context, target *querypb.Target, _ *querypb.PreparedStatement, _ *querypb.Portal, opts *querypb.ExecuteOptions, _ *multipoolerpb.PortalExecuteOptions, reservationOpts *querypb.ReservationOptions, callback func(context.Context, *sqltypes.Result) error) (*querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.portalCalled = true
 	m.portalOpts = opts
 	m.portalReservationOps = reservationOpts
@@ -163,7 +171,8 @@ func (m *mockGateway) Describe(_ context.Context, _ *querypb.Target, _ *querypb.
 
 func (m *mockGateway) Close() error { return nil }
 
-func (m *mockGateway) CopyReady(_ context.Context, _ *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, *querypb.ReservedState, error) {
+func (m *mockGateway) CopyReady(_ context.Context, target *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, *querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.copyReadyReservationOps = reservationOpts
 	return m.copyReadyFormat, m.copyReadyColumnFormats, m.copyReadyReturnState, m.copyReadyErr
 }
@@ -180,9 +189,10 @@ func (m *mockGateway) CopyAbort(_ context.Context, _ *querypb.Target, _ string, 
 	return m.copyAbortReturnState, m.copyAbortErr
 }
 
-func (m *mockGateway) CopyOutReady(_ context.Context, _ *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, []*mterrors.PgDiagnostic, *querypb.ReservedState, error) {
+func (m *mockGateway) CopyOutReady(_ context.Context, target *querypb.Target, _ string, _ *querypb.ExecuteOptions, reservationOpts *querypb.ReservationOptions) (int16, []int16, []*mterrors.PgDiagnostic, *querypb.ReservedState, error) {
+	m.targets = append(m.targets, target)
 	m.copyOutReadyReservationOps = reservationOpts
-	return 0, nil, nil, m.copyOutReadyReturnState, nil
+	return 0, nil, nil, m.copyOutReadyReturnState, m.copyOutReadyErr
 }
 
 func (m *mockGateway) CopyOutStream(_ context.Context, _ *querypb.Target, _ *querypb.ExecuteOptions, _ func(pgClient.CopyOutMessage) error) (*sqltypes.Result, *querypb.ReservedState, error) {
@@ -516,7 +526,7 @@ func TestScatterConn_UnsafeConnection_CopyReserves(t *testing.T) {
 		sc := NewScatterConn(gw, slog.Default())
 		state := handler.NewMultigatewayConnectionState()
 
-		_, _, err := sc.CopyInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t FROM STDIN", state,
+		_, _, err := sc.CopyInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t FROM STDIN", 0, state,
 			func(_ context.Context, _ *sqltypes.Result) error { return nil })
 
 		require.NoError(t, err)
@@ -529,7 +539,7 @@ func TestScatterConn_UnsafeConnection_CopyReserves(t *testing.T) {
 		sc := NewScatterConn(gw, slog.Default())
 		state := handler.NewMultigatewayConnectionState()
 
-		_, _, _, err := sc.CopyOutInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t TO STDOUT", state)
+		_, _, _, err := sc.CopyOutInitiate(context.Background(), newDirectConn(), "tg1", "", "COPY t TO STDOUT", 0, state)
 
 		require.NoError(t, err)
 		require.NotNil(t, gw.copyOutReadyReservationOps, "an unsafe connection must reserve for a first COPY TO STDOUT")
@@ -1531,7 +1541,7 @@ func TestScatterConn_CopyInitiate_ErrorPreservesReservedConn(t *testing.T) {
 		ReservationReasons:   protoutil.ReasonTempTable,
 	})
 
-	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x (xyz) FROM stdin", state,
+	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x (xyz) FROM stdin", 0, state,
 		func(_ context.Context, _ *sqltypes.Result) error { return nil })
 
 	require.Error(t, err)
@@ -1569,7 +1579,7 @@ func TestScatterConn_CopyInitiate_ReuseReservedConnClearsPendingBeginQuery(t *te
 		ReservationReasons:   protoutil.ReasonTransaction,
 	})
 
-	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x FROM stdin", state,
+	_, _, err := sc.CopyInitiate(context.Background(), conn, "tg1", "", "COPY x FROM stdin", 0, state,
 		func(_ context.Context, _ *sqltypes.Result) error { return nil })
 
 	require.NoError(t, err)
@@ -1889,4 +1899,99 @@ func TestReleaseAll_MidTransactionStampsPreBeginMap(t *testing.T) {
 	require.NotNil(t, mock2.releaseReservedConnectionSettings)
 	assert.Equal(t, "9MB", mock2.releaseReservedConnectionSettings["work_mem"],
 		"without a transaction the current map is the correct label")
+}
+
+// The first request of a transaction carries its deferred BEGIN. When it
+// fails and leaves no reservation, as a refusal before it ran does (MTF02,
+// MTF03), no backend holds the transaction, and the BEGIN is the session's
+// again: its retry, or the client's next statement, starts the transaction
+// with the same isolation level and access mode, not a plain BEGIN. A
+// failure that leaves a reservation, and a success, consume it. A refusal
+// also leaves the transaction open, not failed, on every path: it ran
+// nothing.
+func TestScatterConn_DeferredBeginSurvivesARequestThatReservesNothing(t *testing.T) {
+	const begin = "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
+	reserved := &querypb.ReservedState{ReservedConnectionId: 42, PoolerId: &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}}
+	noop := func(context.Context, *sqltypes.Result) error { return nil }
+	paths := []struct {
+		name string
+		// fail sets the gateway to fail the request with err, returning rs.
+		fail func(gw *mockGateway, err error, rs *querypb.ReservedState)
+		run  func(t *testing.T, sc *ScatterConn, conn *server.Conn, state *handler.MultigatewayConnectionState) error
+		sent func(gw *mockGateway) string
+	}{{
+		name: "StreamExecute",
+		fail: func(gw *mockGateway, err error, rs *querypb.ReservedState) {
+			gw.streamExecuteErr, gw.streamExecuteReturnState = err, rs
+		},
+		run: func(t *testing.T, sc *ScatterConn, conn *server.Conn, state *handler.MultigatewayConnectionState) error {
+			return sc.StreamExecute(t.Context(), conn, "tg1", "", "SELECT 1", nil, state, engine.PlanExecInfo{}, false, noop)
+		},
+		sent: func(gw *mockGateway) string { return gw.streamExecuteReservationOps.GetBeginQuery() },
+	}, {
+		name: "PortalStreamExecute",
+		fail: func(gw *mockGateway, err error, rs *querypb.ReservedState) {
+			gw.portalErr, gw.portalReturnState = err, rs
+		},
+		run: func(t *testing.T, sc *ScatterConn, conn *server.Conn, state *handler.MultigatewayConnectionState) error {
+			return sc.PortalStreamExecute(t.Context(), "tg1", "", conn, state, testPortalInfo(), 0, false, engine.PlanExecInfo{}, false, noop)
+		},
+		sent: func(gw *mockGateway) string { return gw.portalReservationOps.GetBeginQuery() },
+	}, {
+		name: "CopyInitiate",
+		fail: func(gw *mockGateway, err error, rs *querypb.ReservedState) {
+			gw.copyReadyErr, gw.copyReadyReturnState = err, rs
+		},
+		run: func(t *testing.T, sc *ScatterConn, conn *server.Conn, state *handler.MultigatewayConnectionState) error {
+			_, _, err := sc.CopyInitiate(t.Context(), conn, "tg1", "", "COPY t FROM STDIN", 0, state, noop)
+			return err
+		},
+		sent: func(gw *mockGateway) string { return gw.copyReadyReservationOps.GetBeginQuery() },
+	}, {
+		name: "CopyOutInitiate",
+		fail: func(gw *mockGateway, err error, rs *querypb.ReservedState) {
+			gw.copyOutReadyErr, gw.copyOutReadyReturnState = err, rs
+		},
+		run: func(t *testing.T, sc *ScatterConn, conn *server.Conn, state *handler.MultigatewayConnectionState) error {
+			_, _, _, err := sc.CopyOutInitiate(t.Context(), conn, "tg1", "", "COPY t TO STDOUT", 0, state)
+			return err
+		},
+		sent: func(gw *mockGateway) string { return gw.copyOutReadyReservationOps.GetBeginQuery() },
+	}}
+	for _, p := range paths {
+		for _, tc := range []struct {
+			name     string
+			err      error
+			rs       *querypb.ReservedState
+			wantKept bool
+		}{
+			{"refused before it ran", mterrors.MTF03.New(5), nil, true},
+			{"failed with a reservation left", errors.New("relation does not exist"), reserved, false},
+			{"succeeded", nil, reserved, false},
+		} {
+			t.Run(p.name+"/"+tc.name, func(t *testing.T) {
+				gw := &mockGateway{}
+				p.fail(gw, tc.err, proto.CloneOf(tc.rs))
+				sc := NewScatterConn(gw, slog.Default())
+				conn := newTestConn()
+				conn.SetTxnStatus(protocol.TxnStatusInBlock)
+				state := handler.NewMultigatewayConnectionState()
+				state.PendingBeginQuery = begin
+
+				err := p.run(t, sc, conn, state)
+				if tc.err != nil {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, begin, p.sent(gw), "the request carries the BEGIN")
+				assert.Equal(t, protocol.TxnStatusInBlock, conn.TxnStatus(), "the transaction is still open")
+				if tc.wantKept {
+					assert.Equal(t, begin, state.PendingBeginQuery, "no backend holds the transaction")
+				} else {
+					assert.Empty(t, state.PendingBeginQuery, "the transaction is on the reservation")
+				}
+			})
+		}
+	}
 }

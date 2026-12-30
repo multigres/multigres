@@ -100,7 +100,7 @@ These describe current handler behavior, including distinctions that are lost
 at proxy boundaries. The generated operation descriptions carry the same guidance.
 The migration, connection, and routing operations are not classified here:
 multiadmin forwards them to a multipooler (the Multigres Migrator for migrations
-and connections, the catalog primary for routing rules and fences).
+and connections, the catalog primary for fences).
 
 | Operations                                    | Current behavior and recovery                                                                                                                                                                                                                                                                                                                        |
 | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -190,7 +190,7 @@ The proto descriptions document these requirements.
 Each operation ID is prefixed with `multiadmin.MultiadminService.`.
 Orchestrator discovery is grouped under `cells` because it is scoped by cells.
 See [the migrator SQL interface](../migration/migrator_sql_interface.md) and
-[routing rules](../sharding/routing_rules.md) for what the `migrations`,
+[admission fences](../sharding/admission_fences.md) for what the `migrations`,
 `connections`, and `routing` operations act on.
 
 | Method | Path                                                                                           | Operation                  | Tag         |
@@ -224,9 +224,7 @@ See [the migrator SQL interface](../migration/migrator_sql_interface.md) and
 | GET    | `/api/v1/connections/{ref.id}`                                                                 | GetConnection              | connections |
 | GET    | `/api/v1/connections`                                                                          | ListConnections            | connections |
 | DELETE | `/api/v1/connections/{ref.id}`                                                                 | DropConnection             | connections |
-| GET    | `/api/v1/databases/{database}/routing`                                                         | GetRoutingRules            | routing     |
-| PUT    | `/api/v1/databases/{database}/routing/operations/{operation_id}/rules`                         | SetRoutingRules            | routing     |
-| DELETE | `/api/v1/databases/{database}/routing/operations/{operation_id}/rules`                         | DeleteRoutingRules         | routing     |
+| GET    | `/api/v1/databases/{database}/sharding-catalog`                                                | GetShardingCatalog         | routing     |
 | POST   | `/api/v1/databases/{database}/routing/operations/{operation_id}/fence`                         | FenceScopes                | routing     |
 | POST   | `/api/v1/databases/{database}/routing/operations/{operation_id}/unfence`                       | UnfenceScopes              | routing     |
 

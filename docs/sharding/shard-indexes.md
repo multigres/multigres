@@ -92,8 +92,8 @@ interfaces.
 
 A destination does not depend on a shard layout. The caller resolves it when it
 routes, with `Destination.Resolve(tableGroup, add)`, against the tablegroup's
-active shards in the catalog snapshot. Routing rules and fences are applied by
-the caller, not by `Resolve`.
+active shards in the catalog snapshot. Fences are applied by the caller, not
+by `Resolve`.
 
 A caller that places a row (an `INSERT`, or an `UPDATE` of a shard key column)
 must treat `DestinationNone()` as an error. No shard is chosen, so no

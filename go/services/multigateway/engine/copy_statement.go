@@ -56,15 +56,20 @@ func (c *CopyStatement) StreamExecute(
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
 	_ []*ast.A_Const,
-	_ PlanExecInfo,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
-	// For now, use DefaultShard (unsharded). When sharding is supported,
-	// this will need to be determined from the COPY target table.
-	shard := constants.DefaultShard
+	// A tablegroup a statement is routed to has one shard, which is named
+	// 0-inf. Inside a transaction the COPY runs on the transaction's shard: a
+	// COPY of a query that names no table follows it there, and one whose
+	// table is elsewhere is refused (see TransactionTarget).
+	tableGroup, shard, err := TransactionTarget(conn, state, c.TableGroup, constants.DefaultShard, info.BoundTarget)
+	if err != nil {
+		return err
+	}
 
 	if !c.CopyStmt.IsFrom {
-		return c.streamCopyOut(ctx, exec, conn, shard, state, callback)
+		return c.streamCopyOut(ctx, exec, conn, tableGroup, shard, info.PlanEpoch, state, callback)
 	}
 
 	// Phase 1: INITIATE - Send COPY command to pooler
@@ -73,7 +78,7 @@ func (c *CopyStatement) StreamExecute(
 	// gateway re-emits a verbatim ErrorResponse to the client — wrapping with
 	// "failed to initiate COPY:" here would corrupt regression-test fixtures
 	// that match against bare upstream PG ERROR text.
-	format, columnFormats, err := exec.CopyInitiate(ctx, conn, c.TableGroup, shard, c.Query, state, func(ctx context.Context, result *sqltypes.Result) error {
+	format, columnFormats, err := exec.CopyInitiate(ctx, conn, tableGroup, shard, c.Query, info.PlanEpoch, state, func(ctx context.Context, result *sqltypes.Result) error {
 		return nil
 	})
 	if err != nil {
@@ -84,7 +89,7 @@ func (c *CopyStatement) StreamExecute(
 	completed := false
 	defer func() {
 		if !completed {
-			if abortErr := exec.CopyAbort(ctx, conn, c.TableGroup, shard, state); abortErr != nil {
+			if abortErr := exec.CopyAbort(ctx, conn, tableGroup, shard, state); abortErr != nil {
 				retErr = abortErr
 			}
 		}
@@ -116,7 +121,7 @@ func (c *CopyStatement) StreamExecute(
 			if err != nil {
 				return err
 			}
-			if err := exec.CopySendData(ctx, conn, c.TableGroup, shard, state, data); err != nil {
+			if err := exec.CopySendData(ctx, conn, tableGroup, shard, state, data); err != nil {
 				// PG errors are returned un-wrapped — see comment in
 				// StreamExecute's CopyInitiate error path.
 				return err
@@ -136,7 +141,7 @@ func (c *CopyStatement) StreamExecute(
 			// top of an already-cleaned-up flow — running it would clear
 			// gateway state for a connection the multipooler intentionally
 			// kept alive (e.g., because a transaction reason remains).
-			finalizeErr := exec.CopyFinalize(ctx, conn, c.TableGroup, shard, state, nil, callback)
+			finalizeErr := exec.CopyFinalize(ctx, conn, tableGroup, shard, state, nil, callback)
 			completed = true
 			return finalizeErr
 
@@ -172,10 +177,10 @@ func (c *CopyStatement) PortalStreamExecute(
 	_ *preparedstatement.PortalInfo,
 	_ int32,
 	_ bool,
-	_ PlanExecInfo,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	return c.StreamExecute(ctx, exec, conn, state, nil, PlanExecInfo{}, callback)
+	return c.StreamExecute(ctx, exec, conn, state, nil, PlanExecInfo{PlanEpoch: info.PlanEpoch}, callback)
 }
 
 // GetTableGroup implements the Primitive interface.
@@ -222,11 +227,12 @@ func (c *CopyStatement) streamCopyOut(
 	ctx context.Context,
 	exec IExecute,
 	conn *server.Conn,
-	shard string,
+	tableGroup, shard string,
+	planEpoch int64,
 	state *handler.MultigatewayConnectionState,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (retErr error) {
-	format, columnFormats, initNotices, err := exec.CopyOutInitiate(ctx, conn, c.TableGroup, shard, c.Query, state)
+	format, columnFormats, initNotices, err := exec.CopyOutInitiate(ctx, conn, tableGroup, shard, c.Query, planEpoch, state)
 	if err != nil {
 		// Surface PG errors un-wrapped so the gateway re-emits a verbatim
 		// ErrorResponse — see StreamExecute's FROM-STDIN path comment.
@@ -251,7 +257,7 @@ func (c *CopyStatement) streamCopyOut(
 	streamCompleted := false
 	defer func() {
 		if !streamCompleted {
-			if abortErr := exec.CopyAbort(ctx, conn, c.TableGroup, shard, state); abortErr != nil {
+			if abortErr := exec.CopyAbort(ctx, conn, tableGroup, shard, state); abortErr != nil {
 				retErr = abortErr
 			}
 		}
@@ -274,7 +280,7 @@ func (c *CopyStatement) streamCopyOut(
 	}
 
 	// Pump data + interleaved notices to the client.
-	result, err := exec.CopyOutStream(ctx, conn, c.TableGroup, shard, state, func(msg pgClient.CopyOutMessage) error {
+	result, err := exec.CopyOutStream(ctx, conn, tableGroup, shard, state, func(msg pgClient.CopyOutMessage) error {
 		if msg.Notice != nil {
 			if cbErr := callback(ctx, &sqltypes.Result{Notices: []*mterrors.PgDiagnostic{msg.Notice}}); cbErr != nil {
 				return cbErr

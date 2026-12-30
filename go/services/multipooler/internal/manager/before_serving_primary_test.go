@@ -455,7 +455,7 @@ func TestEnsureSidecarSchemas_FastPath(t *testing.T) {
 			require.NoError(t, pm.ensureSidecarSchemas(t.Context(), nil))
 			require.NoError(t, m.ExpectationsWereMet())
 			assert.Contains(t, queries, "SELECT pg_advisory_xact_lock($1)")
-			assert.Contains(t, queries, catalogTables[0], "catalogTables ran")
+			assert.Contains(t, queries, convergeCatalogStubSQL, "the catalog converged")
 			assert.Equal(t, recordCatalogDefinitionSQL, queries[len(queries)-1], "the hash is recorded last")
 		})
 	}
@@ -478,13 +478,17 @@ func TestEnsureSidecarSchemas_FastPath(t *testing.T) {
 // a catalog for current.
 func TestCatalogDefinitionHash_CoversTheEnsure(t *testing.T) {
 	assert.Regexp(t, regexp.MustCompile(`^[0-9a-f]{64}$`), catalogDefinitionHash)
-	for _, list := range []*[]string{&catalogTables, &catalogSeed} {
-		saved := *list
-		*list = append(slices.Clone(saved), "SELECT 1")
-		changed := computeCatalogDefinitionHash()
-		*list = saved
-		assert.NotEqual(t, catalogDefinitionHash, changed)
-	}
+	savedSeed := catalogSeed
+	catalogSeed = append(slices.Clone(savedSeed), "SELECT 1")
+	changed := computeCatalogDefinitionHash()
+	catalogSeed = savedSeed
+	assert.NotEqual(t, catalogDefinitionHash, changed, "the seed")
+
+	savedDeclaration := catalogDeclaration
+	catalogDeclaration += "\nCREATE TABLE multigres.t (id bigint);\n"
+	changed = computeCatalogDefinitionHash()
+	catalogDeclaration = savedDeclaration
+	assert.NotEqual(t, catalogDefinitionHash, changed, "the declaration")
 	assert.Equal(t, catalogDefinitionHash, computeCatalogDefinitionHash())
 }
 
@@ -499,6 +503,7 @@ func startTestPostgres(t *testing.T) func() *client.Conn {
 	if !testutils.HasPostgreSQLBinaries() {
 		t.Skip("PostgreSQL binaries not found")
 	}
+	useRealCatalogConvergence(t)
 	// /tmp keeps the socket path under the macOS limit.
 	dir, err := os.MkdirTemp("/tmp", "sidecar_ensure_test-*")
 	require.NoError(t, err)

@@ -59,7 +59,10 @@ type TransactionPrimitive struct {
 	// Query is the original Query string for this statement.
 	Query string
 
-	// TableGroup is the target tablegroup (used for COMMIT/ROLLBACK routing).
+	// TableGroup is the tablegroup of the statements that reach a backend
+	// outside the session's running transaction: the home tablegroup, and for
+	// PREPARE TRANSACTION, COMMIT PREPARED and ROLLBACK PREPARED the default
+	// tablegroup (see planTransactionStmt).
 	TableGroup string
 
 	// metrics records transaction duration and count. Nil-safe: if nil,
@@ -100,19 +103,19 @@ func (t *TransactionPrimitive) StreamExecute(
 		return t.executeRollback(ctx, exec, conn, state, callback)
 
 	case ast.TRANS_STMT_SAVEPOINT:
-		return t.executeSavepoint(ctx, exec, conn, state, callback)
+		return t.executeSavepoint(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_RELEASE:
-		return t.executeReleaseSavepoint(ctx, exec, conn, state, callback)
+		return t.executeReleaseSavepoint(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_ROLLBACK_TO:
-		return t.executeRollbackToSavepoint(ctx, exec, conn, state, callback)
+		return t.executeRollbackToSavepoint(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_PREPARE:
 		return t.executePrepareTransaction(ctx, exec, conn, state, info, callback)
 
 	case ast.TRANS_STMT_COMMIT_PREPARED, ast.TRANS_STMT_ROLLBACK_PREPARED:
-		return t.executePreparedTransactionConclusion(ctx, exec, conn, state, callback)
+		return t.executePreparedTransactionConclusion(ctx, exec, conn, state, info, callback)
 
 	default:
 		// Fail closed for future parser enum values or planner mismatches. Passing
@@ -508,6 +511,20 @@ func (t *TransactionPrimitive) executePrepareTransaction(
 ) error {
 	state.PendingBeginQuery = ""
 
+	// COMMIT PREPARED and ROLLBACK PREPARED name nothing that says where the
+	// prepared transaction is, and may come from another session, so they are
+	// always sent to t.TableGroup, the default tablegroup (see
+	// planTransactionStmt). A transaction prepared anywhere else could not be
+	// concluded through the gateway and would hold its locks, so it is
+	// refused. A PREPARE TRANSACTION that fails ends the transaction as a
+	// rollback, in PostgreSQL and here.
+	if txn := state.TransactionShard(); txn != nil && txn.GetTableGroup() != t.TableGroup {
+		t.rollbackPrepareTransactionState(ctx, exec, conn, state)
+		return mterrors.NewFeatureNotSupported(fmt.Sprintf(
+			"PREPARE TRANSACTION is not supported in a transaction on tablegroup %q: a prepared transaction is committed or rolled back on the %q tablegroup, so only a transaction that runs there can be prepared",
+			txn.GetTableGroup(), t.TableGroup))
+	}
+
 	var preparedResult *sqltypes.Result
 	err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, info, false,
 		func(cbCtx context.Context, result *sqltypes.Result) error {
@@ -602,6 +619,7 @@ func (t *TransactionPrimitive) executePreparedTransactionConclusion(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
 	// COMMIT/ROLLBACK PREPARED operate on a previously prepared global
@@ -610,7 +628,7 @@ func (t *TransactionPrimitive) executePreparedTransactionConclusion(
 	// a transaction block", missing GIDs, and ownership/permission errors. Keep
 	// the default case fail-closed for any future transaction-control enum that
 	// might require gateway state bookkeeping.
-	return exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback)
+	return exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback)
 }
 
 // executeSavepoint handles SAVEPOINT by passing through to the backend, then
@@ -622,9 +640,10 @@ func (t *TransactionPrimitive) executeSavepoint(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback); err != nil {
+	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback); err != nil {
 		return err
 	}
 	state.PushSavepoint(t.SavepointName)
@@ -640,9 +659,10 @@ func (t *TransactionPrimitive) executeReleaseSavepoint(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
-	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{}, false, callback); err != nil {
+	if err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback); err != nil {
 		return err
 	}
 	state.ReleaseSavepoint(t.SavepointName)
@@ -661,6 +681,7 @@ func (t *TransactionPrimitive) executeRollbackToSavepoint(
 	exec IExecute,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	info PlanExecInfo,
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
 	wasFailed := conn.TxnStatus() == protocol.TxnStatusFailed
@@ -680,7 +701,7 @@ func (t *TransactionPrimitive) executeRollbackToSavepoint(
 	lostHoldCursors := state.HoldCursorsDeclaredAfterSavepoint(t.SavepointName)
 
 	err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state,
-		PlanExecInfo{ReleasePortals: lostHoldCursors}, false, callback)
+		PlanExecInfo{PlanEpoch: info.PlanEpoch, ReleasePortals: lostHoldCursors}, false, callback)
 	if err != nil {
 		return err
 	}

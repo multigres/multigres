@@ -48,8 +48,8 @@ func (o *object) uses() []Use {
 }
 
 // equal reports whether o and other define the same view or function. A
-// function's PublicExecute is not compared: a change to it alone is a GRANT
-// or REVOKE, not a rebuild.
+// view's PublicSelect and a function's PublicExecute are not compared: a
+// change to it alone is a GRANT or REVOKE, not a rebuild.
 func (o *object) equal(other *object) bool {
 	if o.view != nil {
 		return other.view != nil && o.view.Query == other.view.Query
@@ -108,7 +108,8 @@ func changedColumns(from, to *Schema, opts Options) map[string]map[string]bool {
 // drops or retypes, a table Diff drops (changedColumns), or a view or
 // function Diff drops: PostgreSQL refuses those changes while it exists. A
 // function whose only change is whether PUBLIC may execute it gets a GRANT or
-// REVOKE.
+// REVOKE, and so does a view whose only change is whether PUBLIC may SELECT
+// from it.
 //
 // Drops come dependents first and creates dependencies first, each otherwise
 // in kind and name order. With opts.KeepExtra, a view or function only from
@@ -179,7 +180,7 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 		return nil, nil, err
 	}
 
-	dropOrder, err := order(have, dropped, true)
+	dropOrder, err := order(dropped, func(u Use) []Use { return have[u].uses() }, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -190,7 +191,7 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 		w, kept := want[u]
 		drops = append(drops, Change{Object: u.Name, SQL: dropSQL(have[u]), Breaking: !kept || !have[u].equal(w)})
 	}
-	createOrder, err := order(want, created, false)
+	createOrder, err := order(created, func(u Use) []Use { return want[u].uses() }, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -199,10 +200,13 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 	}
 	for _, u := range sortedUses(want) {
 		w := want[u]
-		if created[u] || w.function == nil {
+		if created[u] {
 			continue
 		}
-		if o := have[u]; o.function.PublicExecute != w.function.PublicExecute {
+		switch o := have[u]; {
+		case w.view != nil && o.view.PublicSelect != w.view.PublicSelect:
+			creates = append(creates, Change{Object: u.Name, SQL: publicSelectSQL(w.view.Name, w.view.PublicSelect)})
+		case w.function != nil && o.function.PublicExecute != w.function.PublicExecute:
 			creates = append(creates, Change{Object: u.Name, SQL: publicExecuteSQL(w.function)})
 		}
 	}
@@ -211,15 +215,16 @@ func diffViewsAndFunctions(from, to *Schema, opts Options) (drops, creates []Cha
 
 // order returns the members of set in an order in which each comes before
 // what it uses (dependentsFirst) or after it, otherwise in kind and name
-// order. Only uses within set constrain it.
-func order(objs map[Use]*object, set map[Use]bool, dependentsFirst bool) ([]Use, error) {
+// order. uses returns what a member uses; only uses within set constrain the
+// order.
+func order(set map[Use]bool, uses func(Use) []Use, dependentsFirst bool) ([]Use, error) {
 	// before[u] are the members that must come before u.
 	before := map[Use]map[Use]bool{}
 	for u := range set {
 		before[u] = map[Use]bool{}
 	}
 	for u := range set {
-		for _, used := range objs[u].uses() {
+		for _, used := range uses(u) {
 			if !set[used] || used == u {
 				continue
 			}
@@ -239,7 +244,7 @@ func order(objs map[Use]*object, set map[Use]bool, dependentsFirst bool) ([]Use,
 			}
 		}
 		if len(ready) == 0 {
-			return nil, mterrors.New(mtrpcpb.Code_INTERNAL, "views and functions use each other in a cycle")
+			return nil, mterrors.New(mtrpcpb.Code_INTERNAL, "objects use each other in a cycle")
 		}
 		slices.SortFunc(ready, compareUses)
 		for _, u := range ready {
@@ -296,6 +301,8 @@ func kindName(k UseKind) string {
 		return "table"
 	case UseView:
 		return "view"
+	case UseType:
+		return "type"
 	}
 	return "function"
 }
@@ -308,11 +315,16 @@ func dropSQL(o *object) string {
 	return "DROP " + o.function.routine() + " " + functionRef(o.function)
 }
 
-// createSQL returns the statements that create o: a function that PUBLIC
-// may not execute is followed by the REVOKE.
+// createSQL returns the statements that create o: a view that PUBLIC may
+// SELECT from is followed by the GRANT, and a function that PUBLIC may not
+// execute by the REVOKE.
 func createSQL(o *object) []Change {
 	if o.view != nil {
-		return []Change{{Object: o.use.Name, SQL: "CREATE VIEW " + quote(o.view.Name) + " AS " + o.view.Query}}
+		changes := []Change{{Object: o.use.Name, SQL: "CREATE VIEW " + quote(o.view.Name) + " AS " + o.view.Query}}
+		if o.view.PublicSelect {
+			changes = append(changes, Change{Object: o.use.Name, SQL: publicSelectSQL(o.view.Name, true)})
+		}
+		return changes
 	}
 	changes := []Change{{Object: o.use.Name, SQL: o.function.Definition}}
 	if !o.function.PublicExecute {

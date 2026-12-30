@@ -963,11 +963,8 @@ func TestCommonTypeEdges(t *testing.T) {
 	t.Parallel()
 
 	t.Run("all unknown resolves to text", func(t *testing.T) {
-		// textin is not ported, so the coercion itself is unsupported, but
-		// the type choice is made first.
-		diag := analyzeErr(t, analyze.NewParseState(), "COALESCE('a', 'b')")
-		assert.Equal(t, mterrors.PgSSFeatureNotSupported, diag.Code)
-		assert.Contains(t, diag.Message, "textin")
+		expr := analyzeExpr(t, analyze.NewParseState(), "COALESCE('a', 'b')")
+		assert.Equal(t, pgoid.TEXTOID, analyze.ExprType(expr))
 	})
 
 	t.Run("common type an argument cannot reach", func(t *testing.T) {
@@ -982,10 +979,11 @@ func TestCommonTypeEdges(t *testing.T) {
 
 	t.Run("simple CASE on an unknown test value", func(t *testing.T) {
 		// The placeholder cannot be coerced later, so an unknown test
-		// expression is resolved to text up front; textin is not ported.
-		diag := analyzeErr(t, analyze.NewParseState(), "CASE '1' WHEN '1' THEN 1 END")
-		assert.Equal(t, mterrors.PgSSFeatureNotSupported, diag.Code)
-		assert.Contains(t, diag.Message, "textin")
+		// expression is resolved to text up front.
+		expr := analyzeExpr(t, analyze.NewParseState(), "CASE '1' WHEN '1' THEN 1 END")
+		c := expr.(*ast.CaseExpr)
+		assert.Equal(t, pgoid.TEXTOID, analyze.ExprType(c.Arg))
+		assert.Equal(t, pgoid.INT4OID, analyze.ExprType(expr))
 	})
 }
 

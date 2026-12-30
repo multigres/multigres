@@ -726,11 +726,12 @@ func (pm *MultipoolerManager) openLocked(ctx context.Context, targetServingStatu
 	// StartTopoRegistration) picks it up and writes to etcd. Only the serving
 	// status changes here; the role is left as the record already holds it.
 	go pm.runHealthHeartbeat(telemetry.WithTask(pm.ctx, "health-heartbeat"), timeouts.DefaultHealthHeartbeatInterval)
-	if pm.isCatalogShard() {
+	if pm.refreshesCatalogVersions() {
 		go pm.runCatalogVersionRefresh(telemetry.WithTask(pm.ctx, "catalog-version-refresh"), catalogVersionRefreshInterval)
 	}
 	if err := pm.stateManager.Mutate(ctx, func(s *servingStateMutation) {
-		s.ServingStatus = reconciledServingStatus(targetServingStatus, pm.migrationServingHold())
+		s.ServingStatus = targetServingStatus
+		s.applyHold(observedHold(false, pm.migrationServingHold()))
 	}); err != nil {
 		pm.logger.ErrorContext(ctx, "failed to transition serving status on open", "target", targetServingStatus, "error", err)
 	}

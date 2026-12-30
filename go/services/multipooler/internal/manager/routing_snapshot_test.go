@@ -47,9 +47,9 @@ func (env *tableGroupTestEnv) expectSnapshotRead(routingVersion, planEpoch int64
 
 // expectCatalogRows registers every entity read with a catalog holding the
 // default tablegroup, a sharded commerce tablegroup, a table with a primary
-// shard key, rows in states the snapshot does not know, an import's
-// routing rules (a shard rule from default and a table rule), and its fences:
-// one on the whole default tablegroup and one being raised on commerce's 0-80.
+// shard key, rows in states the snapshot does not know, and an import's
+// fences: one on the whole default tablegroup and one being raised on
+// commerce's 0-80.
 func (env *tableGroupTestEnv) expectCatalogRows() {
 	env.expect("FROM multigres.tablegroup ORDER BY", []string{"tablegroup_id", "name", "state"}, [][]any{
 		{int64(1), "default", "active"},
@@ -77,13 +77,6 @@ func (env *tableGroupTestEnv) expectCatalogRows() {
 		{int64(30), "region"},
 		{int64(31), "id"},
 	})
-	env.expect("FROM multigres.routing_rule ORDER BY", []string{
-		"rule_id", "operation_id", "scope", "from_tablegroup_id", "from_table_id",
-		"to_tablegroup_id", "to_shard_id", "to_shard_key_id", "created_version",
-	}, [][]any{
-		{int64(40), importOp, "tablegroup", int64(1), nil, int64(7), int64(2), nil, int64(8)},
-		{int64(41), importOp, "table", int64(7), int64(10), int64(1), nil, int64(30), int64(9)},
-	})
 	env.expect("^"+regexp.QuoteMeta(selectFencesSQL)+"$", []string{
 		"fence_id", "operation_id", "tablegroup_id", "shard_id", "state", "version",
 	}, [][]any{
@@ -98,8 +91,8 @@ var testLeaderRule = &clustermetadatapb.RuleNumber{CoordinatorTerm: 1}
 
 // sinceVersion asks for changes since version v of a snapshot served under
 // testLeaderRule.
-func sinceVersion(v int64) *multipoolermanagerdatapb.GetRoutingSnapshotRequest {
-	return &multipoolermanagerdatapb.GetRoutingSnapshotRequest{SinceVersion: &v, SinceConsensusRule: testLeaderRule}
+func sinceVersion(v int64) *multipoolermanagerdatapb.GetShardingCatalogRequest {
+	return &multipoolermanagerdatapb.GetShardingCatalogRequest{SinceVersion: &v, SinceConsensusRule: testLeaderRule}
 }
 
 // leaderAtTerm is a consensus snapshot naming the test pooler the active
@@ -110,14 +103,14 @@ func leaderAtTerm(term int64) *clustermetadatapb.ConsensusStatus {
 	return cs
 }
 
-func TestGetRoutingSnapshot_Full(t *testing.T) {
+func TestGetShardingCatalog_Full(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectPrimary()
 	env.expectPrimary() // checked again after the read
 	env.expectSnapshotRead(9, 2)
 	env.expectCatalogRows()
 
-	resp, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(8))
+	resp, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(8))
 	require.NoError(t, err)
 	assert.False(t, resp.GetUnchanged())
 	assert.Equal(t, int64(9), resp.GetRoutingVersion())
@@ -149,16 +142,6 @@ func TestGetRoutingSnapshot_Full(t *testing.T) {
 			{ShardKeyId: 30, TableId: 10, ShardIndexId: 20, Name: "by_customer", Role: shardingcatalogpb.ShardKeyRole_SHARD_KEY_ROLE_PRIMARY, State: shardingcatalogpb.ShardKeyState_SHARD_KEY_STATE_ACTIVE, Columns: []string{"customer_id", "region"}},
 			{ShardKeyId: 31, TableId: 10, ShardIndexId: 20, Name: "by_id", Role: shardingcatalogpb.ShardKeyRole_SHARD_KEY_ROLE_SECONDARY, State: shardingcatalogpb.ShardKeyState_SHARD_KEY_STATE_PREPARING, Columns: []string{"id"}},
 		},
-		RoutingRules: []*shardingcatalogpb.RoutingRule{
-			{
-				RuleId: 40, OperationId: importOp, Scope: shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLEGROUP,
-				FromTablegroupId: 1, ToTablegroupId: 7, ToShardId: proto.Int64(2), CreatedVersion: 8,
-			},
-			{
-				RuleId: 41, OperationId: importOp, Scope: shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLE,
-				FromTablegroupId: 7, FromTableId: proto.Int64(10), ToTablegroupId: 1, ToShardKeyId: proto.Int64(30), CreatedVersion: 9,
-			},
-		},
 		Fences: []*shardingcatalogpb.Fence{
 			{FenceId: 50, OperationId: importOp, TablegroupId: 1, State: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, Version: 7},
 			{FenceId: 51, OperationId: importOp, TablegroupId: 7, ShardId: proto.Int64(2), State: shardingcatalogpb.FenceState_FENCE_STATE_FENCING, Version: 9},
@@ -174,12 +157,8 @@ func TestGetRoutingSnapshot_Full(t *testing.T) {
 	assert.True(t, commerce.IsSharded())
 	def, ok := s.TableGroupByName("default")
 	require.True(t, ok)
-	require.Len(t, def.ShardRules(), 1)
-	assert.Same(t, commerce, def.ShardRules()[0].ToTableGroup())
-	orders, ok := s.Table("public", "orders")
+	_, ok = s.Table("public", "orders")
 	require.True(t, ok)
-	require.NotNil(t, orders.RoutingRule())
-	assert.Equal(t, int64(41), orders.RoutingRule().ID())
 	require.Len(t, def.FencesFor(nil), 1)
 	assert.Equal(t, int64(50), def.FencesFor(nil)[0].ID())
 
@@ -188,13 +167,13 @@ func TestGetRoutingSnapshot_Full(t *testing.T) {
 	assert.Empty(t, env.queriesMatching("FOR UPDATE"), "a snapshot read takes no locks")
 }
 
-func TestGetRoutingSnapshot_Unchanged(t *testing.T) {
+func TestGetShardingCatalog_Unchanged(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectPrimary()
 	env.expectPrimary() // checked again after the read
 	env.expectSnapshotRead(9, 2)
 
-	resp, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(9))
+	resp, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(9))
 	require.NoError(t, err)
 	assert.True(t, resp.GetUnchanged())
 	assert.Nil(t, resp.GetSnapshot())
@@ -211,7 +190,7 @@ func TestGetRoutingSnapshot_Unchanged(t *testing.T) {
 
 // The same version under another rule may be different contents (a version
 // lost in a failover and reused), so it is served in full.
-func TestGetRoutingSnapshot_SameVersionUnderAnotherRule(t *testing.T) {
+func TestGetShardingCatalog_SameVersionUnderAnotherRule(t *testing.T) {
 	for name, rule := range map[string]*clustermetadatapb.RuleNumber{
 		"an older rule": nil,
 		"a newer rule":  {CoordinatorTerm: 2},
@@ -224,7 +203,7 @@ func TestGetRoutingSnapshot_SameVersionUnderAnotherRule(t *testing.T) {
 			env.expectCatalogRows()
 
 			v := int64(9)
-			resp, err := env.pm.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{SinceVersion: &v, SinceConsensusRule: rule})
+			resp, err := env.pm.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{SinceVersion: &v, SinceConsensusRule: rule})
 			require.NoError(t, err)
 			assert.False(t, resp.GetUnchanged())
 			require.NotNil(t, resp.GetSnapshot())
@@ -234,7 +213,7 @@ func TestGetRoutingSnapshot_SameVersionUnderAnotherRule(t *testing.T) {
 
 // A pooler whose rule changes while it reads must not label what it read
 // with either rule.
-func TestGetRoutingSnapshot_RuleChangesDuringRead(t *testing.T) {
+func TestGetShardingCatalog_RuleChangesDuringRead(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	var term atomic.Int64
 	term.Store(1)
@@ -250,7 +229,7 @@ func TestGetRoutingSnapshot_RuleChangesDuringRead(t *testing.T) {
 		func(string) { term.Store(2) }) // a new rule commits mid-read
 	env.expectCatalogRows()
 
-	_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(8))
+	_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(8))
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_ABORTED, mterrors.Code(err))
 	assert.Contains(t, err.Error(), "consensus rule changed from 1.0 to 2.0 during the snapshot read")
@@ -258,7 +237,7 @@ func TestGetRoutingSnapshot_RuleChangesDuringRead(t *testing.T) {
 
 // A pooler demoted while it reads fails as a non-primary would, rather than
 // answer with what it read.
-func TestGetRoutingSnapshot_DemotedDuringRead(t *testing.T) {
+func TestGetShardingCatalog_DemotedDuringRead(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	var demoted atomic.Bool
 	env.pm.stateManager = NewStateManager(env.pm.logger, env.pm.record, func() *clustermetadatapb.ConsensusStatus {
@@ -276,21 +255,21 @@ func TestGetRoutingSnapshot_DemotedDuringRead(t *testing.T) {
 		func(string) { demoted.Store(true) })
 	env.expectCatalogRows()
 
-	_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(8))
+	_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(8))
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 	assert.Contains(t, err.Error(), "not the elected primary of the catalog shard")
 }
 
 // A caller with no snapshot gets one even from a fresh catalog at version 0.
-func TestGetRoutingSnapshot_NoSinceVersion(t *testing.T) {
+func TestGetShardingCatalog_NoSinceVersion(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectPrimary()
 	env.expectPrimary() // checked again after the read
 	env.expectSnapshotRead(0, 0)
 	env.expectCatalogRows()
 
-	resp, err := env.pm.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+	resp, err := env.pm.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 	require.NoError(t, err)
 	assert.False(t, resp.GetUnchanged())
 	require.NotNil(t, resp.GetSnapshot())
@@ -299,27 +278,27 @@ func TestGetRoutingSnapshot_NoSinceVersion(t *testing.T) {
 
 // A catalog older than since_version (the gateway saw a newer primary) is
 // still served in full; the gateway decides not to install it.
-func TestGetRoutingSnapshot_OlderThanSince(t *testing.T) {
+func TestGetShardingCatalog_OlderThanSince(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectPrimary()
 	env.expectPrimary() // checked again after the read
 	env.expectSnapshotRead(3, 0)
 	env.expectCatalogRows()
 
-	resp, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(5))
+	resp, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(5))
 	require.NoError(t, err)
 	assert.False(t, resp.GetUnchanged())
 	assert.Equal(t, int64(3), resp.GetSnapshot().GetRoutingVersion())
 }
 
-func TestGetRoutingSnapshot_ReadError(t *testing.T) {
+func TestGetShardingCatalog_ReadError(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectPrimary()
 	env.expectPrimary() // checked again after the read
 	env.expectSnapshotRead(9, 2)
 	env.qs.AddQueryPatternWithError("FROM multigres.tablegroup ORDER BY", errors.New("boom"))
 
-	_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(1))
+	_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(1))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to read tablegroups")
 }
@@ -328,17 +307,17 @@ func TestGetRoutingSnapshot_ReadError(t *testing.T) {
 // bootstrapped, fails with UNAVAILABLE, never NOT_FOUND: a pooler reading its
 // fences would take NOT_FOUND as no fences, and the missing table may be the
 // one that holds them. It also forgets the recorded definition hash.
-func TestGetRoutingSnapshot_MissingTableIsUnavailable(t *testing.T) {
+func TestGetShardingCatalog_MissingTableIsUnavailable(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectPrimary()
 	env.expectSnapshotRead(9, 2)
 	env.qs.AddQueryPatternWithError("FROM multigres.tablegroup ORDER BY",
-		mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.routing_rule" does not exist`, ""))
+		mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.admission_fence" does not exist`, ""))
 	// The recorded definition hash is forgotten, so the next serving
 	// transition runs the full ensure and recreates the table.
 	env.qs.AddQueryPatternOnce("^"+regexp.QuoteMeta(forgetCatalogDefinitionSQL)+"$", nil)
 
-	_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(1))
+	_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(1))
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 	assert.Contains(t, err.Error(), "behind this binary's catalog schema")
@@ -348,10 +327,10 @@ func TestGetRoutingSnapshot_MissingTableIsUnavailable(t *testing.T) {
 // A pooler off the catalog shard is refused for good (FAILED_PRECONDITION);
 // one on the catalog shard that is not its elected primary is refused with
 // UNAVAILABLE, for the caller to rediscover the primary and ask again.
-func TestGetRoutingSnapshot_Rejects(t *testing.T) {
+func TestGetShardingCatalog_Rejects(t *testing.T) {
 	t.Run("not the catalog shard", func(t *testing.T) {
 		env := newTableGroupTestEnv(t, "commerce", "0-80")
-		_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(1))
+		_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(1))
 		require.Error(t, err)
 		assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 		assert.Empty(t, env.queries)
@@ -359,7 +338,7 @@ func TestGetRoutingSnapshot_Rejects(t *testing.T) {
 	t.Run("standby", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.expect("SELECT pg_is_in_recovery", []string{"pg_is_in_recovery"}, [][]any{{"t"}})
-		_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(1))
+		_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(1))
 		require.Error(t, err)
 		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 		assert.Empty(t, env.queriesMatching("catalog_state"))
@@ -369,7 +348,7 @@ func TestGetRoutingSnapshot_Rejects(t *testing.T) {
 		env.pm.stateManager = NewStateManager(env.pm.logger, env.pm.record, nilConsensusStatus)
 		env.pm.stateManager.pgMode = pgmode.Primary
 		env.expectPrimary()
-		_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(1))
+		_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(1))
 		require.Error(t, err)
 		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 		assert.Contains(t, err.Error(), "not the elected primary of the catalog shard")
@@ -378,7 +357,7 @@ func TestGetRoutingSnapshot_Rejects(t *testing.T) {
 	t.Run("not ready", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
 		env.pm.state = ManagerStateStarting
-		_, err := env.pm.GetRoutingSnapshot(t.Context(), sinceVersion(1))
+		_, err := env.pm.GetShardingCatalog(t.Context(), sinceVersion(1))
 		require.Error(t, err)
 	})
 }
@@ -401,6 +380,7 @@ func TestCreateTableGroup_PublishesTheAdvancedVersion(t *testing.T) {
 	env.expectPrimary()
 	env.expectLock()
 	env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
+	env.expectNoImport()
 	env.expect("INSERT INTO multigres.shard", nil, nil)
 	env.expect("INSERT INTO multigres.operation", nil, nil)
 	env.expectCatalogRows()
@@ -423,6 +403,7 @@ func TestCreateTableGroup_FailedCommitPublishesNothing(t *testing.T) {
 	env.expectPrimary()
 	env.expectLock()
 	env.expect("INSERT INTO multigres.tablegroup", []string{"tablegroup_id"}, [][]any{{testTableGroupID}})
+	env.expectNoImport()
 	env.expect("INSERT INTO multigres.shard", nil, nil)
 	env.expect("INSERT INTO multigres.operation", nil, nil)
 	env.expectCatalogRows()
@@ -486,6 +467,15 @@ func TestHealthStreamer_CatalogVersions(t *testing.T) {
 	hs.observeCatalogVersions(rule3, catalogVersions{routingVersion: 9})
 	assert.Equal(t, int64(9), hs.getState().RoutingVersion)
 	assert.Equal(t, int64(9), hs.getState().ToProto().GetRoutingVersion())
+}
+
+func TestRefreshesCatalogVersions(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	require.True(t, env.pm.isCatalogShard())
+	assert.True(t, env.pm.refreshesCatalogVersions(), "a catalog shard pooler refreshes")
+
+	env.pm.config.StaticLeader = true
+	assert.False(t, env.pm.refreshesCatalogVersions(), "a static leader has no reader of the versions")
 }
 
 func TestRefreshCatalogVersions(t *testing.T) {
@@ -561,7 +551,7 @@ func TestWriteCatalog(t *testing.T) {
 			"SELECT routing_version, plan_epoch FROM multigres.catalog_state FOR UPDATE",
 			"INSERT INTO multigres.tablegroup_table VALUES (1)",
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery,
-			snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectRoutingRulesSQL, selectFencesSQL,
+			snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL,
 			"UPDATE multigres.catalog_state SET routing_version = routing_version + 1 RETURNING routing_version, plan_epoch",
 			"COMMIT",
 		}, env.queries)
@@ -573,8 +563,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectLock()
 		env.expect("INSERT INTO multigres.tablegroup_table", nil, nil)
 		env.expectCatalogRows()
-		env.expect("SET routing_version = routing_version \\+ 1, plan_epoch = plan_epoch \\+ 1",
-			[]string{"routing_version", "plan_epoch"}, [][]any{{int64(5), int64(3)}})
+		env.expectAdvanceBoth()
 		env.expectCommit()
 
 		v, err := env.pm.writeCatalog(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
@@ -637,7 +626,7 @@ func TestWriteCatalog(t *testing.T) {
 			{int64(1), int64(1), "0-inf", "", "", "active"},
 			{int64(2), int64(7), "0-80", "", "80", "active"},
 		})
-		for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "routing_rule"} {
+		for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column"} {
 			env.expect("FROM multigres."+table+" ORDER BY", nil, nil)
 		}
 		env.expect("^"+regexp.QuoteMeta(selectFencesSQL)+"$", nil, nil)

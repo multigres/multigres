@@ -2,6 +2,11 @@
 # the pooler cannot vet, so its runtime CREATE is rejected. The helper is
 # pre-seeded on the primary (testdata/pg17/regress_preseed.sql) so the Memoize
 # tests still run; only the rejected CREATE remains.
+#
+# SQL-level EXECUTE is materialized at the gateway by substituting the arguments
+# into the prepared body, so EXPLAIN EXECUTE memoize_extern_param(0) shows the
+# literal 0 where PostgreSQL's generic plan shows the external Param $1. The
+# query result still matches.
 --- a
 +++ b
 @@ -28,6 +28,7 @@
@@ -12,3 +17,16 @@
  -- Ensure we get a memoize node on the inner side of the nested loop
  SET enable_hashjoin TO off;
  SET enable_bitmapscan TO off;
+@@ -467,10 +468,10 @@
+ -> Index Only Scan using tenk1_hundred on tenk1 t2
+ Index Cond: (hundred >= (InitPlan 1).col1)
+ -> Memoize
+-Cache Key: (t2.hundred + $1)
++Cache Key: (t2.hundred + 0)
+ Cache Mode: logical
+ -> Index Scan using tenk1_unique1 on tenk1 t1
+-Index Cond: (unique1 = (t2.hundred + $1))
++Index Cond: (unique1 = (t2.hundred + 0))
+ Filter: (twenty = (("*VALUES*".column1 <-> '(0,0)'::point))::integer)
+ (15 rows)
+ 

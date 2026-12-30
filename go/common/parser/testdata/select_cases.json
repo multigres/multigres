@@ -72,6 +72,35 @@
     "query": "SELECT +42"
   },
   {
+    "comment": "Repeated unary minus must not become a comment",
+    "query": "SELECT - -a FROM t"
+  },
+  {
+    "comment": "Repeated unary minus in WHERE",
+    "query": "SELECT a FROM t WHERE - -a > 1 AND b = 2"
+  },
+  {
+    "comment": "Unary minus before a negative operand of a binary operator",
+    "query": "SELECT - -a + b FROM t"
+  },
+  {
+    "comment": "Prefix operator before a negative constant",
+    "query": "SELECT @ -5"
+  },
+  {
+    "comment": "Prefix operator before unary minus",
+    "query": "SELECT ~ -a FROM t"
+  },
+  {
+    "comment": "Two different prefix operators",
+    "query": "SELECT @ ~a FROM t"
+  },
+  {
+    "comment": "Prefix operator before a column",
+    "query": "SELECT @ a FROM t",
+    "expected": "SELECT @a FROM t"
+  },
+  {
     "comment": "Complex arithmetic",
     "query": "SELECT ((1 + 2) * 3)"
   },

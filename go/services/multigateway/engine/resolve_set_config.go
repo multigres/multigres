@@ -190,7 +190,7 @@ func (s *ResolveTrackSetConfig) execute(
 	if err != nil {
 		return err
 	}
-	if err := exec.StreamExecute(ctx, conn, s.TableGroup, s.Shard, applySQL, nil, state, PlanExecInfo{}, false, callback); err != nil {
+	if err := exec.StreamExecute(ctx, conn, s.TableGroup, s.Shard, applySQL, nil, state, PlanExecInfo{PlanEpoch: info.PlanEpoch}, false, callback); err != nil {
 		return err
 	}
 
@@ -327,6 +327,7 @@ func (s *ResolveTrackSetConfig) prepareTrackActions(conn *server.Conn, state *ha
 			}
 			local := isLocal.IsTrue()
 			if local && !handler.IsGatewayManagedVariable(nameStr) {
+				noteUntrackedLocalSetting(conn, state, resolvedSetConfig{name: nameStr, isLocal: true})
 				continue
 			}
 			// PostgreSQL treats SET LOCAL outside an explicit transaction as a no-op

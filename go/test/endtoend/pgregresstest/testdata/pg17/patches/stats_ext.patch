@@ -3,6 +3,10 @@
 # pre-seeded on the primary (testdata/pg17/regress_preseed.sql) so the
 # estimation checks still run; the remaining reject is the inline CREATE
 # STATISTICS DO block (not a reusable function to seed).
+#
+# CREATE STATISTICS pg_temp.stats_ext_temp is rejected: creating objects in
+# pg_temp via schema qualification is not supported under connection pooling.
+# The visibility check then finds no row and DROP STATISTICS pg_temp... fails.
 --- a
 +++ b
 @@ -24,6 +24,7 @@
@@ -13,7 +17,31 @@
  -- Verify failures
  CREATE TABLE ext_stats_test (x text, y int, z int);
  CREATE STATISTICS tst;
-@@ -334,7 +335,7 @@
+@@ -126,19 +127,20 @@
+ RESET SESSION AUTHORIZATION;
+ DROP ROLE regress_stats_ext;
+ CREATE STATISTICS pg_temp.stats_ext_temp ON a, b FROM ab1;
++ERROR: creating objects in pg_temp via schema qualification is not supported under connection pooling; use CREATE TEMP/TEMPORARY instead
+ SELECT regexp_replace(pg_describe_object(tableoid, oid, 0),
+ 'pg_temp_[0-9]*', 'pg_temp_REDACTED') AS descr,
+ pg_statistics_obj_is_visible(oid) AS visible
+ FROM pg_statistic_ext
+ WHERE stxname = 'stats_ext_temp';
+ descr | visible
+----------------------------------------------------+---------
+-statistics object pg_temp_REDACTED.stats_ext_temp | f
+-(1 row)
++-------+---------
++(0 rows)
+ 
+ DROP STATISTICS stats_ext_temp; -- shall fail
+ ERROR: statistics object "stats_ext_temp" does not exist
+ DROP STATISTICS pg_temp.stats_ext_temp;
++ERROR: schema "pg_temp" does not exist
+ CREATE STATISTICS IF NOT EXISTS ab1_a_b_stats ON a, b FROM ab1;
+ NOTICE: statistics object "ab1_a_b_stats" already exists, skipping
+ DROP STATISTICS ab1_a_b_stats;
+@@ -393,7 +395,7 @@
  RAISE NOTICE 'stats on toast table not created';
  END;
  $$;

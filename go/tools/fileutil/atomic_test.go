@@ -18,6 +18,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -83,4 +84,49 @@ func TestAtomicReplaceFileFailureBeforeRename(t *testing.T) {
 	after, err = os.Stat(path)
 	require.NoError(t, err)
 	require.Equal(t, before.Mode(), after.Mode())
+}
+
+// A process may rewrite a file of its own user whose group it does not belong
+// to, as when two containers share a user but not a primary group.
+func TestAtomicWriteFileForeignGroup(t *testing.T) {
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+	denied := func(*os.File, int, int) error { return syscall.EPERM }
+
+	tests := []struct {
+		name     string
+		owner    syscall.Stat_t
+		mode     os.FileMode
+		chownErr func(*os.File, int, int) error
+		wantErr  error
+	}{
+		{"private file", syscall.Stat_t{Uid: uid, Gid: gid + 1}, 0o600, denied, nil},
+		{"group readable file", syscall.Stat_t{Uid: uid, Gid: gid + 1}, 0o640, denied, syscall.EPERM},
+		{"other readable file", syscall.Stat_t{Uid: uid, Gid: gid + 1}, 0o604, denied, syscall.EPERM},
+		{"other user", syscall.Stat_t{Uid: uid + 1, Gid: gid}, 0o600, denied, syscall.EPERM},
+		{
+			"other failure",
+			syscall.Stat_t{Uid: uid, Gid: gid + 1},
+			0o600,
+			func(*os.File, int, int) error { return syscall.EIO },
+			syscall.EIO,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "postgresql.auto.conf")
+			require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+
+			err := atomicWriteFile(path, []byte("new"), tt.mode, &tt.owner, os.Rename, tt.chownErr)
+
+			got, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Equal(t, "old", string(got))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "new", string(got))
+		})
+	}
 }

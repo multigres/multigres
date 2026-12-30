@@ -21,6 +21,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgsettings"
+	"github.com/multigres/multigres/go/services/multigateway/engine"
 )
 
 // restrictedGUCError reports whether name is a cluster-managed GUC users may
@@ -143,7 +144,7 @@ func checkRestrictedSetStmt(setstmt *ast.VariableSetStmt) error {
 	// the effective creation target would make unqualified CREATE land in the
 	// temp namespace of whatever pooled backend serves each statement.
 	if strings.EqualFold(setstmt.Name, "search_path") {
-		return pgsettings.RejectTempSchemaSearchPath(extractVariableValue(setstmt.Args))
+		return pgsettings.RejectTempSchemaSearchPath(engine.FlattenSetArgs(setstmt.Name, setstmt.Args))
 	}
 	return nil
 }

@@ -86,7 +86,7 @@ trigger several planned failovers to populate the histograms.
 | `mg.pooler.reserved.active_connections` | Gauge     | How many reserved connections at drain time?              |
 
 The drain metrics also count the drains of admission fences, which have their
-own timeout (see [routing rules](../sharding/routing_rules.md)); their
+own timeout (see [admission fences](../sharding/admission_fences.md)); their
 `reason` attribute is `failover` for a not-serving drain and `fence` for a
 fence drain. The queries below select `reason="failover"`.
 

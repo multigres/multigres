@@ -33,7 +33,7 @@ const (
 )
 
 // probeExternalBackend checks that the endpoint is reachable, writable and in the
-// backing connection's database. Run on every probe, so a reconnect that lands
+// database of its tablegroup's connection. Run on every probe, so a reconnect that lands
 // elsewhere withdraws readiness instead of silently serving from it.
 func (pm *MultipoolerManager) probeExternalBackend(ctx context.Context) error {
 	result, err := pm.adminQuery(ctx, externalReadinessQuery)

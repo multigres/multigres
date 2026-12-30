@@ -17,12 +17,13 @@ package tablegroup
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -60,7 +61,6 @@ type gatewayCatalog struct {
 				Name  string `json:"name"`
 				State string `json:"state"`
 			} `json:"shards"`
-			ShardRules int `json:"shard_rules"`
 		} `json:"tablegroups"`
 	} `json:"databases"`
 }
@@ -70,25 +70,24 @@ type gatewayCatalog struct {
 // ok is false until a snapshot is installed.
 func readGatewayCatalog(t *testing.T, setup *shardsetup.ShardSetup) (version int64, tableGroups map[string][]string, ok bool) {
 	t.Helper()
-	version, _, tableGroups, _, ok = readGatewayCatalogAt(t, setup)
+	version, _, tableGroups, ok = readGatewayCatalogAt(t, setup)
 	return version, tableGroups, ok
 }
 
 // readGatewayCatalogAt is readGatewayCatalog that also returns the consensus
-// rule the installed snapshot was served under, as "term.subterm", and each
-// tablegroup's shard rule count by tablegroup name.
-func readGatewayCatalogAt(t *testing.T, setup *shardsetup.ShardSetup) (version int64, rule string, tableGroups map[string][]string, shardRules map[string]int, ok bool) {
+// rule the installed snapshot was served under, as "term.subterm".
+func readGatewayCatalogAt(t *testing.T, setup *shardsetup.ShardSetup) (version int64, rule string, tableGroups map[string][]string, ok bool) {
 	t.Helper()
 	url := fmt.Sprintf("http://localhost:%d/debug/sharding-catalog", setup.Multigateway.HttpPort)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
 	require.NoError(t, err)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, "", nil, nil, false
+		return 0, "", nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, "", nil, nil, false
+		return 0, "", nil, false
 	}
 	var got gatewayCatalog
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
@@ -97,23 +96,21 @@ func readGatewayCatalogAt(t *testing.T, setup *shardsetup.ShardSetup) (version i
 			continue
 		}
 		tableGroups = map[string][]string{}
-		shardRules = map[string]int{}
 		for _, tg := range db.TableGroups {
 			names := []string{}
 			for _, sh := range tg.Shards {
 				names = append(names, sh.Name)
 			}
 			tableGroups[tg.Name] = names
-			shardRules[tg.Name] = tg.ShardRules
 		}
-		return db.RoutingVersion, db.ConsensusRule, tableGroups, shardRules, true
+		return db.RoutingVersion, db.ConsensusRule, tableGroups, true
 	}
-	return 0, "", nil, nil, false
+	return 0, "", nil, false
 }
 
-func getRoutingSnapshot(t *testing.T, manager multipoolermanagerpb.MultipoolerManagerClient, since *int64, sinceRule *clustermetadatapb.RuleNumber) *multipoolermanagerdatapb.GetRoutingSnapshotResponse {
+func getShardingCatalog(t *testing.T, manager multipoolermanagerpb.MultipoolerManagerClient, since *int64, sinceRule *clustermetadatapb.RuleNumber) *multipoolermanagerdatapb.GetShardingCatalogResponse {
 	t.Helper()
-	resp, err := manager.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{SinceVersion: since, SinceConsensusRule: sinceRule})
+	resp, err := manager.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{SinceVersion: since, SinceConsensusRule: sinceRule})
 	require.NoError(t, err)
 	return resp
 }
@@ -143,7 +140,7 @@ func TestRoutingSnapshot(t *testing.T) {
 	var freshVersion int64
 	var firstRule *clustermetadatapb.RuleNumber
 	t.Run("a fresh catalog is the default tablegroup", func(t *testing.T) {
-		resp := getRoutingSnapshot(t, primary.Manager, nil, nil)
+		resp := getShardingCatalog(t, primary.Manager, nil, nil)
 		require.False(t, resp.GetUnchanged())
 		firstRule = resp.GetConsensusRule()
 		require.NotNil(t, firstRule, "the snapshot is stamped with the primary's consensus rule")
@@ -160,13 +157,13 @@ func TestRoutingSnapshot(t *testing.T) {
 		_, err := shardingcatalog.New(snap)
 		require.NoError(t, err, "the served snapshot validates")
 
-		again := getRoutingSnapshot(t, primary.Manager, &freshVersion, firstRule)
+		again := getShardingCatalog(t, primary.Manager, &freshVersion, firstRule)
 		assert.True(t, again.GetUnchanged())
 		assert.Nil(t, again.GetSnapshot())
 
 		replica := setup.NewClient(t, replicaName(t, setup))
 		defer replica.Close()
-		_, err = replica.Manager.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+		_, err = replica.Manager.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 		requireCode(t, err, codes.Unavailable)
 
 		require.Eventually(t, func() bool {
@@ -188,68 +185,6 @@ func TestRoutingSnapshot(t *testing.T) {
 		assert.Equal(t, []string{"0-80", "80-inf"}, groups["commerce"])
 		assert.Equal(t, []string{"0-inf"}, groups["default"])
 		assert.Equal(t, freshVersion+1, createdVersion, "one creation advances routing_version once")
-	})
-
-	t.Run("the snapshot carries the catalog's routing rules", func(t *testing.T) {
-		require.NotZero(t, createdVersion)
-		// No RPC writes rules yet, so the test writes them as a catalog writer
-		// would: in one transaction that advances routing_version. An import
-		// spreads default over commerce's two shards.
-		catalog := connectToCatalog(t, setup)
-		defer catalog.Close()
-		const op = "44444444-4444-4444-4444-444444444444"
-		execCatalogTx(t, catalog,
-			`SELECT routing_version FROM multigres.catalog_state FOR UPDATE`,
-			fmt.Sprintf(`INSERT INTO multigres.operation (operation_id, kind, state) VALUES ('%s', 'import', 'preparing')`, op),
-			fmt.Sprintf(`INSERT INTO multigres.routing_rule
-				(operation_id, scope, from_tablegroup_id, to_tablegroup_id, to_shard_id, created_version)
-				SELECT '%s', 'tablegroup', d.tablegroup_id, c.tablegroup_id, s.shard_id, cs.routing_version + 1
-				FROM multigres.tablegroup d, multigres.tablegroup c
-				JOIN multigres.shard s USING (tablegroup_id), multigres.catalog_state cs
-				WHERE d.name = 'default' AND c.name = 'commerce'
-				ORDER BY s.shard_name DESC`, op),
-			`UPDATE multigres.catalog_state SET routing_version = routing_version + 1, plan_epoch = plan_epoch + 1`,
-		)
-		ruleVersion := createdVersion + 1
-
-		resp := getRoutingSnapshot(t, primary.Manager, &createdVersion, firstRule)
-		require.False(t, resp.GetUnchanged())
-		snap := resp.GetSnapshot()
-		assert.Equal(t, ruleVersion, snap.GetRoutingVersion())
-		require.Len(t, snap.GetRoutingRules(), 2)
-		for _, r := range snap.GetRoutingRules() {
-			assert.Equal(t, op, r.GetOperationId())
-			assert.Equal(t, shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLEGROUP, r.GetScope())
-			assert.Nil(t, r.FromTableId)
-			assert.NotNil(t, r.ToShardId)
-			assert.Equal(t, ruleVersion, r.GetCreatedVersion())
-		}
-		s, err := shardingcatalog.New(snap)
-		require.NoError(t, err, "the served snapshot validates")
-		def, ok := s.TableGroupByName("default")
-		require.True(t, ok)
-		rules := def.ShardRules()
-		require.Len(t, rules, 2)
-		assert.Equal(t, "0-80", rules[0].ToShard().Name(), "ordered by target range")
-		assert.Equal(t, "80-inf", rules[1].ToShard().Name())
-		assert.Equal(t, "commerce", rules[0].ToTableGroup().Name())
-
-		// The gateway learns of the external write from the next catalog_state
-		// reread on the health stream.
-		require.Eventually(t, func() bool {
-			v, _, _, shardRules, ok := readGatewayCatalogAt(t, setup)
-			return ok && v == ruleVersion && shardRules["default"] == 2
-		}, catalogPickupTimeout, 200*time.Millisecond, "the gateway never saw the routing rules")
-
-		execCatalogTx(t, catalog,
-			`SELECT routing_version FROM multigres.catalog_state FOR UPDATE`,
-			fmt.Sprintf(`DELETE FROM multigres.routing_rule WHERE operation_id = '%s'`, op),
-			fmt.Sprintf(`UPDATE multigres.operation SET state = 'done' WHERE operation_id = '%s'`, op),
-			`UPDATE multigres.catalog_state SET routing_version = routing_version + 1, plan_epoch = plan_epoch + 1`,
-		)
-		resp = getRoutingSnapshot(t, primary.Manager, &ruleVersion, firstRule)
-		assert.Empty(t, resp.GetSnapshot().GetRoutingRules())
-		createdVersion = resp.GetRoutingVersion()
 	})
 
 	// CREATE FOREIGN TABLEGROUP waits for its creation to end, as CREATE
@@ -285,6 +220,21 @@ func TestRoutingSnapshot(t *testing.T) {
 		case <-time.After(2 * time.Second):
 		}
 
+		// While an import from the foreign tablegroup is unfinished, CREATE
+		// TABLEGROUP is refused with a hint. The connection is ext-gw's.
+		_, err = catalog.ExecContext(t.Context(), `INSERT INTO multigres.migration (migration_id, migration_name, migration_phase, migration_target, connection_id)
+			SELECT 9101, 'gw import', 'EXPORTING', ROW('postgres', 'default', '0-inf')::multigres.shard_ref, connection_id
+			FROM multigres.connections WHERE name = 'ext-gw'`)
+		require.NoError(t, err)
+		_, err = gatewayConn(t, setup).ExecContext(t.Context(), `CREATE TABLEGROUP imported`)
+		var pqErr *pq.Error
+		require.True(t, errors.As(err, &pqErr), "%v", err)
+		assert.Equal(t, "55000", string(pqErr.Code), "object_not_in_prerequisite_state")
+		assert.Equal(t, `cannot create tablegroup "imported" while import "gw import" is unfinished`, pqErr.Message)
+		assert.Equal(t, `Finish the import with DROP MIGRATION "gw import", or cancel it with DROP MIGRATION "gw import" FORCE, then create the tablegroup.`, pqErr.Hint)
+		_, err = catalog.ExecContext(t.Context(), `DELETE FROM multigres.migration WHERE migration_id = 9101`)
+		require.NoError(t, err)
+
 		// The drop cancels the creation, which ends the wait with the
 		// creation's failure, and the drop succeeds once the name is free.
 		_, err = gatewayConn(t, setup).ExecContext(t.Context(), `DROP FOREIGN TABLEGROUP external`)
@@ -310,10 +260,10 @@ func TestRoutingSnapshot(t *testing.T) {
 		client := setup.NewClient(t, newPrimaryName)
 		defer client.Close()
 
-		var resp *multipoolermanagerdatapb.GetRoutingSnapshotResponse
+		var resp *multipoolermanagerdatapb.GetShardingCatalogResponse
 		require.Eventually(t, func() bool {
 			var err error
-			resp, err = client.Manager.GetRoutingSnapshot(t.Context(), &multipoolermanagerdatapb.GetRoutingSnapshotRequest{})
+			resp, err = client.Manager.GetShardingCatalog(t.Context(), &multipoolermanagerdatapb.GetShardingCatalogRequest{})
 			return err == nil
 		}, utils.ScaleTimeout(60*time.Second), 500*time.Millisecond, "the new primary never served a snapshot")
 		assert.GreaterOrEqual(t, resp.GetRoutingVersion(), createdVersion)
@@ -330,7 +280,7 @@ func TestRoutingSnapshot(t *testing.T) {
 		// through its health stream.
 		createThroughGateway(t, setup, "CREATE TABLEGROUP analytics")
 		require.Eventually(t, func() bool {
-			v, rule, groups, _, ok := readGatewayCatalogAt(t, setup)
+			v, rule, groups, ok := readGatewayCatalogAt(t, setup)
 			return ok && v > resp.GetRoutingVersion() && rule != commonconsensus.FormatRuleNumber(firstRule) &&
 				groups["analytics"] != nil && groups["commerce"] != nil
 		}, catalogPickupTimeout, 200*time.Millisecond, "the gateway never installed a snapshot from the new primary")
@@ -346,19 +296,6 @@ func connectToCatalog(t *testing.T, setup *shardsetup.ShardSetup) *sql.DB {
 	require.NoError(t, err)
 	require.NoError(t, db.PingContext(t.Context()))
 	return db
-}
-
-// execCatalogTx runs stmts in one committed transaction.
-func execCatalogTx(t *testing.T, db *sql.DB, stmts ...string) {
-	t.Helper()
-	tx, err := db.BeginTx(t.Context(), nil)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback() }()
-	for _, stmt := range stmts {
-		_, err := tx.ExecContext(t.Context(), stmt)
-		require.NoError(t, err, stmt)
-	}
-	require.NoError(t, tx.Commit())
 }
 
 // gatewayConn opens a session on the gateway as the test user, closed when

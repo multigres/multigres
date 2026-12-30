@@ -514,8 +514,8 @@ func TestConfig_GlobalCapacityExplicit(t *testing.T) {
 	})
 }
 
-// TestConfig_SetBackingCredentialsSSLMode: the connection's sslmode is the pool's.
-func TestConfig_SetBackingCredentialsSSLMode(t *testing.T) {
+// TestConfig_SetConnectionCredentialsSSLMode: the connection's sslmode is the pool's.
+func TestConfig_SetConnectionCredentialsSSLMode(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sslMode string
 		want    client.SSLMode
@@ -528,7 +528,7 @@ func TestConfig_SetBackingCredentialsSSLMode(t *testing.T) {
 			config := NewConfig(viperutil.NewRegistry())
 			cmd := &cobra.Command{}
 			config.RegisterFlags(cmd.Flags())
-			config.SetBackingCredentials("app", "secret", tc.sslMode, "", "")
+			config.SetConnectionCredentials("app", "secret", tc.sslMode, "", "")
 			got, err := config.PgSSLMode()
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
@@ -538,12 +538,12 @@ func TestConfig_SetBackingCredentialsSSLMode(t *testing.T) {
 
 // With sslrootcert=system, as in libpq, only verify-full is accepted; a weaker mode is refused
 // before the pool opens, not downgraded.
-func TestConfig_SetBackingCredentialsSystemRootCert(t *testing.T) {
+func TestConfig_SetConnectionCredentialsSystemRootCert(t *testing.T) {
 	configure := func(sslMode string) *Config {
 		config := NewConfig(viperutil.NewRegistry())
 		cmd := &cobra.Command{}
 		config.RegisterFlags(cmd.Flags())
-		config.SetBackingCredentials("app", "secret", sslMode, client.SystemRootCert, "")
+		config.SetConnectionCredentials("app", "secret", sslMode, client.SystemRootCert, "")
 		return config
 	}
 

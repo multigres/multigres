@@ -53,6 +53,13 @@ DROP FOREIGN TABLEGROUP [IF EXISTS] group_name [RESTRICT | CASCADE];
 Without `SHARDS`, a tablegroup has a single shard, `0-inf`, and is unsharded.
 A tablegroup is sharded exactly when it has more than one shard.
 
+`CREATE TABLEGROUP` is refused while an import is unfinished: a migration from
+a foreign tablegroup that is not yet finished or cancelled. An import copies
+the source's schemas into the default tablegroup only. The error is
+`object_not_in_prerequisite_state` (`55000`), and its hint says to finish the
+import with `DROP MIGRATION`, or cancel it with `DROP MIGRATION ... FORCE`,
+first. `CREATE FOREIGN TABLEGROUP` is still allowed.
+
 A foreign tablegroup is served by the external database that
 `connection_name` names, a connection created with `CREATE CONNECTION`,
 instead of postgres instances of its own. It has one shard, `0-inf`, and no
@@ -106,7 +113,7 @@ special cases.
 no-op with a notice instead of an error.
 
 `DROP TABLEGROUP` defaults to `RESTRICT`, requiring the tablegroup to be
-empty and named by no routing rule. `CASCADE` drops its contained objects and recursively follows their
+empty. `CASCADE` drops its contained objects and recursively follows their
 dependencies, using PostgreSQL dependency semantics; the gateway rejects it
 with `feature_not_supported`. All applicable privilege and protected-object
 checks must pass before execution. Dropping a tablegroup that is still being

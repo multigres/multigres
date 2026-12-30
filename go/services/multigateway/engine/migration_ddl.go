@@ -39,10 +39,10 @@ import (
 )
 
 // MigrationBackend gives the migration DDL primitive what it needs: a migrator
-// gRPC client, resolved lazily so it follows the shard primary. Named
-// connections are no longer gateway-local; CREATE/ALTER/DROP/SHOW CONNECTION
-// all go through the same client, so they persist in the shard's Postgres and
-// are visible from any gateway replica. TargetDatabase, TargetShard, and
+// gRPC client, resolved lazily so it follows the shard primary.
+// CREATE/DROP/SHOW CONNECTION go through the same client, so connections
+// persist in the catalog shard's Postgres and are visible from any gateway
+// replica. TargetDatabase, TargetShard, and
 // TargetTableGroup are the target for new migrations.
 type MigrationBackend struct {
 	// Client returns a migrator client aimed at the current shard primary, or
@@ -66,8 +66,8 @@ func (b *MigrationBackend) client() (migratorpb.MigratorClient, error) {
 }
 
 // MigrationDDL is the gateway-local primitive for the migration/connection DDL
-// statements. It never touches PostgreSQL; it manipulates the connection store
-// and calls migrator RPCs, synthesizing the result set in-gateway.
+// statements. It never touches PostgreSQL; it calls migrator RPCs and
+// synthesizes the result set in-gateway.
 type MigrationDDL struct {
 	sql     string
 	stmt    ast.Stmt
@@ -304,7 +304,7 @@ func refByID(id int64) *migratorpb.MigrationRef {
 }
 
 // connByName addresses a connection by its unique name, for the DDL
-// primitive's CREATE/ALTER/DROP/SHOW CONNECTION statements.
+// primitive's CREATE/DROP/SHOW CONNECTION statements.
 func connByName(name string) *migratorpb.ConnectionRef {
 	return &migratorpb.ConnectionRef{Ref: &migratorpb.ConnectionRef_Name{Name: name}}
 }
@@ -896,13 +896,6 @@ func textFields(names []string) []*query.Field {
 		fields[i] = textField(n)
 	}
 	return fields
-}
-
-func boolText(b bool) string {
-	if b {
-		return "t"
-	}
-	return "f"
 }
 
 // nameList extracts identifier strings from a NodeList of *String.

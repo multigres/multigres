@@ -31,13 +31,24 @@ import (
 func (p *Planner) planTransactionStmt(
 	sql string,
 	stmt *ast.TransactionStmt,
+	target routeTarget,
 ) (*engine.Plan, error) {
 	p.logger.Debug("planning transaction statement",
 		"kind", stmt.Kind.String(),
 		"savepoint", stmt.SavepointName,
 		"sql", sql)
 
-	primitive := engine.NewTransactionPrimitive(stmt.Kind, stmt.SavepointName, stmt.Chain, sql, p.defaultTableGroup, p.txnMetrics)
+	// A prepared transaction outlives its session, and COMMIT PREPARED and
+	// ROLLBACK PREPARED name nothing that says where it is. So they always go
+	// to the default tablegroup, wherever the home is, and PREPARE TRANSACTION
+	// is planned for it too: the primitive refuses to prepare a transaction
+	// that runs anywhere else.
+	tableGroup := target.tableGroup
+	switch stmt.Kind {
+	case ast.TRANS_STMT_PREPARE, ast.TRANS_STMT_COMMIT_PREPARED, ast.TRANS_STMT_ROLLBACK_PREPARED:
+		tableGroup = p.defaultTableGroup
+	}
+	primitive := engine.NewTransactionPrimitive(stmt.Kind, stmt.SavepointName, stmt.Chain, sql, tableGroup, p.txnMetrics)
 	plan := engine.NewPlan(sql, primitive)
 
 	p.logger.Debug("created transaction plan",

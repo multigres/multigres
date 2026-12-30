@@ -34,7 +34,9 @@ func pathForDatabase(database string) string {
 }
 
 // GetDatabaseNames returns the names of the existing databases. They are
-// sorted by name.
+// sorted by name. A database exists while its Database record does: its
+// directory also holds its shards' records (see shardInitClaimPath), which
+// DeleteDatabase leaves behind.
 func (ts *store) GetDatabaseNames(ctx context.Context) ([]string, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -43,11 +45,21 @@ func (ts *store) GetDatabaseNames(ctx context.Context) ([]string, error) {
 	switch {
 	case errors.Is(err, &TopoError{Code: NoNode}):
 		return nil, nil
-	case err == nil:
-		return DirEntriesToStringArray(entries), nil
-	default:
+	case err != nil:
 		return nil, err
 	}
+	var names []string
+	for _, name := range DirEntriesToStringArray(entries) {
+		_, _, err := ts.globalTopo.Get(ctx, pathForDatabase(name))
+		switch {
+		case errors.Is(err, &TopoError{Code: NoNode}):
+			continue
+		case err != nil:
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 // GetDatabase reads a Database from the global Conn.

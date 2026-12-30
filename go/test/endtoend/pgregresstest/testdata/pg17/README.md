@@ -4,7 +4,8 @@ This directory holds **per-test patches** that describe known-acceptable
 differences between PostgreSQL 17's upstream expected output and multigres's
 actual output. The regress and isolation runners apply these patches to the
 upstream `expected/<name>.out` before comparing against the actual
-`results/<name>.out`. PostgreSQL's stock numbered alternatives are checked
+`results/<name>.out`; the libpq_pipeline runner applies them to the upstream
+`traces/<name>.trace` before comparing against the trace it recorded. PostgreSQL's stock numbered alternatives are checked
 first, so a matching `_0.out` through `_9.out` is a compatible pass
 and needs no patch.
 
@@ -14,8 +15,9 @@ and needs no patch.
 pg17/
   README.md            # you are here
   patches/
-    <testname>.patch             # regression-suite patch
-    isolation/<testname>.patch   # isolation-suite patch
+    <testname>.patch                  # regression-suite patch
+    isolation/<testname>.patch        # isolation-suite patch
+    libpq_pipeline/<testname>.patch   # libpq_pipeline-suite patch (against traces/<testname>.trace)
 ```
 
 ## What belongs here

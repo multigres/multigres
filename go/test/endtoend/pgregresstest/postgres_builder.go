@@ -85,7 +85,9 @@ type IndividualTestResult struct {
 	PatchPath string `json:"patch_path,omitempty"`
 	// FailReason is a short description populated when Status == "fail" and
 	// the failure comes from the patch-verification step (e.g. "patch did not
-	// apply" or "actual output does not match patched expected").
+	// apply" or "actual output does not match patched expected"). A known gap
+	// reported as "skip" carries its reason here too (see
+	// libpqPipelineKnownGaps).
 	FailReason string `json:"fail_reason,omitempty"`
 }
 
@@ -1558,7 +1560,7 @@ func (pb *PostgresBuilder) PrepareExpectedVariants(ctx context.Context) error {
 // the PostgreSQL version this test targets. Pinned to pg17 today; add a case
 // when PostgresVersion advances.
 func pgMajorDir() string {
-	// "REL_17_6" → "pg17"
+	// "REL_17_12" → "pg17"
 	if strings.HasPrefix(PostgresVersion, "REL_17") {
 		return "pg17"
 	}

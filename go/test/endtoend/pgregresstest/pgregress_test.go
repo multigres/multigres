@@ -30,49 +30,60 @@ import (
 )
 
 // TestPostgreSQLRegression tests PostgreSQL compatibility by running the official
-// PostgreSQL regression and isolation test suites against a multigres cluster.
+// PostgreSQL regression, isolation and libpq_pipeline test suites against a
+// multigres cluster.
 //
 // This test performs the following steps:
-// 1. Checks out PostgreSQL source code (REL_17_6) from GitHub
+// 1. Checks out PostgreSQL source code (pgbuilder.PostgresVersion) from GitHub
 // 2. Builds PostgreSQL using ./configure and make
-// 3. Builds isolation test tools (only when the isolation suite will run)
+// 3. Builds isolation test tools and the libpq_pipeline program (only when their suites will run)
 // 4. Prepends the built PostgreSQL bin directory to PATH
 // 5. Spins up a multigres cluster (2 nodes + multigateway) using the built PostgreSQL
 // 6. Runs regression tests through multigateway (if enabled)
 // 7. Runs isolation tests through multigateway (if enabled)
-// 8. Runs contrib extension tests through multigateway (if enabled)
-// 9. Runs external extension tests (e.g. pgvector) through multigateway (if enabled)
-// 10. Generates a unified compatibility report
+// 8. Runs libpq_pipeline tests through multigateway (if enabled)
+// 9. Runs contrib extension tests through multigateway (if enabled)
+// 10. Runs external extension tests (e.g. pgvector) through multigateway (if enabled)
+// 11. Generates a unified compatibility report
 //
 // The test is skipped by default. Enable via one of:
 //   - RUN_EXTENDED_QUERY_SERVING_TESTS=1 — runs all suites (what CI uses)
 //   - RUN_PGREGRESS=1 — runs the regression suite only (local iteration)
 //   - RUN_PGISOLATION=1 — runs the isolation suite only (local iteration)
+//   - RUN_PGPIPELINE=1 — runs the libpq_pipeline suite only (local iteration)
 //   - RUN_PGCONTRIB=1 — runs the contrib extension suite only (local iteration)
 //   - RUN_PGEXTERNAL=1 — runs the external extension suite only (local iteration)
 //
 // Setting more than one is fine; the union is run.
 //
 // Environment variables:
-//   - RUN_EXTENDED_QUERY_SERVING_TESTS=1 — enable regression, isolation, contrib, and external
+//   - RUN_EXTENDED_QUERY_SERVING_TESTS=1 — enable regression, isolation, libpq_pipeline, contrib, and external
 //   - RUN_PGREGRESS=1 — enable regression only
 //   - RUN_PGISOLATION=1 — enable isolation only
+//   - RUN_PGPIPELINE=1 — enable libpq_pipeline only
 //   - RUN_PGCONTRIB=1 — enable contrib extension suite only
 //   - RUN_PGEXTERNAL=1 — enable external extension suite only
 //   - PGREGRESS_TESTS="boolean char" — run only specific regression tests
 //   - PGISOLATION_TESTS="deadlock-simple tuplelock-update" — run only specific isolation tests
+//   - PGPIPELINE_TESTS="pipeline_abort transaction" — run only specific libpq_pipeline tests
 //   - PGCONTRIB_TESTS="citext hstore" — run only specific contrib modules (directory names)
 //   - PGEXTERNAL_TESTS="vector" — run only specific external extensions (catalog names)
 func TestPostgreSQLRegression(t *testing.T) {
 	extendedGate := os.Getenv(suiteutil.EnvRunExtendedQueryServingTests) == "1"
 	runRegress := extendedGate || os.Getenv("RUN_PGREGRESS") == "1"
 	runIsolation := extendedGate || os.Getenv("RUN_PGISOLATION") == "1"
+	runPipeline := extendedGate || os.Getenv("RUN_PGPIPELINE") == "1"
 	runContrib := extendedGate || os.Getenv("RUN_PGCONTRIB") == "1"
 	runExternal := extendedGate || os.Getenv("RUN_PGEXTERNAL") == "1"
-	if !runRegress && !runIsolation && !runContrib && !runExternal {
-		t.Skipf("skipping: set %s=1, or RUN_PGREGRESS=1 / RUN_PGISOLATION=1 / RUN_PGCONTRIB=1 / RUN_PGEXTERNAL=1, to run",
+	if !runRegress && !runIsolation && !runPipeline && !runContrib && !runExternal {
+		t.Skipf("skipping: set %s=1, or RUN_PGREGRESS=1 / RUN_PGISOLATION=1 / RUN_PGPIPELINE=1 / RUN_PGCONTRIB=1 / RUN_PGEXTERNAL=1, to run",
 			suiteutil.EnvRunExtendedQueryServingTests)
 	}
+	// The isolation and libpq_pipeline suites find a session's backend through
+	// multigres.backend_vpid, which the poolers fill only with
+	// backendVpidTrackingFlag. They run back to back, so the flag goes on at the
+	// first of them and comes off at the reinitialization after the last.
+	vpidSuites := runIsolation || runPipeline
 
 	// External extensions (e.g. pgvector) are built as PGXS modules; fail loudly
 	// if one is marked covered in the catalog but lacks build coordinates rather
@@ -216,6 +227,15 @@ func TestPostgreSQLRegression(t *testing.T) {
 		}
 	}
 
+	// Phase 2e: Build the libpq_pipeline test program (only when that suite will
+	// run). Top-level `make` skips src/test/modules.
+	if runPipeline {
+		t.Logf("Phase 2e: Building libpq_pipeline test program...")
+		if err := builder.BuildLibpqPipeline(t, buildCtx); err != nil {
+			t.Fatalf("Failed to build libpq_pipeline test program: %v", err)
+		}
+	}
+
 	// Phase 3: Prepend built PostgreSQL bin directory to PATH so that pgctld uses
 	// the same PostgreSQL version as the regression test library (regress.so)
 	t.Logf("Phase 3: Configuring PATH to use built PostgreSQL...")
@@ -348,17 +368,55 @@ func TestPostgreSQLRegression(t *testing.T) {
 		})
 	}
 
+	// Reinitialize before the libpq_pipeline suite if a prior suite ran. Its
+	// traces record the NOTICE of each test's first DROP TABLE IF EXISTS, so it
+	// needs a database no earlier run has touched. The isolation suite leaves
+	// the vpid flag in place; after regression alone it is added here.
+	if runPipeline && (runRegress || runIsolation) {
+		t.Logf("Reinitializing cluster before libpq_pipeline suite...")
+		if !runIsolation {
+			setup.AddMultipoolerExtraArgs(backendVpidTrackingFlag)
+		}
+		setup.ReinitializeCluster(t)
+	}
+
+	// Phase 6b: Run libpq_pipeline tests
+	if runPipeline {
+		t.Run("libpq_pipeline", func(t *testing.T) {
+			suiteCtx, cancel := context.WithTimeout(context.Background(), suiteTimeout)
+			defer cancel()
+			results, listed, err := builder.RunLibpqPipelineTests(t, suiteCtx, setup.ClientPort(), shardsetup.TestPostgresPassword)
+			if err != nil {
+				t.Fatalf("libpq_pipeline test harness failed to execute: %v", err)
+			}
+
+			// Expect every test the program lists (only for full suite runs)
+			var expectedPipeline int
+			if os.Getenv(libpqPipelineTestsEnv) == "" {
+				expectedPipeline = listed
+			}
+
+			logSuiteResults(t, "libpq Pipeline", results, expectedPipeline)
+
+			suites = append(suites, SuiteResult{
+				Name:          "libpq Pipeline Tests",
+				Results:       results,
+				ExpectedTests: expectedPipeline,
+			})
+		})
+	}
+
 	// Reinitialize before the contrib suite if a prior suite ran — the
 	// regression/isolation suites can leave PostgreSQL in a degraded state.
-	if runContrib && (runRegress || runIsolation) {
+	if runContrib && (runRegress || vpidSuites) {
 		t.Logf("Reinitializing cluster before contrib suite...")
-		if runIsolation {
+		if vpidSuites {
 			setup.RemoveMultipoolerExtraArgs(backendVpidTrackingFlag)
 		}
 		setup.ReinitializeCluster(t)
 	}
 
-	// Phase 6b: Run contrib extension tests
+	// Phase 6c: Run contrib extension tests
 	if runContrib {
 		t.Run("contrib", func(t *testing.T) {
 			suiteCtx, cancel := context.WithTimeout(context.Background(), suiteTimeout)
@@ -394,13 +452,12 @@ func TestPostgreSQLRegression(t *testing.T) {
 	// suites can leave PostgreSQL in a degraded state. This reinit also applies
 	// the external extensions' server config (shared_preload_libraries and
 	// friends) to the fresh cluster: the snippets are deliberately NOT applied
-	// at initial setup in combined runs, so the regression/isolation/contrib
-	// suites above ran on a stock cluster (the preloads are not always inert —
-	// see externalServerConfPaths). The external suite is last, so the config
-	// stays in effect only for it.
-	if runExternal && (runRegress || runIsolation || runContrib) {
+	// at initial setup in combined runs, so the suites above ran on a stock
+	// cluster (the preloads are not always inert — see externalServerConfPaths).
+	// The external suite is last, so the config stays in effect only for it.
+	if runExternal && (runRegress || vpidSuites || runContrib) {
 		t.Logf("Reinitializing cluster before external suite (applying external server config)...")
-		if runIsolation && !runContrib {
+		if vpidSuites && !runContrib {
 			setup.RemoveMultipoolerExtraArgs(backendVpidTrackingFlag)
 		}
 		if confs := externalServerConfPaths(); len(confs) > 0 {
@@ -409,7 +466,7 @@ func TestPostgreSQLRegression(t *testing.T) {
 		setup.ReinitializeCluster(t)
 	}
 
-	// Phase 6c: Run external extension tests
+	// Phase 6d: Run external extension tests
 	if runExternal {
 		t.Run("external", func(t *testing.T) {
 			suiteCtx, cancel := context.WithTimeout(context.Background(), suiteTimeout)
@@ -478,8 +535,11 @@ func logSuiteResults(t *testing.T, suiteName string, results *TestResults, expec
 		t.Logf("  %-4s %-30s %-8s %s", "---", "----", "------", "--------")
 		for i, test := range results.Tests {
 			emoji := "✅"
-			if test.Status == "fail" {
+			switch test.Status {
+			case "fail":
 				emoji = "❌"
+			case "skip":
+				emoji = "⏭️"
 			}
 			dur := test.Duration
 			if dur == "" {

@@ -142,6 +142,31 @@ func switchTarget(p Phase) Direction {
 	}
 }
 
+// CopyRecoveryTable identifies one table that needs a fresh initial copy.
+type CopyRecoveryTable struct {
+	Name string `json:"name"`
+	OID  int64  `json:"oid"`
+}
+
+const (
+	// CopyRecoveryDetach removes the affected tables before their rows are cleared.
+	CopyRecoveryDetach = "detach"
+	// CopyRecoveryAttach restores the original publication after truncation.
+	CopyRecoveryAttach = "attach"
+	// CopyRecoveryWait waits for the restored tables to reach READY.
+	CopyRecoveryWait = "wait"
+)
+
+// CopyRecovery records repair intent before the subscription changes.
+// SubscriptionOID and SystemID bind it to the original target subscription.
+// A coordinator must never truncate tables in the attach or wait stages.
+type CopyRecovery struct {
+	Stage           string              `json:"stage"`
+	SubscriptionOID int64               `json:"subscription_oid"`
+	SystemID        string              `json:"system_id"`
+	Tables          []CopyRecoveryTable `json:"tables"`
+}
+
 // Migration is the persisted (coordinator-owned) state of one migration — the
 // intent, inputs, and history. Live copy/stream status (relation counts, lag,
 // caught-up) is NOT stored here; it is derived from pg_subscription_rel and
@@ -248,6 +273,10 @@ type Migration struct {
 
 	LastError string
 
+	// CopyRecovery blocks normal migration advancement until the original table
+	// set is ready. It remains present while a primary resumes an interrupted repair.
+	CopyRecovery *CopyRecovery
+
 	// ReverseLinkError is set when ensureReverseExportLink finds the EXPORT
 	// reverse link unusable (missing, still temporary, or invalidated slot), or
 	// by Coordinator.ReseedReverseLink itself as a pending marker while a
@@ -272,6 +301,12 @@ func (m *Migration) PublicationName() string { return "mt_pub_" + strconv.Format
 
 // SubscriptionName is the subscription object name for a migration.
 func (m *Migration) SubscriptionName() string { return "mt_sub_" + strconv.FormatInt(m.ID, 10) }
+
+// FailbackApplyRoleName is the role that owns the EXPORT reverse subscription
+// on a source older than PostgreSQL 16 (see EnsureFailbackApplyRole).
+func (m *Migration) FailbackApplyRoleName() string {
+	return "mt_failback_" + strconv.FormatInt(m.ID, 10)
+}
 
 // quiesceRolesToRestoreConnect narrows QuiesceRoles down to the roles
 // GrantConnect should actually re-grant: those QuiesceRolesHadConnect
@@ -339,6 +374,7 @@ var migrationUpgradeColumns = []tableschema.Column{
 	{Name: "quiesce_applied", Type: "BOOLEAN NOT NULL DEFAULT false"},
 	{Name: "quiesce_role_conn_limits", Type: "TEXT NOT NULL DEFAULT '{}'"},
 	{Name: "quiesce_roles_had_connect", Type: "TEXT NOT NULL DEFAULT '{}'"},
+	{Name: "copy_recovery", Type: "JSONB NULL"},
 }
 
 // AddConnectionForeignKeySQL adds the foreign key from migration.connection_id
@@ -360,12 +396,18 @@ BEGIN
 		  AND conrelid = to_regclass('multigres.migration')
 		  AND confrelid = to_regclass('multigres.connections')
 	) THEN
-		ALTER TABLE multigres.migration
-			ADD CONSTRAINT migration_connections_fkey FOREIGN KEY (connection_id)
-			REFERENCES multigres.connections (connection_id) NOT VALID;
+		` + ConnectionForeignKeySQL + `;
 	END IF;
 END
 $fk$`
+
+// ConnectionForeignKeySQL is the statement AddConnectionForeignKeySQL runs
+// where the constraint is missing. It is a constant of its own so that the
+// catalog shard's declared schema (shardDeclaration in the manager package)
+// declares the constraint with the statement that creates it.
+const ConnectionForeignKeySQL = `ALTER TABLE multigres.migration
+			ADD CONSTRAINT migration_connections_fkey FOREIGN KEY (connection_id)
+			REFERENCES multigres.connections (connection_id) NOT VALID`
 
 // MigrationNameUniqueIndexSQL enforces per-database uniqueness of the optional
 // migration name. It is a partial unique index so multiple unnamed (NULL)

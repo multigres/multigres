@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -62,11 +61,16 @@ import (
 //     by mutating a backend, which would diverge from the gateway map.
 //   - Gateway-managed variables, SET LOCAL, and SET TRANSACTION are handled
 //     by their dedicated paths below.
+//
+// target is where the statements that reach a backend are sent: the only
+// shard of the home tablegroup, where session state lives
+// (Planner.fallbackTarget).
 func (p *Planner) planVariableSetStmt(
 	sql string,
 	stmt *ast.VariableSetStmt,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	target routeTarget,
 ) (*engine.Plan, error) {
 	// multigres.unsafe_connection (and its deprecated alias
 	// multigres.direct_connection) is a gateway control, not a backend GUC: a
@@ -84,7 +88,7 @@ func (p *Planner) planVariableSetStmt(
 	if isTransactionOnlyVariable(stmt.Name) {
 		p.logger.Debug("transaction-only variable detected, passing through",
 			"kind", stmt.Kind, "variable", stmt.Name)
-		return p.planDefault(sql, stmt, conn, PlanOptions{})
+		return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 	}
 
 	// Gateway-managed variables are handled locally without routing to PostgreSQL,
@@ -96,7 +100,7 @@ func (p *Planner) planVariableSetStmt(
 	if isGatewayManagedVariable(stmt.Name) {
 		value := ""
 		if stmt.Kind == ast.VAR_SET_VALUE {
-			value = extractVariableValue(stmt.Args)
+			value = engine.FlattenSetArgs(stmt.Name, stmt.Args)
 		}
 		primitive, err := p.planGatewayManagedVariable(sql, stmt, value)
 		if err != nil {
@@ -112,7 +116,15 @@ func (p *Planner) planVariableSetStmt(
 	if stmt.IsLocal {
 		p.logger.Debug("SET LOCAL detected, passing through",
 			"variable", stmt.Name)
-		return p.planDefault(sql, stmt, conn, PlanOptions{})
+		// The gateway does not track the value, so from here to the end of
+		// the transaction it does not know the search_path unqualified table
+		// names resolve with (see EffectiveSearchPath). Marked at plan time:
+		// VariableSetStmt is never cached, and marking a statement that then
+		// fails only makes name resolution more careful.
+		if state != nil && conn != nil && conn.IsInTransaction() && strings.EqualFold(stmt.Name, "search_path") {
+			state.MarkSearchPathSetLocally()
+		}
+		return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 	}
 
 	// SET var TO DEFAULT is equivalent to RESET var in PostgreSQL
@@ -131,7 +143,7 @@ func (p *Planner) planVariableSetStmt(
 		}
 	}
 
-	pinned := sessionPinned(conn, state, p.defaultTableGroup, constants.DefaultShard)
+	pinned := sessionPinned(conn, state, target.tableGroup, target.shard)
 
 	switch stmt.Kind {
 	case ast.VAR_SET_VALUE:
@@ -142,7 +154,7 @@ func (p *Planner) planVariableSetStmt(
 		// avoids assigning a REPEATABLE READ/SERIALIZABLE snapshot before the
 		// transaction's first real query.
 		if pinned {
-			route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt)
+			route := engine.NewRoute(target.tableGroup, target.shard, sql, stmt)
 			track := engine.NewApplySessionStateSilent(sql, stmt)
 			plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{route, track}))
 			p.logger.Debug("created route-then-track SET plan on pinned session",
@@ -159,8 +171,8 @@ func (p *Planner) planVariableSetStmt(
 		// child's error, so a rejected SET never reaches the tracker. On success
 		// the trailing ApplySessionState records the setting for pool-rotation
 		// replay and emits CommandComplete("SET").
-		value := extractVariableValue(stmt.Args)
-		validate := engine.NewValidateSetting(p.defaultTableGroup, constants.DefaultShard, stmt.Name, value, sql)
+		value := engine.FlattenSetArgs(stmt.Name, stmt.Args)
+		validate := engine.NewValidateSetting(target.tableGroup, target.shard, stmt.Name, value, sql)
 		track := engine.NewApplySessionState(sql, stmt)
 		plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{validate, track}))
 		p.logger.Debug("created validate-then-track SET plan",
@@ -192,7 +204,7 @@ func (p *Planner) planVariableSetStmt(
 
 			if stmt.Kind == ast.VAR_RESET {
 				if restoreSQL, ok := startupRestoreStatement(startup, stmt.Name); ok {
-					restore := engine.NewSilentRoute(p.defaultTableGroup, constants.DefaultShard, restoreSQL)
+					restore := engine.NewSilentRoute(target.tableGroup, target.shard, restoreSQL)
 					track := engine.NewApplySessionState(sql, trackStmt)
 					plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{restore, track}))
 					p.logger.Debug("created startup-restore RESET plan on pinned session",
@@ -210,9 +222,9 @@ func (p *Planner) planVariableSetStmt(
 				// RESET tag, so a failing restore surfaces as a bare error —
 				// the raw statement's own tag must not reach the client
 				// before the reconciliation it depends on has succeeded.
-				children := []engine.Primitive{engine.NewSilentRoute(p.defaultTableGroup, constants.DefaultShard, sql)}
+				children := []engine.Primitive{engine.NewSilentRoute(target.tableGroup, target.shard, sql)}
 				for _, restoreSQL := range restores {
-					children = append(children, engine.NewSilentRoute(p.defaultTableGroup, constants.DefaultShard, restoreSQL))
+					children = append(children, engine.NewSilentRoute(target.tableGroup, target.shard, restoreSQL))
 				}
 				children = append(children, engine.NewApplySessionState(sql, stmt))
 				plan := engine.NewPlan(sql, engine.NewSequence(children))
@@ -221,7 +233,7 @@ func (p *Planner) planVariableSetStmt(
 				return plan, nil
 			}
 
-			route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt)
+			route := engine.NewRoute(target.tableGroup, target.shard, sql, stmt)
 			track := engine.NewApplySessionStateSilent(sql, stmt)
 			plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{route, track}))
 			p.logger.Debug("created route-then-track RESET plan on pinned session",
@@ -234,7 +246,7 @@ func (p *Planner) planVariableSetStmt(
 		// RESET and reverts instantly), then drop the map entry and emit
 		// CommandComplete("RESET"). No backend session state is touched.
 		if stmt.Kind == ast.VAR_RESET {
-			validate := engine.NewValidateSettingReset(p.defaultTableGroup, constants.DefaultShard, stmt.Name, sql)
+			validate := engine.NewValidateSettingReset(target.tableGroup, target.shard, stmt.Name, sql)
 			// trackStmt (pre-normalization) so SET x TO DEFAULT completes as
 			// "SET" — matching PostgreSQL and the pinned paths, which route the
 			// original SQL or hand the tracker the original kind.
@@ -255,7 +267,7 @@ func (p *Planner) planVariableSetStmt(
 		// behind, so it passes through to the backend untracked.
 		if stmt.Name == "TRANSACTION" {
 			p.logger.Debug("passing SET TRANSACTION through to PostgreSQL")
-			return p.planDefault(sql, stmt, conn, PlanOptions{})
+			return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 		}
 		// SET SESSION CHARACTERISTICS AS TRANSACTION <mode> sets a session-level
 		// default_transaction_* GUC. Translate it to the equivalent SET and
@@ -264,7 +276,7 @@ func (p *Planner) planVariableSetStmt(
 		if err != nil {
 			return nil, err
 		}
-		return p.planVariableSetStmt(sql, translated, conn, state)
+		return p.planVariableSetStmt(sql, translated, conn, state, target)
 
 	case ast.VAR_SET_CURRENT:
 		// SET var FROM CURRENT resolves its value inside the backend; the
@@ -292,8 +304,11 @@ func (p *Planner) planVariableSetStmt(
 // Known gap, not closed here: with a reservation on a DIFFERENT shard, a
 // tracked map change has no propagation path onto that pinned backend — the
 // per-statement re-apply that used to carry it is gone. Multi-shard session
-// settings need their own design; today every plan routes to the default
-// tablegroup/shard, so the situation is unreachable.
+// settings need their own design. Outside a transaction a session holds a
+// reservation only on the home tablegroup, where session state lives (see
+// boundToTarget), so the situation is reachable only on an unsafe connection,
+// which reserves a backend on every shard it reaches. Inside a transaction a
+// SET runs on the transaction's shard (see ScatterConn's transactionTarget).
 func sessionPinned(conn *server.Conn, state *handler.MultigatewayConnectionState, tableGroup, shard string) bool {
 	return engine.SessionPinned(conn, state, tableGroup, shard)
 }
@@ -375,7 +390,7 @@ func (p *Planner) planUnsafeConnectionSet(sql string, stmt *ast.VariableSetStmt)
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSFeatureNotSupported,
 			stmt.Name+" cannot be reset once set", "")
 	}
-	on, valid := sqltypes.ParseBool(extractVariableValue(stmt.Args))
+	on, valid := sqltypes.ParseBool(engine.FlattenSetArgs(stmt.Name, stmt.Args))
 	if !valid {
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSInvalidParameterValue,
 			"parameter "+stmt.Name+" requires a Boolean value", "")
@@ -429,54 +444,6 @@ func (p *Planner) planGatewayManagedVariable(
 	default:
 		return nil, mterrors.NewPgError("ERROR", mterrors.PgSSSyntaxError,
 			fmt.Sprintf("unsupported operation for parameter %q", name), "")
-	}
-}
-
-// extractVariableValue converts AST NodeList arguments to a string value.
-// Handles: single values, multiple values, integers, strings, etc.
-func extractVariableValue(args *ast.NodeList) string {
-	if args == nil || args.Len() == 0 {
-		return ""
-	}
-
-	// Handle multiple args (e.g., search_path = 'schema1', 'schema2')
-	var values []string
-	for _, arg := range args.Items {
-		switch v := arg.(type) {
-		case *ast.A_Const:
-			// A_Const wraps the actual value - unwrap it
-			values = append(values, extractConstValue(v))
-		case *ast.String:
-			// Direct String literal - SVal is already unquoted
-			values = append(values, v.SVal)
-		case *ast.Integer:
-			// Direct Integer literal
-			values = append(values, strconv.Itoa(v.IVal))
-		default:
-			// For complex types, use SqlString() as fallback
-			values = append(values, arg.SqlString())
-		}
-	}
-
-	// Join multiple values with ", " (PostgreSQL format)
-	return strings.Join(values, ", ")
-}
-
-// extractConstValue extracts string value from A_Const node.
-func extractConstValue(aConst *ast.A_Const) string {
-	if aConst == nil || aConst.Val == nil {
-		return ""
-	}
-
-	switch val := aConst.Val.(type) {
-	case *ast.String:
-		return val.SVal
-	case *ast.Integer:
-		return strconv.Itoa(val.IVal)
-	case *ast.Float:
-		return val.FVal
-	default:
-		return aConst.SqlString()
 	}
 }
 

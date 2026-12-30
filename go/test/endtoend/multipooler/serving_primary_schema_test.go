@@ -25,10 +25,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiadminpb "github.com/multigres/multigres/go/pb/multiadmin"
+	multipoolermanagerpb "github.com/multigres/multigres/go/pb/multipoolermanager"
 	mdpb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -42,14 +45,22 @@ import (
 // column, which an older binary did not have either.
 
 // olderCatalogSQL turns the current catalog into one an older binary would
-// have left: no routing_rule, admission_fence or admission_fence_ack table
-// (nothing else references them), and no definition_hash.
-const olderCatalogSQL = `DROP TABLE multigres.admission_fence_ack, multigres.admission_fence, multigres.routing_rule;
+// have left: no admission_fence or admission_fence_ack table (nothing else
+// references them), and no definition_hash.
+const olderCatalogSQL = `DROP TABLE multigres.admission_fence_ack, multigres.admission_fence;
 ALTER TABLE multigres.catalog_state DROP COLUMN IF EXISTS definition_hash`
 
-// newServingPrimarySetup starts a catalog shard with a gateway, multiorch and
-// multiadmin, so a test can switch its primary and send application traffic.
+// newServingPrimarySetup starts a catalog shard of two poolers with a gateway,
+// multiorch and multiadmin, so a test can switch its primary and send
+// application traffic.
 func newServingPrimarySetup(t *testing.T) *shardsetup.ShardSetup {
+	t.Helper()
+	return newCatalogShardSetup(t, 2)
+}
+
+// newCatalogShardSetup is newServingPrimarySetup with the given number of
+// poolers.
+func newCatalogShardSetup(t *testing.T, poolers int) *shardsetup.ShardSetup {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("Skipping end-to-end tests in short mode")
@@ -58,7 +69,7 @@ func newServingPrimarySetup(t *testing.T) *shardsetup.ShardSetup {
 		t.Skip("skipping: PostgreSQL binaries not found")
 	}
 	setup, cleanup := shardsetup.NewIsolated(t,
-		shardsetup.WithMultipoolerCount(2),
+		shardsetup.WithMultipoolerCount(poolers),
 		shardsetup.WithMultiorchCount(1),
 		shardsetup.WithMultigateway(),
 		shardsetup.WithMultiadmin(),
@@ -97,8 +108,7 @@ func requestSwitchPrimary(ctx context.Context, t *testing.T, setup *shardsetup.S
 // olderCatalogSQL drops.
 func catalogTablesExist(db *sql.DB) bool {
 	var exist bool
-	err := db.QueryRow(`SELECT to_regclass('multigres.routing_rule') IS NOT NULL
-		AND to_regclass('multigres.admission_fence') IS NOT NULL
+	err := db.QueryRow(`SELECT to_regclass('multigres.admission_fence') IS NOT NULL
 		AND to_regclass('multigres.admission_fence_ack') IS NOT NULL`).Scan(&exist)
 	return err == nil && exist
 }
@@ -134,14 +144,30 @@ func requireServingWithCurrentCatalog(t *testing.T, inst *shardsetup.Multipooler
 		"the new primary should recreate the catalog tables before serving")
 	waitForCatalogDefinition(t, db, "the new primary should record its definition hash")
 
-	rc := newRoutingClients(t, inst.Multipooler.GrpcPort)
-	require.Eventually(t, func() bool {
-		_, err := rc.manager.GetRoutingSnapshot(t.Context(), &mdpb.GetRoutingSnapshotRequest{})
-		return err == nil
-	}, utils.ScaleTimeout(30*time.Second), 200*time.Millisecond, "the new primary should serve its routing snapshot")
+	conn, err := grpc.NewClient(fmt.Sprintf("localhost:%d", inst.Multipooler.GrpcPort), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Eventually(t, func() bool { return readShardingCatalog(t.Context(), conn) == nil },
+		utils.ScaleTimeout(30*time.Second), 200*time.Millisecond, "the new primary should serve its sharding catalog")
 
 	require.Eventually(t, func() bool { return gatewayWrite(t.Context(), gw, 5*time.Second) == nil },
 		utils.ScaleTimeout(60*time.Second), 500*time.Millisecond, "the gateway should route writes to the new primary")
+}
+
+// getRoutingSnapshotMethod is the name GetShardingCatalog was served under
+// before it was renamed. A pooler on the baseline binaries of upgrade mode
+// may still serve only this name; its request and response are the same on
+// the wire.
+const getRoutingSnapshotMethod = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+
+// readShardingCatalog reads the sharding catalog from the pooler at conn,
+// under the RPC's old name when the pooler does not know the new one.
+func readShardingCatalog(ctx context.Context, conn *grpc.ClientConn) error {
+	_, err := multipoolermanagerpb.NewMultipoolerManagerClient(conn).GetShardingCatalog(ctx, &mdpb.GetShardingCatalogRequest{})
+	if status.Code(err) != codes.Unimplemented {
+		return err
+	}
+	return conn.Invoke(ctx, getRoutingSnapshotMethod, &mdpb.GetShardingCatalogRequest{}, &mdpb.GetShardingCatalogResponse{})
 }
 
 // TestServingPrimarySchema_UpgradeViaSwitchover is the rolling upgrade: the

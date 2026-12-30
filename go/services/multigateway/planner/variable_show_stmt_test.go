@@ -45,7 +45,7 @@ func TestPlanVariableShowStmt_QuotedGatewayManagedName(t *testing.T) {
 	// Quoted identifier preserves case; the parser does not lowercase it.
 	stmt := &ast.VariableShowStmt{Name: "Statement_Timeout"}
 
-	plan, err := p.planVariableShowStmt(`SHOW "Statement_Timeout"`, stmt, testConn.Conn)
+	plan, err := p.planVariableShowStmt(`SHOW "Statement_Timeout"`, stmt, testConn.Conn, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -86,7 +86,7 @@ func TestPlanVariableShowStmt_MultigresServerVersion(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stmt := &ast.VariableShowStmt{Name: name}
 
-			plan, err := p.planVariableShowStmt("SHOW "+name, stmt, testConn.Conn)
+			plan, err := p.planVariableShowStmt("SHOW "+name, stmt, testConn.Conn, p.noCatalogTarget())
 			require.NoError(t, err)
 			require.NotNil(t, plan)
 

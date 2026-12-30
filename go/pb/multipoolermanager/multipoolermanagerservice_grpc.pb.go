@@ -46,8 +46,6 @@ const (
 	MultipoolerManager_ResignLeadership_FullMethodName           = "/multipoolermanager.MultipoolerManager/ResignLeadership"
 	MultipoolerManager_SetPostgresRestartsEnabled_FullMethodName = "/multipoolermanager.MultipoolerManager/SetPostgresRestartsEnabled"
 	MultipoolerManager_ReconcileFollowers_FullMethodName         = "/multipoolermanager.MultipoolerManager/ReconcileFollowers"
-	MultipoolerManager_SetRoutingRules_FullMethodName            = "/multipoolermanager.MultipoolerManager/SetRoutingRules"
-	MultipoolerManager_DeleteRoutingRules_FullMethodName         = "/multipoolermanager.MultipoolerManager/DeleteRoutingRules"
 	MultipoolerManager_FenceScopes_FullMethodName                = "/multipoolermanager.MultipoolerManager/FenceScopes"
 	MultipoolerManager_UnfenceScopes_FullMethodName              = "/multipoolermanager.MultipoolerManager/UnfenceScopes"
 	MultipoolerManager_RefreshCatalog_FullMethodName             = "/multipoolermanager.MultipoolerManager/RefreshCatalog"
@@ -60,7 +58,7 @@ const (
 	MultipoolerManager_DropTableGroup_FullMethodName             = "/multipoolermanager.MultipoolerManager/DropTableGroup"
 	MultipoolerManager_DropForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
 	MultipoolerManager_ListTableGroups_FullMethodName            = "/multipoolermanager.MultipoolerManager/ListTableGroups"
-	MultipoolerManager_GetRoutingSnapshot_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetRoutingSnapshot"
+	MultipoolerManager_GetShardingCatalog_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetShardingCatalog"
 	MultipoolerManager_GetSchemaCatalog_FullMethodName           = "/multipoolermanager.MultipoolerManager/GetSchemaCatalog"
 	MultipoolerManager_ManagerHealthStream_FullMethodName        = "/multipoolermanager.MultipoolerManager/ManagerHealthStream"
 )
@@ -117,21 +115,6 @@ type MultipoolerManagerClient interface {
 	// can stream); it does NOT touch synchronized_standby_slots — a follower is
 	// added there only once it is streaming and caught up, via the cohort path.
 	ReconcileFollowers(ctx context.Context, in *multipoolermanagerdata.ReconcileFollowersRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.ReconcileFollowersResponse, error)
-	// SetRoutingRules replaces every routing rule of an operation and advances
-	// the database's routing version, in one catalog write. A change that is
-	// already in effect returns the current version and writes nothing.
-	// Served only by the primary of the default tablegroup, which holds the
-	// catalog; any other pooler returns UNAVAILABLE, and the caller rediscovers
-	// the primary and retries. A stale expected_routing_version or a change the
-	// catalog does not allow returns FAILED_PRECONDITION.
-	//
-	// Every rule the change inserts or removes needs a FENCED admission fence
-	// of the same operation on both sides (see FenceScopes); a missing fence
-	// returns FAILED_PRECONDITION. A change already in effect needs none.
-	SetRoutingRules(ctx context.Context, in *multipoolermanagerdata.SetRoutingRulesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.SetRoutingRulesResponse, error)
-	// DeleteRoutingRules deletes every routing rule of an operation, with the
-	// same rules as SetRoutingRules.
-	DeleteRoutingRules(ctx context.Context, in *multipoolermanagerdata.DeleteRoutingRulesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DeleteRoutingRulesResponse, error)
 	// FenceScopes fences an operation's scopes (whole tablegroups or shards)
 	// and returns once every shard in them is drained. It runs in three steps,
 	// holding no catalog lock between them:
@@ -155,12 +138,12 @@ type MultipoolerManagerClient interface {
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
-	// Validation is done in step 1 and is that of SetRoutingRules: a malformed
-	// list (empty, or with two overlapping scopes) or drain_timeout returns
-	// INVALID_ARGUMENT; a stale expected_routing_version, a finished operation,
-	// a tablegroup being dropped, or a fence of another unfinished operation
-	// on an overlapping scope (a whole-tablegroup fence overlaps every shard
-	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
+	// Validation is done in step 1: a malformed list (empty, or with two
+	// overlapping scopes) or drain_timeout returns INVALID_ARGUMENT; a stale
+	// expected_routing_version, a finished operation, a tablegroup being
+	// dropped, or a fence of another unfinished operation on an overlapping
+	// scope (a whole-tablegroup fence overlaps every shard fence of the
+	// tablegroup) returns FAILED_PRECONDITION. A call whose every
 	// scope is already FENCED returns the current version and writes nothing,
 	// whatever its expected_routing_version; one whose scopes are all held,
 	// some still FENCING, resumes at step 2 from the acks already recorded,
@@ -206,9 +189,10 @@ type MultipoolerManagerClient interface {
 	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(ctx context.Context, in *multipoolermanagerdata.UnfenceScopesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.UnfenceScopesResponse, error)
 	// RefreshCatalog makes this pooler read its database's catalog snapshot
-	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+	// from the catalog primary (GetShardingCatalog; the catalog primary reads
 	// its own catalog) and apply what it holds for the pooler: the admission
-	// fences on its scope (its whole tablegroup, or its shard). A catalog
+	// fences on its scope (its whole tablegroup, or its shard), and the
+	// plan_epoch, below which it refuses new requests with MTF03. A catalog
 	// writer calls it on the poolers that must see its change before it relies
 	// on it. Served by every pooler, managed or unmanaged.
 	//
@@ -279,7 +263,10 @@ type MultipoolerManagerClient interface {
 	// the tablegroup up through ListTableGroups, and the completion loop on the
 	// catalog primary marks everything active once every shard has a serving
 	// primary registered in topology. Idempotent on the name: a repeat while the
-	// tablegroup is still creating returns the existing operation.
+	// tablegroup is still creating returns the existing operation. A new
+	// tablegroup is refused with FAILED_PRECONDITION while an import (a
+	// migration from a foreign tablegroup) is unfinished, since an import copies
+	// the source's schemas into the default tablegroup only.
 	CreateTableGroup(ctx context.Context, in *multipoolermanagerdata.CreateTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.CreateTableGroupResponse, error)
 	// CreateForeignTableGroup records the intent to create a foreign
 	// tablegroup, served by the external PostgreSQL a connection names: the
@@ -313,14 +300,14 @@ type MultipoolerManagerClient interface {
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
 	// missing tablegroup is never a removal signal.
 	ListTableGroups(ctx context.Context, in *multipoolermanagerdata.ListTableGroupsRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.ListTableGroupsResponse, error)
-	// GetRoutingSnapshot returns the whole sharding catalog, every tablegroup
+	// GetShardingCatalog returns the whole sharding catalog, every tablegroup
 	// state included, read in one transaction, or a note that the caller's copy
 	// at since_version is still current. Gateways keep the result cached and
 	// call it again when the health stream reports a newer routing_version.
 	// A pooler of the catalog shard that is not its elected primary answers
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
-	GetRoutingSnapshot(ctx context.Context, in *multipoolermanagerdata.GetRoutingSnapshotRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error)
+	GetShardingCatalog(ctx context.Context, in *multipoolermanagerdata.GetShardingCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetShardingCatalogResponse, error)
 	// GetSchemaCatalog returns the user schema of this pooler's database: every
 	// relation the schema token covers, with its columns, indexes and
 	// constraints, together with the schema token of the same read. Gateways
@@ -483,26 +470,6 @@ func (c *multipoolerManagerClient) ReconcileFollowers(ctx context.Context, in *m
 	return out, nil
 }
 
-func (c *multipoolerManagerClient) SetRoutingRules(ctx context.Context, in *multipoolermanagerdata.SetRoutingRulesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.SetRoutingRulesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(multipoolermanagerdata.SetRoutingRulesResponse)
-	err := c.cc.Invoke(ctx, MultipoolerManager_SetRoutingRules_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *multipoolerManagerClient) DeleteRoutingRules(ctx context.Context, in *multipoolermanagerdata.DeleteRoutingRulesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DeleteRoutingRulesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(multipoolermanagerdata.DeleteRoutingRulesResponse)
-	err := c.cc.Invoke(ctx, MultipoolerManager_DeleteRoutingRules_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *multipoolerManagerClient) FenceScopes(ctx context.Context, in *multipoolermanagerdata.FenceScopesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.FenceScopesResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.FenceScopesResponse)
@@ -623,10 +590,10 @@ func (c *multipoolerManagerClient) ListTableGroups(ctx context.Context, in *mult
 	return out, nil
 }
 
-func (c *multipoolerManagerClient) GetRoutingSnapshot(ctx context.Context, in *multipoolermanagerdata.GetRoutingSnapshotRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error) {
+func (c *multipoolerManagerClient) GetShardingCatalog(ctx context.Context, in *multipoolermanagerdata.GetShardingCatalogRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.GetShardingCatalogResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(multipoolermanagerdata.GetRoutingSnapshotResponse)
-	err := c.cc.Invoke(ctx, MultipoolerManager_GetRoutingSnapshot_FullMethodName, in, out, cOpts...)
+	out := new(multipoolermanagerdata.GetShardingCatalogResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_GetShardingCatalog_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -708,21 +675,6 @@ type MultipoolerManagerServer interface {
 	// can stream); it does NOT touch synchronized_standby_slots — a follower is
 	// added there only once it is streaming and caught up, via the cohort path.
 	ReconcileFollowers(context.Context, *multipoolermanagerdata.ReconcileFollowersRequest) (*multipoolermanagerdata.ReconcileFollowersResponse, error)
-	// SetRoutingRules replaces every routing rule of an operation and advances
-	// the database's routing version, in one catalog write. A change that is
-	// already in effect returns the current version and writes nothing.
-	// Served only by the primary of the default tablegroup, which holds the
-	// catalog; any other pooler returns UNAVAILABLE, and the caller rediscovers
-	// the primary and retries. A stale expected_routing_version or a change the
-	// catalog does not allow returns FAILED_PRECONDITION.
-	//
-	// Every rule the change inserts or removes needs a FENCED admission fence
-	// of the same operation on both sides (see FenceScopes); a missing fence
-	// returns FAILED_PRECONDITION. A change already in effect needs none.
-	SetRoutingRules(context.Context, *multipoolermanagerdata.SetRoutingRulesRequest) (*multipoolermanagerdata.SetRoutingRulesResponse, error)
-	// DeleteRoutingRules deletes every routing rule of an operation, with the
-	// same rules as SetRoutingRules.
-	DeleteRoutingRules(context.Context, *multipoolermanagerdata.DeleteRoutingRulesRequest) (*multipoolermanagerdata.DeleteRoutingRulesResponse, error)
 	// FenceScopes fences an operation's scopes (whole tablegroups or shards)
 	// and returns once every shard in them is drained. It runs in three steps,
 	// holding no catalog lock between them:
@@ -746,12 +698,12 @@ type MultipoolerManagerServer interface {
 	//  3. One catalog write moves every fence of the call to FENCED, at one new
 	//     routing version, which the call returns.
 	//
-	// Validation is done in step 1 and is that of SetRoutingRules: a malformed
-	// list (empty, or with two overlapping scopes) or drain_timeout returns
-	// INVALID_ARGUMENT; a stale expected_routing_version, a finished operation,
-	// a tablegroup being dropped, or a fence of another unfinished operation
-	// on an overlapping scope (a whole-tablegroup fence overlaps every shard
-	// fence of the tablegroup) returns FAILED_PRECONDITION. A call whose every
+	// Validation is done in step 1: a malformed list (empty, or with two
+	// overlapping scopes) or drain_timeout returns INVALID_ARGUMENT; a stale
+	// expected_routing_version, a finished operation, a tablegroup being
+	// dropped, or a fence of another unfinished operation on an overlapping
+	// scope (a whole-tablegroup fence overlaps every shard fence of the
+	// tablegroup) returns FAILED_PRECONDITION. A call whose every
 	// scope is already FENCED returns the current version and writes nothing,
 	// whatever its expected_routing_version; one whose scopes are all held,
 	// some still FENCING, resumes at step 2 from the acks already recorded,
@@ -797,9 +749,10 @@ type MultipoolerManagerServer interface {
 	// primary that misses it stays closed until its next periodic re-read.
 	UnfenceScopes(context.Context, *multipoolermanagerdata.UnfenceScopesRequest) (*multipoolermanagerdata.UnfenceScopesResponse, error)
 	// RefreshCatalog makes this pooler read its database's catalog snapshot
-	// from the catalog primary (GetRoutingSnapshot; the catalog primary reads
+	// from the catalog primary (GetShardingCatalog; the catalog primary reads
 	// its own catalog) and apply what it holds for the pooler: the admission
-	// fences on its scope (its whole tablegroup, or its shard). A catalog
+	// fences on its scope (its whole tablegroup, or its shard), and the
+	// plan_epoch, below which it refuses new requests with MTF03. A catalog
 	// writer calls it on the poolers that must see its change before it relies
 	// on it. Served by every pooler, managed or unmanaged.
 	//
@@ -870,7 +823,10 @@ type MultipoolerManagerServer interface {
 	// the tablegroup up through ListTableGroups, and the completion loop on the
 	// catalog primary marks everything active once every shard has a serving
 	// primary registered in topology. Idempotent on the name: a repeat while the
-	// tablegroup is still creating returns the existing operation.
+	// tablegroup is still creating returns the existing operation. A new
+	// tablegroup is refused with FAILED_PRECONDITION while an import (a
+	// migration from a foreign tablegroup) is unfinished, since an import copies
+	// the source's schemas into the default tablegroup only.
 	CreateTableGroup(context.Context, *multipoolermanagerdata.CreateTableGroupRequest) (*multipoolermanagerdata.CreateTableGroupResponse, error)
 	// CreateForeignTableGroup records the intent to create a foreign
 	// tablegroup, served by the external PostgreSQL a connection names: the
@@ -904,14 +860,14 @@ type MultipoolerManagerServer interface {
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
 	// missing tablegroup is never a removal signal.
 	ListTableGroups(context.Context, *multipoolermanagerdata.ListTableGroupsRequest) (*multipoolermanagerdata.ListTableGroupsResponse, error)
-	// GetRoutingSnapshot returns the whole sharding catalog, every tablegroup
+	// GetShardingCatalog returns the whole sharding catalog, every tablegroup
 	// state included, read in one transaction, or a note that the caller's copy
 	// at since_version is still current. Gateways keep the result cached and
 	// call it again when the health stream reports a newer routing_version.
 	// A pooler of the catalog shard that is not its elected primary answers
 	// UNAVAILABLE, for the caller to find the primary and ask again; a pooler
 	// off the catalog shard answers FAILED_PRECONDITION.
-	GetRoutingSnapshot(context.Context, *multipoolermanagerdata.GetRoutingSnapshotRequest) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error)
+	GetShardingCatalog(context.Context, *multipoolermanagerdata.GetShardingCatalogRequest) (*multipoolermanagerdata.GetShardingCatalogResponse, error)
 	// GetSchemaCatalog returns the user schema of this pooler's database: every
 	// relation the schema token covers, with its columns, indexes and
 	// constraints, together with the schema token of the same read. Gateways
@@ -990,12 +946,6 @@ func (UnimplementedMultipoolerManagerServer) SetPostgresRestartsEnabled(context.
 func (UnimplementedMultipoolerManagerServer) ReconcileFollowers(context.Context, *multipoolermanagerdata.ReconcileFollowersRequest) (*multipoolermanagerdata.ReconcileFollowersResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ReconcileFollowers not implemented")
 }
-func (UnimplementedMultipoolerManagerServer) SetRoutingRules(context.Context, *multipoolermanagerdata.SetRoutingRulesRequest) (*multipoolermanagerdata.SetRoutingRulesResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method SetRoutingRules not implemented")
-}
-func (UnimplementedMultipoolerManagerServer) DeleteRoutingRules(context.Context, *multipoolermanagerdata.DeleteRoutingRulesRequest) (*multipoolermanagerdata.DeleteRoutingRulesResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method DeleteRoutingRules not implemented")
-}
 func (UnimplementedMultipoolerManagerServer) FenceScopes(context.Context, *multipoolermanagerdata.FenceScopesRequest) (*multipoolermanagerdata.FenceScopesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method FenceScopes not implemented")
 }
@@ -1032,8 +982,8 @@ func (UnimplementedMultipoolerManagerServer) DropForeignTableGroup(context.Conte
 func (UnimplementedMultipoolerManagerServer) ListTableGroups(context.Context, *multipoolermanagerdata.ListTableGroupsRequest) (*multipoolermanagerdata.ListTableGroupsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListTableGroups not implemented")
 }
-func (UnimplementedMultipoolerManagerServer) GetRoutingSnapshot(context.Context, *multipoolermanagerdata.GetRoutingSnapshotRequest) (*multipoolermanagerdata.GetRoutingSnapshotResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method GetRoutingSnapshot not implemented")
+func (UnimplementedMultipoolerManagerServer) GetShardingCatalog(context.Context, *multipoolermanagerdata.GetShardingCatalogRequest) (*multipoolermanagerdata.GetShardingCatalogResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetShardingCatalog not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) GetSchemaCatalog(context.Context, *multipoolermanagerdata.GetSchemaCatalogRequest) (*multipoolermanagerdata.GetSchemaCatalogResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetSchemaCatalog not implemented")
@@ -1278,42 +1228,6 @@ func _MultipoolerManager_ReconcileFollowers_Handler(srv interface{}, ctx context
 	return interceptor(ctx, in, info, handler)
 }
 
-func _MultipoolerManager_SetRoutingRules_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(multipoolermanagerdata.SetRoutingRulesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(MultipoolerManagerServer).SetRoutingRules(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: MultipoolerManager_SetRoutingRules_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(MultipoolerManagerServer).SetRoutingRules(ctx, req.(*multipoolermanagerdata.SetRoutingRulesRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _MultipoolerManager_DeleteRoutingRules_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(multipoolermanagerdata.DeleteRoutingRulesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(MultipoolerManagerServer).DeleteRoutingRules(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: MultipoolerManager_DeleteRoutingRules_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(MultipoolerManagerServer).DeleteRoutingRules(ctx, req.(*multipoolermanagerdata.DeleteRoutingRulesRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _MultipoolerManager_FenceScopes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(multipoolermanagerdata.FenceScopesRequest)
 	if err := dec(in); err != nil {
@@ -1530,20 +1444,20 @@ func _MultipoolerManager_ListTableGroups_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
-func _MultipoolerManager_GetRoutingSnapshot_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(multipoolermanagerdata.GetRoutingSnapshotRequest)
+func _MultipoolerManager_GetShardingCatalog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.GetShardingCatalogRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(MultipoolerManagerServer).GetRoutingSnapshot(ctx, in)
+		return srv.(MultipoolerManagerServer).GetShardingCatalog(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: MultipoolerManager_GetRoutingSnapshot_FullMethodName,
+		FullMethod: MultipoolerManager_GetShardingCatalog_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(MultipoolerManagerServer).GetRoutingSnapshot(ctx, req.(*multipoolermanagerdata.GetRoutingSnapshotRequest))
+		return srv.(MultipoolerManagerServer).GetShardingCatalog(ctx, req.(*multipoolermanagerdata.GetShardingCatalogRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1629,14 +1543,6 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MultipoolerManager_ReconcileFollowers_Handler,
 		},
 		{
-			MethodName: "SetRoutingRules",
-			Handler:    _MultipoolerManager_SetRoutingRules_Handler,
-		},
-		{
-			MethodName: "DeleteRoutingRules",
-			Handler:    _MultipoolerManager_DeleteRoutingRules_Handler,
-		},
-		{
 			MethodName: "FenceScopes",
 			Handler:    _MultipoolerManager_FenceScopes_Handler,
 		},
@@ -1685,8 +1591,8 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MultipoolerManager_ListTableGroups_Handler,
 		},
 		{
-			MethodName: "GetRoutingSnapshot",
-			Handler:    _MultipoolerManager_GetRoutingSnapshot_Handler,
+			MethodName: "GetShardingCatalog",
+			Handler:    _MultipoolerManager_GetShardingCatalog_Handler,
 		},
 		{
 			MethodName: "GetSchemaCatalog",

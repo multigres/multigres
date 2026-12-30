@@ -20,7 +20,7 @@
 # Linux rather than directly on macOS.
 #
 # Usage:
-#   docker/pgregress-generate.sh                  # full extended suite (regression+isolation+contrib+external)
+#   docker/pgregress-generate.sh                  # full extended suite (regression+isolation+libpq_pipeline+contrib+external)
 #   RUN_VARS="RUN_PGREGRESS=1" docker/pgregress-generate.sh        # core regression only
 #   RUN_VARS="RUN_PGEXTERNAL=1" docker/pgregress-generate.sh       # external extensions only
 #   PGREGRESS_TESTS="boolean char" RUN_VARS="RUN_PGREGRESS=1" docker/pgregress-generate.sh   # subset
@@ -88,7 +88,7 @@ if [[ -n "${PGREGRESS_DEBUG_DIR:-}" ]]; then
   debug_mount=(-v "${PGREGRESS_DEBUG_DIR}:/pgregress-debug")
   env_args+=(-e "TMPDIR=/pgregress-debug")
 fi
-for v in PGREGRESS_TESTS PGISOLATION_TESTS PGCONTRIB_TESTS PGEXTERNAL_TESTS PG_CONFIGURE_EXTRA_ARGS MULTIGRES_PG_CACHE_DIR; do
+for v in PGREGRESS_TESTS PGISOLATION_TESTS PGPIPELINE_TESTS PGCONTRIB_TESTS PGEXTERNAL_TESTS PG_CONFIGURE_EXTRA_ARGS MULTIGRES_PG_CACHE_DIR; do
   [[ -n "${!v:-}" ]] && env_args+=(-e "${v}=${!v}")
 done
 

@@ -106,13 +106,13 @@ type Config struct {
 	// WALCommandWrappers opts in to writing standalone WAL commands.
 	WALCommandWrappers bool
 
-	// ExternalBackend is the external PostgreSQL an unmanaged pooler fronts, resolved from its
-	// tablegroup's backing connection: what the pooler dials, probes and validates TLS against.
+	// ExternalBackend is the external PostgreSQL an unmanaged pooler fronts, resolved from the
+	// connection of its foreign tablegroup: what the pooler dials, probes and validates TLS against.
 	// Required for an unmanaged pooler, refused for a managed one.
 	ExternalBackend *ExternalBackend
 
 	// ManagerClient calls other poolers' manager services: the catalog
-	// primary's GetRoutingSnapshot, from which a pooler reads its admission
+	// primary's GetShardingCatalog, from which a pooler reads its admission
 	// fences (see catalog_refresh.go). Nil for a static leader (Minigres), which
 	// has nothing to fence; a pooler without one cannot read fences from
 	// another pooler and fails closed.

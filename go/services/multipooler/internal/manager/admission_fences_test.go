@@ -31,9 +31,9 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 )
 
-// unfencedCatalog is testRoutingCatalog with no fences.
-func unfencedCatalog(fences ...catalogFence) *routingCatalog {
-	cat := testRoutingCatalog()
+// unfencedCatalog is testShardingCatalog with the given fences only.
+func unfencedCatalog(fences ...catalogFence) *shardingCatalog {
+	cat := testShardingCatalog()
 	cat.fences = fences
 	return cat
 }
@@ -233,7 +233,7 @@ func TestPlanFenceChange_List(t *testing.T) {
 func TestPlanFenceChange_Operation(t *testing.T) {
 	t.Run("fencing needs an unfinished operation", func(t *testing.T) {
 		cat := unfencedCatalog(fenceRow(7, importOp, tgCommerce, 0, fenceStateFenced))
-		cat.operation = nil
+		cat.operationState = nil
 		// Fencing a scope the operation already holds is a no-op.
 		_, err := planFenceChange(cat, fence(importOp, "commerce", ""))
 		require.NoError(t, err)
@@ -243,7 +243,7 @@ func TestPlanFenceChange_Operation(t *testing.T) {
 
 		for _, state := range terminalOperationStates {
 			cat := unfencedCatalog()
-			cat.operation.state = state
+			cat.operationState = new(state)
 			_, err := planFenceChange(cat, fence(importOp, "commerce", ""))
 			requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, "is "+state+" and may not change fences")
 		}
@@ -251,7 +251,7 @@ func TestPlanFenceChange_Operation(t *testing.T) {
 	t.Run("a finished operation can still lift its fences", func(t *testing.T) {
 		for _, state := range terminalOperationStates {
 			cat := unfencedCatalog(fenceRow(7, importOp, tgCommerce, 0, fenceStateFenced))
-			cat.operation.state = state
+			cat.operationState = new(state)
 			plan, err := planFenceChange(cat, unfence(importOp, "commerce", ""))
 			require.NoError(t, err, state)
 			assert.Equal(t, int64(7), onlyDelete(t, plan).fenceID, state)
@@ -326,12 +326,12 @@ func TestPlanFenceChange_Unfence(t *testing.T) {
 		_, err := planFenceChange(cat, unfence(importOp, "commerce", ""))
 		require.NoError(t, err)
 	})
-	for name, cat := range map[string]*routingCatalog{
+	for name, cat := range map[string]*shardingCatalog{
 		"no fence":                        unfencedCatalog(),
 		"another operation's fence":       unfencedCatalog(fenceRow(7, otherOp, tgCommerce, shardC0080, fenceStateFenced)),
 		"a fence on another scope":        unfencedCatalog(fenceRow(7, importOp, tgCommerce, 0, fenceStateFenced)),
-		"no fence and no operation":       func() *routingCatalog { c := unfencedCatalog(); c.operation = nil; return c }(),
-		"no fence and a failed operation": func() *routingCatalog { c := unfencedCatalog(); c.operation.state = opStateFailed; return c }(),
+		"no fence and no operation":       func() *shardingCatalog { c := unfencedCatalog(); c.operationState = nil; return c }(),
+		"no fence and a failed operation": func() *shardingCatalog { c := unfencedCatalog(); c.operationState = new(opStateFailed); return c }(),
 	} {
 		t.Run(name+" is a no-op whatever the version", func(t *testing.T) {
 			c := unfence(importOp, "commerce", "0-80")
@@ -343,132 +343,8 @@ func TestPlanFenceChange_Unfence(t *testing.T) {
 	}
 }
 
-// fenced returns testRoutingCatalog's catalog with FENCED fences of importOp
-// on the given scopes only.
-func fenced(scopes ...fenceScope) *routingCatalog {
-	cat := unfencedCatalog()
-	for i, s := range scopes {
-		cat.fences = append(cat.fences, fenceRow(int64(200+i), importOp, s.tablegroupID, s.shardID, fenceStateFenced))
-	}
-	return cat
-}
-
 func whole(tg int64) fenceScope          { return fenceScope{tablegroupID: tg} }
 func onShard(tg, shard int64) fenceScope { return fenceScope{tablegroupID: tg, shardID: shard} }
-
-func TestPlanRoutingRuleChange_RequiresFences(t *testing.T) {
-	importRule := change(importOp, spec("default", "srctg", "0-inf"))
-	tests := []struct {
-		name   string
-		cat    *routingCatalog
-		change routingRuleChange
-		// missing is the scope the error names, empty when the change is
-		// accepted.
-		missing string
-	}{
-		{"no fences", fenced(), importRule, `shard "0-inf" of tablegroup "default" is not fenced by operation ` + importOp},
-		{"source only", fenced(whole(tgDefault)), importRule, `shard "0-inf" of tablegroup "srctg" is not fenced`},
-		{"target only", fenced(whole(tgSrc)), importRule, `shard "0-inf" of tablegroup "default" is not fenced`},
-		{"whole tablegroups", fenced(whole(tgDefault), whole(tgSrc)), importRule, ""},
-		{"shards", fenced(onShard(tgDefault, shardDefault), onShard(tgSrc, shardSrc)), importRule, ""},
-
-		// commerce's 0-80 and 80-inf both overlap srctg's 0-inf.
-		{
-			"every overlapping source shard, one missing",
-			fenced(onShard(tgCommerce, shardC0080), whole(tgSrc)),
-			change(importOp, spec("commerce", "srctg", "0-inf")),
-			`shard "80-inf" of tablegroup "commerce" is not fenced`,
-		},
-		{
-			"every overlapping source shard",
-			fenced(onShard(tgCommerce, shardC0080), onShard(tgCommerce, shardC80Inf), whole(tgSrc)),
-			change(importOp, spec("commerce", "srctg", "0-inf")),
-			"",
-		},
-		// A split of commerce's 0-80 overlaps only that source shard; each
-		// target shard needs its own fence.
-		{
-			"a split needs only the shard it splits",
-			fenced(onShard(tgCommerce, shardC0080), onShard(tgCommerce, shardC0040), onShard(tgCommerce, shardC4080)),
-			change(importOp, spec("commerce", "commerce", "0-40"), spec("commerce", "commerce", "40-80")),
-			"",
-		},
-		{
-			"a split with a target shard unfenced",
-			fenced(onShard(tgCommerce, shardC0080), onShard(tgCommerce, shardC0040)),
-			change(importOp, spec("commerce", "commerce", "0-40"), spec("commerce", "commerce", "40-80")),
-			`shard "40-80" of tablegroup "commerce" is not fenced`,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := planRoutingRuleChange(tt.cat, tt.change)
-			if tt.missing == "" {
-				require.NoError(t, err)
-				return
-			}
-			requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, tt.missing)
-		})
-	}
-
-	t.Run("only a FENCED fence of the same operation counts", func(t *testing.T) {
-		for name, f := range map[string]catalogFence{
-			"FENCING":           fenceRow(1, importOp, tgDefault, 0, fenceStateFencing),
-			"another operation": fenceRow(1, otherOp, tgDefault, 0, fenceStateFenced),
-		} {
-			t.Run(name, func(t *testing.T) {
-				cat := fenced(whole(tgSrc))
-				cat.fences = append(cat.fences, f)
-				_, err := planRoutingRuleChange(cat, importRule)
-				requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, `of tablegroup "default" is not fenced`)
-			})
-		}
-	})
-}
-
-func TestPlanRoutingRuleChange_RemovedRulesNeedFences(t *testing.T) {
-	existing := []routingRule{shardRule(importOp, tgDefault, tgSrc, shardSrc)}
-
-	t.Run("delete", func(t *testing.T) {
-		cat := fenced()
-		cat.rules = existing
-		_, err := planRoutingRuleChange(cat, change(importOp))
-		requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, `shard "0-inf" of tablegroup "default" is not fenced`)
-
-		cat = fenced(whole(tgDefault), whole(tgSrc))
-		cat.rules = existing
-		plan, err := planRoutingRuleChange(cat, change(importOp))
-		require.NoError(t, err)
-		assert.Empty(t, plan.insert)
-	})
-	t.Run("a replaced rule's target", func(t *testing.T) {
-		// default → srctg becomes default → orders: srctg loses its traffic.
-		cat := fenced(whole(tgDefault), whole(tgOrders))
-		cat.rules = existing
-		_, err := planRoutingRuleChange(cat, change(importOp, spec("default", "orders", "0-inf")))
-		requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, `shard "0-inf" of tablegroup "srctg" is not fenced`)
-
-		cat.fences = append(cat.fences, fenceRow(300, importOp, tgSrc, shardSrc, fenceStateFenced))
-		_, err = planRoutingRuleChange(cat, change(importOp, spec("default", "orders", "0-inf")))
-		require.NoError(t, err)
-	})
-}
-
-// A change whose result already holds needs no fence, so a retry after the
-// operation unfenced still succeeds.
-func TestPlanRoutingRuleChange_NoopNeedsNoFences(t *testing.T) {
-	cat := fenced()
-	cat.rules = []routingRule{shardRule(importOp, tgDefault, tgSrc, shardSrc)}
-	retry := change(importOp, spec("default", "srctg", "0-inf"))
-	retry.expectedRoutingVersion = testRoutingV0 - 1
-	plan, err := planRoutingRuleChange(cat, retry)
-	require.NoError(t, err)
-	assert.True(t, plan.noop)
-
-	plan, err = planRoutingRuleChange(fenced(), change(importOp))
-	require.NoError(t, err)
-	assert.True(t, plan.noop, "deleting the rules of an operation that has none")
-}
 
 func TestApplyCatalogReadChange(t *testing.T) {
 	// A next that is not current+1 shows the fence is stamped with the
@@ -477,12 +353,12 @@ func TestApplyCatalogReadChange(t *testing.T) {
 	shardID := int64(11)
 
 	t.Run("insert", func(t *testing.T) {
-		tx := newFakeRoutingTx()
+		tx := newFakeCatalogTx()
 		tx.results[selectFencesSQL] = fenceResult()
 		got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next, fence(importOp, "commerce", "0-80"))
 		require.NoError(t, err)
 		assert.Equal(t, catalogRoutingChange, got)
-		assert.Equal(t, []fakeRoutingCall{
+		assert.Equal(t, []fakeCatalogCall{
 			{sql: insertFenceSQL, args: []any{importOp, int64(3), &shardID, fenceStateFencing, next}},
 		}, tx.writes())
 		assert.Equal(t, []catalogFence{{
@@ -490,7 +366,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		}}, result.awaitedFences)
 	})
 	t.Run("the operation's FENCING fence is kept, with nothing written", func(t *testing.T) {
-		tx := newFakeRoutingTx()
+		tx := newFakeCatalogTx()
 		tx.results[selectFencesSQL] = fenceResult([]any{70, importOp, 3, 11, fenceStateFencing, 4})
 		got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next, fence(importOp, "commerce", "0-80"))
 		require.NoError(t, err)
@@ -501,13 +377,13 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		}}, result.awaitedFences)
 	})
 	t.Run("unfence deletes the row and returns its shards", func(t *testing.T) {
-		tx := newFakeRoutingTx()
+		tx := newFakeCatalogTx()
 		tx.results[selectFencesSQL] = fenceResult([]any{70, importOp, 3, 11, fenceStateFenced, 4}, []any{71, importOp, 2, nil, fenceStateFencing, 4})
 		got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next,
 			fences(importOp, fenceSpec("commerce", "0-80"), fenceSpec("srctg", "")).lifted())
 		require.NoError(t, err)
 		assert.Equal(t, catalogRoutingChange, got)
-		assert.Equal(t, []fakeRoutingCall{{sql: deleteFenceSQL, args: []any{int64(70)}}, {sql: deleteFenceSQL, args: []any{int64(71)}}}, tx.writes())
+		assert.Equal(t, []fakeCatalogCall{{sql: deleteFenceSQL, args: []any{int64(70)}}, {sql: deleteFenceSQL, args: []any{int64(71)}}}, tx.writes())
 		var lifted []string
 		for _, sh := range result.liftedShards {
 			lifted = append(lifted, shardName(sh))
@@ -519,7 +395,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		"never fenced":   unfence(importOp, "commerce", "0-80"),
 	} {
 		t.Run(name+" writes nothing", func(t *testing.T) {
-			tx := newFakeRoutingTx()
+			tx := newFakeCatalogTx()
 			got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next, c)
 			require.NoError(t, err)
 			assert.Equal(t, catalogNoSnapshotChange, got)
@@ -528,7 +404,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		})
 	}
 	t.Run("a list writes every row at one version", func(t *testing.T) {
-		tx := newFakeRoutingTx()
+		tx := newFakeCatalogTx()
 		tx.results[selectFencesSQL] = fenceResult([]any{70, importOp, 3, 11, fenceStateFenced, 4})
 		got, result, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next,
 			fences(importOp, fenceSpec("commerce", "0-80"), fenceSpec("commerce", "80-inf"), fenceSpec("srctg", "")))
@@ -536,14 +412,14 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		assert.Equal(t, catalogRoutingChange, got)
 		var nilID *int64
 		shard12 := int64(12)
-		assert.Equal(t, []fakeRoutingCall{
+		assert.Equal(t, []fakeCatalogCall{
 			{sql: insertFenceSQL, args: []any{importOp, int64(3), &shard12, fenceStateFencing, next}},
 			{sql: insertFenceSQL, args: []any{importOp, int64(2), nilID, fenceStateFencing, next}},
 		}, tx.writes(), "the 0-80 fence already holds and is skipped")
 		assert.Len(t, result.awaitedFences, 2, "the two new fences, FENCING")
 	})
 	t.Run("an operation id in another spelling is the same operation", func(t *testing.T) {
-		tx := newFakeRoutingTx()
+		tx := newFakeCatalogTx()
 		tx.results[selectFencesSQL] = fenceResult([]any{70, importOp, 3, 11, fenceStateFenced, 4})
 		// The same uuid without hyphens: a retry, not another operation
 		// whose fence overlaps.
@@ -554,7 +430,7 @@ func TestApplyCatalogReadChange(t *testing.T) {
 		assert.Empty(t, tx.writes())
 	})
 	t.Run("a refused change writes nothing", func(t *testing.T) {
-		tx := newFakeRoutingTx()
+		tx := newFakeCatalogTx()
 		tx.results[selectFencesSQL] = fenceResult([]any{70, otherOp, 3, nil, fenceStateFenced, 4})
 		_, _, err := applyFenceChange(context.Background(), tx, testRoutingCurrent, next, fence(importOp, "commerce", "0-80"))
 		requireRoutingCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, `tablegroup "commerce" is fenced by operation `+otherOp)
@@ -562,13 +438,13 @@ func TestApplyCatalogReadChange(t *testing.T) {
 	})
 }
 
-func TestLoadRoutingCatalog_Fences(t *testing.T) {
-	tx := newFakeRoutingTx()
+func TestLoadShardingCatalog_Fences(t *testing.T) {
+	tx := newFakeCatalogTx()
 	tx.results[selectFencesSQL] = fenceResult(
 		[]any{70, importOp, 3, 11, fenceStateFenced, 4},
 		[]any{71, otherOp, 2, nil, fenceStateFencing, 5},
 	)
-	cat, err := loadRoutingCatalog(context.Background(), tx, testRoutingCurrent, importOp)
+	cat, err := loadShardingCatalog(context.Background(), tx, testRoutingCurrent, importOp)
 	require.NoError(t, err)
 	assert.Equal(t, []catalogFence{
 		{fenceID: 70, operationID: importOp, scope: fenceScope{tablegroupID: 3, shardID: 11}, state: fenceStateFenced, version: 4},
@@ -576,9 +452,9 @@ func TestLoadRoutingCatalog_Fences(t *testing.T) {
 	}, cat.fences)
 }
 
-// fenceWriteResults is the routing store's reads with the given fence rows.
+// fenceWriteResults is the sharding catalog's reads with the given fence rows.
 func fenceWriteResults(fences ...[]any) map[string]*sqltypes.Result {
-	results := routingCatalogResults()
+	results := shardingCatalogResults()
 	results[selectFencesSQL] = fenceResult(fences...)
 	return results
 }

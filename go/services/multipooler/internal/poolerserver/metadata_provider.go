@@ -22,7 +22,7 @@ import (
 )
 
 // MetadataProvider serves the manager's cluster metadata held on the default primary: the
-// backing connections.
+// connections of foreign tablegroups.
 type MetadataProvider interface {
 	GetBackingConnection(ctx context.Context, req *multipoolerservicepb.GetBackingConnectionRequest) (*multipoolerservicepb.GetBackingConnectionResponse, error)
 }

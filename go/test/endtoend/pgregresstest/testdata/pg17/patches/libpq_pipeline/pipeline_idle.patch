@@ -1,0 +1,24 @@
+# Known divergence: where a NOTICE lands when Describe and Execute are pipelined.
+#
+# The test sends Parse/Bind/Describe(portal)/Execute for
+# `SELECT pg_advisory_unlock(1,1)`, which raises a WARNING as it runs.
+# PostgreSQL answers Describe with RowDescription before it executes, so the
+# WARNING follows RowDescription. The multigateway holds a Describe of a portal
+# and folds it into the Execute that follows, one backend call instead of two,
+# and forwards that call's notices before its RowDescription.
+#
+# Effect: the WARNING and RowDescription swap places. Both still precede the
+# DataRow, and libpq hands notices to the notice processor out of band, so the
+# client sees the same result.
+--- a
++++ b
+@@ -25,8 +25,8 @@
+ F 4 Flush
+ B 4 ParseComplete
+ B 4 BindComplete
+-B 43 RowDescription 1 "pg_advisory_unlock" NNNN 0 NNNN 1 -1 0
+ B NN NoticeResponse S "WARNING" V "WARNING" C "01000" M "you don't own a lock of type ExclusiveLock" \x00
++B 43 RowDescription 1 "pg_advisory_unlock" NNNN 0 NNNN 1 -1 0
+ B 11 DataRow 1 1 'f'
+ B 13 CommandComplete "SELECT 1"
+ F 4 Terminate

@@ -695,3 +695,75 @@ func TestNormalizeDatabaseSessionsCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeTenk2IndexScanCheck(t *testing.T) {
+	const query = "SELECT st.seq_scan >= pr.seq_scan + 1,\n" +
+		"       st.seq_tup_read >= pr.seq_tup_read + cl.reltuples,\n" +
+		"       st.idx_scan >= pr.idx_scan + 1,\n" +
+		"       st.idx_tup_fetch >= pr.idx_tup_fetch + 1\n" +
+		"  FROM pg_stat_user_tables AS st, pg_class AS cl, prevstats AS pr\n" +
+		" WHERE st.relname='tenk2' AND cl.relname='tenk2';\n"
+	block := func(value string) string {
+		return query +
+			"?column? | ?column? | ?column? | ?column?\n" +
+			"----------+----------+----------+----------\n" +
+			value + "\n(1 row)\n"
+	}
+
+	// The index-scan columns are masked, so every combination of them
+	// normalizes to the same form.
+	want := block("t | t | <idx_scan_advanced> | <idx_tup_fetch_advanced>")
+	for _, value := range []string{"t | t | t | t", "t | t | f | f", "t | t | t | f", "t | t | f | t"} {
+		if got := string(normalizeTenk2IndexScanCheck([]byte(block(value)))); got != want {
+			t.Fatalf("value %q:\n got: %q\nwant: %q", value, got, want)
+		}
+	}
+
+	// psql's column padding around the masked cells is kept.
+	padded := block(" t        | t        | f        | f")
+	wantPadded := block(" t        | t        | <idx_scan_advanced>        | <idx_tup_fetch_advanced>")
+	if got := string(normalizeTenk2IndexScanCheck([]byte(padded))); got != wantPadded {
+		t.Fatalf("padded:\n got: %q\nwant: %q", got, wantPadded)
+	}
+
+	// The seq_scan and seq_tup_read columns stay strict.
+	for _, value := range []string{"f | t | t | t", "t | f | t | t"} {
+		got := string(normalizeTenk2IndexScanCheck([]byte(block(value))))
+		if got == want {
+			t.Fatalf("value %q: a sequential-scan column was masked", value)
+		}
+		if !strings.Contains(got, value[:5]) {
+			t.Fatalf("value %q: sequential-scan columns changed: %q", value, got)
+		}
+	}
+
+	// Other output is left untouched: the pg_statio_user_tables check that
+	// ends with the same WHERE line, a four-column boolean result after some
+	// other query, an errored tenk2 check followed by an unrelated result,
+	// and a tenk2 check whose value line isn't four booleans.
+	for _, other := range []string{
+		"SELECT st.heap_blks_read + st.heap_blks_hit >= pr.heap_blks + cl.relpages,\n" +
+			"       st.idx_blks_read + st.idx_blks_hit >= pr.idx_blks + 1\n" +
+			"  FROM pg_statio_user_tables AS st, pg_class AS cl, prevstats AS pr\n" +
+			" WHERE st.relname='tenk2' AND cl.relname='tenk2';\n" +
+			"?column? | ?column?\n----------+----------\nt | f\n(1 row)\n",
+		"SELECT a, b, c, d FROM bools;\n" +
+			"a | b | c | d\n---+---+---+---\nt | t | f | f\n(1 row)\n",
+		query + "ERROR:  boom\nSELECT 1, 2, 3, 4;\nt | t | f | f\n(1 row)\n",
+		block("1 | 2 | 3 | 4"),
+	} {
+		if got := string(normalizeTenk2IndexScanCheck([]byte(other))); got != other {
+			t.Fatalf("changed unrelated output:\n got: %q\nwant: %q", got, other)
+		}
+	}
+
+	// normalizeTestOutput applies it to the regression stats test only, not
+	// to the isolation stats spec.
+	if got := string(normalizeTestOutput("stats", "/patches", []byte(block("t | t | f | f")))); got != want {
+		t.Fatalf("normalizeTestOutput(stats) did not mask: %q", got)
+	}
+	isolationIn := block("t | t | f | f")
+	if got := string(normalizeTestOutput("stats", "/patches/isolation", []byte(isolationIn))); strings.Contains(got, "<idx_scan_advanced>") {
+		t.Fatalf("normalizeTestOutput masked the isolation stats spec: %q", got)
+	}
+}

@@ -59,7 +59,7 @@ import (
 // standbys was cancelled or whose backend was terminated while waiting:
 // PostgreSQL then makes it visible locally without the acknowledgement. Such a
 // version can be lost in a failover and reused by the next primary with
-// different contents. That is why GetRoutingSnapshot stamps every answer with
+// different contents. That is why GetShardingCatalog stamps every answer with
 // the consensus rule it was the primary under, and gateways order snapshots
 // by (rule, version): the next primary always serves under a higher rule, so
 // its snapshot replaces a lost version whatever their version numbers.
@@ -100,10 +100,6 @@ var (
 	snapshotShardKeyRoles = map[string]shardingcatalogpb.ShardKeyRole{
 		shardKeyRolePrimary:   shardingcatalogpb.ShardKeyRole_SHARD_KEY_ROLE_PRIMARY,
 		shardKeyRoleSecondary: shardingcatalogpb.ShardKeyRole_SHARD_KEY_ROLE_SECONDARY,
-	}
-	snapshotRoutingRuleScopes = map[string]shardingcatalogpb.RoutingRuleScope{
-		routingScopeTablegroup: shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLEGROUP,
-		routingScopeTable:      shardingcatalogpb.RoutingRuleScope_ROUTING_RULE_SCOPE_TABLE,
 	}
 	snapshotFenceStates = map[string]shardingcatalogpb.FenceState{
 		fenceStateFencing: shardingcatalogpb.FenceState_FENCE_STATE_FENCING,
@@ -232,8 +228,8 @@ func (pm *MultipoolerManager) writeCatalog(ctx context.Context, write catalogWri
 // validateCatalogWrite reads the snapshot the writer's transaction would
 // commit, its own writes included, and checks it the way gateways do
 // (shardingcatalog.New). The catalog tables enforce none of the cross-row
-// rules (shard layouts, the default tablegroup, one active primary shard key
-// per table), so this is where a writer that breaks one fails, before its
+// rules (shard layouts, the default tablegroup, the home tablegroup, one
+// active primary shard key per table), so this is where a writer that breaks one fails, before its
 // change commits, rather than every gateway rejecting the snapshot after it.
 // Writes outside the snapshot skip it, so a catalog that is already invalid
 // never blocks bookkeeping.
@@ -298,9 +294,9 @@ func advanceCatalogVersions(ctx context.Context, tx executor.InternalTx, invalid
 	return v, nil
 }
 
-// GetRoutingSnapshot returns the sharding catalog, or reports that the
+// GetShardingCatalog returns the sharding catalog, or reports that the
 // caller's copy at since_version is current. See the RPC's proto comment.
-func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multipoolermanagerdatapb.GetRoutingSnapshotRequest) (*multipoolermanagerdatapb.GetRoutingSnapshotResponse, error) {
+func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multipoolermanagerdatapb.GetShardingCatalogRequest) (*multipoolermanagerdatapb.GetShardingCatalogResponse, error) {
 	if err := pm.checkReady(); err != nil {
 		return nil, err
 	}
@@ -341,7 +337,7 @@ func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multi
 	if err := executor.ScanSingleRow(res, &v.routingVersion, &v.planEpoch); err != nil {
 		return nil, mterrors.Wrap(err, "failed to read catalog versions")
 	}
-	out := &multipoolermanagerdatapb.GetRoutingSnapshotResponse{RoutingVersion: v.routingVersion, PlanEpoch: v.planEpoch, ConsensusRule: rule}
+	out := &multipoolermanagerdatapb.GetShardingCatalogResponse{RoutingVersion: v.routingVersion, PlanEpoch: v.planEpoch, ConsensusRule: rule}
 	if req.SinceVersion != nil && req.GetSinceVersion() == v.routingVersion &&
 		commonconsensus.CompareRuleNumbers(req.GetSinceConsensusRule(), rule) == 0 {
 		out.Unchanged = true
@@ -356,7 +352,6 @@ func (pm *MultipoolerManager) GetRoutingSnapshot(ctx context.Context, req *multi
 		snapshot.RoutingVersion = v.routingVersion
 		snapshot.PlanEpoch = v.planEpoch
 		out.Snapshot = snapshot
-		pm.metrics.recordRoutingRules(ctx, pm.record.ShardRef().GetDatabase(), len(snapshot.GetRoutingRules()))
 	}
 	// The answer is labelled with the rule checked before the read. Check
 	// again: a pooler that is no longer the primary fails as it would have
@@ -401,9 +396,9 @@ func (pm *MultipoolerManager) catalogBehind(ctx context.Context, err error) erro
 }
 
 // The statements loadRoutingSnapshot reads the catalog with, one per table.
-// NULL range bounds (the ends of the keyspace) read as empty text. Routing
-// rules and admission fences are read with readRoutingRules and readFences,
-// as the rule store reads them.
+// NULL range bounds (the ends of the keyspace) read as empty text. Admission
+// fences are read with readFences, as fence writes read them, and the home
+// tablegroup with snapshotHomeQuery (home_tablegroup.go).
 const (
 	snapshotTableGroupsQuery     = "SELECT tablegroup_id, name, state FROM multigres.tablegroup ORDER BY tablegroup_id"
 	snapshotShardsQuery          = "SELECT shard_id, tablegroup_id, shard_name, coalesce(encode(range_start, 'hex'), ''), coalesce(encode(range_end, 'hex'), ''), state FROM multigres.shard ORDER BY shard_id"
@@ -413,8 +408,8 @@ const (
 	snapshotShardKeyColumnsQuery = "SELECT shard_key_id, column_name FROM multigres.shard_key_column ORDER BY shard_key_id, position"
 )
 
-// loadRoutingSnapshot reads every catalog entity, routing rules and admission
-// fences included, in the caller's transaction.
+// loadRoutingSnapshot reads every catalog entity, admission fences and the
+// home tablegroup included, in the caller's transaction.
 // It leaves the versions for the caller to fill in.
 func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*shardingcatalogpb.Snapshot, error) {
 	s := &shardingcatalogpb.Snapshot{}
@@ -514,24 +509,6 @@ func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*sharding
 		}
 	}
 
-	rules, err := readRoutingRules(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range rules {
-		s.RoutingRules = append(s.RoutingRules, &shardingcatalogpb.RoutingRule{
-			RuleId:           r.ruleID,
-			OperationId:      r.operationID,
-			Scope:            snapshotRoutingRuleScopes[r.scope],
-			FromTablegroupId: r.fromTablegroupID,
-			FromTableId:      nullableID(r.fromTableID),
-			ToTablegroupId:   r.toTablegroupID,
-			ToShardId:        nullableID(r.toShardID),
-			ToShardKeyId:     nullableID(r.toShardKeyID),
-			CreatedVersion:   r.createdVersion,
-		})
-	}
-
 	fences, err := readFences(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -545,6 +522,14 @@ func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*sharding
 			State:        snapshotFenceStates[f.state],
 			Version:      f.version,
 		})
+	}
+
+	res, err = tx.Query(ctx, snapshotHomeQuery)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
+	}
+	if err := executor.ScanSingleRow(res, &s.HomeTablegroupId); err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
 	}
 	return s, nil
 }
@@ -580,8 +565,18 @@ func (pm *MultipoolerManager) refreshCatalogVersions(ctx context.Context) {
 	pm.healthStreamer.observeCatalogVersions(rs.GetRule(), v)
 }
 
+// refreshesCatalogVersions reports whether this pooler runs the catalog
+// version refresh (runCatalogVersionRefresh): only poolers of the catalog
+// shard do, and not a static leader (Config.StaticLeader, Minigres). Its
+// gateway has no sharding catalog cache, the only reader of the versions the
+// refresh publishes, and no other pooler writes its catalog.
+func (pm *MultipoolerManager) refreshesCatalogVersions() bool {
+	return pm.isCatalogShard() && !pm.config.StaticLeader
+}
+
 // runCatalogVersionRefresh rereads catalog_state every interval until ctx
-// ends. It runs only on poolers of the catalog shard.
+// ends. It runs only on poolers of the catalog shard, and not on a static
+// leader (refreshesCatalogVersions).
 func (pm *MultipoolerManager) runCatalogVersionRefresh(ctx context.Context, interval time.Duration) {
 	pm.refreshCatalogVersions(ctx)
 	ticker := time.NewTicker(interval)

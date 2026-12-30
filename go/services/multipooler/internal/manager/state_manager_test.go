@@ -474,49 +474,61 @@ func TestStateManager_SetState_RequiresActionLock(t *testing.T) {
 // PostgresMode=Primary) so this isolates the recovery-flag / serving-status inputs,
 // matching the old determineRemedialAction primary-drift coverage that moved here.
 func TestStateManager_HasDrift(t *testing.T) {
-	newFannedOut := func(t *testing.T, serving clustermetadatapb.PoolerServingStatus) *StateManager {
+	// newFannedOut brings a manager to serving with hold already delivered to
+	// components, the way the monitor would: a DRAINING state reached through a
+	// hold carries that hold, and the gate's message depends on which one.
+	newFannedOut := func(t *testing.T, serving clustermetadatapb.PoolerServingStatus, hold servingstate.ServingHold) *StateManager {
 		r := newTestRecord(clustermetadatapb.PoolerType_PRIMARY, serving)
 		ssm := NewStateManager(newTestLogger(), r, selfLeaderConsensusStatus)
 		require.NoError(t, ssm.Mutate(newActionLockedCtx(t), func(s *servingStateMutation) {
 			s.PostgresMode = pgmode.Primary
 			s.ServingStatus = serving
+			s.Hold = hold
 		}))
 		return ssm
 	}
 
 	t.Run("primary drift reconciles", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING, servingstate.HoldNone)
 		assert.True(t, ssm.hasDrift(pgmode.InRecovery, false, false))
 	})
 
 	t.Run("draining reconciles when WAL is trusted", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldNone)
 		assert.True(t, ssm.hasDrift(pgmode.Primary, false, false))
 	})
 
 	t.Run("draining is stable while divergence is suspected", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldSuspectedDivergence)
 		assert.False(t, ssm.hasDrift(pgmode.Primary, true, false))
 	})
 
 	t.Run("disabled is left alone", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DISABLED)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DISABLED, servingstate.HoldNone)
 		assert.False(t, ssm.hasDrift(pgmode.Primary, false, false))
 	})
 
 	t.Run("no drift is a no-op", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING, servingstate.HoldNone)
 		assert.False(t, ssm.hasDrift(pgmode.Primary, false, false))
 	})
 
 	t.Run("migration hold drifts serving to draining", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING, servingstate.HoldNone)
 		assert.True(t, ssm.hasDrift(pgmode.Primary, false, true))
 	})
 
 	t.Run("draining is stable under a migration hold", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING)
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldMigrationImport)
 		assert.False(t, ssm.hasDrift(pgmode.Primary, false, true))
+	})
+
+	// The status is identical either way, so only the hold can report this
+	// drift — and it has to, or the query gate keeps telling refused clients
+	// about the hold that has already been replaced.
+	t.Run("a draining pooler drifts when the hold holding it changes", func(t *testing.T) {
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldMigrationImport)
+		assert.True(t, ssm.hasDrift(pgmode.Primary, true, false))
 	})
 }
 

@@ -91,3 +91,36 @@ func (m *txnMetrics) record(ctx context.Context, outcome string, d time.Duration
 		m.duration.Record(ctx, d.Seconds(), attrs)
 	}
 }
+
+// useMetrics holds OTel metrics about operations sharing one reserved
+// connection. In-use tracking is a count and not a lock (see Pool.Get), so two
+// operations can run on one connection at once; this shows how often they do.
+type useMetrics struct {
+	overlapping metric.Int64Counter
+}
+
+func newUseMetrics() *useMetrics {
+	meter := otel.Meter(constants.ReservedPoolMeterName)
+	m := &useMetrics{}
+
+	var err error
+	m.overlapping, err = meter.Int64Counter(
+		"mg.pooler.reserved.overlapping_operations",
+		metric.WithDescription("Operations that started on a reserved connection while another operation was still running on it"),
+		metric.WithUnit("{operation}"),
+	)
+	if err != nil {
+		m.overlapping = noop.Int64Counter{}
+	}
+
+	return m
+}
+
+// recordOverlap counts one operation that started on a reserved connection
+// while another was still running on it. Nil-safe, like txnMetrics.record.
+func (m *useMetrics) recordOverlap(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.overlapping.Add(ctx, 1)
+}

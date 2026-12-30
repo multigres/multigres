@@ -202,11 +202,26 @@ transaction left open, or every catalog write waits on it.
   connections; one it may not use is `NOT_FOUND`, like one that does not
   exist, so its name cannot be probed. The connection must then be one the
   pooler would accept (one server with host, port, database and user, and only
-  the parameters a backing connection carries) and serve the cluster's
+  the parameters a pooler's connection carries) and serve the cluster's
   database (`FAILED_PRECONDITION`). The foreign tablegroup's pooler would
   refuse to start on any of these, so the creation refuses first. A
   connection that already serves another foreign tablegroup, in any state, is
   also `FAILED_PRECONDITION` (see [Foreign tablegroups](#foreign-tablegroups)).
+
+`CreateTableGroup` also refuses a new managed tablegroup while an import is
+unfinished. An import is a migration whose connection serves a foreign
+tablegroup, and it is unfinished until it is finished or cancelled; a failed
+import still counts. An import copies the source's schemas into the default
+tablegroup only, so a tablegroup created during one would hold none of them.
+The refusal is `FAILED_PRECONDITION`, with an `object_not_in_prerequisite_state`
+(`55000`) diagnostic whose hint says to finish or cancel the import first. The
+check runs in the catalog transaction, after the name is claimed, and locks
+the connections of the foreign tablegroups, so an import whose insert is still
+in flight is seen once it commits. Tablegroups that already exist are not
+affected, `CreateForeignTableGroup` is never refused, and an import created
+after the tablegroup is not refused either. A repeat that joins a creation
+already recorded, or `IF NOT EXISTS` of an existing tablegroup, creates
+nothing and is not checked.
 
 Idempotency on the name:
 
@@ -228,13 +243,8 @@ or without it.
 managed one, as PostgreSQL's `DROP TABLE` refuses a foreign table: `INVALID_ARGUMENT`, with a `wrong_object_type` (`42809`) diagnostic
 that names the statement to use, which the gateway returns as it is.
 
-Both also refuse the default tablegroup, any tablegroup that
-contains tables, and any tablegroup a routing rule names as its source or
-target, with `FAILED_PRECONDITION`. A rule means an operation still sends
-traffic from or to the tablegroup, and its foreign keys would keep the rows
-from being deleted; the rule's owner removes it first (`DeleteRoutingRules`).
-Rule writes take the same `catalog_state` lock and refuse a dropping
-tablegroup, so no rule can appear after the drop is recorded.
+Both also refuse the default tablegroup and any tablegroup that contains
+tables, with `FAILED_PRECONDITION`.
 
 The default tablegroup is seeded `active` at catalog creation, so creating it
 is `ALREADY_EXISTS` like any other active tablegroup.

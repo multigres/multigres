@@ -1,0 +1,122 @@
+# Known divergence (by design): compositetable_grow runs a dynamic EXECUTE (ALTER
+# TABLE ... ADD COLUMN built at runtime), so the gateway's PL/pgSQL body analysis
+# rejects its CREATE. The test redefines it several times with different bodies,
+# so a single pre-seeded definition cannot stand in for it. The UPDATEs that call
+# it then fail with "function does not exist", the composite values keep their
+# original single column, and the final DROP FUNCTION finds nothing to drop.
+--- a
++++ b
+@@ -1411,11 +1411,16 @@
+ END LOOP;
+ RETURN 7;
+ END $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ UPDATE compositetable_holder SET c.a = abs(compositetable_grow());
++ERROR: function compositetable_grow() does not exist
++LINE 1: UPDATE compositetable_holder SET c.a = abs(compositetable_gr...
++^
++HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+ SELECT c::text FROM compositetable_holder;
+ c
+----------------------------------------------------------------------------------------------------------
+-(7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)
++-----
++(1)
+ (1 row)
+ 
+ CREATE OR REPLACE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$
+@@ -1425,14 +1430,20 @@
+ END LOOP;
+ RETURN 7;
+ END $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ UPDATE compositetable_holder SET c.a = abs(compositetable_grow());
++ERROR: function compositetable_grow() does not exist
++LINE 1: UPDATE compositetable_holder SET c.a = abs(compositetable_gr...
++^
++HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+ SELECT c::text FROM compositetable_holder;
+ c
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+-(7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)
++-----
++(1)
+ (1 row)
+ 
+ DROP FUNCTION compositetable_grow();
++ERROR: function compositetable_grow() does not exist
+ DROP TABLE compositetable_holder;
+ DROP TABLE compositetable_type;
+ -- Similar pattern, but we'll have an array of the composite type, so that
+@@ -1447,14 +1458,20 @@
+ END LOOP;
+ RETURN 7;
+ END $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ UPDATE compositetable_holder SET c[1].a = abs(compositetable_grow());
++ERROR: function compositetable_grow() does not exist
++LINE 1: UPDATE compositetable_holder SET c[1].a = abs(compositetable...
++^
++HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+ SELECT c::text FROM compositetable_holder;
+ c
+--------------------------------------------------------------------------------------------------------------
+-{"(7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)"}
++-------
++{(1)}
+ (1 row)
+ 
+ DROP FUNCTION compositetable_grow();
++ERROR: function compositetable_grow() does not exist
+ DROP TABLE compositetable_holder;
+ DROP TABLE compositetable_type;
+ -- This time we start with a NULL value, and call the function from a WHERE
+@@ -1469,17 +1486,23 @@
+ END LOOP;
+ RETURN 7;
+ END $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ -- This time we start with a NULL value to trigger the NULL case in
+ -- ExecEvalFieldStoreDeForm. Mutate the type from the WHERE clause,
+ -- because the new value won't be evaluated when starting from a NULL.
+ UPDATE compositetable_holder SET c.a = 1 WHERE abs(compositetable_grow()) > 5;
++ERROR: function compositetable_grow() does not exist
++LINE 1: ...PDATE compositetable_holder SET c.a = 1 WHERE abs(compositet...
++^
++HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+ SELECT c::text FROM compositetable_holder;
+ c
+----------------------------------------------------------------------------------------------------------
+-(1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)
++---
++
+ (1 row)
+ 
+ DROP FUNCTION compositetable_grow();
++ERROR: function compositetable_grow() does not exist
+ DROP TABLE compositetable_holder;
+ DROP TABLE compositetable_type;
+ -- Two nested composite types.
+@@ -1494,14 +1517,20 @@
+ END LOOP;
+ RETURN 7;
+ END $$;
++ERROR: EXECUTE of a runtime-built statement inside a PL/pgSQL body is not supported: the statement text is not a constant, so it cannot be checked for unsafe session-state changes
+ UPDATE compositetable_holder SET c.b.a = abs(compositetable_grow());
++ERROR: function compositetable_grow() does not exist
++LINE 1: UPDATE compositetable_holder SET c.b.a = abs(compositetable_...
++^
++HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+ SELECT c::text FROM compositetable_holder;
+ c
+----------------------------------------------------------------------------------------------------------------
+-(1,"(7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)")
++-----------
++(1,"(1)")
+ (1 row)
+ 
+ DROP FUNCTION compositetable_grow();
++ERROR: function compositetable_grow() does not exist
+ DROP TABLE compositetable_holder;
+ DROP TABLE compositetable_type_2;
+ DROP TABLE compositetable_type_1;

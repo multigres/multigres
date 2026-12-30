@@ -1,0 +1,12 @@
+# Known divergence (by design): CREATE UNLOGGED TABLE emits an extra WARNING +
+# HINT because unlogged data is not replicated and is lost on failover.
+--- a
++++ b
+@@ -3,6 +3,7 @@
+ B 15 CommandComplete "DROP TABLE"
+ B 5 ReadyForQuery I
+ F 99 Query "CREATE UNLOGGED TABLE pq_pipeline_demo(id serial primary key, itemno integer,int8filler int8);"
++B NN NoticeResponse S "WARNING" V "WARNING" C "01000" M "unlogged table data is not replicated and is lost on failover" H "On failover the table is dropped, or left empty if other objects depend on it; rebuild it from scratch. See docs/query_serving/unlogged_tables.md." \x00
+ B 17 CommandComplete "CREATE TABLE"
+ B 5 ReadyForQuery I
+ F 60 Parse "" "INSERT INTO pq_pipeline_demo(itemno) VALUES ($1)" 1 NNNN

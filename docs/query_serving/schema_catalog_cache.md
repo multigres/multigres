@@ -120,7 +120,7 @@ have different schemas is described by its source shard's.
 ## Finding a relation
 
 The gateway keeps two caches: the sharding catalog cache (tablegroups, shards,
-which table is in which tablegroup, shard keys, routing rules) and this one
+which table is in which tablegroup, shard keys, fences) and this one
 (columns, indexes, constraints). A reader asks one interface,
 `schemacache.SchemaInformation`, and gets both.
 
