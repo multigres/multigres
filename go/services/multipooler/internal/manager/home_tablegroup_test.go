@@ -15,6 +15,8 @@
 package manager
 
 import (
+	"context"
+	"errors"
 	"regexp"
 	"testing"
 
@@ -23,6 +25,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/sqltypes"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -234,6 +237,74 @@ func TestDropTableGroup_TheHomeIsRefused(t *testing.T) {
 			assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
 		})
 	}
+}
+
+// failingTx fails the statement failing and answers every other statement as
+// its fakeCatalogTx does.
+type failingTx struct {
+	*fakeCatalogTx
+	failing string
+}
+
+func (f *failingTx) Query(ctx context.Context, sql string) (*sqltypes.Result, error) {
+	return f.QueryArgs(ctx, sql)
+}
+
+func (f *failingTx) QueryArgs(ctx context.Context, sql string, args ...any) (*sqltypes.Result, error) {
+	if sql == f.failing {
+		return nil, errors.New("lock timeout")
+	}
+	return f.fakeCatalogTx.QueryArgs(ctx, sql, args...)
+}
+
+func TestHomeTableGroup_EveryStatementIsChecked(t *testing.T) {
+	// Each statement that reads or writes the home can fail, or return a row
+	// that does not read; the failure is returned and nothing is reported as
+	// changed.
+	ctx := t.Context()
+	named := func() *fakeCatalogTx {
+		tx := newFakeCatalogTx()
+		tx.results[selectTableGroupNameSQL] = mock.MakeQueryResult([]string{"name"}, [][]any{{"v2"}})
+		return tx
+	}
+	// unreadable is a result whose one row has no column to scan.
+	unreadable := mock.MakeQueryResult(nil, [][]any{{}})
+
+	t.Run("the move's lookup", func(t *testing.T) {
+		tx := &failingTx{fakeCatalogTx: named(), failing: selectTableGroupNameSQL}
+		change, err := setHomeTableGroupTx(ctx, tx, 9)
+		require.ErrorContains(t, err, "failed to look up the home tablegroup: lock timeout")
+		assert.Equal(t, catalogNoSnapshotChange, change)
+		assert.Empty(t, tx.writes())
+	})
+	t.Run("the move's lookup returns an unreadable row", func(t *testing.T) {
+		tx := named()
+		tx.results[selectTableGroupNameSQL] = unreadable
+		change, err := setHomeTableGroupTx(ctx, tx, 9)
+		require.ErrorContains(t, err, "failed to read the home tablegroup")
+		assert.Equal(t, catalogNoSnapshotChange, change)
+	})
+	t.Run("the move's update", func(t *testing.T) {
+		tx := &failingTx{fakeCatalogTx: named(), failing: setHomeTableGroupSQL}
+		change, err := setHomeTableGroupTx(ctx, tx, 9)
+		require.ErrorContains(t, err, "failed to set the home tablegroup: lock timeout")
+		assert.Equal(t, catalogNoSnapshotChange, change)
+	})
+	t.Run("the drop's check", func(t *testing.T) {
+		tx := &failingTx{fakeCatalogTx: newFakeCatalogTx(), failing: selectIsHomeTableGroupSQL}
+		require.ErrorContains(t, checkNotHomeTableGroup(ctx, tx, "v2", 9), "failed to read the home tablegroup: lock timeout")
+	})
+	t.Run("the snapshot's read", func(t *testing.T) {
+		tx := &failingTx{fakeCatalogTx: newFakeCatalogTx(), failing: snapshotHomeQuery}
+		_, err := loadRoutingSnapshot(ctx, tx)
+		require.ErrorContains(t, err, "failed to read the home tablegroup: lock timeout")
+	})
+	t.Run("the snapshot's read finds no catalog_state row", func(t *testing.T) {
+		tx := newFakeCatalogTx()
+		tx.results[snapshotHomeQuery] = mock.MakeQueryResult([]string{"home_tablegroup_id"}, nil)
+		_, err := loadRoutingSnapshot(ctx, tx)
+		require.ErrorContains(t, err, "failed to read the home tablegroup")
+	})
 }
 
 // TestHomeTableGroup_AgainstPostgres runs the home tablegroup's statements
