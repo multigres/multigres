@@ -72,7 +72,7 @@ type SearchPath struct {
 
 	// Unknown is set when the gateway cannot tell the session's search path:
 	// Schemas is then not used, and an unqualified name is routed only when
-	// no schema could send it outside the default tablegroup (see
+	// no schema could send it outside the home tablegroup (see
 	// tableGroupOf).
 	Unknown bool
 }
@@ -273,30 +273,26 @@ func onlyShardOf(group *shardingcatalog.TableGroup, table *ast.RangeVar) (routeT
 	return routeTarget{tableGroup: group.Name(), shard: active[0].Name()}, nil
 }
 
-// target returns the target Plan resolved for the statement. The planning
-// paths that are not given one (a statement that keeps its own path, planned
-// with empty options) get the tablegroup of a gateway without a catalog.
-func (p *Planner) target(opts PlanOptions) routeTarget {
-	if opts.target.tableGroup == "" {
-		return p.noCatalogTarget()
-	}
-	return opts.target
-}
-
 // routesByTables reports whether stmt is sent to the tablegroup of the tables
-// it names. The statements it excludes keep the path they had before tables
-// were routed:
+// it names. The statements it excludes name no table, or none that says
+// where they run:
 //
-//   - SET, RESET and SHOW are answered by the gateway, or validated on the
-//     default tablegroup;
+//   - SET, RESET and SHOW are answered by the gateway, or sent to the home
+//     tablegroup;
 //   - transaction control runs on the reserved connections the transaction
-//     holds;
-//   - LISTEN and UNLISTEN are served by the gateway, and NOTIFY goes to the
-//     default tablegroup, which the gateway listens on;
+//     holds, and a savepoint that opens a deferred transaction goes to the
+//     home tablegroup. COMMIT PREPARED and ROLLBACK PREPARED go to the
+//     default tablegroup, the only one a transaction can be prepared on (see
+//     planTransactionStmt);
 //   - DISCARD, DEALLOCATE and CLOSE act on session state, which lives on the
-//     default tablegroup;
+//     home tablegroup;
+//   - LISTEN and UNLISTEN are served by the gateway, and NOTIFY goes to the
+//     default tablegroup, which the gateway listens on, wherever the home is;
 //   - tablegroup DDL and migration DDL are executed by the gateway against
-//     the catalog shard.
+//     the catalog shard, which is on the default tablegroup.
+//
+// Each planner of the first three groups is given the fallback target Plan
+// resolved, so none names a tablegroup itself.
 func routesByTables(stmt ast.Stmt) bool {
 	switch stmt.NodeTag() {
 	case ast.T_VariableSetStmt, ast.T_VariableShowStmt, ast.T_TransactionStmt,

@@ -177,8 +177,7 @@ type PlanOptions struct {
 	Routing Routing
 
 	// target is where the statement is sent. Plan resolves it from Routing
-	// before dispatch; the zero value is the fallback target (see
-	// Planner.target).
+	// before dispatch, so every planner it dispatches to reads it set.
 	target routeTarget
 
 	// State is the connection's session state. It exists for planning
@@ -303,16 +302,16 @@ func (p *Planner) Plan(
 
 	switch stmt.NodeTag() {
 	case ast.T_VariableSetStmt:
-		plan, err = p.planVariableSetStmt(sql, stmt.(*ast.VariableSetStmt), conn, opts.State)
+		plan, err = p.planVariableSetStmt(sql, stmt.(*ast.VariableSetStmt), conn, opts.State, opts.target)
 
 	case ast.T_CopyStmt:
 		plan, err = p.planCopyStmt(sql, stmt.(*ast.CopyStmt), opts)
 
 	case ast.T_TransactionStmt:
-		plan, err = p.planTransactionStmt(sql, stmt.(*ast.TransactionStmt))
+		plan, err = p.planTransactionStmt(sql, stmt.(*ast.TransactionStmt), opts.target)
 
 	case ast.T_VariableShowStmt:
-		plan, err = p.planVariableShowStmt(sql, stmt.(*ast.VariableShowStmt), conn)
+		plan, err = p.planVariableShowStmt(sql, stmt.(*ast.VariableShowStmt), conn, opts.target)
 
 	case ast.T_CreateConnectionStmt, ast.T_DropConnectionStmt,
 		ast.T_ShowConnectionsStmt, ast.T_CreateMigrationStmt, ast.T_AlterMigrationStmt,
@@ -326,7 +325,7 @@ func (p *Planner) Plan(
 		plan, err = p.planExecuteStmt(sql, stmt.(*ast.ExecuteStmt), conn, opts)
 
 	case ast.T_DeallocateStmt:
-		plan, err = p.planDeallocateStmt(sql, stmt.(*ast.DeallocateStmt))
+		plan, err = p.planDeallocateStmt(sql, stmt.(*ast.DeallocateStmt), opts.target)
 
 	case ast.T_ListenStmt:
 		return p.planListenStmt(sql, stmt.(*ast.ListenStmt))
@@ -338,7 +337,7 @@ func (p *Planner) Plan(
 		return p.planNotifyStmt(sql)
 
 	case ast.T_DiscardStmt:
-		return p.planDiscardStmt(sql, stmt.(*ast.DiscardStmt), conn)
+		return p.planDiscardStmt(sql, stmt.(*ast.DiscardStmt), conn, opts.target)
 
 	case ast.T_CreateStmt:
 		if cs := stmt.(*ast.CreateStmt); cs.Relation != nil && cs.Relation.RelPersistence == ast.RELPERSISTENCE_TEMP {
@@ -413,7 +412,7 @@ func (p *Planner) Plan(
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
 	case ast.T_ClosePortalStmt:
-		return p.planClosePortalStmt(sql, stmt.(*ast.ClosePortalStmt))
+		return p.planClosePortalStmt(sql, stmt.(*ast.ClosePortalStmt), opts.target)
 
 	case ast.T_CreateTableGroupStmt:
 		return p.planCreateTableGroup(sql, stmt.(*ast.CreateTableGroupStmt))
@@ -452,7 +451,7 @@ func (p *Planner) Plan(
 // boundToTarget reports whether a statement must run on the target its plan
 // names (see engine.PlanExecInfo.BoundTarget): it names tables, which are
 // there, or it creates or uses session state, which the gateway keeps on the
-// default tablegroup (a temporary table, a WITH HOLD cursor, a session
+// home tablegroup (a temporary table, a WITH HOLD cursor, a session
 // advisory lock, a replication slot, the random seed). NOTIFY is bound where
 // it is planned. Every other statement names nothing that
 // ties it to a shard, and inside a transaction it runs where the transaction
@@ -607,12 +606,12 @@ func checkTempSchemaQualifiedCreate(stmt ast.Stmt) error {
 // connection with ReasonTempTable. The reservation ensures the temp table
 // persists across queries on the same session.
 //
-// A temporary table lives on the default tablegroup: the catalog does not
+// A temporary table lives on the home tablegroup: the catalog does not
 // place it, so every later statement that names it is sent there. A statement
 // that creates one from tables of another tablegroup is refused.
 func (p *Planner) planTempTableCreation(sql string, opts PlanOptions) (*engine.Plan, error) {
 	p.logger.Debug("planning temp table creation", "sql", sql)
-	target := p.target(opts)
+	target := opts.target
 	if err := p.requireFallbackTableGroup(target, opts.Routing, "a temporary table cannot be created from tables"); err != nil {
 		return nil, err
 	}
@@ -646,11 +645,11 @@ func (p *Planner) requireFallbackTableGroup(target routeTarget, routing Routing,
 // when the surrounding transaction commits.
 //
 // The cursor outlives its transaction, and FETCH and CLOSE name no table, so
-// a WITH HOLD cursor over tables outside the default tablegroup is refused.
+// a WITH HOLD cursor over tables outside the home tablegroup is refused.
 func (p *Planner) planHoldCursorDeclare(sql string, stmt *ast.DeclareCursorStmt, opts PlanOptions) (*engine.Plan, error) {
 	p.logger.Debug("planning DECLARE WITH HOLD cursor",
 		"cursor", stmt.PortalName, "sql", sql)
-	target := p.target(opts)
+	target := opts.target
 	if err := p.requireFallbackTableGroup(target, opts.Routing, "a WITH HOLD cursor cannot read tables"); err != nil {
 		return nil, err
 	}
@@ -668,14 +667,15 @@ func (p *Planner) planHoldCursorDeclare(sql string, stmt *ast.DeclareCursorStmt,
 // CloseCursorRoute forwards the CLOSE to PostgreSQL on the existing reserved
 // backend and, when the named cursor was a `WITH HOLD` pin, asks the
 // multipooler to drop the corresponding entry from the reserved
-// connection's portal set.
-func (p *Planner) planClosePortalStmt(sql string, stmt *ast.ClosePortalStmt) (*engine.Plan, error) {
+// connection's portal set. target is the home tablegroup's shard, where
+// planHoldCursorDeclare pinned the cursor.
+func (p *Planner) planClosePortalStmt(sql string, stmt *ast.ClosePortalStmt, target routeTarget) (*engine.Plan, error) {
 	p.logger.Debug("planning CLOSE cursor", "cursor", stmt.PortalName, "sql", sql)
 	var route *engine.CloseCursorRoute
 	if stmt.PortalName == "" {
-		route = engine.NewCloseAllCursorRoute(p.defaultTableGroup, constants.DefaultShard, sql)
+		route = engine.NewCloseAllCursorRoute(target.tableGroup, target.shard, sql)
 	} else {
-		route = engine.NewCloseCursorRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt.PortalName)
+		route = engine.NewCloseCursorRoute(target.tableGroup, target.shard, sql, stmt.PortalName)
 	}
 	plan := engine.NewPlan(sql, route)
 	plan.Type = engine.PlanTypeCloseCursorRoute
@@ -697,7 +697,7 @@ func (p *Planner) planDefault(sql string, stmt ast.Stmt, conn *server.Conn, opts
 
 	p.logger.Debug("created default route plan",
 		"plan", plan.String(),
-		"tablegroup", p.target(opts).tableGroup)
+		"tablegroup", opts.target.tableGroup)
 	return plan, nil
 }
 
@@ -741,7 +741,7 @@ func (p *Planner) routePrimitive(sql string, stmt ast.Stmt, opts PlanOptions) (e
 	if err != nil {
 		return nil, err
 	}
-	target := p.target(opts)
+	target := opts.target
 	if !rewrote {
 		return engine.NewRoute(target.tableGroup, target.shard, sql, stmt), nil
 	}

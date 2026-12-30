@@ -48,6 +48,13 @@ import (
 //	public.clicks     events                multigres.placed  billing
 func routingSnapshot(t *testing.T) *shardingcatalog.Snapshot {
 	t.Helper()
+	return routingSnapshotWithHome(t, 0)
+}
+
+// routingSnapshotWithHome is routingSnapshot with the tablegroup of catalog
+// id home as the home tablegroup; 0 is default.
+func routingSnapshotWithHome(t *testing.T, home int64) *shardingcatalog.Snapshot {
+	t.Helper()
 	active := shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE
 	shard := func(id, group int64, name string, start, end []byte) *shardingcatalogpb.Shard {
 		s := &shardingcatalogpb.Shard{ShardId: id, TablegroupId: group, Name: name, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE}
@@ -57,8 +64,9 @@ func routingSnapshot(t *testing.T) *shardingcatalog.Snapshot {
 		return s
 	}
 	snap, err := shardingcatalog.New(&shardingcatalogpb.Snapshot{
-		RoutingVersion: 7,
-		PlanEpoch:      3,
+		RoutingVersion:   7,
+		PlanEpoch:        3,
+		HomeTablegroupId: home,
 		Tablegroups: []*shardingcatalogpb.TableGroup{
 			{TablegroupId: 1, Name: "default", State: active},
 			{TablegroupId: 2, Name: "billing", State: active},
@@ -504,6 +512,56 @@ func TestPlan_RoutesToTheTablegroupOfTheTables(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.tableGroup, plan.GetTableGroup())
 			assert.Equal(t, tt.bound, plan.ExecInfo.BoundTarget, "BoundTarget")
+		})
+	}
+}
+
+// With the home on another tablegroup, every statement that names no table
+// goes there, and so does every statement that acts on session state, which
+// lives there. What is tied to the default tablegroup stays on it.
+func TestPlan_FollowsTheHomeTablegroup(t *testing.T) {
+	p := routingPlanner()
+	conn := server.NewTestConn(&bytes.Buffer{}).Conn
+	routing := Routing{Snapshot: routingSnapshotWithHome(t, 2), SearchPath: publicPath()}
+	tests := []struct {
+		sql        string
+		tableGroup string
+	}{
+		// No table, and tables the catalog does not place.
+		{"SELECT 1", "billing"},
+		{"SELECT * FROM nowhere", "billing"},
+		// Session state is created on the home.
+		{"CREATE TEMP TABLE scratch (a int)", "billing"},
+		{"DECLARE c CURSOR WITH HOLD FOR SELECT 1", "billing"},
+		{"SELECT pg_advisory_lock(1)", "billing"},
+		// And the statements that act on it follow it there.
+		{"CLOSE c", "billing"},
+		{"CLOSE ALL", "billing"},
+		{"DISCARD TEMP", "billing"},
+		{"DISCARD PLANS", "billing"},
+		{"DEALLOCATE ALL", "billing"},
+		{"SET work_mem = '1MB'", "billing"},
+		{"RESET work_mem", "billing"},
+		{"SET LOCAL work_mem = '1MB'", "billing"},
+		{"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "billing"},
+		{"SHOW work_mem", "billing"},
+		{"SAVEPOINT s", "billing"},
+		// Placed tables stay where they are placed, the catalog's own tables
+		// on default, NOTIFY where the gateway listens, and prepared
+		// transactions where they are concluded.
+		{"PREPARE TRANSACTION 'gid'", "default"},
+		{"COMMIT PREPARED 'gid'", "default"},
+		{"ROLLBACK PREPARED 'gid'", "default"},
+		{"SELECT * FROM settings", "default"},
+		{"SELECT * FROM orders", "legacy"},
+		{"SELECT * FROM multigres.tablegroup", "default"},
+		{"NOTIFY ch", "default"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.sql, func(t *testing.T) {
+			plan, err := planRouted(t, p, conn, tt.sql, PlanOptions{State: handler.NewMultigatewayConnectionState(), Routing: routing})
+			require.NoError(t, err)
+			assert.Equal(t, tt.tableGroup, plan.GetTableGroup())
 		})
 	}
 }

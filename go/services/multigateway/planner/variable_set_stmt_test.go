@@ -71,7 +71,7 @@ func TestPlanVariableSetStmt_SET(t *testing.T) {
 		Args: &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "256MB"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -100,7 +100,7 @@ func TestPlanVariableSetStmt_SET_InTransactionRoutesThenTracks(t *testing.T) {
 		Args: &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "256MB"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -135,7 +135,7 @@ func TestPlanVariableSetStmt_SET_OnReservedSessionRoutesThenTracks(t *testing.T)
 		Args: &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "256MB"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -180,7 +180,7 @@ func TestPlanVariableSetStmt_RESET_RoleAuth_InTransactionRoutesThenTracks(t *tes
 			testConn := server.NewTestConn(&bytes.Buffer{})
 			testConn.Conn.SetTxnStatus(protocol.TxnStatusInBlock)
 
-			plan, err := p.planVariableSetStmt(tt.sql, tt.stmt, testConn.Conn, nil)
+			plan, err := p.planVariableSetStmt(tt.sql, tt.stmt, testConn.Conn, nil, p.noCatalogTarget())
 			require.NoError(t, err)
 			require.NotNil(t, plan)
 
@@ -207,7 +207,7 @@ func TestPlanVariableSetStmt_RESET_RoleAuth_OutsideTransactionStaysLocal(t *test
 
 	stmt := &ast.VariableSetStmt{Kind: ast.VAR_RESET, Name: "role"}
 
-	plan, err := p.planVariableSetStmt("RESET ROLE", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("RESET ROLE", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -227,7 +227,7 @@ func TestPlanVariableSetStmt_SET_IdleSessionTimeoutGatewayManaged(t *testing.T) 
 		Args: &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "58s"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET idle_session_timeout = '58s'", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET idle_session_timeout = '58s'", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	_, ok := plan.Primitive.(*engine.GatewaySessionState)
@@ -245,7 +245,7 @@ func TestPlanVariableSetStmt_SET_IdleSessionTimeoutInvalidErrors(t *testing.T) {
 		Args: &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "not-a-duration"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET idle_session_timeout = 'not-a-duration'", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET idle_session_timeout = 'not-a-duration'", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.Error(t, err)
 	assert.Nil(t, plan)
 }
@@ -260,7 +260,7 @@ func TestPlanVariableSetStmt_RESET(t *testing.T) {
 		Name: "work_mem",
 	}
 
-	plan, err := p.planVariableSetStmt("RESET work_mem", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("RESET work_mem", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -302,7 +302,7 @@ func TestPlanVariableSetStmt_RESET_ALL(t *testing.T) {
 		Kind: ast.VAR_RESET_ALL,
 	}
 
-	plan, err := p.planVariableSetStmt("RESET ALL", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("RESET ALL", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -325,7 +325,7 @@ func TestPlanVariableSetStmt_SET_LOCAL_PassesThrough(t *testing.T) {
 		Args:    &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "256MB"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET LOCAL work_mem = '256MB'", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET LOCAL work_mem = '256MB'", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -344,7 +344,7 @@ func TestPlanVariableSetStmt_SET_DEFAULT_TreatedAsReset(t *testing.T) {
 		Name: "work_mem",
 	}
 
-	plan, err := p.planVariableSetStmt("SET work_mem TO DEFAULT", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET work_mem TO DEFAULT", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -367,7 +367,7 @@ func TestPlanVariableSetStmt_SET_TIME_ZONE_DEFAULT_TreatedAsReset(t *testing.T) 
 		Name: "timezone",
 	}
 
-	plan, err := p.planVariableSetStmt("SET TIME ZONE DEFAULT", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET TIME ZONE DEFAULT", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -388,7 +388,7 @@ func TestPlanVariableSetStmt_SET_MULTI_PassesThrough(t *testing.T) {
 		Name: "TRANSACTION",
 	}
 
-	plan, err := p.planVariableSetStmt("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -409,7 +409,7 @@ func TestPlanVariableSetStmt_SET_CURRENT_Rejected(t *testing.T) {
 
 	// SET var FROM CURRENT resolves its value inside a backend; the gateway
 	// cannot track the resulting session state, so it is rejected fail-closed.
-	plan, err := p.planVariableSetStmt("SET search_path FROM CURRENT", stmt, testConn.Conn, nil)
+	plan, err := p.planVariableSetStmt("SET search_path FROM CURRENT", stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.Error(t, err)
 	assert.Nil(t, plan)
 }
@@ -433,7 +433,7 @@ func TestPlanVariableSetStmt_SessionCharacteristicsTranslated(t *testing.T) {
 
 	plan, err := p.planVariableSetStmt(
 		"SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-		stmt, testConn.Conn, nil)
+		stmt, testConn.Conn, nil, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -517,7 +517,7 @@ func TestPlanVariableSetStmt_SET_ReservationOnOtherShardIsNotPinned(t *testing.T
 		Args: &ast.NodeList{Items: []ast.Node{&ast.A_Const{Val: &ast.String{SVal: "256MB"}}}},
 	}
 
-	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("SET work_mem = '256MB'", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 
@@ -550,7 +550,7 @@ func TestPlanVariableSetStmt_PinnedResetWithStartupFallback(t *testing.T) {
 	p, testConn, state := newPinnedPlannerState(t, map[string]string{"search_path": "app_schema, o'brien"})
 
 	stmt := &ast.VariableSetStmt{Kind: ast.VAR_RESET, Name: "search_path"}
-	plan, err := p.planVariableSetStmt("RESET search_path", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("RESET search_path", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 
 	seq, ok := plan.Primitive.(*engine.Sequence)
@@ -574,7 +574,7 @@ func TestPlanVariableSetStmt_PinnedResetWithoutStartupFallback(t *testing.T) {
 	p, testConn, state := newPinnedPlannerState(t, map[string]string{"application_name": "probe"})
 
 	stmt := &ast.VariableSetStmt{Kind: ast.VAR_RESET, Name: "work_mem"}
-	plan, err := p.planVariableSetStmt("RESET work_mem", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("RESET work_mem", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 
 	seq, ok := plan.Primitive.(*engine.Sequence)
@@ -596,7 +596,7 @@ func TestPlanVariableSetStmt_PinnedResetAllRestoresStartupParams(t *testing.T) {
 	})
 
 	stmt := &ast.VariableSetStmt{Kind: ast.VAR_RESET_ALL}
-	plan, err := p.planVariableSetStmt("RESET ALL", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("RESET ALL", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 
 	seq, ok := plan.Primitive.(*engine.Sequence)
@@ -625,7 +625,7 @@ func TestPlanVariableSetStmt_PinnedSetDefaultKeepsSetTag(t *testing.T) {
 	p, testConn, state := newPinnedPlannerState(t, map[string]string{"search_path": "app_schema"})
 
 	stmt := &ast.VariableSetStmt{Kind: ast.VAR_SET_DEFAULT, Name: "search_path"}
-	plan, err := p.planVariableSetStmt("SET search_path TO DEFAULT", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("SET search_path TO DEFAULT", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 
 	seq, ok := plan.Primitive.(*engine.Sequence)
@@ -661,7 +661,7 @@ func TestPlanVariableSetStmt_UnpinnedSetDefaultKeepsSetTag(t *testing.T) {
 	state := handler.NewMultigatewayConnectionState()
 
 	stmt := &ast.VariableSetStmt{Kind: ast.VAR_SET_DEFAULT, Name: "work_mem"}
-	plan, err := p.planVariableSetStmt("SET work_mem TO DEFAULT", stmt, testConn.Conn, state)
+	plan, err := p.planVariableSetStmt("SET work_mem TO DEFAULT", stmt, testConn.Conn, state, p.noCatalogTarget())
 	require.NoError(t, err)
 
 	seq, ok := plan.Primitive.(*engine.Sequence)

@@ -746,6 +746,39 @@ func TestTransactionPrimitive_PrepareTransaction_FailureRollsBackGatewayStateAnd
 	require.Equal(t, 0, state.SavepointDepth())
 }
 
+func TestTransactionPrimitive_PrepareTransaction_RefusedOffItsTableGroup(t *testing.T) {
+	// The transaction runs on tg2, and prepared transactions are concluded on
+	// tg1: nothing is sent to the backend as PREPARE TRANSACTION, and the
+	// transaction ends as a rollback, as a failed PREPARE does.
+	mockExec := &txMockIExecute{}
+	conn := newTxTestConn()
+	state := newTestReservedState("tg2", conn)
+	state.SetSessionVariable("datestyle", "ISO, MDY")
+	state.BeginTransaction()
+	state.SetSessionVariable("datestyle", "German")
+
+	var callbackCalled bool
+	tp := NewTransactionPrimitive(ast.TRANS_STMT_PREPARE, "", false, "PREPARE TRANSACTION 'gid'", "tg1", nil)
+	err := tp.StreamExecute(context.Background(), mockExec, conn, state, nil, PlanExecInfo{}, func(_ context.Context, _ *sqltypes.Result) error {
+		callbackCalled = true
+		return nil
+	})
+
+	require.Error(t, err)
+	require.Equal(t, mterrors.PgSSFeatureNotSupported, mterrors.ExtractSQLSTATE(err))
+	require.ErrorContains(t, err, `PREPARE TRANSACTION is not supported in a transaction on tablegroup "tg2"`)
+	require.ErrorContains(t, err, `on the "tg1" tablegroup`)
+	require.False(t, callbackCalled)
+	require.Zero(t, mockExec.streamExecuteCount, "PREPARE TRANSACTION is not sent to the backend")
+	require.Equal(t, protocol.TxnStatusIdle, conn.TxnStatus(), "the refused PREPARE ends the transaction")
+	require.Equal(t, 1, mockExec.concludeTransactionCount, "the transaction is rolled back on its shard")
+	require.Equal(t, multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK, mockExec.concludeTransactionConclusion)
+	require.Empty(t, state.ShardStates, "the transaction reservation is released")
+	v, ok := state.GetSessionVariable("datestyle")
+	require.True(t, ok)
+	require.Equal(t, "ISO, MDY", v, "the refused PREPARE reverts transaction-local session SET state")
+}
+
 func TestTransactionPrimitive_Savepoint_PassThrough(t *testing.T) {
 	mockExec := &txMockIExecute{
 		callbackResult: &sqltypes.Result{CommandTag: "SAVEPOINT"},
