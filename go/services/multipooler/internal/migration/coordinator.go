@@ -739,7 +739,7 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 	// copy creates. The import has held the fence since it was created; this
 	// waits until the target has acknowledged it. It runs after the read-only
 	// checks above, so a source that fails them never waits for a drain.
-	if err := c.catalog.FenceImportTarget(ctx, m.OperationID); err != nil {
+	if err := c.catalog.FenceImport(ctx, m.OperationID, ImportSideTarget, 0); err != nil {
 		return fmt.Errorf("fence the target before import setup: %w", err)
 	}
 
@@ -929,21 +929,29 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	// finish. Finish it idempotently from the persisted direction, regardless
 	// of force/wait, rather than re-running the drain from a non-streaming phase.
 	if m.Phase == PhaseCompleting {
-		c.teardown(ctx, m, m.effectiveDirection())
+		dir := m.effectiveDirection()
+		c.teardown(ctx, m, dir)
 		c.journal(ctx, m, JournalEventDrop, "")
-		if err := c.deleteMigration(ctx, m); err != nil {
+		if err := c.deleteMigration(ctx, m, dir); err != nil {
 			return nil, err
 		}
 		return c.project(ctx, m, nil), nil
 	}
 
-	// An import completes by switching to its target and then dropping the
-	// migration. Switching is not supported yet (see SetMigrationDirection),
-	// so an import can only be cancelled.
-	if m.OperationID != "" && !opts.Force {
+	// A switch in progress finishes, or is undone, on its own: dropping the
+	// migration in the middle of it could leave both sides fenced.
+	if m.Phase == PhaseSwitchingToExport || m.Phase == PhaseSwitchingToImport {
+		return nil, mterrors.WithCode(mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("migration %q is switching direction (%s) and cannot be dropped", m.displayName(), m.Phase),
+			"Drop it once the switch has finished or been undone."), mtrpcpb.Code_FAILED_PRECONDITION)
+	}
+
+	// An import completes by switching to its target (PHASE EXPORT) and then
+	// dropping the migration. Before that, it can only be cancelled.
+	if m.OperationID != "" && !opts.Force && m.Phase != PhaseExporting {
 		return nil, mterrors.WithCode(mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
 			fmt.Sprintf("migration %q has not switched to its target and cannot be completed", m.displayName()),
-			"DROP MIGRATION ... FORCE cancels it."), mtrpcpb.Code_FAILED_PRECONDITION)
+			"PHASE EXPORT switches it; DROP MIGRATION ... FORCE cancels it."), mtrpcpb.Code_FAILED_PRECONDITION)
 	}
 
 	// Capture the direction while the phase still carries one — PhaseCompleting
@@ -1015,8 +1023,9 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	c.teardown(ctx, m, dir)
 	// A cancelled import drops the schemas it created, and only those, so that
 	// the same import can be created again. A failure keeps the row, and the
-	// drop can be run again.
-	if len(m.CreatedSchemas) > 0 {
+	// drop can be run again. An import that completes keeps them: they hold
+	// its data.
+	if dir == DirectionImport && len(m.CreatedSchemas) > 0 {
 		if err := c.target.DropSchemas(ctx, m.CreatedSchemas); err != nil {
 			return nil, err
 		}
@@ -1033,7 +1042,7 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	}); err != nil {
 		c.logger.WarnContext(ctx, "append migration journal entry", "migration", m.ID, "event", string(JournalEventDrop), "error", err)
 	}
-	if err := c.deleteMigration(ctx, m); err != nil {
+	if err := c.deleteMigration(ctx, m, dir); err != nil {
 		return nil, err
 	}
 	return c.project(ctx, m, nil), nil
@@ -1043,22 +1052,26 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 // operation ends with.
 const cancelledImportReason = "cancelled by DROP MIGRATION"
 
-// deleteMigration removes m's row, after its replication has been torn down.
-// A migration with a catalog operation is an import that has not switched
-// (only those can be dropped, see DropMigration): the row goes in one
-// transaction with the cancellation of the operation. If the pooler fails
-// between the teardown and this, the row remains, and dropping the migration
-// again finishes the job: the teardown is idempotent, and so is cancelling an
-// operation that is already cancelled.
-func (c *Coordinator) deleteMigration(ctx context.Context, m *Migration) error {
+// deleteMigration removes m's row, after its replication in direction dir
+// has been torn down. A migration with a catalog operation is an import: the
+// row goes in one transaction with the end of the operation. An import that
+// exports has switched to its target, and completes (the operation ends
+// done); one that imports is cancelled (failed, and the source stays the
+// home). If the pooler fails between the teardown and this, the row
+// remains, and dropping the migration again finishes the job: the teardown is
+// idempotent, and so is ending an operation that has already ended so.
+func (c *Coordinator) deleteMigration(ctx context.Context, m *Migration, dir Direction) error {
 	if m.OperationID == "" {
 		return c.store.Delete(ctx, m.ID)
 	}
 	if c.catalog == nil {
 		return fmt.Errorf("migration %d has a catalog operation, and this pooler does not serve the catalog", m.ID)
 	}
-	return c.catalog.CancelImport(ctx, m.OperationID, cancelledImportReason,
-		func(ctx context.Context, tx executor.InternalTx) error { return c.store.DeleteIn(ctx, tx, m.ID) })
+	write := func(ctx context.Context, tx executor.InternalTx) error { return c.store.DeleteIn(ctx, tx, m.ID) }
+	if dir == DirectionExport {
+		return c.catalog.CompleteImport(ctx, m.OperationID, write)
+	}
+	return c.catalog.CancelImport(ctx, m.OperationID, cancelledImportReason, write)
 }
 
 // maxNamedImportTables caps the tables an import refusal names in each list.
@@ -1497,30 +1510,60 @@ func (c *Coordinator) recordRestoreFailure(ctx context.Context, m *Migration, er
 // quiesce failed past the revoke (the barrier could not be reached, a write
 // privilege was missing, the subscriber never caught up), so a failed ACTIVATE
 // does not leave the application locked out until the migration is dropped.
-// It restores CONNECT and the connection limits, then lifts the read-only
-// default. Best effort: a failure is journaled and QuiesceApplied stays set, so
-// the teardown of a forced drop retries the restore. It runs on a fresh
-// connection and a detached context, since the drain's own context may be the
-// thing that expired.
+// A failure is journaled and QuiesceApplied stays set, so the reconcile loop
+// tries again while the migration imports, and so does the teardown of a
+// forced drop.
 func (c *Coordinator) unfenceFailedQuiesce(ctx context.Context, m *Migration) {
+	if err := c.unquiesceSource(ctx, m); err != nil {
+		c.recordRestoreFailure(ctx, m, err)
+	}
+}
+
+// unquiesceSource undoes a hard quiesce of the source: it lifts the read-only
+// default, and restores CONNECT and the connection limits. It tries both, and
+// clears QuiesceApplied only once both are done; the caller persists it. It
+// runs on a fresh connection and a detached context, since the quiesce's own
+// context may be the thing that expired.
+func (c *Coordinator) unquiesceSource(ctx context.Context, m *Migration) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	src, err := c.openSource(ctx, m)
 	if err != nil {
-		c.recordRestoreFailure(ctx, m, fmt.Errorf("reconnect to the source to un-fence it: %w", err))
-		return
+		return fmt.Errorf("reconnect to the source to un-fence it: %w", err)
 	}
 	defer src.close()
 	// The cluster-wide default may already be read-only, and the restore is a
 	// catalog write, so this session needs its own writable override first.
 	if err := src.setSessionReadOnly(false); err != nil {
-		c.recordRestoreFailure(ctx, m, err)
-		return
+		return err
 	}
-	c.restoreSourceConnect(ctx, m, src)
+	var errs []error
+	if err := src.GrantConnect(m.quiesceRolesToRestoreConnect(), m.PublicHadConnect, m.QuiesceRoleConnLimits); err != nil {
+		errs = append(errs, err)
+	}
 	if err := src.SetReadOnly(false); err != nil {
-		c.logger.WarnContext(ctx, "lift source read-only after a failed quiesce", "migration", m.ID, "error", err)
+		errs = append(errs, fmt.Errorf("lift the source's read-only default: %w", err))
 	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	m.QuiesceApplied = false
+	return nil
+}
+
+// retryUnquiesceSource finishes undoing a hard quiesce for a migration that
+// imports: its source serves, but the undo of a switch could not reach it, so
+// it may still be read-only or refuse the application's logins.
+func (c *Coordinator) retryUnquiesceSource(ctx context.Context, m *Migration) error {
+	if err := c.unquiesceSource(ctx, m); err != nil {
+		return fmt.Errorf("undo the quiesce of the source: %w", err)
+	}
+	if err := c.store.Update(ctx, m); err != nil {
+		m.QuiesceApplied = true
+		return err
+	}
+	c.logger.InfoContext(ctx, "source un-quiesced after a failed switch", "migration", m.ID)
+	return nil
 }
 
 // drainAndAdvance runs the drain barrier and advances the surviving writer's
@@ -1766,11 +1809,12 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 		return nil, err
 	}
 
-	// Switching an import to its target is not supported yet.
-	if target == DirectionExport && m.OperationID != "" {
+	// A migration without a catalog operation came from the removed CREATE
+	// MIGRATION ... CONNECTION form; only DROP MIGRATION ... FORCE removes it.
+	if m.OperationID == "" && phaseRank(m.Phase) >= phaseRank(PhaseCopying) {
 		c.mu.Unlock()
 		return nil, unsupportedMigration(fmt.Sprintf(
-			"switching migration %q to its target (PHASE EXPORT) is not supported yet", m.displayName()))
+			"migration %q was created with the removed CREATE MIGRATION ... CONNECTION form and cannot switch", m.displayName()))
 	}
 
 	// Not-yet-started IMPORT: subsumes the old StartMigration. A CREATED (or
@@ -1876,6 +1920,9 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 		if err := c.checkReverseLinkCaughtUp(ctx, m); err != nil {
 			return nil, err
 		}
+		if err := c.checkSourceLoginVerifiers(ctx, m); err != nil {
+			return nil, err
+		}
 	}
 
 	// Commit the switch intent to the row before touching either database. A crash
@@ -1888,73 +1935,250 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 	return c.applySwitch(ctx, m, target)
 }
 
-// failSwitch marks a switch FAILED. A switch to EXPORT that already ran its hard
-// quiesce (QuiesceApplied is set, also on a crash-resumed switch whose drain was
-// skipped) is un-fenced first, so a failure after the drain, say while advancing
-// sequences, does not leave the application locked out of the source until a
-// forced drop. The drain's own failures un-fence inside drainCurrent.
-func (c *Coordinator) failSwitch(ctx context.Context, m *Migration, target Direction, err error) {
+// The switch of an import between its source and its target has a point of
+// no return: the drop of the subscription of the direction it leaves (the
+// target's in a switch to EXPORT, the source's in a switch to IMPORT). Before
+// it, the switch can be undone and the old direction keeps serving; after it,
+// the switch can only be finished. Whether that subscription still exists is
+// what tells the two apart, also after a crash: it is the marker, and on the
+// target it is in the same WAL as the phase.
+//
+// Switching to EXPORT:
+//
+//  1. SetMigrationDirection records SWITCHING_TO_EXPORT;
+//  2. the source is fenced, and its pooler drained (switchBarrier);
+//  3. the source is quiesced hard and drained to a barrier LSN;
+//  4. the target's sequences are advanced;
+//  5. the forward subscription is dropped: the point of no return;
+//  6. the target's publication and the reverse slot are created (switchTo);
+//  7. one catalog write moves the tables to the default tablegroup, makes it
+//     the home, lifts its fence and commits EXPORTING (SwitchImport);
+//  8. the reverse subscription attaches on the source.
+//
+// Switching to IMPORT is the mirror: the target is fenced and drained, the
+// reverse link drained, the source's sequences advanced, the reverse
+// subscription dropped (the point of no return), the forward link created
+// again, and one catalog write makes the source the home again.
+
+// errSwitchInterrupted is the cause recorded for a switch the reconcile loop
+// undoes: a pooler restart or failover stopped it before its point of no
+// return.
+var errSwitchInterrupted = errors.New("the switch was interrupted before its point of no return")
+
+// The switch fences the side that serves, and the gateway buffers the
+// statements the fence holds for its --buffer-window, 10s by default. The
+// whole switch must end inside that window, so the fence is bounded well
+// inside it: a transaction that outlasts the drain fails the fence, and the
+// switch undoes itself, before a buffered statement fails. The rest of the
+// window is left for the quiesce, the barrier and the catalog write.
+const (
+	// switchFenceDrainTimeout bounds each primary's drain of the work it
+	// admitted before the fence.
+	switchFenceDrainTimeout = 3 * time.Second
+	// switchFenceTimeout bounds the whole fence: the drains, the acks, and
+	// their retries. A fence that is not FENCED by then is lifted.
+	switchFenceTimeout = 5 * time.Second
+)
+
+// switchUndoTimeout bounds undoing a switch, which runs on a context detached
+// from the request: the request's deadline is often what failed the switch.
+const switchUndoTimeout = 30 * time.Second
+
+// importSide is the side of an import that serves direction dir: the source
+// while importing, the target while exporting.
+func importSide(dir Direction) ImportSide {
+	if dir == DirectionExport {
+		return ImportSideTarget
+	}
+	return ImportSideSource
+}
+
+// applySwitch performs, or resumes, the switch recorded by m.Phase toward
+// target. While the subscription of the direction it leaves exists, it runs
+// the barrier (switchBarrier), which ends with that subscription's drop, and
+// undoes the switch if the barrier fails before the drop. Then it finishes
+// the switch (finishSwitch), which only rolls forward. Caller holds c.mu;
+// m.Phase is switchingPhase(target).
+func (c *Coordinator) applySwitch(ctx context.Context, m *Migration, target Direction) (*Projection, error) {
+	live, err := c.currentLinkLive(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	// drainedLSN is the barrier LSN on the old writer, for the handoff
+	// journal entry; empty when a resumed switch had already passed the drop.
+	var drainedLSN string
+	if live {
+		drainedLSN, err = c.switchBarrier(ctx, m, target)
+		if err != nil {
+			return nil, c.undoOrKeepSwitch(ctx, m, target, err)
+		}
+	}
+	return c.finishSwitch(ctx, m, target, drainedLSN)
+}
+
+// resumeSwitch is the reconcile loop's handling of a switch it finds
+// recorded: one that is still before its point of no return was interrupted
+// and is undone; one past it is finished.
+func (c *Coordinator) resumeSwitch(ctx context.Context, m *Migration, target Direction) error {
+	live, err := c.currentLinkLive(ctx, m)
+	if err != nil {
+		return err
+	}
+	if live {
+		return c.undoSwitch(ctx, m, target, errSwitchInterrupted)
+	}
+	_, err = c.finishSwitch(ctx, m, target, "")
+	return err
+}
+
+// switchBarrier runs a switch toward target up to and including its point of
+// no return. It fences the side that serves now, so that both sides are
+// fenced, drains the current link to a barrier LSN, advances the sequences of
+// the side about to serve, and drops the subscription of the direction it
+// leaves. It returns the barrier LSN.
+//
+// The drop is the point of no return, so it must be one local transaction.
+// A plain DROP SUBSCRIPTION is not: it drops the slot on the publisher before
+// it commits, and that drop does not roll back, so a crash in between would
+// leave the subscription with no slot behind it, which reads as "not passed"
+// and would be undone onto a link that can no longer replicate. So the
+// subscription is first disabled and detached from its slot, which stays on
+// the publisher; the DROP then changes only the subscriber's catalog; and
+// the old slot is dropped after the point of no return (switchTo,
+// ensureReverseExportLink). Until the DROP commits, a reattach (undoSwitch)
+// resumes the old link from its slot.
+func (c *Coordinator) switchBarrier(ctx context.Context, m *Migration, target Direction) (string, error) {
+	from := directionOf(m.Phase)
+	// A switch retried after it stopped between the detach and the drop finds
+	// the old link detached; it streams again for the barrier to confirm.
+	if err := c.reattachCurrentLink(ctx, m); err != nil {
+		return "", err
+	}
+	fenceCtx, cancel := context.WithTimeout(ctx, switchFenceTimeout)
+	err := c.catalog.FenceImport(fenceCtx, m.OperationID, importSide(from), switchFenceDrainTimeout)
+	cancel()
+	if err != nil {
+		return "", fmt.Errorf("fence the %s before the switch: %w", importSide(from), err)
+	}
+	if target == DirectionExport {
+		// The source is about to become a subscriber, so it is quiesced hard:
+		// the fence stops the writes that come through Multigres, the quiesce
+		// those that reach the source directly.
+		lsn, err := c.drainCurrent(ctx, m, DirectionImport, true)
+		if err != nil {
+			return "", err
+		}
+		if err := c.target.AdvanceSequences(ctx, m.Tables, m.SequenceMargin); err != nil {
+			return "", err
+		}
+		c.logApplyProgressBeforeDrop(ctx, m)
+		if err := c.target.DetachSubscription(ctx, m.SubscriptionName()); err != nil {
+			return "", err
+		}
+		return lsn, c.target.DropSubscription(ctx, m.SubscriptionName())
+	}
+	lsn, err := c.drainCurrent(ctx, m, DirectionExport, false)
+	if err != nil {
+		return "", err
+	}
+	src, err := c.openSource(ctx, m)
+	if err != nil {
+		return "", err
+	}
+	defer src.close()
+	if err := src.AdvanceSequences(m.Tables, m.SequenceMargin); err != nil {
+		return "", err
+	}
+	// DropSubscription detaches the reverse subscription from its slot before
+	// it drops it, so the drop never dials the target, which is fenced, and
+	// changes only the source's catalog. switchTo drops the target's slot.
+	return lsn, src.DropSubscription(m.SubscriptionName())
+}
+
+// reattachCurrentLink attaches the subscription of m's current direction to
+// its slot again and enables it, if the switch detached it. The slot has the
+// subscription's name. The subscriber is the target while importing, the
+// source while exporting.
+func (c *Coordinator) reattachCurrentLink(ctx context.Context, m *Migration) error {
+	sub := m.SubscriptionName()
+	if directionOf(m.Phase) == DirectionImport {
+		return c.target.ReattachSubscription(ctx, sub, sub)
+	}
+	src, err := c.openSource(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer src.close()
+	return src.ReattachSubscription(sub, sub)
+}
+
+// undoOrKeepSwitch handles a barrier that failed with cause: if the
+// subscription it was to drop still exists, the switch is undone; otherwise
+// it passed its point of no return, and stays recorded for the reconcile loop
+// to finish. It returns the error for the caller.
+func (c *Coordinator) undoOrKeepSwitch(ctx context.Context, m *Migration, target Direction, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), switchUndoTimeout)
+	defer cancel()
+	live, err := c.currentLinkLive(ctx, m)
+	if err != nil {
+		return fmt.Errorf("%w (the switch stays %s: could not read whether it passed its point of no return: %w)", cause, m.Phase, err)
+	}
+	if !live {
+		return fmt.Errorf("%w (the switch passed its point of no return; it is finished in the background)", cause)
+	}
+	if err := c.undoSwitch(ctx, m, target, cause); err != nil {
+		return fmt.Errorf("%w (undoing the switch failed, and is retried in the background: %w)", cause, err)
+	}
+	return fmt.Errorf("the switch of migration %q to %s was undone: %w", m.displayName(), target, cause)
+}
+
+// undoSwitch undoes a switch toward target that has not passed its point of
+// no return: it reattaches the old link, lifts the fence the switch raised on
+// the side that served, puts the source back the way it was before a hard quiesce, and records the
+// old streaming phase. The side that served serves again. A failure leaves
+// the switch recorded, and the reconcile loop undoes it again. A source that
+// cannot be put back is the exception: a switch in progress cannot be
+// dropped, so waiting for a source that is lost would leave the import stuck.
+// The undo completes, and the reconcile loop retries the source on its own
+// (retryUnquiesceSource).
+func (c *Coordinator) undoSwitch(ctx context.Context, m *Migration, target Direction, cause error) error {
+	from := directionOf(m.Phase)
+	// The old link streams again from its slot, which the switch kept.
+	if err := c.reattachCurrentLink(ctx, m); err != nil {
+		return fmt.Errorf("reattach the %s link: %w", from, err)
+	}
+	// The source is made writable before its fence lifts, so the statements
+	// the fence held do not meet a read-only source.
 	if target == DirectionExport && m.QuiesceApplied {
 		c.unfenceFailedQuiesce(ctx, m)
 	}
-	c.fail(ctx, m, err)
+	if err := c.catalog.UnfenceImport(ctx, m.OperationID, importSide(from)); err != nil {
+		return fmt.Errorf("lift the %s's fence: %w", importSide(from), err)
+	}
+	switching := m.Phase
+	m.Phase = streamingPhase(from)
+	if err := c.store.Update(ctx, m); err != nil {
+		m.Phase = switching
+		return err
+	}
+	c.logger.WarnContext(ctx, "migration switch undone", "migration", m.ID, "target", string(target), "cause", cause)
+	c.journal(ctx, m, JournalEventPhase, fmt.Sprintf("%s->%s (undone: %v)", switching, m.Phase, cause))
+	return nil
 }
 
-// applySwitch performs — or, after a crash, resumes — the switch recorded by
-// m.Phase toward target. It is idempotent: the drain barrier runs only while the
-// current-direction subscription still exists (once the switch has dropped it,
-// the barrier already held), and switchTo skips objects it has already created,
-// so re-running converges. Caller holds c.mu; m.Phase is switchingPhase(target).
-func (c *Coordinator) applySwitch(ctx context.Context, m *Migration, target Direction) (*Projection, error) {
-	// Switching to IMPORT makes the target a subscriber, so it must stop
-	// admitting client writes before it applies replicated changes: a stray
-	// write there would diverge. The fence cannot deadlock the switch, whose
-	// own statements on the target bypass it. Idempotent, so safe on a
-	// crash-resumed switch.
-	if target == DirectionImport {
-		if err := c.catalog.FenceImportTarget(ctx, m.OperationID); err != nil {
-			c.fail(ctx, m, err)
-			return nil, fmt.Errorf("fence the target before deactivate switch: %w", err)
-		}
-	}
-	live, err := c.currentLinkLive(ctx, m)
-	if err != nil {
-		c.failSwitch(ctx, m, target, err)
-		return nil, err
-	}
-	// drainedLSN is the quiesce point on the old writer (the "drained-to" LSN),
-	// captured for the handoff journal entry. It is only known when the drain
-	// actually runs: on a crash-resumed switch the current link is already gone
-	// (live == false), so the drain is skipped and drainedLSN stays empty.
-	var drainedLSN string
-	if live {
-		// A switching phase still carries the current (pre-switch) direction, so
-		// derive it from the phase: SWITCHING_TO_EXPORT drains the import publisher,
-		// SWITCHING_TO_IMPORT drains the export publisher. Switching to export makes
-		// the source a subscriber, so it is drained hard; switching back to import
-		// drains the target and does not touch the source.
-		drainedLSN, err = c.drainCurrent(ctx, m, directionOf(m.Phase), target == DirectionExport)
-		if err != nil {
-			c.fail(ctx, m, err)
-			return nil, err
-		}
-	}
-	// newWriterLSN is the start LSN on the side that becomes the writer after the
-	// switch (the handoff point past the switch's own catalog WAL).
+// finishSwitch completes a switch toward target that has passed its point of
+// no return: it builds the link of the new direction (switchTo), journals the
+// handoff, and switches the home and commits the streaming phase in one
+// catalog write. A failure leaves the switch recorded, and the reconcile loop
+// finishes it. A switch to EXPORT then attaches the reverse subscription.
+// drainedLSN is the barrier LSN, empty when the barrier ran before a restart.
+func (c *Coordinator) finishSwitch(ctx context.Context, m *Migration, target Direction, drainedLSN string) (*Projection, error) {
 	newWriterLSN, err := c.switchTo(ctx, m, target)
 	if err != nil {
-		c.failSwitch(ctx, m, target, err)
 		return nil, err
 	}
-	// Durable handoff record: append the switch's handoff LSNs BEFORE committing
-	// the streaming phase, so a switch is never committed without an auditable
-	// handoff entry. The event is the operator verb the switch corresponds to
-	// (ACTIVATE for IMPORT->EXPORT, DEACTIVATE for EXPORT->IMPORT). A failed append
-	// fails the call while the phase is still the SWITCHING_* intent, so
-	// reconcileLocked re-runs applySwitch and retries (on that retry the current
-	// link is already gone, so drainedLSN is empty). Deliberately not routed through
-	// fail(): switchTo already reconfigured replication, so the switch must roll
-	// forward, not be marked FAILED.
+	// The handoff entry is appended before the commit, so a switch never
+	// commits without one; a retry after a failed commit may append it again.
 	handoffEvent := JournalEventActivate
 	if target == DirectionImport {
 		handoffEvent = JournalEventDeactivate
@@ -1970,17 +2194,16 @@ func (c *Coordinator) applySwitch(ctx context.Context, m *Migration, target Dire
 	}); err != nil {
 		return nil, fmt.Errorf("record migration %d handoff journal entry: %w", m.ID, err)
 	}
+	switching := m.Phase
 	m.Phase = streamingPhase(target)
-	if err := c.store.Update(ctx, m); err != nil {
-		return nil, err
+	if err := c.catalog.SwitchImport(ctx, m.OperationID, importSide(target), m.Tables,
+		func(ctx context.Context, tx executor.InternalTx) error { return c.store.UpdateIn(ctx, tx, m) }); err != nil {
+		m.Phase = switching
+		return nil, fmt.Errorf("switch the home of migration %d to its %s: %w", m.ID, importSide(target), err)
 	}
-	// EXPORT: establish the reverse subscription now that the phase is EXPORTING,
-	// so the gateway (which serves only at EXPORTING) will accept the source's
-	// connection. Retry the transient "temporarily unavailable" window. This runs
-	// after the EXPORTING commit on purpose; a failure here does NOT fail the
-	// migration (serving is already up) — reconcileLocked keeps re-ensuring the
-	// link. IMPORT's reverse subscription dials the source directly and was already
-	// created in switchTo.
+	// The reverse subscription attaches now that the target serves. A failure
+	// does not fail the switch, which has committed: the reconcile loop keeps
+	// ensuring the link.
 	if target == DirectionExport {
 		if err := c.retryReverseExportLink(ctx, m); err != nil {
 			return nil, err
@@ -2070,6 +2293,7 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 	}
 	defer src.close()
 	sub := m.SubscriptionName()
+	c.dropImportSlot(ctx, m, src)
 
 	subExists, err := src.SubscriptionExists(sub)
 	if err != nil {
@@ -2106,6 +2330,20 @@ func (c *Coordinator) ensureReverseExportLink(ctx context.Context, m *Migration)
 		return err
 	}
 	return createReverseSubscription(src, m, conninfo, m.ReverseLinkError == reverseLinkReseedMarker)
+}
+
+// dropImportSlot drops the slot the import's subscription streamed from on
+// the source, which the switch to EXPORT detached and left there. It runs
+// whenever the reverse link is ensured, so a failure is logged and retried
+// on the next reconcile tick: the slot holds WAL on the source.
+func (c *Coordinator) dropImportSlot(ctx context.Context, m *Migration, src migrationSource) {
+	err := src.setSessionReadOnly(false)
+	if err == nil {
+		err = src.DropReplicationSlot(m.SubscriptionName())
+	}
+	if err != nil {
+		c.logger.WarnContext(ctx, "drop the import's slot on the source; retried on the next reconcile", "migration", m.ID, "error", err)
+	}
 }
 
 // failbackApplyRoleBelowVersion is the server_version_num from which the
@@ -2413,11 +2651,53 @@ func (c *Coordinator) currentLinkLive(ctx context.Context, m *Migration) (bool, 
 	return src.SubscriptionExists(m.SubscriptionName())
 }
 
-// switchTo tears down the current-direction link and establishes the reverse
-// link (copy_data=false). Caller holds c.mu and has already drained. It returns
-// the start LSN on the side that becomes the writer after the switch (the handoff
+// switchTo builds the link of the new direction once the switch toward
+// target has dropped the subscription of the old one (switchBarrier). Every
+// step is idempotent, so a switch resumed after a restart runs it again. It
+// returns the start LSN on the side that becomes the writer (the handoff
 // point, past the switch's own catalog WAL) for the handoff journal entry.
 func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Direction) (string, error) {
+	sub, pub := m.SubscriptionName(), m.PublicationName()
+
+	if target == DirectionExport {
+		// IMPORT -> EXPORT: the target becomes the publisher. From here the
+		// switch needs only the target. The source's publication is dropped
+		// best effort, under a session-local override of the source's
+		// read-only default, which stays until the reverse subscription
+		// attaches (ensureReverseExportLink); the teardown drops it again.
+		c.dropSourcePublication(ctx, m)
+		if exists, err := c.target.PublicationExists(ctx, pub); err != nil {
+			return "", err
+		} else if !exists {
+			if err := c.target.CreatePublication(ctx, pub, m.Tables); err != nil {
+				return "", err
+			}
+		}
+		// Pre-create the reverse slot on the target now, while it is still
+		// fenced, so it captures every write the target takes once the switch
+		// opens it; then advance it to the current LSN, the handoff point, past
+		// the switch's own catalog WAL. The reverse SUBSCRIPTION attaches to it
+		// later (create_slot=false), once the target serves, so no write is lost
+		// in between. Idempotent on resume: the target takes no application
+		// write while fenced, so re-advancing only skips more switch WAL.
+		if exists, err := c.target.SlotExists(ctx, sub); err != nil {
+			return "", err
+		} else if !exists {
+			if err := c.target.CreateLogicalSlot(ctx, sub); err != nil {
+				return "", err
+			}
+		}
+		lsn, err := c.target.CurrentLSN(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := c.target.AdvanceSlot(ctx, sub, lsn); err != nil {
+			return "", err
+		}
+		return lsn, nil
+	}
+
+	// EXPORT -> IMPORT: the source becomes the publisher again.
 	srcConn, err := c.resolveSourceConn(ctx, m)
 	if err != nil {
 		return "", err
@@ -2427,103 +2707,22 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 		return "", err
 	}
 	defer src.close()
-	sub, pub := m.SubscriptionName(), m.PublicationName()
-
-	if target == DirectionExport {
-		// IMPORT -> EXPORT: the target (Multigres) becomes publisher/writer, and
-		// the old source becomes a subscriber. The source must stay cluster-wide
-		// read-only, set by the hard quiesce, until the reverse subscription
-		// actually attaches — ensureReverseExportLink, called once EXPORTING
-		// commits and the gateway serves, is what un-quiesces it. Lifting the
-		// barrier here, before that link exists, would let a stale client
-		// reconnect and commit a write the reverse stream can never capture,
-		// diverging source and target. DropPublication just below is this
-		// connection's own catalog change, not a client write, so it only needs a
-		// session-local override, not the cluster-wide barrier lifted.
-		if err := src.setSessionReadOnly(false); err != nil {
-			return "", err
-		}
-		if err := c.target.AdvanceSequences(ctx, m.Tables, m.SequenceMargin); err != nil {
-			return "", err
-		}
-		c.logApplyProgressBeforeDrop(ctx, m)
-		if err := c.target.DropSubscription(ctx, sub); err != nil {
-			return "", err
-		}
-		if err := src.DropPublication(pub); err != nil {
-			return "", err
-		}
-		if exists, err := c.target.PublicationExists(ctx, pub); err != nil {
-			return "", err
-		} else if !exists {
-			if err := c.target.CreatePublication(ctx, pub, m.Tables); err != nil {
-				return "", err
-			}
-		}
-		// Pre-create the reverse slot on the target *now*, before serving turns on,
-		// so it captures every subsequent target write; then advance it to the
-		// current LSN — the handoff point, past the switch's own catalog WAL. This
-		// is a local target operation (not through the gateway), so it avoids the
-		// serving-gate deadlock. The reverse SUBSCRIPTION is created later, once the
-		// phase is EXPORTING and the gateway serves (applySwitch ->
-		// retryReverseExportLink), and attaches to this slot with create_slot=false —
-		// so no write is lost in the window between serving turning on and the
-		// subscription attaching. Idempotent on resume: before serving there are no
-		// app writes, so re-advancing only skips more switch WAL, never data.
-		if exists, err := c.target.SlotExists(ctx, sub); err != nil {
-			return "", err
-		} else if !exists {
-			if err := c.target.CreateLogicalSlot(ctx, sub); err != nil {
-				return "", err
-			}
-		}
-		lsn, lerr := c.target.CurrentLSN(ctx)
-		if lerr != nil {
-			return "", lerr
-		}
-		if err := c.target.AdvanceSlot(ctx, sub, lsn); err != nil {
-			return "", err
-		}
-		// The target's current LSN is the handoff point: the reverse slot was just
-		// advanced to it, and the target is the new writer.
-		return lsn, nil
-	}
-
-	// EXPORT -> IMPORT: the external source becomes publisher/writer again. The
-	// reverse subscription on the source (dropped below) has its publisher on the
-	// target, reached over the gateway replication tunnel — which the flip toward
-	// IMPORT has already gated. src.DropSubscription detaches the slot before
-	// dropping so it never dials that gated tunnel; the target-side reverse slot is
-	// dropped explicitly here (DropLogicalSlot), so nothing is orphaned.
-	//
-	// Advance sequences before any write can land, so the side about to take writes
-	// does not collide with copied values (sequences are not replicated).
-	if err := src.AdvanceSequences(m.Tables, m.SequenceMargin); err != nil {
-		return "", err
-	}
-	// The source is the new writer; its current LSN is the handoff point for the
-	// journal entry (best-effort — a read failure here must not fail the switch).
-	// Captured before CONNECT is restored below, so it marks the switch point, not
-	// some later moment after app writes may already have landed.
+	// The source is the new writer; its current LSN is the handoff point for
+	// the journal entry (best effort).
 	newWriterLSN, err := src.CurrentLSN()
 	if err != nil {
 		newWriterLSN = ""
 	}
-	if err := src.DropSubscription(sub); err != nil {
-		return "", err
-	}
-	// The fail-back apply role only existed to own that subscription. Failing
-	// to drop it must not hold up handing writes back to the source; teardown
-	// tries again.
+	// The fail-back apply role only existed to own the reverse subscription.
+	// Failing to drop it must not hold up the switch; teardown tries again.
 	if err := src.DropFailbackApplyRole(m.FailbackApplyRoleName()); err != nil {
 		c.logger.WarnContext(ctx, "drop fail-back apply role", "migration", m.ID, "error", err)
 	}
 	if err := c.target.DropPublication(ctx, pub); err != nil {
 		return "", err
 	}
-	// Drop the reverse slot on the target. The reverse subscription attached with
-	// create_slot=false, so dropping it (above, on the source) does not drop this
-	// slot — do it explicitly or it lingers, pinning WAL and catalog_xmin.
+	// The reverse subscription attached with create_slot=false, so dropping it
+	// does not drop the target's slot: drop it here, or it pins WAL.
 	if err := c.target.DropLogicalSlot(ctx, sub); err != nil {
 		return "", err
 	}
@@ -2537,20 +2736,39 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 	if exists, err := c.target.SubscriptionExists(ctx, sub); err != nil {
 		return "", err
 	} else if !exists {
+		// The subscription creates its slot on the source under its own name.
+		// A slot of that name with no subscription is a leftover: the switch
+		// to EXPORT's, if its drop failed, or a CREATE SUBSCRIPTION's that
+		// stopped before it committed.
+		if err := src.DropReplicationSlot(sub); err != nil {
+			return "", err
+		}
 		if err := c.target.CreateSubscription(ctx, sub, srcConn.LibpqString(), pub, false); err != nil {
 			return "", err
 		}
 	}
-	// Only now restore the CONNECT privilege the ACTIVATE cutover revoked: the
-	// forward subscription and its slot already exist, so a reconnecting
-	// client's write is captured by replication. Granting it earlier, before the
-	// slot exists, could lose a write made before replication could capture it.
-	// The source is already writable from the earlier reverse-subscription
-	// un-quiesce, so no read-only flip is needed here. Replication is already
-	// reconfigured at this point, so a restore failure must roll forward rather
-	// than fail the switch; restoreSourceConnect journals it instead.
+	// Only now restore the CONNECT privilege the switch to EXPORT revoked: the
+	// forward subscription and its slot exist, so a reconnecting client's
+	// write is captured. Replication is already reconfigured, so a restore
+	// failure is journaled rather than failing the switch.
 	c.restoreSourceConnect(ctx, m, src)
 	return newWriterLSN, nil
+}
+
+// dropSourcePublication drops the import's publication on the source, best
+// effort: a failure is logged, and the teardown drops it again. The source
+// may still be read-only from the hard quiesce, so the session overrides it.
+func (c *Coordinator) dropSourcePublication(ctx context.Context, m *Migration) {
+	src, err := c.openSource(ctx, m)
+	if err == nil {
+		defer src.close()
+		if err = src.setSessionReadOnly(false); err == nil {
+			err = src.DropPublication(m.PublicationName())
+		}
+	}
+	if err != nil {
+		c.logger.WarnContext(ctx, "drop the source's publication after the switch; the teardown drops it", "migration", m.ID, "error", err)
+	}
 }
 
 // teardown drops the subscription and publication (and thus the slot) on both
@@ -2613,6 +2831,10 @@ func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction)
 		// The ACTIVATE cutover revoked CONNECT from the app roles; the migration is
 		// being torn down, so restore their access to the now-standalone source.
 		c.restoreSourceConnect(ctx, m, src)
+		// The switch dropped the import's publication best effort, and the
+		// reverse link the import's slot.
+		logErr("drop source publication", src.DropPublication(m.PublicationName()))
+		logErr("drop source import slot", src.DropReplicationSlot(m.SubscriptionName()))
 	}
 	logErr("drop target publication", c.target.DropPublication(ctx, m.PublicationName()))
 	// The reverse slot was pre-created on the target (create_slot=false), so the
@@ -2645,6 +2867,12 @@ func (c *Coordinator) Reconcile(ctx context.Context) (map[int64]ReconcileResult,
 	results := make(map[int64]ReconcileResult, len(ms))
 	for _, m := range ms {
 		phase := m.Phase
+		// Only this loop retries it, not reconcileStep, so that a source whose
+		// roles cannot be restored does not stop the next switch.
+		if phase == PhaseImporting && m.QuiesceApplied {
+			results[m.ID] = ReconcileResult{Phase: phase, Err: c.retryUnquiesceSource(ctx, m)}
+			continue
+		}
 		if attempted, err := c.reconcileStep(ctx, m); attempted {
 			results[m.ID] = ReconcileResult{Phase: phase, Err: err}
 		}
@@ -2688,11 +2916,9 @@ func (c *Coordinator) reconcileStep(ctx context.Context, m *Migration) (bool, er
 		}
 		return true, nil
 	case PhaseSwitchingToExport:
-		_, err := c.applySwitch(ctx, m, DirectionExport)
-		return true, err
+		return true, c.resumeSwitch(ctx, m, DirectionExport)
 	case PhaseSwitchingToImport:
-		_, err := c.applySwitch(ctx, m, DirectionImport)
-		return true, err
+		return true, c.resumeSwitch(ctx, m, DirectionImport)
 	case PhaseExporting:
 		// Crash recovery: a migration committed to EXPORTING before its reverse
 		// subscription was established (applySwitch commits EXPORTING, then creates
@@ -2707,9 +2933,10 @@ func (c *Coordinator) reconcileStep(ctx context.Context, m *Migration) (bool, er
 		// primary restarted mid-teardown, or a drain failed after the phase was
 		// persisted and the phase-restore did not land). Finish the teardown from
 		// the persisted direction and remove the row.
-		c.teardown(ctx, m, m.effectiveDirection())
+		dir := m.effectiveDirection()
+		c.teardown(ctx, m, dir)
 		c.journal(ctx, m, JournalEventDrop, "")
-		return true, c.store.Delete(ctx, m.ID)
+		return true, c.deleteMigration(ctx, m, dir)
 	}
 	return false, nil
 }

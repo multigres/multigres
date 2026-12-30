@@ -417,16 +417,19 @@ func TestDrop_CompletingResume(t *testing.T) {
 	require.Contains(t, tc.log, "target.DropSubscription", "IMPORT teardown drops the target subscription")
 }
 
+// The graceful drop of a migration that is not streaming yet is reached only
+// by a row of the removed CONNECTION form, which has no catalog operation: an
+// import is refused before it switches.
 func TestDrop_NotStartedRequiresForce(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated})
+	tc.seedLegacy(&Migration{Phase: PhaseCreated})
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{})
 	require.ErrorContains(t, err, "has not started")
 }
 
 func TestDrop_NotCaughtUpRequiresWait(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCopying})
+	tc.seedLegacy(&Migration{Phase: PhaseCopying})
 	tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 0} // not caught up
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{})
 	require.ErrorContains(t, err, "not caught up")
@@ -434,7 +437,7 @@ func TestDrop_NotCaughtUpRequiresWait(t *testing.T) {
 
 func TestDrop_WaitTimeout(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCopying})
+	tc.seedLegacy(&Migration{Phase: PhaseCopying})
 	tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 0} // never catches up
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Wait: true, WaitTimeout: 20 * time.Millisecond})
 	require.ErrorContains(t, err, "timed out waiting")
@@ -449,18 +452,52 @@ func TestDrop_ForceSkipsDrain(t *testing.T) {
 	require.NotContains(t, tc.log, "source.SetReadOnly(true)", "force must skip the drain barrier")
 }
 
-func TestDrop_GracefulImportSuccess(t *testing.T) {
+// A graceful drop of an import that switched completes it: the reverse link
+// goes, the operation ends done, and the row goes with it.
+func TestDrop_GracefulCompletesASwitchedImport(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseImporting})
+	tc.seed(&Migration{Phase: PhaseExporting})
+	tc.src.subExists = true
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{})
 	require.NoError(t, err)
-	require.Equal(t, []int64{testMigID}, tc.store.deletes)
-	require.Contains(t, tc.log, "target.DropSubscription")
+	require.Empty(t, tc.store.migs)
+	require.Equal(t, []string{testSeedOperationID}, tc.catalog.completed)
+	require.Empty(t, tc.catalog.cancelled)
+	require.Contains(t, tc.log, "source.DropSubscription", "the reverse link goes")
+	require.Contains(t, tc.log, "target.DropPublication")
+	require.NotContains(t, tc.log, "target.DropSchemas", "a completed import keeps its schemas")
+}
+
+// FORCE completes a switched import too: the target holds writes the source
+// lacks, so it is never cancelled.
+func TestDrop_ForceCompletesASwitchedImport(t *testing.T) {
+	tc := newTestCoord(t)
+	tc.seed(&Migration{Phase: PhaseExporting, CreatedSchemas: []string{"app"}})
+	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Force: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{testSeedOperationID}, tc.catalog.completed)
+	require.Empty(t, tc.catalog.cancelled)
+	require.NotContains(t, tc.log, "target.DropSchemas", "a completed import keeps its schemas")
+}
+
+// No drop runs in the middle of a switch.
+func TestDrop_RefusedWhileSwitching(t *testing.T) {
+	for _, phase := range []Phase{PhaseSwitchingToExport, PhaseSwitchingToImport} {
+		t.Run(string(phase), func(t *testing.T) {
+			tc := newTestCoord(t)
+			tc.seed(&Migration{Phase: phase})
+			_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Force: true})
+			require.Error(t, err)
+			assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "error: %v", err)
+			assert.Contains(t, err.Error(), "is switching direction")
+			require.Contains(t, tc.store.migs, testMigID)
+		})
+	}
 }
 
 func TestDrop_GracefulImportSoftQuiesce(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseImporting, QuiesceRoles: []string{"app"}})
+	tc.seedLegacy(&Migration{Phase: PhaseImporting, QuiesceRoles: []string{"app"}})
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{})
 	require.NoError(t, err)
 	// A graceful drop leaves the source a standalone primary, so it uses the soft
@@ -498,7 +535,7 @@ func TestDrop_GracefulDrainFailureRestoresPhase(t *testing.T) {
 
 func TestDrop_CompletingUpdateErrorPropagates(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseImporting})
+	tc.seed(&Migration{Phase: PhaseExporting})
 	tc.store.updateErr = errors.New("update rejected") // the COMPLETING commit fails
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{})
 	require.ErrorContains(t, err, "update rejected")
@@ -528,7 +565,7 @@ func TestDropMigration_ConnectionOwnership(t *testing.T) {
 		tc.seed(&Migration{Phase: PhaseImporting})
 		tc.store.conns[defaultConnID].OwnerRole = "alice"
 
-		_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{CallerRole: "alice"})
+		_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{CallerRole: "alice", Force: true})
 		require.NoError(t, err)
 		require.Equal(t, []int64{testMigID}, tc.store.deletes)
 	})
@@ -539,7 +576,7 @@ func TestDropMigration_ConnectionOwnership(t *testing.T) {
 		tc.store.conns[defaultConnID].OwnerRole = "alice"
 		tc.tgt.checkConnectionOwnershipErr = errors.New("would reject if called")
 
-		_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{})
+		_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Force: true})
 		require.NoError(t, err)
 		require.NotContains(t, tc.log, "target.CheckConnectionOwnership")
 	})
@@ -549,7 +586,7 @@ func TestDropMigration_ConnectionOwnership(t *testing.T) {
 		tc.seed(&Migration{Phase: PhaseImporting})
 		tc.tgt.checkConnectionOwnershipErr = errors.New("would reject if called")
 
-		_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{CallerRole: "mallory"})
+		_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{CallerRole: "mallory", Force: true})
 		require.NoError(t, err)
 		require.NotContains(t, tc.log, "target.CheckConnectionOwnership")
 	})
@@ -974,10 +1011,11 @@ func TestActivate_TerminateErrorAbortsSwitch(t *testing.T) {
 // can fail partway through its drainCurrent call — REVOKE CONNECT (and the
 // per-role connection-limit cap) already applied, then the very next step,
 // SetReadOnly(true), fails (e.g. a non-superuser source account lacking the
-// ALTER SYSTEM privilege it needs). The migration is marked FAILED, leaving
-// the fenced app roles locked out of the source — unless a later forced drop
-// restores them via the IMPORT-direction teardown, not just the
-// EXPORT-direction one that only ever runs once ACTIVATE has fully succeeded.
+// ALTER SYSTEM privilege it needs). The switch is undone, back to IMPORTING;
+// when the un-fence fails too, the app roles stay locked out of the source
+// until a later forced drop restores them via the IMPORT-direction teardown,
+// not just the EXPORT-direction one that only ever runs once ACTIVATE has
+// fully succeeded.
 func TestActivate_PartialHardQuiesceFailureRestoresConnectOnTeardown(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.c.now = time.Now
@@ -995,15 +1033,14 @@ func TestActivate_PartialHardQuiesceFailureRestoresConnectOnTeardown(t *testing.
 	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionExport, ActivateOptions{MaxLagBytes: 1024, WaitTimeout: time.Second})
 	require.ErrorContains(t, err, "must be superuser")
 	require.Contains(t, tc.log, "source.RevokeConnect", "the revoke must have already run before the failing step")
-	require.Equal(t, PhaseFailed, m.Phase)
+	require.Equal(t, PhaseImporting, m.Phase, "the switch is undone")
 	require.Equal(t, map[string]int32{"app": 5}, m.QuiesceRoleConnLimits, "the pre-revoke limits must still be persisted for the later restore to use")
 	require.True(t, m.QuiesceApplied, "a failed un-fence keeps the snapshot so the teardown retries it")
 	require.Contains(t, tc.store.journalEvents(m.ID), JournalEventQuiesceRestoreFailed)
 
-	// Clear the injected failures and the call log, then force-drop the now-FAILED
-	// migration (force is required: it never reached a caught-up streaming
-	// state). teardown's IMPORT-direction branch must restore CONNECT using
-	// exactly the persisted state captured above.
+	// Clear the injected failures and the call log, then force-drop (cancel)
+	// the import. teardown's IMPORT-direction branch must restore CONNECT
+	// using exactly the persisted state captured above.
 	tc.src.setROErr = nil
 	tc.src.grantConnectErr = nil
 	tc.log = nil
@@ -1041,7 +1078,9 @@ func TestActivate_FailureAfterRevokeUnfencesTheSource(t *testing.T) {
 			require.Contains(t, c.log, "source.RevokeConnect")
 			require.Contains(t, c.log, "source.GrantConnect", "CONNECT is restored when the cutover fails")
 			require.Contains(t, c.log, "source.SetReadOnly(false)", "the read-only default is lifted")
-			require.False(t, m.QuiesceApplied, "a completed un-fence ends the quiesce")
+			// A source whose read-only default cannot be set cannot have it lifted
+			// either, so its quiesce is retried.
+			require.Equal(t, c.src.setROErr != nil, m.QuiesceApplied, "only a completed un-fence ends the quiesce")
 			require.Equal(t, map[string]int32{"app": 5}, c.src.grantConnectLimits, "the original limits come back")
 		})
 	}
@@ -1049,8 +1088,8 @@ func TestActivate_FailureAfterRevokeUnfencesTheSource(t *testing.T) {
 
 // TestActivate_SwitchFailureAfterTheDrainUnfencesTheSource: the drain can
 // succeed and the switch still fail (here, advancing the target's sequences).
-// The migration is marked FAILED, and the source must not stay revoked and
-// read-only until someone force-drops it.
+// That is before the point of no return, so the switch is undone: the source
+// is writable and unfenced again and serves, and the import link is kept.
 func TestActivate_SwitchFailureAfterTheDrainUnfencesTheSource(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.c.now = time.Now
@@ -1065,7 +1104,12 @@ func TestActivate_SwitchFailureAfterTheDrainUnfencesTheSource(t *testing.T) {
 	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionExport, ActivateOptions{MaxLagBytes: 1024, WaitTimeout: time.Second})
 
 	require.ErrorContains(t, err, "sequence advance failed")
-	require.Equal(t, PhaseFailed, m.Phase)
+	require.ErrorContains(t, err, "was undone")
+	require.Equal(t, PhaseImporting, m.Phase)
+	require.Equal(t, PhaseImporting, tc.store.migs[m.ID].Phase, "the undo is stored")
+	require.NotContains(t, tc.log, "target.DropSubscription", "the import link is kept")
+	require.False(t, tc.catalog.fenced[ImportSideSource], "the source's fence is lifted")
+	require.Equal(t, ImportSideSource, tc.catalog.home, "the source stays the home")
 	require.Contains(t, tc.log, "source.RevokeConnect", "the drain fenced the source first")
 	require.Contains(t, tc.log, "source.GrantConnect", "the failed switch gives CONNECT back")
 	require.Contains(t, tc.log, "source.SetReadOnly(false)", "and lifts the read-only default")
@@ -1277,8 +1321,9 @@ func TestDeactivate_DrainForImportErrorAborts(t *testing.T) {
 // --enable-slot-based-replication), the caller here passes context.Background()
 // — no deadline of its own — so without DefaultDrainWaitTimeout the drain, and
 // the c.mu it holds, would never return. It must instead fail within the
-// ceiling, land the migration as FAILED with a diagnostic LastError (not leave
-// it silently stuck in EXPORTING), and leave c.mu free for subsequent calls.
+// ceiling, undo the switch back to EXPORTING (the reverse link was never
+// dropped, so the target serves again), and leave c.mu free for subsequent
+// calls.
 func TestDeactivate_StuckDrainFailsWithinCeiling(t *testing.T) {
 	orig := DefaultDrainWaitTimeout
 	DefaultDrainWaitTimeout = 50 * time.Millisecond
@@ -1302,16 +1347,16 @@ func TestDeactivate_StuckDrainFailsWithinCeiling(t *testing.T) {
 		t.Fatal("Deactivate did not return within DefaultDrainWaitTimeout")
 	}
 
-	// FAILED with a diagnostic, not silently stuck in EXPORTING.
-	require.Equal(t, PhaseFailed, tc.store.migs[m.ID].Phase)
-	require.Contains(t, tc.store.migs[m.ID].LastError, "context deadline exceeded")
+	// Undone, not stuck in SWITCHING_TO_IMPORT.
+	require.Equal(t, PhaseExporting, tc.store.migs[m.ID].Phase)
+	require.False(t, tc.catalog.fenced[ImportSideTarget], "the target's fence is lifted")
+	require.Contains(t, tc.store.journalEvents(m.ID), JournalEventPhase)
 
 	// c.mu must be free: a read that would have queued behind the stuck drain
 	// succeeds immediately now that Deactivate has returned.
 	proj, err := tc.c.GetMigration(context.Background(), Ref{ID: m.ID}, "")
 	require.NoError(t, err)
-	require.Equal(t, PhaseFailed, proj.Phase)
-	require.Contains(t, proj.LastError, "context deadline exceeded")
+	require.Equal(t, PhaseExporting, proj.Phase)
 }
 
 func TestActivate_ExportGrantsBackOnTeardown(t *testing.T) {
@@ -1353,13 +1398,35 @@ func TestReconcile_ExportingReestablishesReverseLink(t *testing.T) {
 	require.NotContains(t, tc.log, "target.CreateLogicalSlot", "a ready slot must not be recreated, just attached to")
 }
 
-func TestReconcile_SwitchingToExportResumes(t *testing.T) {
+// A switch found recorded whose old subscription was dropped passed its point
+// of no return: the reconcile loop finishes it.
+func TestReconcile_SwitchingToExportRollsForward(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.seed(&Migration{Phase: PhaseSwitchingToExport})
-	tc.tgt.subExists = true // pre-switch import link still live
+	tc.tgt.subExists = false // the import link was dropped
+	tc.catalog.fenced = map[ImportSide]bool{ImportSideSource: true, ImportSideTarget: true}
 	_, err := tc.c.Reconcile(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, PhaseExporting, tc.store.migs[testMigID].Phase, "an interrupted switch must roll forward to EXPORTING")
+	require.Equal(t, PhaseExporting, tc.store.migs[testMigID].Phase, "a switch past its point of no return rolls forward to EXPORTING")
+	require.Equal(t, ImportSideTarget, tc.catalog.home, "the target is the home")
+	require.False(t, tc.catalog.fenced[ImportSideTarget], "the target's fence is lifted")
+	require.True(t, tc.catalog.fenced[ImportSideSource], "the source stays fenced")
+}
+
+// A switch found recorded whose old subscription still exists was interrupted
+// before its point of no return: the reconcile loop undoes it.
+func TestReconcile_SwitchingToExportUndoes(t *testing.T) {
+	tc := newTestCoord(t)
+	tc.seed(&Migration{Phase: PhaseSwitchingToExport, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
+	tc.tgt.subExists = true // the import link is still live
+	tc.catalog.fenced = map[ImportSide]bool{ImportSideSource: true, ImportSideTarget: true}
+	_, err := tc.c.Reconcile(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, PhaseImporting, tc.store.migs[testMigID].Phase, "an interrupted switch is undone")
+	require.Equal(t, ImportSideSource, tc.catalog.home, "the source stays the home")
+	require.False(t, tc.catalog.fenced[ImportSideSource], "the source's fence is lifted")
+	require.Contains(t, tc.log, "source.GrantConnect", "the hard quiesce is undone")
+	require.NotContains(t, tc.log, "target.DropSubscription")
 }
 
 func TestEnsureReverseExportLink_AlreadyPresentIsNoOp(t *testing.T) {

@@ -242,11 +242,9 @@ func TestDropMigration_ForceKeepsTheRowWhenTheCancellationFails(t *testing.T) {
 	assert.Empty(t, tc.store.migs)
 }
 
-// An import completes by switching first, which is not supported yet: a
-// graceful drop and PHASE EXPORT are refused, and the migration is untouched.
-// PHASE EXPORT must never finish the import's catalog operation: only DROP
-// MIGRATION does, and the gateway refuses schema changes until then.
-func TestImport_CannotSwitchOrCompleteYet(t *testing.T) {
+// An import completes only after PHASE EXPORT switched it: before that, a
+// graceful drop is refused and the migration is untouched.
+func TestImport_CannotCompleteBeforeTheSwitch(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.src.resolved = []string{"public.orders"}
 	tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
@@ -256,11 +254,6 @@ func TestImport_CannotSwitchOrCompleteYet(t *testing.T) {
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 	require.NoError(t, err, "copying is allowed")
 	phase := tc.store.migs[p.ID].Phase
-
-	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionExport, ActivateOptions{})
-	require.Error(t, err)
-	assert.Equal(t, mtrpcpb.Code_UNIMPLEMENTED, mterrors.Code(err), "error: %v", err)
-	assert.Contains(t, err.Error(), "PHASE EXPORT")
 
 	for name, opts := range map[string]DropOptions{"graceful": {}, "wait": {Wait: true}} {
 		_, err = tc.c.DropMigration(ctx, Ref{ID: p.ID}, opts)
@@ -279,7 +272,7 @@ func TestImport_CannotSwitchOrCompleteYet(t *testing.T) {
 // catalog.
 func TestDropMigration_WithoutAnOperation(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated})
+	tc.seedLegacy(&Migration{Phase: PhaseCreated})
 	tc.c.catalog = nil
 	_, err := tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Force: true})
 	require.NoError(t, err)

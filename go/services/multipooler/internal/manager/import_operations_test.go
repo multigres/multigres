@@ -32,6 +32,7 @@ import (
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 )
 
 // testImportConnectionID is the connection that serves srctg in the import
@@ -84,7 +85,7 @@ var importReads = []string{selectImportSourceSQL, selectImportSourceShardsSQL, s
 func importWrites(tx *fakeCatalogTx) []fakeCatalogCall {
 	var out []fakeCatalogCall
 	for _, c := range tx.calls {
-		if !slices.Contains(importReads, c.sql) && c.sql != selectImportOperationSQL {
+		if !slices.Contains(importReads, c.sql) && c.sql != selectImportOperationSourceSQL {
 			out = append(out, c)
 		}
 	}
@@ -333,11 +334,19 @@ func TestCreateImportOperation_Refused(t *testing.T) {
 	}
 }
 
-// cancelResults returns the read of importOp, of kind and in state, that a
-// cancellation makes.
+// importOperationResult is selectImportOperationSourceSQL's read of importOp,
+// of kind and in state, importing from srctg (catalog id 2).
+func importOperationResult(kind, state string) *sqltypes.Result {
+	return mock.MakeQueryResult([]string{"kind", "state", "tablegroup_id", "name"}, [][]any{{kind, state, 2, "srctg"}})
+}
+
+// cancelResults returns the reads a cancellation of importOp, of kind and in
+// state, makes while srctg (catalog id 2) is the home.
 func cancelResults(kind, state string) map[string]*sqltypes.Result {
 	return map[string]*sqltypes.Result{
-		selectImportOperationSQL: mock.MakeQueryResult([]string{"kind", "state"}, [][]any{{kind, state}}),
+		selectImportOperationSourceSQL: importOperationResult(kind, state),
+		selectTableGroupIDSQL:          mock.MakeQueryResult([]string{"tablegroup_id"}, [][]any{{1}}),
+		snapshotHomeQuery:              mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{2}}),
 	}
 }
 
@@ -358,6 +367,7 @@ func TestCancelImportOperation_States(t *testing.T) {
 		kind     string
 		state    string
 		missing  bool
+		switched bool
 		code     mtrpcpb.Code
 		contains string
 	}{
@@ -365,12 +375,17 @@ func TestCancelImportOperation_States(t *testing.T) {
 		{name: "done", kind: importOperationKind, state: opStateDone, code: mtrpcpb.Code_FAILED_PRECONDITION, contains: "is done"},
 		{name: "not an import", kind: operationKindCreateTableGroup, state: operationStateCreating, code: mtrpcpb.Code_FAILED_PRECONDITION, contains: "not an import"},
 		{name: "missing", missing: true, code: mtrpcpb.Code_NOT_FOUND, contains: "does not exist"},
+		{name: "switched", kind: importOperationKind, state: importStatePreparing, switched: true, code: mtrpcpb.Code_FAILED_PRECONDITION, contains: "has switched to its target"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			results := cancelResults(tt.kind, tt.state)
 			if tt.missing {
-				results[selectImportOperationSQL] = mock.MakeQueryResult([]string{"kind", "state"}, nil)
+				results[selectImportOperationSourceSQL] = mock.MakeQueryResult([]string{"kind", "state", "tablegroup_id", "name"}, nil)
+			}
+			if tt.switched {
+				// The default tablegroup is the home: the import switched.
+				results[snapshotHomeQuery] = mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{0}})
 			}
 			tx := &fakeCatalogTx{results: results}
 			change, err := cancelImportOperation(context.Background(), tx, importOp, "x")
@@ -442,13 +457,13 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 
 // Once the import's fence is FENCED, its target is closed: nothing is written
 // or waited for, whatever version the fence was raised at.
-func TestFenceImportTarget_AlreadyFenced(t *testing.T) {
+func TestFenceImport_AlreadyFenced(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	results := shardingCatalogResults()
 	results[selectFencesSQL] = fenceResult([]any{int64(9), importOp, int64(1), nil, fenceStateFenced, int64(4)})
 	env.expectCatalogWrite(results)
 
-	require.NoError(t, env.pm.FenceImportTarget(t.Context(), importOp))
+	require.NoError(t, env.pm.FenceImport(t.Context(), importOp, migration.ImportSideTarget, 0))
 	assert.Empty(t, env.queriesMatching("INSERT INTO multigres.admission_fence "))
 	assert.Empty(t, env.queriesMatching("SET routing_version = routing_version"))
 }
@@ -458,6 +473,10 @@ func TestCancelImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	results := cancelResults(importOperationKind, importStatePreparing)
 	results[selectFencesSQL] = fenceResult()
 	results[snapshotOperationsQuery] = importOperationsResult()
+	// The environment answers the home with default: the cancellation's
+	// own read sees the source.
+	delete(results, snapshotHomeQuery)
+	env.expectHome(2)
 	env.expectCatalogWrite(results)
 	env.expect("^"+regexp.QuoteMeta(deleteOperationFencesSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(failImportOperationSQL)+"$", nil, nil)
