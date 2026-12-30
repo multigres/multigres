@@ -108,6 +108,11 @@ The tables stay members of the foreign tablegroup until the import's cutover.
 `CREATE MIGRATION` moves none, and neither does cancelling the migration
 (`DROP MIGRATION ... FORCE`).
 
+`CREATE MIGRATION` makes the foreign tablegroup the database's home
+tablegroup, so the external database serves the statements sent to the gateway
+while the import runs. It is refused while the default tablegroup has tables of
+its own. Cancelling the migration makes the default tablegroup the home again.
+
 Ending an import never drops, truncates or changes the external database's
 tables. `DROP MIGRATION` removes only the publication and slot the import
 added there; the data stays until the operator removes it.

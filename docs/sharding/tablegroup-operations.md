@@ -285,7 +285,10 @@ provisioner claimed is deleted.
 `CREATE MIGRATION` imports a foreign tablegroup's tables, its members. They
 stay its members until the import's cutover: the catalog write that creates
 the import's operation moves no table, and neither does cancelling the import.
-Membership is plain placement, which no operation owns.
+Membership is plain placement, which no operation owns. The same write makes the
+foreign tablegroup the database's home tablegroup, and the write that cancels the
+import makes the default tablegroup the home again (`setHomeTableGroupTx`). While
+it is the home, the foreign tablegroup cannot be dropped.
 
 The routing snapshot lists each unfinished import (`Snapshot.operations`).
 Only `DROP MIGRATION` finishes an import's operation; switching does not.

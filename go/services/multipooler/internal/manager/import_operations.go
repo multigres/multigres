@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -48,9 +49,14 @@ import (
 // TABLEGROUP ... ADD TABLES IN SCHEMA registered. They stay members of the
 // source while the import runs.
 //
-// Where the gateway sends traffic while an import runs is not written here:
-// the import does not change it. The switch to the target, and anything after
-// it, are not written here either.
+// While an import runs, its source is the database's home tablegroup (see
+// home_tablegroup.go): the write that creates the import moves the home there,
+// so the gateway sends the source every statement no table places elsewhere,
+// and the write that cancels it moves the home back. Neither needs fences: the
+// default tablegroup must hold no application table when the import is
+// created (see checkImportMovesHome), and nothing reads its copy of the data
+// before the switch. The switch to the target, and anything after it, are not
+// written here.
 // ============================================================================
 
 // importOperationKind is the multigres.operation kind of an import.
@@ -115,6 +121,21 @@ VALUES ($1::uuid, $2, $3, $4::jsonb)`
 
 	// selectTableGroupIDSQL reads a tablegroup's catalog id by name ($1).
 	selectTableGroupIDSQL = `SELECT tablegroup_id FROM multigres.tablegroup WHERE name = $1`
+
+	// selectDefaultApplicationTablesSQL reads the names of the relations with
+	// rows (tables, foreign tables and materialized views) in the default
+	// tablegroup's database that are neither the system's, nor Multigres's, nor
+	// an extension's, up to one more than maxNamedDefaultTables. Partitions
+	// are left out: their parent is named.
+	selectDefaultApplicationTablesSQL = `SELECT format('%I.%I', n.nspname, c.relname)
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'f', 'm') AND NOT c.relispartition
+  AND n.nspname NOT IN ('information_schema', 'multigres') AND n.nspname !~ '^pg_'
+  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+    WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid
+      AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e')
+ORDER BY 1 LIMIT 11`
 
 	failImportOperationSQL = `UPDATE multigres.operation SET state = $2, last_error = $3, updated_at = now()
 WHERE operation_id = $1::uuid`
@@ -238,6 +259,62 @@ func checkImportTablesUnchanged(src importSource, tables, members []string) erro
 	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 
+// maxNamedDefaultTables is how many of the default tablegroup's tables
+// checkImportMovesHome names (selectDefaultApplicationTablesSQL reads one
+// more).
+const maxNamedDefaultTables = 10
+
+// checkImportMovesHome refuses an import unless it can move the database's
+// home from the default tablegroup to its source: the default tablegroup must
+// be the home, and hold no application table. The gateway sends a statement on
+// a table the catalog does not place to the home, so the tables default holds
+// could no longer be reached while the import runs.
+func checkImportMovesHome(ctx context.Context, tx executor.InternalTx) error {
+	result, err := tx.QueryArgs(ctx, snapshotHomeQuery)
+	if err != nil {
+		return mterrors.Wrap(err, "failed to read the home tablegroup")
+	}
+	var home int64
+	if len(result.Rows) != 1 {
+		return mterrors.Errorf(mtrpcpb.Code_INTERNAL, "read %d rows for the home tablegroup, not one", len(result.Rows))
+	}
+	if err := executor.ScanRow(result.Rows[0], &home); err != nil {
+		return mterrors.Wrap(err, "failed to read the home tablegroup")
+	}
+	if home != 0 {
+		return mterrors.WithCode(mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("the %s tablegroup is not the database's home tablegroup", constants.DefaultTableGroup),
+			"An import moves the home from the default tablegroup to its source."),
+			mtrpcpb.Code_FAILED_PRECONDITION)
+	}
+
+	result, err = tx.QueryArgs(ctx, selectDefaultApplicationTablesSQL)
+	if err != nil {
+		return mterrors.Wrap(err, "failed to read the migration target's tables")
+	}
+	if len(result.Rows) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(result.Rows))
+	for _, row := range result.Rows {
+		var name string
+		if err := executor.ScanRow(row, &name); err != nil {
+			return mterrors.Wrap(err, "failed to read the migration target's tables")
+		}
+		names = append(names, name)
+	}
+	more := ""
+	if len(names) > maxNamedDefaultTables {
+		names, more = names[:maxNamedDefaultTables], " and others"
+	}
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the %s tablegroup already has tables", constants.DefaultTableGroup),
+		fmt.Sprintf("Tables: %s%s. They could not be reached while the import runs, because the gateway then serves the source.",
+			strings.Join(names, ", "), more))
+	diag.Hint = "Import into a database without tables of its own."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
 // notReadyImportSource is the error for a foreign tablegroup that cannot be
 // imported from yet, or no longer can.
 func notReadyImportSource(message string) error {
@@ -309,13 +386,15 @@ type importCreation struct {
 
 // CreateImport creates, in one catalog write, the import operation
 // operationID of the foreign tablegroup source into the default tablegroup,
-// and whatever write writes in the same transaction: the migrator's own record
-// of the import. Nothing is created unless all of it commits.
+// makes source the database's home tablegroup, and runs write in the same
+// transaction: the migrator's own record of the import. Nothing changes unless
+// all of it commits.
 //
 // connectionID is the connection the caller resolved source to (see
 // ResolveImportSource); the write fails if source is no longer an import
 // source served by it. It is refused while another unfinished operation acts
-// on either tablegroup (see checkImportTableGroupsUnused).
+// on either tablegroup (see checkImportTableGroupsUnused), and when the home
+// cannot move (see checkImportMovesHome).
 func (pm *MultipoolerManager) CreateImport(ctx context.Context, operationID, source string, connectionID, migrationID int64, tables []string, write func(context.Context, executor.InternalTx) error) error {
 	creation := importCreation{operationID: operationID, source: source, connectionID: connectionID, migrationID: migrationID, tables: tables}
 	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
@@ -355,6 +434,9 @@ func createImportOperation(ctx context.Context, tx executor.InternalTx, c import
 	if err := checkImportTableGroupsUnused(ctx, tx, src); err != nil {
 		return catalogNoSnapshotChange, err
 	}
+	if err := checkImportMovesHome(ctx, tx); err != nil {
+		return catalogNoSnapshotChange, err
+	}
 	members, err := readImportSourceTables(ctx, tx, src)
 	if err != nil {
 		return catalogNoSnapshotChange, err
@@ -376,9 +458,13 @@ func createImportOperation(ctx context.Context, tx executor.InternalTx, c import
 		operationID, importOperationKind, importStatePreparing, string(request)); err != nil {
 		return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to create import operation")
 	}
-	// A snapshot holds the unfinished imports, so the gateway learns of this
-	// one with the next routing_version.
-	return catalogRoutingChange, nil
+	moved, err := setHomeTableGroupTx(ctx, tx, src.tablegroupID)
+	if err != nil {
+		return catalogNoSnapshotChange, err
+	}
+	// A snapshot holds the unfinished imports, so the write is a routing change
+	// at least.
+	return max(catalogRoutingChange, moved), nil
 }
 
 // checkImportTableGroupsUnused refuses an import while another unfinished
@@ -422,8 +508,9 @@ func checkImportTableGroupsUnused(ctx context.Context, tx executor.InternalTx, s
 //
 // CancelImport cancels the import operation operationID, in one catalog
 // write: it deletes the operation's fences, moves it to failed with reason as
-// its last error, and runs write in the same transaction (the migrator's
-// removal of its own record of the import).
+// its last error, makes the default tablegroup the home again, and runs write
+// in the same transaction (the migrator's removal of its own record of the
+// import).
 //
 // Cancelling an import already failed changes nothing in the catalog and
 // still runs write, so a retry of a cancellation whose caller failed after
@@ -478,12 +565,16 @@ func cancelImportOperation(ctx context.Context, tx executor.InternalTx, operatio
 	}
 
 	// A finished operation holds no fence, and is not in a snapshot, so the
-	// write is a routing change.
+	// write is a routing change at least.
 	if err := deleteOperationFences(ctx, tx, operationID); err != nil {
 		return catalogNoSnapshotChange, err
 	}
 	if _, err := tx.QueryArgs(ctx, failImportOperationSQL, operationID, opStateFailed, reason); err != nil {
 		return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to finish import operation")
 	}
-	return catalogRoutingChange, nil
+	moved, err := setHomeTableGroupTx(ctx, tx, 0)
+	if err != nil {
+		return catalogNoSnapshotChange, err
+	}
+	return max(catalogRoutingChange, moved), nil
 }

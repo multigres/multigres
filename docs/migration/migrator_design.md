@@ -467,7 +467,8 @@ row lives in the same database as the catalog. The coordinator creates it inside
 import's operation (`ImportCatalog` in `ports.go`, served by the manager): the two commit or roll back together.
 `DROP MIGRATION … FORCE` tears the replication link down first, then deletes the row in the catalog write that moves
 the operation to `failed`; if the pooler fails between the two, the row stays and the drop can be run again. The
-import does not change where the gateway sends traffic. Switching an import (`PHASE EXPORT`) is not implemented yet;
+write that creates the import also makes its source the database's home tablegroup, so the gateway serves the source
+while the import runs, and the write that cancels it makes `default` the home again. Switching an import (`PHASE EXPORT`) is not implemented yet;
 until it is, `PHASE EXPORT` and a drop without `FORCE` are refused for an import.
 
 ### SetMigrationDirection
