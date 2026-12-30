@@ -326,5 +326,4 @@ func createThroughGateway(t *testing.T, setup *shardsetup.ShardSetup, stmt strin
 	require.NoError(t, err)
 	_, err = conn.ExecContext(t.Context(), stmt)
 	require.Error(t, err, "the creation cannot complete without a provisioner")
-	t.Logf("%s ended with: %v", stmt, err)
 }

@@ -17,7 +17,6 @@ package shardsetup
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,7 +30,6 @@ import (
 	"github.com/multigres/multigres/go/cmd/pgctld/testutil"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/topoclient"
-	"github.com/multigres/multigres/go/common/topoclient/etcdtopo"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/provisioner/local"
@@ -152,20 +150,6 @@ func (s *ShardSetup) StopEtcd(t *testing.T) {
 	_, stopped := s.EtcdCmd.Stop(ctx)
 	require.True(t, stopped, "StopEtcd: failed to stop etcd process within deadline")
 	t.Log("StopEtcd: etcd process stopped")
-}
-
-// RestartEtcd starts etcd again after StopEtcd, at the same address and with the same
-// data. It runs until the test ends.
-func (s *ShardSetup) RestartEtcd(t *testing.T) {
-	t.Helper()
-	addr, err := url.Parse(s.EtcdClientAddr)
-	require.NoError(t, err)
-	port, err := strconv.Atoi(addr.Port())
-	require.NoError(t, err)
-	_, _, s.EtcdCmd = etcdtopo.StartEtcdWithOptions(t, etcdtopo.EtcdOptions{
-		ClientPort: port, PeerPort: utils.GetFreePort(t), DataDir: filepath.Join(s.TempDir, "etcd_data"),
-	})
-	t.Log("RestartEtcd: etcd is back")
 }
 
 // GetMultipoolerInstance returns a multipooler instance by name, or nil if not found.
