@@ -15,6 +15,7 @@
 package multiorch
 
 import (
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -104,36 +105,18 @@ func TestSlotSyncPropagatesFailoverSlot(t *testing.T) {
 	// A never-consumed slot keeps its catalog_xmin frozen at creation while the
 	// standby's catalog horizon creeps forward, and slot-sync refuses to persist a
 	// slot whose catalog_xmin is behind the standby. So the test behaves like a
-	// normal consumer: each iteration it writes a row and drains the slot with
-	// pg_logical_slot_get_changes, which advances the slot's catalog_xmin over the
-	// changes it actually received — the way a real subscriber does, and unlike
-	// pg_replication_slot_advance, which would skip past undelivered changes. That
-	// naturally overtakes the standby's horizon, and slot-sync then persists the
-	// slot. Once synced, the standby's own slot holds catalog_xmin and it stays
-	// failover-ready.
+	// normal consumer, advancing the slot until it overtakes that horizon — see
+	// advanceSlotPastStandbyHorizon. Once synced, the standby's own slot holds
+	// catalog_xmin and it stays failover-ready.
 	standbyDB := connectToPostgres(t, filepath.Join(standby.Pgctld.PoolerDir, "pg_sockets"), standby.Pgctld.PgPort)
 	defer standbyDB.Close()
 
 	require.Eventually(t, func() bool {
-		pctx := utils.WithTimeout(t, 5*time.Second)
-		if _, err := primaryDB.ExecContext(pctx, "INSERT INTO mg_e2e_probe VALUES (1)"); err != nil {
+		if !advanceSlotPastStandbyHorizon(t, primaryDB, "INSERT INTO mg_e2e_probe VALUES (1)", slot) {
 			return false
 		}
-		if _, err := primaryDB.ExecContext(pctx,
-			"SELECT count(*) FROM pg_logical_slot_get_changes($1, NULL, NULL)", slot); err != nil {
-			return false
-		}
-
-		var ready bool
-		qctx := utils.WithTimeout(t, 5*time.Second)
-		if err := standbyDB.QueryRowContext(qctx,
-			`SELECT synced AND NOT temporary AND invalidation_reason IS NULL
-			   FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&ready); err != nil {
-			// sql.ErrNoRows until the slot has synced across; keep polling.
-			return false
-		}
-		return ready
-	}, 30*time.Second, 1*time.Second,
+		return slotIsFailoverReady(t, standbyDB, slot)
+	}, slotSyncTimeout, 1*time.Second,
 		"failover slot %q should become failover-ready on standby %s via native slot-sync", slot, standbyName)
 }
 
@@ -225,24 +208,69 @@ func TestSlotSyncPropagatesAutoMarkedFailoverSlot(t *testing.T) {
 	// failover-ready (same drain technique as TestSlotSyncPropagatesFailoverSlot:
 	// write + drain to advance catalog_xmin past the standby's horizon).
 	require.Eventually(t, func() bool {
-		pctx := utils.WithTimeout(t, 5*time.Second)
-		if _, err := primaryDB.ExecContext(pctx, "INSERT INTO mg_e2e_automark_probe VALUES (1)"); err != nil {
+		if !advanceSlotPastStandbyHorizon(t, primaryDB, "INSERT INTO mg_e2e_automark_probe VALUES (1)", slot) {
 			return false
 		}
-		if _, err := primaryDB.ExecContext(pctx,
-			"SELECT count(*) FROM pg_logical_slot_get_changes($1, NULL, NULL)", slot); err != nil {
-			return false
-		}
-		var ready bool
-		sctx := utils.WithTimeout(t, 5*time.Second)
-		if err := standbyDB.QueryRowContext(sctx,
-			`SELECT synced AND NOT temporary AND invalidation_reason IS NULL
-			   FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&ready); err != nil {
-			return false
-		}
-		return ready
-	}, 30*time.Second, 1*time.Second,
+		return slotIsFailoverReady(t, standbyDB, slot)
+	}, slotSyncTimeout, 1*time.Second,
 		"auto-marked failover slot %q should become failover-ready on standby %s via native slot-sync", slot, standbyName)
+}
+
+// slotSyncTimeout bounds the wait for a failover slot to become failover-ready
+// on the standby. It covers two clocks that are not the test's to control: the
+// drain cycle that advances the slot past the standby's catalog horizon, and
+// the slot-sync worker's own naptime, which doubles from 200ms towards 30s
+// every time it wakes and finds nothing it can sync.
+const slotSyncTimeout = 60 * time.Second
+
+// advanceSlotPastStandbyHorizon runs one consumer-like cycle on the primary:
+// write a row, log a standby snapshot, then drain the slot. It reports whether
+// the cycle completed; a failed step is transient and the caller polls again.
+//
+// Draining with pg_logical_slot_get_changes, rather than
+// pg_replication_slot_advance, is what a real subscriber does: it advances
+// catalog_xmin over the changes actually received instead of skipping past
+// undelivered ones.
+//
+// The standby snapshot is the step that is easy to leave out, and leaving it
+// out is what made this wait flaky. A logical slot's catalog_xmin only moves to
+// a consistent point the decoder reached, and those points come from
+// XLOG_RUNNING_XACTS records, which the background writer emits at most every
+// 15 seconds. Without a fresh one, a drain decodes the new row but leaves
+// catalog_xmin where it was; slot-sync keeps refusing the slot as behind the
+// standby, and each refusal doubles its naptime. The two clocks then have to
+// line up inside the test's budget. Logging a snapshot every cycle lets the
+// next drain advance catalog_xmin at once, so the sync lands while the worker
+// is still waking quickly.
+func advanceSlotPastStandbyHorizon(t *testing.T, primaryDB *sql.DB, insert, slot string) bool {
+	t.Helper()
+	ctx := utils.WithTimeout(t, 5*time.Second)
+	if _, err := primaryDB.ExecContext(ctx, insert); err != nil {
+		return false
+	}
+	if _, err := primaryDB.ExecContext(ctx, "SELECT pg_log_standby_snapshot()"); err != nil {
+		return false
+	}
+	if _, err := primaryDB.ExecContext(ctx,
+		"SELECT count(*) FROM pg_logical_slot_get_changes($1, NULL, NULL)", slot); err != nil {
+		return false
+	}
+	return true
+}
+
+// slotIsFailoverReady reports whether the standby holds the slot as a synced,
+// persistent, valid one: what a failover needs to find there.
+func slotIsFailoverReady(t *testing.T, standbyDB *sql.DB, slot string) bool {
+	t.Helper()
+	ctx := utils.WithTimeout(t, 5*time.Second)
+	var ready bool
+	// sql.ErrNoRows until the slot has synced across; keep polling.
+	if err := standbyDB.QueryRowContext(ctx,
+		`SELECT synced AND NOT temporary AND invalidation_reason IS NULL
+		   FROM pg_replication_slots WHERE slot_name = $1`, slot).Scan(&ready); err != nil {
+		return false
+	}
+	return ready
 }
 
 // dialGatewayReplicationConn opens a `replication=database` connection through
