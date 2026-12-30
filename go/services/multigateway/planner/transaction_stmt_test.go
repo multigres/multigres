@@ -22,6 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/parser"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/preparedstatement"
@@ -134,5 +136,72 @@ func TestPlanPortal_SavepointFallsThrough(t *testing.T) {
 			_, ok := plan.Primitive.(*engine.TransactionPrimitive)
 			assert.True(t, ok, "every TransactionStmt must go through TransactionPrimitive, got %T", plan.Primitive)
 		})
+	}
+}
+
+// TestPlanTransactionStmt_ReservedGID pins that the gateway refuses client
+// two-phase commit statements naming a GID with the multigres: prefix, on both
+// protocols, so a client can neither collide with nor conclude a prepared
+// transaction Multigres created. Other GIDs, and other transaction statements,
+// still plan to the TransactionPrimitive.
+func TestPlanTransactionStmt_ReservedGID(t *testing.T) {
+	const gid = "multigres:42:3f1b6c9e-8a2d-4e5f-9b7c-1d2e3f4a5b6c"
+	tests := []struct {
+		name    string
+		sql     string
+		wantGID string // empty: the statement must plan normally
+	}{
+		{name: "PREPARE TRANSACTION", sql: "PREPARE TRANSACTION '" + gid + "'", wantGID: gid},
+		{name: "COMMIT PREPARED", sql: "COMMIT PREPARED '" + gid + "'", wantGID: gid},
+		{name: "ROLLBACK PREPARED", sql: "ROLLBACK PREPARED '" + gid + "'", wantGID: gid},
+		{name: "prefix alone", sql: "COMMIT PREPARED 'multigres:'", wantGID: "multigres:"},
+		{name: "escaped colon decodes to the prefix", sql: `COMMIT PREPARED E'multigres\x3a1'`, wantGID: "multigres:1"},
+
+		{name: "client GID", sql: "PREPARE TRANSACTION 'app-txn-1'"},
+		{name: "client GID commit", sql: "COMMIT PREPARED 'app-txn-1'"},
+		{name: "uppercase prefix", sql: "COMMIT PREPARED 'Multigres:42:x'"},
+		{name: "no colon", sql: "ROLLBACK PREPARED 'multigres'"},
+		{name: "prefix not at start", sql: "PREPARE TRANSACTION 'x-multigres:1'"},
+		{name: "BEGIN", sql: "BEGIN"},
+		{name: "COMMIT", sql: "COMMIT"},
+		{name: "SAVEPOINT", sql: "SAVEPOINT multigres"},
+	}
+
+	planSimple := func(t *testing.T, p *Planner, conn *server.Conn, sql string) (*engine.Plan, error) {
+		t.Helper()
+		stmts, err := parser.ParseSQL(sql)
+		require.NoError(t, err)
+		require.Len(t, stmts, 1)
+		return p.Plan(sql, stmts[0], conn, PlanOptions{})
+	}
+	protocols := map[string]func(*testing.T, *Planner, *server.Conn, string) (*engine.Plan, error){
+		"simple":   planSimple,
+		"extended": planPortal,
+	}
+
+	for _, tt := range tests {
+		for proto, plan := range protocols {
+			t.Run(tt.name+"/"+proto, func(t *testing.T) {
+				logger := slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil))
+				p := NewPlanner("default", logger, nil)
+				testConn := server.NewTestConn(&bytes.Buffer{})
+
+				got, err := plan(t, p, testConn.Conn, tt.sql)
+				if tt.wantGID == "" {
+					require.NoError(t, err)
+					_, ok := got.Primitive.(*engine.TransactionPrimitive)
+					assert.True(t, ok, "expected TransactionPrimitive, got %T", got.Primitive)
+					return
+				}
+
+				require.Error(t, err)
+				assert.Nil(t, got)
+				assert.True(t, mterrors.IsGatewayRejection(err), "the refusal must be a gateway rejection")
+				var diag *mterrors.PgDiagnostic
+				require.ErrorAs(t, err, &diag)
+				assert.Equal(t, mterrors.PgSSInsufficientPrivilege, diag.Code)
+				assert.Equal(t, `prepared transaction identifier "`+tt.wantGID+`" is reserved`, diag.Message)
+			})
+		}
 	}
 }

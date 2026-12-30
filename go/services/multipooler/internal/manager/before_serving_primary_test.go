@@ -333,6 +333,8 @@ func addCatalogUpgradeFromFormat1(m *mock.QueryService, record func(string)) {
 		mock.MakeQueryResult([]string{"routing_version", "plan_epoch"}, [][]any{{int64(5), int64(0)}}), record)
 	m.AddQueryPatternWithCallback(connectionsProbePattern,
 		mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
+	m.AddQueryPatternWithCallback(dtxTableCheckPattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
 	m.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), record)
 }
 
@@ -690,6 +692,12 @@ func TestEnsureSidecarSchemas_UpToDateAssignsNoTransactionID(t *testing.T) {
 			// The first ensure creates everything, for real.
 			pm.qsc = &sessionController{qs: setup}
 			require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+
+			// Every shard gets dtx_coordinator, with no grant to anyone.
+			res, err := setup.Query(ctx, "SELECT relacl IS NULL FROM pg_class WHERE oid = to_regclass('multigres.dtx_coordinator')")
+			require.NoError(t, err)
+			require.Len(t, res.Rows, 1, "dtx_coordinator must exist")
+			assert.Equal(t, "t", string(res.Rows[0].Values[0]), "dtx_coordinator must have no grants")
 
 			observe := func() (assigned bool) {
 				t.Helper()

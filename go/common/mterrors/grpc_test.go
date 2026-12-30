@@ -339,6 +339,17 @@ func TestNewFeatureNotSupported(t *testing.T) {
 	assert.Contains(t, diag.Error(), msg)
 }
 
+func TestNewReservedPreparedTransactionID(t *testing.T) {
+	err := NewReservedPreparedTransactionID("multigres:7:abc", "multigres:")
+
+	assert.True(t, IsGatewayRejection(err))
+	assert.Equal(t, byte('E'), err.MessageType)
+	assert.Equal(t, "ERROR", err.Severity)
+	assert.Equal(t, PgSSInsufficientPrivilege, err.Code)
+	assert.Equal(t, `prepared transaction identifier "multigres:7:abc" is reserved`, err.Message)
+	assert.Equal(t, `Identifiers starting with "multigres:" are used by Multigres for cross-shard transactions.`, err.Detail)
+}
+
 func TestPgDiagnosticProtoFromError(t *testing.T) {
 	diag := NewPgError("ERROR", PgSSAuthFailed, "denied", "")
 	got := PgDiagnosticProtoFromError(Wrapf(diag, "open backend"))

@@ -226,6 +226,21 @@ func NewNonTemporaryReplicationSlotError(subject, requirement string) *GatewayRe
 		subject, requirement))
 }
 
+// NewReservedPreparedTransactionID returns a gateway rejection for a client
+// PREPARE TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED whose transaction
+// identifier starts with prefix, which Multigres reserves for the prepared
+// transactions of its cross-shard commits. SQLSTATE 42501
+// (insufficient_privilege).
+func NewReservedPreparedTransactionID(gid, prefix string) *GatewayRejection {
+	return &GatewayRejection{&PgDiagnostic{
+		MessageType: 'E',
+		Severity:    "ERROR",
+		Code:        PgSSInsufficientPrivilege,
+		Message:     `prepared transaction identifier "` + gid + `" is reserved`,
+		Detail:      `Identifiers starting with "` + prefix + `" are used by Multigres for cross-shard transactions.`,
+	}}
+}
+
 // PgDiagnosticToProto converts mterrors PgDiagnostic to proto format for gRPC serialization.
 func PgDiagnosticToProto(d *PgDiagnostic) *query.PgDiagnostic {
 	if d == nil {

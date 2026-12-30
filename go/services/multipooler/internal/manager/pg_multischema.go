@@ -22,6 +22,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
+	"github.com/multigres/multigres/go/services/multipooler/internal/dtxstore"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/heartbeat"
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
@@ -131,8 +132,8 @@ func (pm *MultipoolerManager) isCatalogShard() bool {
 // which has not yet made this pooler the primary in the StateManager.
 //
 // Currently this is the shared multigres.shard_ref type, backend_vpid, the
-// heartbeat table's newer columns and the probe role's read grant on it on every
-// shard, plus, on the catalog shard, the versioned sharding catalog
+// dtx_coordinator table, the heartbeat table's newer columns and the probe
+// role's read grant on it on every shard, plus, on the catalog shard, the versioned sharding catalog
 // (ensureCatalogSchema, which converges it to its declaration and runs its
 // numbered migrations once) and the migrator's schema that depends on it
 // (ensureCatalogMigrationSchema), both skipped by ensureCatalogShard when
@@ -148,6 +149,12 @@ func (pm *MultipoolerManager) ensureSidecarSchemas(ctx context.Context, rule *cl
 
 	// backend_vpid maps live backend pids to gateway virtual pids.
 	if err := pm.createBackendVpidTable(ctx); err != nil {
+		return err
+	}
+
+	// dtx_coordinator records the outcome of the cross-shard transactions this
+	// shard coordinates. Any shard can coordinate, so every shard gets it.
+	if err := pm.ensureDtxCoordinatorTable(ctx); err != nil {
 		return err
 	}
 
@@ -330,6 +337,21 @@ ALTER TABLE multigres.backend_vpid SET (
 REVOKE ALL PRIVILEGES ON TABLE multigres.backend_vpid FROM PUBLIC;
 GRANT SELECT ON TABLE multigres.backend_vpid TO PUBLIC`); err != nil {
 		return mterrors.Wrap(err, "failed to create backend_vpid table")
+	}
+	return nil
+}
+
+// ensureDtxCoordinatorTable creates multigres.dtx_coordinator, the record of
+// the cross-shard transactions this shard coordinates (see package dtxstore).
+// It writes nothing when the table already exists. No PUBLIC grant, so it is
+// reachable only through the admin pool. It needs the multigres.shard_ref type.
+func (pm *MultipoolerManager) ensureDtxCoordinatorTable(ctx context.Context) error {
+	queryService := pm.internalQueryService()
+	if queryService == nil {
+		return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "internal query service unavailable for dtx_coordinator table")
+	}
+	if err := dtxstore.New(queryService).EnsureSchema(ctx); err != nil {
+		return mterrors.Wrap(err, "failed to ensure the dtx_coordinator table")
 	}
 	return nil
 }
