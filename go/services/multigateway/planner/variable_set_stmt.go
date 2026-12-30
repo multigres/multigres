@@ -61,11 +61,16 @@ import (
 //     by mutating a backend, which would diverge from the gateway map.
 //   - Gateway-managed variables, SET LOCAL, and SET TRANSACTION are handled
 //     by their dedicated paths below.
+//
+// target is where the statements that reach a backend are sent: the only
+// shard of the home tablegroup, where session state lives
+// (Planner.fallbackTarget).
 func (p *Planner) planVariableSetStmt(
 	sql string,
 	stmt *ast.VariableSetStmt,
 	conn *server.Conn,
 	state *handler.MultigatewayConnectionState,
+	target routeTarget,
 ) (*engine.Plan, error) {
 	// multigres.unsafe_connection (and its deprecated alias
 	// multigres.direct_connection) is a gateway control, not a backend GUC: a
@@ -83,7 +88,7 @@ func (p *Planner) planVariableSetStmt(
 	if isTransactionOnlyVariable(stmt.Name) {
 		p.logger.Debug("transaction-only variable detected, passing through",
 			"kind", stmt.Kind, "variable", stmt.Name)
-		return p.planDefault(sql, stmt, conn, PlanOptions{})
+		return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 	}
 
 	// Gateway-managed variables are handled locally without routing to PostgreSQL,
@@ -119,7 +124,7 @@ func (p *Planner) planVariableSetStmt(
 		if state != nil && conn != nil && conn.IsInTransaction() && strings.EqualFold(stmt.Name, "search_path") {
 			state.MarkSearchPathSetLocally()
 		}
-		return p.planDefault(sql, stmt, conn, PlanOptions{})
+		return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 	}
 
 	// SET var TO DEFAULT is equivalent to RESET var in PostgreSQL
@@ -138,7 +143,7 @@ func (p *Planner) planVariableSetStmt(
 		}
 	}
 
-	pinned := sessionPinned(conn, state, p.defaultTableGroup, constants.DefaultShard)
+	pinned := sessionPinned(conn, state, target.tableGroup, target.shard)
 
 	switch stmt.Kind {
 	case ast.VAR_SET_VALUE:
@@ -149,7 +154,7 @@ func (p *Planner) planVariableSetStmt(
 		// avoids assigning a REPEATABLE READ/SERIALIZABLE snapshot before the
 		// transaction's first real query.
 		if pinned {
-			route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt)
+			route := engine.NewRoute(target.tableGroup, target.shard, sql, stmt)
 			track := engine.NewApplySessionStateSilent(sql, stmt)
 			plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{route, track}))
 			p.logger.Debug("created route-then-track SET plan on pinned session",
@@ -167,7 +172,7 @@ func (p *Planner) planVariableSetStmt(
 		// the trailing ApplySessionState records the setting for pool-rotation
 		// replay and emits CommandComplete("SET").
 		value := engine.FlattenSetArgs(stmt.Name, stmt.Args)
-		validate := engine.NewValidateSetting(p.defaultTableGroup, constants.DefaultShard, stmt.Name, value, sql)
+		validate := engine.NewValidateSetting(target.tableGroup, target.shard, stmt.Name, value, sql)
 		track := engine.NewApplySessionState(sql, stmt)
 		plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{validate, track}))
 		p.logger.Debug("created validate-then-track SET plan",
@@ -199,7 +204,7 @@ func (p *Planner) planVariableSetStmt(
 
 			if stmt.Kind == ast.VAR_RESET {
 				if restoreSQL, ok := startupRestoreStatement(startup, stmt.Name); ok {
-					restore := engine.NewSilentRoute(p.defaultTableGroup, constants.DefaultShard, restoreSQL)
+					restore := engine.NewSilentRoute(target.tableGroup, target.shard, restoreSQL)
 					track := engine.NewApplySessionState(sql, trackStmt)
 					plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{restore, track}))
 					p.logger.Debug("created startup-restore RESET plan on pinned session",
@@ -217,9 +222,9 @@ func (p *Planner) planVariableSetStmt(
 				// RESET tag, so a failing restore surfaces as a bare error —
 				// the raw statement's own tag must not reach the client
 				// before the reconciliation it depends on has succeeded.
-				children := []engine.Primitive{engine.NewSilentRoute(p.defaultTableGroup, constants.DefaultShard, sql)}
+				children := []engine.Primitive{engine.NewSilentRoute(target.tableGroup, target.shard, sql)}
 				for _, restoreSQL := range restores {
-					children = append(children, engine.NewSilentRoute(p.defaultTableGroup, constants.DefaultShard, restoreSQL))
+					children = append(children, engine.NewSilentRoute(target.tableGroup, target.shard, restoreSQL))
 				}
 				children = append(children, engine.NewApplySessionState(sql, stmt))
 				plan := engine.NewPlan(sql, engine.NewSequence(children))
@@ -228,7 +233,7 @@ func (p *Planner) planVariableSetStmt(
 				return plan, nil
 			}
 
-			route := engine.NewRoute(p.defaultTableGroup, constants.DefaultShard, sql, stmt)
+			route := engine.NewRoute(target.tableGroup, target.shard, sql, stmt)
 			track := engine.NewApplySessionStateSilent(sql, stmt)
 			plan := engine.NewPlan(sql, engine.NewSequence([]engine.Primitive{route, track}))
 			p.logger.Debug("created route-then-track RESET plan on pinned session",
@@ -241,7 +246,7 @@ func (p *Planner) planVariableSetStmt(
 		// RESET and reverts instantly), then drop the map entry and emit
 		// CommandComplete("RESET"). No backend session state is touched.
 		if stmt.Kind == ast.VAR_RESET {
-			validate := engine.NewValidateSettingReset(p.defaultTableGroup, constants.DefaultShard, stmt.Name, sql)
+			validate := engine.NewValidateSettingReset(target.tableGroup, target.shard, stmt.Name, sql)
 			// trackStmt (pre-normalization) so SET x TO DEFAULT completes as
 			// "SET" — matching PostgreSQL and the pinned paths, which route the
 			// original SQL or hand the tracker the original kind.
@@ -262,7 +267,7 @@ func (p *Planner) planVariableSetStmt(
 		// behind, so it passes through to the backend untracked.
 		if stmt.Name == "TRANSACTION" {
 			p.logger.Debug("passing SET TRANSACTION through to PostgreSQL")
-			return p.planDefault(sql, stmt, conn, PlanOptions{})
+			return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 		}
 		// SET SESSION CHARACTERISTICS AS TRANSACTION <mode> sets a session-level
 		// default_transaction_* GUC. Translate it to the equivalent SET and
@@ -271,7 +276,7 @@ func (p *Planner) planVariableSetStmt(
 		if err != nil {
 			return nil, err
 		}
-		return p.planVariableSetStmt(sql, translated, conn, state)
+		return p.planVariableSetStmt(sql, translated, conn, state, target)
 
 	case ast.VAR_SET_CURRENT:
 		// SET var FROM CURRENT resolves its value inside the backend; the
@@ -300,7 +305,7 @@ func (p *Planner) planVariableSetStmt(
 // tracked map change has no propagation path onto that pinned backend — the
 // per-statement re-apply that used to carry it is gone. Multi-shard session
 // settings need their own design. Outside a transaction a session holds a
-// reservation only on the default tablegroup, where session state lives (see
+// reservation only on the home tablegroup, where session state lives (see
 // boundToTarget), so the situation is reachable only on an unsafe connection,
 // which reserves a backend on every shard it reaches. Inside a transaction a
 // SET runs on the transaction's shard (see ScatterConn's transactionTarget).

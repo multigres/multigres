@@ -152,12 +152,12 @@ func sqlPreparedSetConfigs(setConfigs []setConfigCall) []engine.SQLPreparedSetCo
 // planDeallocateStmt creates a plan for DEALLOCATE name or DEALLOCATE ALL.
 // Named DEALLOCATE delegates to conn.Handler().HandleClose.
 // DEALLOCATE ALL uses the consolidator directly (no extended protocol equivalent).
-func (p *Planner) planDeallocateStmt(sql string, stmt *ast.DeallocateStmt) (*engine.Plan, error) {
+func (p *Planner) planDeallocateStmt(sql string, stmt *ast.DeallocateStmt, target routeTarget) (*engine.Plan, error) {
 	var prim engine.Primitive
 	if stmt.IsAll {
-		prim = engine.NewDeallocateAllPrimitive(p.defaultTableGroup)
+		prim = engine.NewDeallocateAllPrimitive(target.tableGroup)
 	} else {
-		prim = engine.NewDeallocatePrimitive(p.defaultTableGroup, stmt.Name)
+		prim = engine.NewDeallocatePrimitive(target.tableGroup, stmt.Name)
 	}
 	plan := engine.NewPlan(sql, prim)
 

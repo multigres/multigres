@@ -36,11 +36,12 @@ func (p *Planner) planDiscardStmt(
 	sql string,
 	stmt *ast.DiscardStmt,
 	conn *server.Conn,
+	target routeTarget,
 ) (*engine.Plan, error) {
 	if stmt.Target == ast.DISCARD_TEMP {
 		p.logger.Debug("planning discard temp statement", "sql", sql)
 
-		primitive := engine.NewDiscardTempPrimitive(sql, p.defaultTableGroup)
+		primitive := engine.NewDiscardTempPrimitive(sql, target.tableGroup)
 		plan := engine.NewPlan(sql, primitive)
 
 		p.logger.Debug("created discard temp plan", "plan", plan.String())
@@ -65,5 +66,5 @@ func (p *Planner) planDiscardStmt(
 	}
 
 	// DISCARD PLANS / DISCARD SEQUENCES — route to PostgreSQL.
-	return p.planDefault(sql, stmt, conn, PlanOptions{})
+	return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 }

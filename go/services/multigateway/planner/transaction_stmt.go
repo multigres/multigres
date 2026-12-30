@@ -31,13 +31,14 @@ import (
 func (p *Planner) planTransactionStmt(
 	sql string,
 	stmt *ast.TransactionStmt,
+	target routeTarget,
 ) (*engine.Plan, error) {
 	p.logger.Debug("planning transaction statement",
 		"kind", stmt.Kind.String(),
 		"savepoint", stmt.SavepointName,
 		"sql", sql)
 
-	primitive := engine.NewTransactionPrimitive(stmt.Kind, stmt.SavepointName, stmt.Chain, sql, p.defaultTableGroup, p.txnMetrics)
+	primitive := engine.NewTransactionPrimitive(stmt.Kind, stmt.SavepointName, stmt.Chain, sql, target.tableGroup, p.txnMetrics)
 	plan := engine.NewPlan(sql, primitive)
 
 	p.logger.Debug("created transaction plan",

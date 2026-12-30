@@ -30,6 +30,7 @@ func (p *Planner) planVariableShowStmt(
 	sql string,
 	stmt *ast.VariableShowStmt,
 	conn *server.Conn,
+	target routeTarget,
 ) (*engine.Plan, error) {
 	// Canonicalize to the lowercase GUC name. PostgreSQL lowercases unquoted
 	// identifiers in the parser, but a quoted name (e.g. SHOW "Statement_Timeout")
@@ -59,7 +60,7 @@ func (p *Planner) planVariableShowStmt(
 	}
 
 	if !isGatewayManagedVariable(name) {
-		return p.planDefault(sql, stmt, conn, PlanOptions{})
+		return p.planDefault(sql, stmt, conn, PlanOptions{target: target})
 	}
 
 	p.logger.Debug("planning SHOW gateway-managed variable", "variable", name)
