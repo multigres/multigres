@@ -45,8 +45,7 @@ import (
 //
 // Each line is a point followed by its actions, for example:
 //
-//	promote.before-pg-promote delay=10s
-//	promote.after-pg-promote fail
+//	rule.before-decide delay=10s
 //
 // Blank lines and lines starting with # are ignored. A missing file means no
 // faults.
@@ -56,13 +55,6 @@ const EnvFile = "MULTIGRES_FAULTS_FILE"
 type Point string
 
 const (
-	// PromoteBeforePgPromote is in Promote after the pooler has recorded the
-	// proposed rule, before pg_promote: it believes it leads, postgres is a
-	// standby.
-	PromoteBeforePgPromote Point = "promote.before-pg-promote"
-	// PromoteAfterPgPromote is in Promote after pg_promote, before the rule is
-	// written: postgres is a primary, its WAL still names the old leader.
-	PromoteAfterPgPromote Point = "promote.after-pg-promote"
 	// RuleBeforeDecide is in every rule write after the proposal is written and
 	// acknowledged, before it is marked decided: the WAL holds an undecided
 	// proposal, as when a write times out waiting on followers.
@@ -70,9 +62,7 @@ const (
 )
 
 var knownPoints = map[Point]bool{
-	PromoteBeforePgPromote: true,
-	PromoteAfterPgPromote:  true,
-	RuleBeforeDecide:       true,
+	RuleBeforeDecide: true,
 }
 
 // Action is what happens when a point is reached: wait Delay, then fail if Fail.

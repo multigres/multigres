@@ -28,20 +28,19 @@ import (
 func TestParse(t *testing.T) {
 	faults, err := Parse(`
 # comment
-promote.before-pg-promote delay=10s
-promote.after-pg-promote delay=1s fail
+
+rule.before-decide delay=1s fail
 `)
 	require.NoError(t, err)
 	assert.Equal(t, map[Point]Action{
-		PromoteBeforePgPromote: {Delay: 10 * time.Second},
-		PromoteAfterPgPromote:  {Delay: time.Second, Fail: true},
+		RuleBeforeDecide: {Delay: time.Second, Fail: true},
 	}, faults)
 
 	for _, bad := range []string{
 		"no.such-point fail",
-		"promote.before-pg-promote",
-		"promote.before-pg-promote explode",
-		"promote.before-pg-promote delay=soon",
+		"rule.before-decide",
+		"rule.before-decide explode",
+		"rule.before-decide delay=soon",
 	} {
 		_, err := Parse(bad)
 		assert.Error(t, err, bad)
@@ -50,32 +49,32 @@ promote.after-pg-promote delay=1s fail
 
 func TestCheck(t *testing.T) {
 	var e Engine
-	require.NoError(t, e.Check(t.Context(), PromoteBeforePgPromote), "nothing configured")
+	require.NoError(t, e.Check(t.Context(), RuleBeforeDecide), "nothing configured")
 
-	e.Set(map[Point]Action{PromoteBeforePgPromote: {Fail: true}})
-	assert.ErrorContains(t, e.Check(t.Context(), PromoteBeforePgPromote), "injected fault at promote.before-pg-promote")
-	assert.NoError(t, e.Check(t.Context(), PromoteAfterPgPromote), "other points are unaffected")
+	e.Set(map[Point]Action{RuleBeforeDecide: {Fail: true}})
+	assert.ErrorContains(t, e.Check(t.Context(), RuleBeforeDecide), "injected fault at rule.before-decide")
+	assert.NoError(t, e.Check(t.Context(), Point("some.other-point")), "other points are unaffected")
 
-	e.Set(map[Point]Action{PromoteBeforePgPromote: {Delay: time.Hour}})
+	e.Set(map[Point]Action{RuleBeforeDecide: {Delay: time.Hour}})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	assert.ErrorIs(t, e.Check(ctx, PromoteBeforePgPromote), context.Canceled, "a delay ends with its context")
+	assert.ErrorIs(t, e.Check(ctx, RuleBeforeDecide), context.Canceled, "a delay ends with its context")
 
 	e.Set(nil)
-	assert.NoError(t, e.Check(t.Context(), PromoteBeforePgPromote))
+	assert.NoError(t, e.Check(t.Context(), RuleBeforeDecide))
 }
 
 func TestCheck_FollowsFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "faults")
 	e := Engine{file: path}
-	require.NoError(t, e.Check(t.Context(), PromoteBeforePgPromote), "a missing file means no faults")
+	require.NoError(t, e.Check(t.Context(), RuleBeforeDecide), "a missing file means no faults")
 
-	require.NoError(t, os.WriteFile(path, []byte("promote.before-pg-promote fail\n"), 0o600))
-	assert.Error(t, e.Check(t.Context(), PromoteBeforePgPromote))
+	require.NoError(t, os.WriteFile(path, []byte("rule.before-decide fail\n"), 0o600))
+	assert.Error(t, e.Check(t.Context(), RuleBeforeDecide))
 
 	require.NoError(t, os.WriteFile(path, []byte("not a valid line\n"), 0o600))
-	assert.Error(t, e.Check(t.Context(), PromoteBeforePgPromote), "an unparsable file keeps the previous faults")
+	assert.Error(t, e.Check(t.Context(), RuleBeforeDecide), "an unparsable file keeps the previous faults")
 
 	require.NoError(t, os.Remove(path))
-	assert.NoError(t, e.Check(t.Context(), PromoteBeforePgPromote), "removing the file clears faults")
+	assert.NoError(t, e.Check(t.Context(), RuleBeforeDecide), "removing the file clears faults")
 }

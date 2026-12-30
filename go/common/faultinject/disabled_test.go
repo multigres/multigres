@@ -27,7 +27,7 @@ import (
 // nothing, even with a faults file configured.
 func TestCheck_Disabled(t *testing.T) {
 	path := t.TempDir() + "/faults"
-	require.NoError(t, os.WriteFile(path, []byte(string(PromoteBeforePgPromote)+" fail\n"), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(string(RuleBeforeDecide)+" fail\n"), 0o600))
 	t.Setenv(EnvFile, path)
-	require.NoError(t, Check(t.Context(), PromoteBeforePgPromote))
+	require.NoError(t, Check(t.Context(), RuleBeforeDecide))
 }
