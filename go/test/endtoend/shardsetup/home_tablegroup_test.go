@@ -171,6 +171,59 @@ func TestGatewayFollowsTheHomeTablegroup(t *testing.T) {
 		})
 	}
 
+	// Session state lives on the home tablegroup, so the statements that act
+	// on it, none of which names a table, must reach the home too.
+	t.Run("home moved, session statements", func(t *testing.T) {
+		conn := connect(t, pgx.QueryExecModeSimpleProtocol)
+		qctx := utils.WithTimeout(t, 60*time.Second)
+		exec := func(stmts ...string) {
+			t.Helper()
+			for _, stmt := range stmts {
+				_, err := conn.Exec(qctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+		}
+		requireFails := func(code, stmt string) {
+			t.Helper()
+			_, err := conn.Exec(qctx, stmt)
+			_ = requireSQLState(t, err, code)
+		}
+
+		// A WITH HOLD cursor is pinned on the home's shard, where CLOSE and
+		// CLOSE ALL must find it.
+		for _, closeStmt := range []string{"CLOSE tghome_c", "CLOSE ALL"} {
+			exec("BEGIN", "DECLARE tghome_c CURSOR WITH HOLD FOR SELECT public.tghome_served_by()", "COMMIT")
+			assert.Equal(t, "managed", servedBy(t, conn, "FETCH NEXT FROM tghome_c"))
+			exec(closeStmt)
+			requireFails("34000", "FETCH NEXT FROM tghome_c") // invalid_cursor_name
+		}
+
+		// A statement that names no table opens a deferred transaction on the
+		// home, so the unplaced table read after it is in the same
+		// transaction.
+		for _, first := range []string{"SET LOCAL work_mem = '1234kB'", "SAVEPOINT tghome_s", "SHOW work_mem"} {
+			exec("BEGIN", first)
+			assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tghome_unplaced WHERE id = 1"), first)
+			exec("ROLLBACK")
+		}
+		exec("BEGIN", "SET LOCAL work_mem = '1234kB'")
+		assert.Equal(t, "1234kB", servedBy(t, conn, "SHOW work_mem"), "SET LOCAL and SHOW ran in the same transaction")
+		exec("ROLLBACK")
+
+		// A session SET is validated on the home and survives there.
+		exec("SET work_mem = '2345kB'")
+		assert.Equal(t, "2345kB", servedBy(t, conn, "SHOW work_mem"))
+		assert.Equal(t, "2345kB", servedBy(t, conn, "SELECT current_setting('work_mem') FROM tghome_unplaced WHERE id = 1"))
+		exec("RESET work_mem")
+
+		// A temporary table is created on the home, where DISCARD TEMP drops
+		// it.
+		exec("CREATE TEMP TABLE tghome_scratch (v text)", "INSERT INTO tghome_scratch VALUES ('kept')")
+		assert.Equal(t, "kept", servedBy(t, conn, "SELECT v FROM tghome_scratch"))
+		exec("DISCARD TEMP")
+		requireFails(mterrors.PgSSUndefinedTable, "SELECT v FROM tghome_scratch")
+	})
+
 	require.Equal(t, constants.DefaultTableGroup, setHomeTableGroup(t, s, 0))
 	for name, mode := range modes {
 		t.Run("home moved back, "+name, func(t *testing.T) {

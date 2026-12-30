@@ -71,14 +71,21 @@ func placeTables(t *testing.T, s *ShardSetup, placement map[string]int64) {
 	s.WaitForGatewayRoutingVersion(t, version)
 }
 
+// requireSQLState requires err to be a PostgreSQL error with SQLSTATE code,
+// and returns it.
+func requireSQLState(t *testing.T, err error, code string) *pgconn.PgError {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	require.True(t, errors.As(err, &pgErr), "want a PostgreSQL error, got %v", err)
+	assert.Equal(t, code, pgErr.Code, "%s", pgErr.Message)
+	return pgErr
+}
+
 // requireFeatureNotSupported requires err to be a PostgreSQL error with
 // SQLSTATE 0A000 whose message contains msg.
 func requireFeatureNotSupported(t *testing.T, err error, msg string) {
 	t.Helper()
-	var pgErr *pgconn.PgError
-	require.True(t, errors.As(err, &pgErr), "want a PostgreSQL error, got %v", err)
-	assert.Equal(t, mterrors.PgSSFeatureNotSupported, pgErr.Code, "%s", pgErr.Message)
-	assert.Contains(t, pgErr.Message, msg)
+	assert.Contains(t, requireSQLState(t, err, mterrors.PgSSFeatureNotSupported).Message, msg)
 }
 
 // connectGateway logs in to the setup's gateway as the test user, on a
