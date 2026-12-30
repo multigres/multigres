@@ -62,8 +62,8 @@ type quorumProver struct {
 	syncStandby  SyncStandbyManager
 
 	// Fields so tests can shrink them.
-	waitTimeout    time.Duration // bounds prove's wait for the standbys
-	refreshAfter   time.Duration // prove refreshes a proof older than this
+	waitTimeout    time.Duration // bounds awaitProof's wait for the standbys
+	refreshAfter   time.Duration // awaitProof refreshes a proof older than this
 	refreshTimeout time.Duration // bounds that refresh
 
 	mu         sync.Mutex
@@ -99,9 +99,12 @@ func newQuorumProver(logger *slog.Logger, qs executor.InternalQueryService, ssm 
 	}
 }
 
-// prove waits until enough standbys to satisfy policy hold the proposal, and returns a
+// awaitProof waits until enough standbys to satisfy policy hold the proposal, and returns a
 // recent proof of it if the standbys can keep up, or else an older one. If they don't get
 // there in time, the error says what they lacked.
+//
+// policy is separate from the proposal because it is often not the proposal's own: during a
+// change it usually covers the old rule too.
 //
 // It waits because the position it asks for can also be past other sessions' newer WAL. When
 // the proposal's commit really was acknowledged, that takes about as long as one more
@@ -109,28 +112,28 @@ func newQuorumProver(logger *slog.Logger, qs executor.InternalQueryService, ssm 
 //
 // TODO: also notice the warning PostgreSQL sends when a COMMIT's wait for the standbys was
 // cancelled. It arrives after the command tag, and the client's QueryArgs drops it there.
-func (q *quorumProver) prove(ctx context.Context, policy consensus.PolicyWithCohort, proposal *clustermetadatapb.RuleNumber) (quorumProof, error) {
+func (q *quorumProver) awaitProof(ctx context.Context, policy consensus.PolicyWithCohort, proposal *clustermetadatapb.RuleNumber) (quorumProof, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, q.waitTimeout)
 	defer cancel()
-	past, err := q.positionPastProposal(waitCtx, proposal)
+	target, err := q.positionPastProposal(waitCtx, proposal)
 	if err != nil {
 		return quorumProof{}, err
 	}
-	proof, err := q.awaitQuorum(waitCtx, policy, past)
+	proof, err := q.awaitQuorum(waitCtx, policy, target)
 	if err != nil {
 		return quorumProof{}, err
 	}
 	return q.refresh(ctx, policy, proof), nil
 }
 
-// check is prove without the waiting: it looks once, and returns nil if a quorum already
+// check is awaitProof without the waiting: it looks once, and returns nil if a quorum already
 // holds the proposal.
 func (q *quorumProver) check(ctx context.Context, policy consensus.PolicyWithCohort, proposal *clustermetadatapb.RuleNumber) error {
-	past, err := q.positionPastProposal(ctx, proposal)
+	target, err := q.positionPastProposal(ctx, proposal)
 	if err != nil {
 		return err
 	}
-	return q.syncStandby.CheckQuorumFlushed(ctx, policy, past.lsn)
+	return q.syncStandby.CheckQuorumFlushed(ctx, policy, target.lsn)
 }
 
 // forget drops the remembered position. A position from before a proposal
@@ -154,7 +157,7 @@ func (q *quorumProver) positionPastProposal(ctx context.Context, proposal *clust
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if past := q.remembered; past == nil || consensus.CompareRuleNumbers(past.proposal, proposal) != 0 || flushed.lsn < past.position.lsn {
+	if last := q.remembered; last == nil || consensus.CompareRuleNumbers(last.proposal, proposal) != 0 || flushed.lsn < last.position.lsn {
 		q.remembered = &proposalPosition{proposal: proposal, position: flushed}
 	}
 	return q.remembered.position, nil
@@ -219,7 +222,7 @@ func (q *quorumProver) refresh(ctx context.Context, policy consensus.PolicyWithC
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, q.refreshTimeout)
 	defer cancel()
-	newer, err := q.proveLatest(refreshCtx, policy)
+	newer, err := q.awaitLatestProof(refreshCtx, policy)
 	if err != nil {
 		q.logger.WarnContext(ctx, "could not refresh the quorum proof before deciding the rule; using the older one", "error", err)
 		return proof
@@ -227,8 +230,8 @@ func (q *quorumProver) refresh(ctx context.Context, policy consensus.PolicyWithC
 	return newer
 }
 
-// proveLatest waits until a quorum holds everything this server has flushed by now.
-func (q *quorumProver) proveLatest(ctx context.Context, policy consensus.PolicyWithCohort) (quorumProof, error) {
+// awaitLatestProof waits until a quorum holds everything this server has flushed by now.
+func (q *quorumProver) awaitLatestProof(ctx context.Context, policy consensus.PolicyWithCohort) (quorumProof, error) {
 	flushed, err := q.readFlushedPosition(ctx)
 	if err != nil {
 		return quorumProof{}, err

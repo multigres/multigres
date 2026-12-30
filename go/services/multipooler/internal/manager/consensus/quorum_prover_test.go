@@ -89,7 +89,7 @@ func TestProve_SaysWhatWasMissing(t *testing.T) {
 				return tt.check(ctx, looks)
 			}})
 			q.waitTimeout = tt.timeout
-			_, err := q.prove(t.Context(), commonconsensus.PolicyWithCohort{}, testRuleNumber(5, 1))
+			_, err := q.awaitProof(t.Context(), commonconsensus.PolicyWithCohort{}, testRuleNumber(5, 1))
 			require.ErrorContains(t, err, tt.want)
 		})
 	}
@@ -103,7 +103,7 @@ func TestProve_KeepsTheOlderProofIfTheRefreshFails(t *testing.T) {
 	m.AddQueryPatternOnceWithError(flushedPattern, errors.New("connection reset"))
 	q := newQuorumProver(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
 	q.refreshAfter = 0 // every proof is old enough to refresh
-	proof, err := q.prove(t.Context(), commonconsensus.PolicyWithCohort{}, testRuleNumber(5, 1))
+	proof, err := q.awaitProof(t.Context(), commonconsensus.PolicyWithCohort{}, testRuleNumber(5, 1))
 	require.NoError(t, err)
 	assert.Equal(t, "0/100", proof.lsn.String())
 	assert.NoError(t, m.ExpectationsWereMet())

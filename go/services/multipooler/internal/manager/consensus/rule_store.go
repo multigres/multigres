@@ -441,7 +441,7 @@ func (rs *ruleStore) decideProposalOnceQuorumHolds(
 	createdAt time.Time,
 	policy consensus.PolicyWithCohort,
 ) (*clustermetadatapb.PoolerPosition, error) {
-	proof, err := rs.quorum.prove(ctx, policy, proposal)
+	proof, err := rs.quorum.awaitProof(ctx, policy, proposal)
 	if err != nil {
 		return nil, fmt.Errorf("rule %s stays undecided: %w", consensus.FormatRuleNumber(proposal), err)
 	}
