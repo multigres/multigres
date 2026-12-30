@@ -32,7 +32,14 @@ import (
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
-// CreateRuleTables creates multigres.current_rule and multigres.rule_history, then
+// ruleTables reads and writes multigres.current_rule and multigres.rule_history. It only runs
+// the statements: deciding when to run them, and remembering what they returned, is up to
+// ruleStore.
+type ruleTables struct {
+	queryService executor.InternalQueryService
+}
+
+// create creates multigres.current_rule and multigres.rule_history, then
 // inserts the initial row for the default shard. It fails if the tables exist.
 //
 // current_rule holds a single row per shard representing the current cluster rule.
@@ -51,7 +58,7 @@ import (
 // bootstrapID becomes the initial row's coordinator_id. The pooler that
 // initializes the schema acts as the coordinator for the initial row —
 // analogous to how a pooler is the coordinator for leader-led rule changes.
-func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetadatapb.DurabilityPolicy, bootstrapID *clustermetadatapb.ID) error {
+func (t *ruleTables) create(ctx context.Context, policy *clustermetadatapb.DurabilityPolicy, bootstrapID *clustermetadatapb.ID) error {
 	if policy == nil {
 		return mterrors.Errorf(mtrpcpb.Code_INVALID_ARGUMENT, "durability policy required to initialize rule tables")
 	}
@@ -71,7 +78,7 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 	//   - its coordinator, which only rule_history records today;
 	//   - whether it skips the outgoing quorum (externally certified). Without this, finishing
 	//     it can wait forever for an outgoing cohort that is gone, or empty at bootstrap.
-	if _, err := rs.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.current_rule (
+	if _, err := t.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.current_rule (
 		shard_id                           BYTEA PRIMARY KEY,
 		decision_coordinator_term          BIGINT NOT NULL,
 		decision_leader_subterm            BIGINT NOT NULL,
@@ -94,7 +101,7 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 		return mterrors.Wrap(err, "failed to create current_rule table")
 	}
 
-	if _, err := rs.queryService.QueryAdminArgs(execCtx, `
+	if _, err := t.queryService.QueryAdminArgs(execCtx, `
 		INSERT INTO multigres.current_rule
 		  (shard_id, decision_coordinator_term, decision_leader_subterm, coordinator_id, cohort_members,
 		   durability_policy_name, durability_quorum_type, durability_required_count, created_at)
@@ -112,7 +119,7 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 	// tracked by decided instead of by which column group is populated. decided starts false
 	// when a proposal is first written and is later UPDATEd to true once confirmed, rather than
 	// getting a second row.
-	if _, err := rs.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.rule_history (
+	if _, err := t.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.rule_history (
 		coordinator_term          BIGINT NOT NULL,
 		leader_subterm            BIGINT NOT NULL,
 		event_type                TEXT NOT NULL,
@@ -200,7 +207,7 @@ func scanCurrentRule(result *sqltypes.Result) (*clustermetadatapb.PoolerPosition
 // (tables not initialized) or when postgres is unreachable.
 //
 // The caller is responsible for adding an appropriate context timeout.
-func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clustermetadatapb.PoolerPosition, error) {
+func (t *ruleTables) readCurrentRule(ctx context.Context, forUpdate bool) (*clustermetadatapb.PoolerPosition, error) {
 	query := `SELECT ` + currentRuleColumns + `
 		FROM multigres.current_rule
 		WHERE shard_id = $1`
@@ -212,9 +219,9 @@ func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clus
 		// action-lock holder's write transaction has actually ended on
 		// postgres, even after that holder's own context timed out (see
 		// withPriorRuleWritesDrained).
-		result, err = rs.wrapInRollback(ctx, query+" FOR UPDATE NOWAIT", []byte("0"))
+		result, err = t.wrapInRollback(ctx, query+" FOR UPDATE NOWAIT", []byte("0"))
 	} else {
-		result, err = rs.queryService.QueryAdminArgs(ctx, query, []byte("0"))
+		result, err = t.queryService.QueryAdminArgs(ctx, query, []byte("0"))
 	}
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read current_rule")
@@ -241,8 +248,8 @@ func (rs *ruleStore) readCurrentRule(ctx context.Context, forUpdate bool) (*clus
 //
 // No test covers the synchronous_commit stall this avoids. That NOWAIT fails
 // fast is covered by TestRuleStorePG_*_FailsWhenRuleIsLocked.
-func (rs *ruleStore) wrapInRollback(ctx context.Context, query string, args ...any) (*sqltypes.Result, error) {
-	tx, err := rs.queryService.BeginAdmin(ctx)
+func (t *ruleTables) wrapInRollback(ctx context.Context, query string, args ...any) (*sqltypes.Result, error) {
+	tx, err := t.queryService.BeginAdmin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +258,7 @@ func (rs *ruleStore) wrapInRollback(ctx context.Context, query string, args ...a
 	return tx.QueryArgs(ctx, query, args...)
 }
 
-// ruleProposalWriteParams holds the resolved values for writeRuleProposal's
+// ruleProposalWriteParams holds the resolved values for writeProposal's
 // propose write. All fields are pre-resolved by UpdateRule (defaults applied,
 // IDs converted to app names, etc.) — this struct is just a wide argument
 // list.
@@ -273,53 +280,7 @@ type ruleProposalWriteParams struct {
 	isPromotion      bool
 }
 
-// newRuleProposalWriteParams converts a rule change to SQL parameters. The write replaces the
-// rule numbered current, which must still be the decision by then.
-func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next *clustermetadatapb.RuleNumber, values newRuleValues) (ruleProposalWriteParams, error) {
-	var leaderStr string
-	if values.leader != nil {
-		pid, err := NewReplicaID(values.leader)
-		if err != nil {
-			return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid leader ID")
-		}
-		leaderStr = pid.appName
-	}
-
-	cohortPIDs, err := ToReplicaIDs(values.cohort)
-	if err != nil {
-		return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid cohort member ID")
-	}
-	cohort := ReplicaIDsToAppNames(cohortPIDs)
-
-	var accepted []string
-	if len(update.acceptedMembers) > 0 {
-		pids, err := ToReplicaIDs(update.acceptedMembers)
-		if err != nil {
-			return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid accepted member ID")
-		}
-		accepted = ReplicaIDsToAppNames(pids)
-	}
-
-	return ruleProposalWriteParams{
-		current:          current,
-		new:              next,
-		newLeaderStr:     leaderStr,
-		newCohort:        cohort,
-		dpName:           values.durabilityPolicy.PolicyName,
-		dpQuorumType:     values.durabilityPolicy.QuorumType.String(),
-		dpRequiredCount:  int64(values.durabilityPolicy.RequiredCount),
-		createdAt:        update.createdAt,
-		eventType:        update.eventType,
-		walPosition:      update.walPosition,
-		operation:        update.operation,
-		reason:           update.reason,
-		acceptedMembers:  accepted,
-		coordinatorIDStr: topoclient.ClusterIDString(update.coordinatorID),
-		isPromotion:      update.promotionHook != nil,
-	}, nil
-}
-
-// writeRuleProposal performs the propose step of a rule write: it writes the
+// writeProposal performs the propose step of a rule write: it writes the
 // proposal (not the decision) to current_rule and inserts the matching
 // decided=false rule_history row. Writing the proposal first means a crash
 // or a context timeout between this commit and the decision
@@ -333,9 +294,7 @@ func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next *cluste
 // replication; standbys reconnect only after SetPrimary, including optional
 // pg_rewind). For primary-side cohort changes standbys are already streaming
 // and the ack is nearly immediate. RuleWriteTimeout covers both cases.
-func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteParams) error {
-	rs.quorum.forget()
-
+func (t *ruleTables) writeProposal(ctx context.Context, p ruleProposalWriteParams) (*clustermetadatapb.PoolerPosition, error) {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
@@ -346,7 +305,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		defer ackSpan.End()
 	}
 
-	result, err := rs.queryService.QueryAdminArgs(execCtx, `
+	result, err := t.queryService.QueryAdminArgs(execCtx, `
 		WITH
 		  params AS (
 		    -- Name all query parameters once so the rest of the CTE references them by name.
@@ -399,7 +358,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		  ),
 		  inserted AS (
 		    -- decided starts false: this proposal isn't the decision yet. The
-		    -- decision (writeRuleDecision) UPDATEs this exact row to decided=true rather
+		    -- decision (writeDecision) UPDATEs this exact row to decided=true rather
 		    -- than inserting a second one — one row per rule number, always.
 		    INSERT INTO multigres.rule_history
 		      (coordinator_term, leader_subterm, event_type, leader_id, coordinator_id,
@@ -437,33 +396,29 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		p.coordinatorIDStr,
 	)
 	if err != nil {
-		return mterrors.Wrap(err, "failed to write rule proposal")
+		return nil, mterrors.Wrap(err, "failed to write rule proposal")
 	}
 
 	// Zero rows means either the CAS check failed (concurrent write between our read
 	// and write) or the shard row is missing (should never happen after initialisation).
 	if len(result.StructuredRows()) == 0 {
-		return errRuleConflict
+		return nil, errRuleConflict
 	}
 
 	pos, err := scanCurrentRule(result)
 	if err != nil {
-		return mterrors.Wrap(err, "failed to read the written rule proposal")
+		return nil, mterrors.Wrap(err, "failed to read the written rule proposal")
 	}
-
-	// Cache it now, so that readers see it even if this process never gets to decide it. It
-	// may not be on a quorum yet: a COMMIT also returns if its wait for standbys is cancelled.
-	rs.cacheRuleObservation(pos)
-	return nil
+	return pos, nil
 }
 
-// writeRuleDecision makes the proposal the decision: it moves current_rule's proposal_*
+// writeDecision makes the proposal the decision: it moves current_rule's proposal_*
 // columns to the decision columns, and marks the matching rule_history row decided. Only call
 // it once a quorum is seen to hold the proposal (see decideProposalOnceQuorumHolds).
 //
 // It fails with errRuleConflict unless current_rule still holds exactly this proposal, which
 // guards against another writer having replaced it.
-func (rs *ruleStore) writeRuleDecision(
+func (t *ruleTables) writeDecision(
 	ctx context.Context,
 	proposal *clustermetadatapb.RuleNumber,
 	decidedBy *clustermetadatapb.ID,
@@ -472,7 +427,7 @@ func (rs *ruleStore) writeRuleDecision(
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
-	result, err := rs.queryService.QueryAdminArgs(execCtx, `
+	result, err := t.queryService.QueryAdminArgs(execCtx, `
 		WITH
 		  params AS (
 		    SELECT $1::bytea       AS shard_id,
@@ -549,18 +504,17 @@ func (rs *ruleStore) writeRuleDecision(
 	if err != nil {
 		return nil, mterrors.Wrap(err, "failed to read the written rule decision")
 	}
-	rs.cacheRuleObservation(pos)
 	return pos, nil
 }
 
 // writeAndAwaitQuorum makes a no-op write to the proposal's own row, only to wait until the
 // standbys that the current policy requires are connected and acknowledge it. It proves
 // nothing about the proposal (see quorumProver).
-func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, proposal *clustermetadatapb.RuleNumber) error {
+func (t *ruleTables) writeAndAwaitQuorum(ctx context.Context, proposal *clustermetadatapb.RuleNumber) error {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
-	result, err := rs.queryService.QueryAdminArgs(execCtx, `
+	result, err := t.queryService.QueryAdminArgs(execCtx, `
 		WITH
 		  params AS (
 		    SELECT $1::bytea  AS shard_id,

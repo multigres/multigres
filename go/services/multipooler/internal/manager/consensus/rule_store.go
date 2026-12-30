@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/common/eventlog"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/timeouts"
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
@@ -69,7 +70,7 @@ import (
 // new one, unless the change is externally certified (WithSkipOutgoingQuorum).
 //
 // See docs/ha/rule-change.md for the whole protocol. The statements themselves are in
-// rule_sql.go.
+// rule_tables.go.
 
 // RuleStorer is the interface for reading and writing the current shard rule.
 // *ruleStore implements this; tests use fakeRuleStore.
@@ -125,10 +126,10 @@ type RuleStorer interface {
 // All DB operations that write or read the current rule go through ruleStore,
 // ensuring consistent access to rule state.
 type ruleStore struct {
-	logger       *slog.Logger
-	queryService executor.InternalQueryService
-	syncStandby  SyncStandbyManager
-	quorum       *quorumProver
+	logger      *slog.Logger
+	tables      *ruleTables
+	syncStandby SyncStandbyManager
+	quorum      *quorumProver
 
 	// onProposalAcked, if set, is called just before a proposal that a quorum holds is
 	// decided, with an LSN that a quorum holds and when this server read it as its
@@ -148,11 +149,16 @@ func NewRuleStore(
 	ssm SyncStandbyManager,
 ) *ruleStore {
 	return &ruleStore{
-		logger:       logger,
-		queryService: qs,
-		syncStandby:  ssm,
-		quorum:       newQuorumProver(logger, qs, ssm),
+		logger:      logger,
+		tables:      &ruleTables{queryService: qs},
+		syncStandby: ssm,
+		quorum:      newQuorumProver(logger, qs, ssm),
 	}
+}
+
+// CreateRuleTables implements RuleStorer.
+func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetadatapb.DurabilityPolicy, bootstrapID *clustermetadatapb.ID) error {
+	return rs.tables.create(ctx, policy, bootstrapID)
 }
 
 // UpdateRule replaces the current rule with the one that update describes: it proposes the new
@@ -321,6 +327,52 @@ func resolveNewRuleValues(
 	return newRuleValues{leader: newLeader, cohort: newCohort, durabilityPolicy: newDP, policyWithCohort: policyWithCohort}, nil
 }
 
+// newRuleProposalWriteParams converts a rule change to SQL parameters. The write replaces the
+// rule numbered current, which must still be the decision by then.
+func newRuleProposalWriteParams(update *RuleUpdateBuilder, current, next *clustermetadatapb.RuleNumber, values newRuleValues) (ruleProposalWriteParams, error) {
+	var leaderStr string
+	if values.leader != nil {
+		pid, err := NewReplicaID(values.leader)
+		if err != nil {
+			return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid leader ID")
+		}
+		leaderStr = pid.appName
+	}
+
+	cohortPIDs, err := ToReplicaIDs(values.cohort)
+	if err != nil {
+		return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid cohort member ID")
+	}
+	cohort := ReplicaIDsToAppNames(cohortPIDs)
+
+	var accepted []string
+	if len(update.acceptedMembers) > 0 {
+		pids, err := ToReplicaIDs(update.acceptedMembers)
+		if err != nil {
+			return ruleProposalWriteParams{}, mterrors.Wrap(err, "invalid accepted member ID")
+		}
+		accepted = ReplicaIDsToAppNames(pids)
+	}
+
+	return ruleProposalWriteParams{
+		current:          current,
+		new:              next,
+		newLeaderStr:     leaderStr,
+		newCohort:        cohort,
+		dpName:           values.durabilityPolicy.PolicyName,
+		dpQuorumType:     values.durabilityPolicy.QuorumType.String(),
+		dpRequiredCount:  int64(values.durabilityPolicy.RequiredCount),
+		createdAt:        update.createdAt,
+		eventType:        update.eventType,
+		walPosition:      update.walPosition,
+		operation:        update.operation,
+		reason:           update.reason,
+		acceptedMembers:  accepted,
+		coordinatorIDStr: topoclient.ClusterIDString(update.coordinatorID),
+		isPromotion:      update.promotionHook != nil,
+	}, nil
+}
+
 // decideStuckProposal decides an earlier, undecided proposal exactly as it stands: same
 // leader, cohort and policy, even if that leader may now be unreachable. decidedBy is recorded
 // as the decision's coordinator; rule_history still names who proposed it.
@@ -350,7 +402,7 @@ func (rs *ruleStore) decideStuckProposal(
 		// Standbys reconnect only once they get SetPrimary. A write is an easy way to wait for
 		// that. It isn't needed for correctness: deciding checks what the standbys hold.
 		// TODO: a longer wait in that check could replace it, and save a quorum commit.
-		if err := rs.writeAndAwaitQuorum(lockedCtx, number); err != nil {
+		if err := rs.tables.writeAndAwaitQuorum(lockedCtx, number); err != nil {
 			return fmt.Errorf("failed to wait for the standbys: %w", err)
 		}
 	}
@@ -414,22 +466,28 @@ func (rs *ruleStore) setStandbyPolicyAndPromote(lockedCtx context.Context, polic
 	return nil
 }
 
-// proposeRule writes the proposal (see writeRuleProposal) and logs the attempt as an event.
+// proposeRule writes the proposal (see ruleTables.writeProposal) and logs the attempt as an event.
 func (rs *ruleStore) proposeRule(ctx context.Context, params ruleProposalWriteParams) error {
 	event := eventlog.ConsensusRulePropose{
 		Rule: consensus.FormatRuleNumber(params.new),
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Started, event)
-	if err := rs.writeRuleProposal(ctx, params); err != nil {
+	// A position remembered from before this write can't be past it.
+	rs.quorum.forget()
+	pos, err := rs.tables.writeProposal(ctx, params)
+	if err != nil {
 		eventlog.Emit(ctx, rs.logger, eventlog.Failed, event, "error", err)
 		return err
 	}
+	// Cache it now, so that readers see it even if this process never gets to decide it. It
+	// may not be on a quorum yet: a COMMIT also returns if its wait for standbys is cancelled.
+	rs.cacheRuleObservation(pos)
 	eventlog.Emit(ctx, rs.logger, eventlog.Success, event)
 	return nil
 }
 
 // decideProposalOnceQuorumHolds waits until enough standbys to satisfy policy are seen to hold
-// the proposal, then decides it. It is the only caller of writeRuleDecision, so no rule is
+// the proposal, then decides it. It is the only caller of writeDecision, so no rule is
 // decided without that proof. The proof makes the caller's own rule durable, but not always a
 // stuck one that a promotion finishes (see decideStuckProposal).
 //
@@ -449,7 +507,12 @@ func (rs *ruleStore) decideProposalOnceQuorumHolds(
 	if rs.onProposalAcked != nil {
 		rs.onProposalAcked(ctx, proof.lsn, proof.readAt)
 	}
-	return rs.writeRuleDecision(ctx, proposal, decidedBy, createdAt)
+	pos, err := rs.tables.writeDecision(ctx, proposal, decidedBy, createdAt)
+	if err != nil {
+		return nil, err
+	}
+	rs.cacheRuleObservation(pos)
+	return pos, nil
 }
 
 // DecideOwnStuckProposal implements RuleStorer.
@@ -506,7 +569,7 @@ func (rs *ruleStore) CheckProposalHeldByQuorum(ctx context.Context) error {
 func (rs *ruleStore) ObservePosition(ctx context.Context) (*clustermetadatapb.PoolerPosition, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
 	defer cancel()
-	pos, err := rs.readCurrentRule(queryCtx, false)
+	pos, err := rs.tables.readCurrentRule(queryCtx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +605,7 @@ func (rs *ruleStore) cacheRuleObservation(pos *clustermetadatapb.PoolerPosition)
 func (rs *ruleStore) readCurrentRuleLocked(ctx context.Context, inRecovery bool) (*clustermetadatapb.PoolerPosition, context.Context, error) {
 	readCtx, readCancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
 	defer readCancel()
-	pos, err := rs.readCurrentRule(readCtx, !inRecovery)
+	pos, err := rs.tables.readCurrentRule(readCtx, !inRecovery)
 	if err != nil {
 		return nil, nil, err
 	}

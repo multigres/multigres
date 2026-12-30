@@ -586,7 +586,7 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
 				[]string{"?column?"}, [][]any{{int64(1)}}))
 		})
-		err := rs.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
+		err := rs.tables.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
 		require.NoError(t, err)
 	})
 
@@ -594,7 +594,7 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 		rs := newStore(func(qs *mock.QueryService) {
 			qs.AddQueryPatternWithError(writeAndAwaitQuorumPattern, errors.New("connection reset"))
 		})
-		err := rs.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
+		err := rs.tables.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "the no-op write to the proposal failed")
 		assert.Contains(t, err.Error(), "connection reset")
@@ -605,7 +605,7 @@ func TestWriteAndAwaitQuorum(t *testing.T) {
 			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
 				[]string{"?column?"}, [][]any{}))
 		})
-		err := rs.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
+		err := rs.tables.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
 		assert.ErrorIs(t, err, errRuleConflict)
 	})
 }

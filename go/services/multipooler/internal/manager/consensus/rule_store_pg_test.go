@@ -784,7 +784,7 @@ func TestRuleStorePG_WritesRequireTheExpectedRow(t *testing.T) {
 				tt.number.GetCoordinatorTerm(), tt.number.GetLeaderSubterm()))
 			require.NoError(t, err)
 
-			_, err = rs.writeRuleDecision(ctx, tt.number, coordinatorID, time.Now())
+			_, err = rs.tables.writeDecision(ctx, tt.number, coordinatorID, time.Now())
 			require.ErrorIs(t, err, errRuleConflict)
 			pos, err := rs.ObservePosition(ctx)
 			require.NoError(t, err)
