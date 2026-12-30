@@ -16,6 +16,7 @@ package migrator
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -143,6 +144,8 @@ func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 	}, 60*time.Second, 250*time.Millisecond, "the default tablegroup receives every row")
 	require.Equal(t, sourceID, text(gw, systemID), "the source still serves")
 	require.Equal(t, sourceID, text(login(), systemID), "a session opened during the copy reaches the source")
+	require.NotEmpty(t, text(gw, "SELECT migration_phase FROM multigres.stat_migration WHERE migration_id = "+strconv.FormatInt(id, 10)),
+		"the fence does not keep the migration's status from the gateway")
 
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
 	require.NoError(t, err)

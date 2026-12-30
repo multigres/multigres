@@ -20,6 +20,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
+	"github.com/multigres/multigres/go/services/multigateway/handler"
 )
 
 // A migration imports a foreign tablegroup's tables with logical replication,
@@ -35,6 +36,10 @@ import (
 // connects as the client's role. A role statement reaches only one of them,
 // and nothing copies it to the other, so a new role could not log in, or a
 // changed password would still be accepted.
+//
+// Temporary objects last only for their session, so creating and dropping them
+// is allowed. A DROP does not say whether what it names is temporary: see
+// tempDrop.
 //
 // The checks are best effort. The gateway sees an import only once its
 // snapshot has caught up with the CREATE MIGRATION, and a statement that
@@ -57,27 +62,92 @@ func (p *Planner) SetShardingCatalog(catalog CatalogSource) {
 }
 
 // checkImportDDL refuses stmt when it changes a role, or the schema of
-// database, while a migration imports into it.
-func (p *Planner) checkImportDDL(stmt ast.Stmt, database string) error {
+// database, while a migration imports into it. For a DROP that may run
+// because it can only drop temporary objects, it returns the statement to run
+// in place of stmt (see tempDrop).
+func (p *Planner) checkImportDDL(stmt ast.Stmt, database string, state *handler.MultigatewayConnectionState) (*ast.DropStmt, error) {
 	if p.catalog == nil {
-		return nil
+		return nil, nil
 	}
 	roles := changesRoles(stmt)
 	if !roles && !changesSchema(stmt) {
-		return nil
+		return nil, nil
 	}
 	snap := p.catalog.Snapshot(database)
 	if snap == nil {
-		return nil
+		return nil, nil
 	}
 	ops := snap.Operations()
 	if len(ops) == 0 {
-		return nil
+		return nil, nil
 	}
 	if roles {
-		return roleChangeDuringImport(ops[0].ID())
+		return nil, roleChangeDuringImport(ops[0].ID())
 	}
-	return importInProgress(ops[0].ID())
+	if drop, ok := stmt.(*ast.DropStmt); ok {
+		if temp := tempDrop(drop, state != nil && state.HasTempTableReservation()); temp != nil {
+			return temp, nil
+		}
+		return nil, dropDuringImport(ops[0].ID(), drop)
+	}
+	return nil, importInProgress(ops[0].ID())
+}
+
+// tempSchema is the schema that names the session's temporary objects.
+const tempSchema = "pg_temp"
+
+// tempDropTypes are the kinds of object that CREATE TEMP makes.
+var tempDropTypes = map[ast.ObjectType]bool{
+	ast.OBJECT_TABLE:    true,
+	ast.OBJECT_VIEW:     true,
+	ast.OBJECT_SEQUENCE: true,
+}
+
+// tempDrop returns drop with every name qualified with pg_temp, so that it can
+// drop only the session's temporary objects, or nil when drop must be refused
+// during an import.
+//
+// The gateway does not know which names are temporary. In a session that has
+// created temporary objects (hasTemp, which stays set when they are dropped)
+// an unqualified name may be one, and is qualified: if it is not temporary,
+// PostgreSQL finds nothing by that name and the statement fails. With IF
+// EXISTS it would instead skip a permanent object and succeed, so there every
+// name must already say pg_temp.
+func tempDrop(drop *ast.DropStmt, hasTemp bool) *ast.DropStmt {
+	if !tempDropTypes[drop.RemoveType] || drop.Objects == nil {
+		return nil
+	}
+	out := ast.CloneRefOfDropStmt(drop)
+	for _, object := range out.Objects.Items {
+		name, ok := object.(*ast.NodeList)
+		if !ok || name == nil {
+			return nil
+		}
+		switch name.Len() {
+		case 1:
+			if !hasTemp || drop.MissingOk {
+				return nil
+			}
+			name.Items = append([]ast.Node{ast.NewString(tempSchema)}, name.Items...)
+		case 2:
+			if schema, ok := name.Items[0].(*ast.String); !ok || schema.SVal != tempSchema {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return out
+}
+
+// dropDuringImport is the error for a DROP while import operationID is in
+// progress. Its hint tells how to drop a temporary object.
+func dropDuringImport(operationID string, drop *ast.DropStmt) error {
+	diag := importInProgress(operationID)
+	if tempDropTypes[drop.RemoveType] {
+		diag.Hint += " To drop a temporary object, qualify its name with " + tempSchema + "."
+	}
+	return diag
 }
 
 // roleChangeDuringImport is the error for a role change while import
@@ -107,7 +177,7 @@ func changesRoles(stmt ast.Stmt) bool {
 
 // importInProgress is the error for a schema change while import operationID
 // is in progress.
-func importInProgress(operationID string) error {
+func importInProgress(operationID string) *mterrors.PgDiagnostic {
 	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
 		"schema changes are not allowed while a migration imports into this database", "")
 	diag.Detail = fmt.Sprintf("Import %s is in progress, and its replication does not carry schema changes.", operationID)

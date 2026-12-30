@@ -25,9 +25,12 @@ import (
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
+	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
+	querypb "github.com/multigres/multigres/go/pb/query"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
+	"github.com/multigres/multigres/go/services/multigateway/handler"
 )
 
 const testImportOperation = "6f1c2a4e-0000-4000-8000-000000000001"
@@ -188,6 +191,54 @@ func TestPlan_RefusesRoleChangesWhileImporting(t *testing.T) {
 	sql = "CREATE ROLE app LOGIN"
 	_, err = p.Plan(sql, parseOne(t, sql), conn("other"), PlanOptions{})
 	assert.NoError(t, err, "no import into other")
+}
+
+// During an import a DROP runs only when it can drop nothing but the session's
+// temporary objects.
+func TestPlan_DropsTemporaryObjectsWhileImporting(t *testing.T) {
+	p := NewPlanner("default", slog.New(slog.DiscardHandler), nil)
+	p.SetShardingCatalog(fakeCatalog{"app": testSnapshot(t, testImportOperation), "other": testSnapshot(t)})
+	conn := func(db string) *server.Conn {
+		return server.NewTestConn(&bytes.Buffer{}, server.WithTestDatabase(db)).Conn
+	}
+	withTemp := handler.NewMultigatewayConnectionState()
+	withTemp.SetReservedConnection(protoutil.NewTarget("", "default", "0-inf", querypb.Mode_MODE_WRITABLE), &querypb.ReservedState{
+		ReservedConnectionId: 1,
+		ReservationReasons:   protoutil.ReasonTempTable,
+	})
+
+	for _, tc := range []struct {
+		sql   string
+		state *handler.MultigatewayConnectionState
+		want  string // the statement that runs, "" when refused
+	}{
+		{"DROP TABLE a, b CASCADE", withTemp, "DROP TABLE pg_temp.a, pg_temp.b CASCADE"},
+		{"DROP VIEW v", withTemp, "DROP VIEW pg_temp.v"},
+		{"DROP SEQUENCE s", withTemp, "DROP SEQUENCE pg_temp.s"},
+		{"DROP TABLE a, pg_temp.b", withTemp, "DROP TABLE pg_temp.a, pg_temp.b"},
+		{"DROP TABLE IF EXISTS pg_temp.a", nil, "DROP TABLE IF EXISTS pg_temp.a"},
+		{"DROP TABLE a", nil, ""},
+		{"DROP TABLE IF EXISTS a", withTemp, ""},
+		{"DROP TABLE a, public.b", withTemp, ""},
+		{"DROP TABLE app.pg_temp.a", withTemp, ""},
+		{"DROP INDEX i", withTemp, ""},
+		{"DROP SCHEMA pg_temp", withTemp, ""},
+	} {
+		plan, err := p.Plan(tc.sql, parseOne(t, tc.sql), conn("app"), PlanOptions{State: tc.state})
+		if tc.want == "" {
+			var diag *mterrors.PgDiagnostic
+			require.True(t, errors.As(err, &diag), "%s: %v", tc.sql, err)
+			assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code, tc.sql)
+			continue
+		}
+		require.NoError(t, err, tc.sql)
+		assert.Equal(t, tc.want, plan.Primitive.GetQuery(), tc.sql)
+	}
+
+	sql := "DROP TABLE a"
+	plan, err := p.Plan(sql, parseOne(t, sql), conn("other"), PlanOptions{State: withTemp})
+	require.NoError(t, err)
+	assert.Equal(t, sql, plan.Primitive.GetQuery(), "without an import a DROP is not changed")
 }
 
 func TestPlan_RefusesSchemaChangesWhileImporting(t *testing.T) {

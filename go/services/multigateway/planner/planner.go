@@ -258,8 +258,12 @@ func (p *Planner) Plan(
 	// No statement that changes the schema is cached (see isCacheable), so
 	// this runs every time one is executed.
 	if conn != nil {
-		if err := p.checkImportDDL(stmt, conn.Database()); err != nil {
+		drop, err := p.checkImportDDL(stmt, conn.Database(), opts.State)
+		if err != nil {
 			return nil, err
+		}
+		if drop != nil {
+			sql, stmt = drop.SqlString(), drop
 		}
 	}
 
