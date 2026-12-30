@@ -28,14 +28,24 @@ jobs:
   test-sqllogictest:
     # Runs against Multigres and, under the topology switch, against a single
     # Minigres process; the Multigres entry keeps the original check name.
-    name: ${{ matrix.topology == 'minigres' && 'Run sqllogictest differential suite (Minigres)' || 'Run sqllogictest differential suite' }}
+    # Each runs once per PostgreSQL major; jobs on majors other than 17 have a
+    # suffix such as "(pg18)".
+    name: >-
+      Run sqllogictest differential suite${{
+      matrix.topology == 'minigres' && ' (Minigres)' || '' }}${{
+      matrix.postgres != '17' && format(' (pg{0})', matrix.postgres) || '' }}
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'Run all Query Serving Tests')
+    # Only PostgreSQL 17 is supported. The jobs on newer majors show their
+    # failures but don't fail the workflow, so they never block a merge or
+    # raise an alert.
+    continue-on-error: ${{ matrix.postgres != '17' }}
     strategy:
       fail-fast: false
       matrix:
         topology: [multigres, minigres]
+        postgres: ["17", "18"]
     runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
@@ -54,6 +64,8 @@ jobs:
           go-version-file: go.mod
 
       - name: Set up test environment
+        env:
+          POSTGRES_MAJOR: ${{ matrix.postgres }}
         run: .github/scripts/setup-test-environment.sh
 
       - name: Install build dependencies
@@ -133,13 +145,14 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: sqllogictest-results${{ matrix.topology == 'minigres' && '-minigres' || '' }}
+          name: sqllogictest-results${{ matrix.topology == 'minigres' && '-minigres' || '' }}${{ matrix.postgres != '17' && format('-pg{0}', matrix.postgres) || '' }}
           path: /tmp/multigres_pg_cache/results/**/*
           if-no-files-found: warn
 
       - name: Notify Slack on divergence
         if: >-
           matrix.topology == 'multigres' &&
+          matrix.postgres == '17' &&
           !cancelled() &&
           steps.divergences.outputs.found == 'true' &&
           github.event_name == 'schedule'
@@ -172,6 +185,7 @@ jobs:
       - name: Notify Slack weekly summary
         if: >-
           matrix.topology == 'multigres' &&
+          matrix.postgres == '17' &&
           !cancelled() &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           steps.results.outputs.path != ''
@@ -222,6 +236,7 @@ jobs:
       - name: Notify Slack on test infrastructure failure
         if: >-
           matrix.topology == 'multigres' &&
+          matrix.postgres == '17' &&
           !cancelled() &&
           steps.results.outputs.path == '' &&
           github.event_name == 'schedule'
