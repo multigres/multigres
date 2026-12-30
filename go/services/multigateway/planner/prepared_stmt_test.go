@@ -449,7 +449,7 @@ func TestPlanExecuteStmtRechecksPreparedBody(t *testing.T) {
 	require.NoError(t, s.conn.Conn.Handler().HandleParse(context.Background(), s.conn.Conn, "bad", "SELECT pg_read_file('/tmp/x')", nil))
 
 	stmt := parseOne(t, "EXECUTE bad").(*ast.ExecuteStmt)
-	_, err := s.p.planExecuteStmt("EXECUTE bad", stmt, s.conn.Conn, PlanOptions{})
+	_, err := s.p.planExecuteStmt("EXECUTE bad", stmt, s.conn.Conn, PlanOptions{target: s.p.noCatalogTarget()})
 	require.ErrorContains(t, err, "pg_read_file is not supported")
 }
 

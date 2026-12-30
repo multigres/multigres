@@ -177,8 +177,7 @@ type PlanOptions struct {
 	Routing Routing
 
 	// target is where the statement is sent. Plan resolves it from Routing
-	// before dispatch; the zero value is the fallback target (see
-	// Planner.target).
+	// before dispatch, so every planner it dispatches to reads it set.
 	target routeTarget
 
 	// State is the connection's session state. It exists for planning
@@ -303,16 +302,16 @@ func (p *Planner) Plan(
 
 	switch stmt.NodeTag() {
 	case ast.T_VariableSetStmt:
-		plan, err = p.planVariableSetStmt(sql, stmt.(*ast.VariableSetStmt), conn, opts.State, p.target(opts))
+		plan, err = p.planVariableSetStmt(sql, stmt.(*ast.VariableSetStmt), conn, opts.State, opts.target)
 
 	case ast.T_CopyStmt:
 		plan, err = p.planCopyStmt(sql, stmt.(*ast.CopyStmt), opts)
 
 	case ast.T_TransactionStmt:
-		plan, err = p.planTransactionStmt(sql, stmt.(*ast.TransactionStmt), p.target(opts))
+		plan, err = p.planTransactionStmt(sql, stmt.(*ast.TransactionStmt), opts.target)
 
 	case ast.T_VariableShowStmt:
-		plan, err = p.planVariableShowStmt(sql, stmt.(*ast.VariableShowStmt), conn, p.target(opts))
+		plan, err = p.planVariableShowStmt(sql, stmt.(*ast.VariableShowStmt), conn, opts.target)
 
 	case ast.T_CreateConnectionStmt, ast.T_DropConnectionStmt,
 		ast.T_ShowConnectionsStmt, ast.T_CreateMigrationStmt, ast.T_AlterMigrationStmt,
@@ -326,7 +325,7 @@ func (p *Planner) Plan(
 		plan, err = p.planExecuteStmt(sql, stmt.(*ast.ExecuteStmt), conn, opts)
 
 	case ast.T_DeallocateStmt:
-		plan, err = p.planDeallocateStmt(sql, stmt.(*ast.DeallocateStmt), p.target(opts))
+		plan, err = p.planDeallocateStmt(sql, stmt.(*ast.DeallocateStmt), opts.target)
 
 	case ast.T_ListenStmt:
 		return p.planListenStmt(sql, stmt.(*ast.ListenStmt))
@@ -338,7 +337,7 @@ func (p *Planner) Plan(
 		return p.planNotifyStmt(sql)
 
 	case ast.T_DiscardStmt:
-		return p.planDiscardStmt(sql, stmt.(*ast.DiscardStmt), conn, p.target(opts))
+		return p.planDiscardStmt(sql, stmt.(*ast.DiscardStmt), conn, opts.target)
 
 	case ast.T_CreateStmt:
 		if cs := stmt.(*ast.CreateStmt); cs.Relation != nil && cs.Relation.RelPersistence == ast.RELPERSISTENCE_TEMP {
@@ -413,7 +412,7 @@ func (p *Planner) Plan(
 		plan, err = p.planDefault(sql, stmt, conn, opts)
 
 	case ast.T_ClosePortalStmt:
-		return p.planClosePortalStmt(sql, stmt.(*ast.ClosePortalStmt), p.target(opts))
+		return p.planClosePortalStmt(sql, stmt.(*ast.ClosePortalStmt), opts.target)
 
 	case ast.T_CreateTableGroupStmt:
 		return p.planCreateTableGroup(sql, stmt.(*ast.CreateTableGroupStmt))
@@ -612,7 +611,7 @@ func checkTempSchemaQualifiedCreate(stmt ast.Stmt) error {
 // that creates one from tables of another tablegroup is refused.
 func (p *Planner) planTempTableCreation(sql string, opts PlanOptions) (*engine.Plan, error) {
 	p.logger.Debug("planning temp table creation", "sql", sql)
-	target := p.target(opts)
+	target := opts.target
 	if err := p.requireFallbackTableGroup(target, opts.Routing, "a temporary table cannot be created from tables"); err != nil {
 		return nil, err
 	}
@@ -650,7 +649,7 @@ func (p *Planner) requireFallbackTableGroup(target routeTarget, routing Routing,
 func (p *Planner) planHoldCursorDeclare(sql string, stmt *ast.DeclareCursorStmt, opts PlanOptions) (*engine.Plan, error) {
 	p.logger.Debug("planning DECLARE WITH HOLD cursor",
 		"cursor", stmt.PortalName, "sql", sql)
-	target := p.target(opts)
+	target := opts.target
 	if err := p.requireFallbackTableGroup(target, opts.Routing, "a WITH HOLD cursor cannot read tables"); err != nil {
 		return nil, err
 	}
@@ -698,7 +697,7 @@ func (p *Planner) planDefault(sql string, stmt ast.Stmt, conn *server.Conn, opts
 
 	p.logger.Debug("created default route plan",
 		"plan", plan.String(),
-		"tablegroup", p.target(opts).tableGroup)
+		"tablegroup", opts.target.tableGroup)
 	return plan, nil
 }
 
@@ -742,7 +741,7 @@ func (p *Planner) routePrimitive(sql string, stmt ast.Stmt, opts PlanOptions) (e
 	if err != nil {
 		return nil, err
 	}
-	target := p.target(opts)
+	target := opts.target
 	if !rewrote {
 		return engine.NewRoute(target.tableGroup, target.shard, sql, stmt), nil
 	}

@@ -31,7 +31,7 @@ func (p *Planner) planCopyStmt(
 	// COPY runs on the tablegroup of the table it names, or of the tables its
 	// query names. CopyStatement takes only the tablegroup: a tablegroup a
 	// statement is routed to has one shard, which is named 0-inf.
-	target := p.target(opts)
+	target := opts.target
 
 	// SECURITY: Reject COPY FROM/TO PROGRAM (arbitrary command execution)
 	if stmt.IsProgram {

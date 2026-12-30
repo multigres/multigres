@@ -32,7 +32,7 @@ func (p *Planner) planPrepareStmt(sql string, stmt *ast.PrepareStmt, opts PlanOp
 
 	paramTypes := engine.ExtractParamTypeOids(stmt)
 	// The statement is described on the tablegroup of the tables it names.
-	prim := engine.NewPreparePrimitive(p.target(opts).tableGroup, stmt.Name, innerQuery, paramTypes)
+	prim := engine.NewPreparePrimitive(opts.target.tableGroup, stmt.Name, innerQuery, paramTypes)
 	plan := engine.NewPlan(sql, prim)
 
 	p.logger.Debug("created prepare plan", "name", stmt.Name, "inner_query", innerQuery)
@@ -53,7 +53,7 @@ func (p *Planner) planPrepareStmt(sql string, stmt *ast.PrepareStmt, opts PlanOp
 // resolved through the session's prepared statement (see targetFor).
 func (p *Planner) planExecuteStmt(sql string, stmt *ast.ExecuteStmt, conn *server.Conn, opts PlanOptions) (*engine.Plan, error) {
 	state := opts.State
-	target := p.target(opts)
+	target := opts.target
 	var execInfo engine.PlanExecInfo
 	var setConfigs []engine.SQLPreparedSetConfig
 	var bodyOverride ast.Stmt

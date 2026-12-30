@@ -273,16 +273,6 @@ func onlyShardOf(group *shardingcatalog.TableGroup, table *ast.RangeVar) (routeT
 	return routeTarget{tableGroup: group.Name(), shard: active[0].Name()}, nil
 }
 
-// target returns the target Plan resolved for the statement. A caller that
-// plans with empty options, as tests do, gets the tablegroup of a gateway
-// without a catalog.
-func (p *Planner) target(opts PlanOptions) routeTarget {
-	if opts.target.tableGroup == "" {
-		return p.noCatalogTarget()
-	}
-	return opts.target
-}
-
 // routesByTables reports whether stmt is sent to the tablegroup of the tables
 // it names. The statements it excludes name no table, or none that says
 // where they run:
