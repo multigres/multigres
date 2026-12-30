@@ -279,6 +279,20 @@ func (s *ShardSetup) dropShardedTable(t *testing.T, g *ProvisionedTableGroup, tb
 	}
 }
 
+// DropTableIfExists drops the table on the shard's primary, if it is there.
+// Like dropShardedTable it finds the primary by asking postgres, so it suits
+// the cleanup of a test that creates a table on the shards itself.
+func (sh *ProvisionedShard) DropTableIfExists(t *testing.T, qualifiedName string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), utils.ScaleTimeout(60*time.Second))
+	defer cancel()
+	db, primary, err := sh.findPrimaryPostgres(ctx)
+	require.NoError(t, err, "find the primary of %s to drop %s", sh, qualifiedName)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, "DROP TABLE IF EXISTS "+qualifiedName)
+	require.NoError(t, err, "drop %s on %s primary %s", qualifiedName, sh, primary)
+}
+
 // requireCatalogSnapshot fetches the catalog primary's snapshot, fails the test
 // unless it validates (shardingcatalog.New) and is at routing_version
 // minVersion or later, and returns it.

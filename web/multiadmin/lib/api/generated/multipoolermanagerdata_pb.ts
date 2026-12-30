@@ -416,6 +416,95 @@ proto3.util.setEnumType(OperationState, "multipoolermanagerdata.OperationState",
 ]);
 
 /**
+ * TransactionStatus is what became of a transaction on a shard's PostgreSQL:
+ * the transaction a caller names by its id and its start time, which is not
+ * always the one that has the id now.
+ *
+ * @generated from enum multipoolermanagerdata.TransactionStatus
+ */
+export enum TransactionStatus {
+  /**
+   * @generated from enum value: TRANSACTION_STATUS_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * A session is running the transaction: one has the id, in a transaction
+   * that began at the start time.
+   *
+   * @generated from enum value: TRANSACTION_STATUS_IN_PROGRESS = 1;
+   */
+  IN_PROGRESS = 1,
+
+  /**
+   * A transaction of the id committed. It is the one named, unless the id
+   * was given out twice (see TRANSACTION_STATUS_ID_REUSED) and the second
+   * transaction is the one that committed, which this PostgreSQL cannot tell
+   * apart.
+   *
+   * @generated from enum value: TRANSACTION_STATUS_COMMITTED = 2;
+   */
+  COMMITTED = 2,
+
+  /**
+   * The transaction rolled back, or was in progress when its PostgreSQL
+   * stopped. If the id was given out twice, both transactions ended without
+   * committing.
+   *
+   * @generated from enum value: TRANSACTION_STATUS_ABORTED = 3;
+   */
+  ABORTED = 3,
+
+  /**
+   * A transaction of the id ended so long ago that PostgreSQL no longer
+   * keeps how (pg_xact_status returns NULL).
+   *
+   * @generated from enum value: TRANSACTION_STATUS_FORGOTTEN = 4;
+   */
+  FORGOTTEN = 4,
+
+  /**
+   * This PostgreSQL has no transaction of the id: none is running, and none
+   * has ended. The transaction ran on a PostgreSQL that stopped, and nothing
+   * it wrote outlived it.
+   *
+   * @generated from enum value: TRANSACTION_STATUS_NOT_STARTED = 5;
+   */
+  NOT_STARTED = 5,
+
+  /**
+   * Another transaction has the id: one is running that began at another
+   * time. The transaction named ran on a PostgreSQL that stopped, and
+   * nothing it wrote outlived it, or the id would not have been given out
+   * again.
+   *
+   * @generated from enum value: TRANSACTION_STATUS_ID_REUSED = 6;
+   */
+  ID_REUSED = 6,
+
+  /**
+   * Something has the id that cannot be told from the transaction named: a
+   * prepared transaction, which has no start time, a session that does not
+   * show its own (track_activities is off), or a transaction that began or
+   * ended while the answer was read. Ask again.
+   *
+   * @generated from enum value: TRANSACTION_STATUS_UNKNOWN = 7;
+   */
+  UNKNOWN = 7,
+}
+// Retrieve enum metadata with: proto3.getEnumType(TransactionStatus)
+proto3.util.setEnumType(TransactionStatus, "multipoolermanagerdata.TransactionStatus", [
+  { no: 0, name: "TRANSACTION_STATUS_UNSPECIFIED" },
+  { no: 1, name: "TRANSACTION_STATUS_IN_PROGRESS" },
+  { no: 2, name: "TRANSACTION_STATUS_COMMITTED" },
+  { no: 3, name: "TRANSACTION_STATUS_ABORTED" },
+  { no: 4, name: "TRANSACTION_STATUS_FORGOTTEN" },
+  { no: 5, name: "TRANSACTION_STATUS_NOT_STARTED" },
+  { no: 6, name: "TRANSACTION_STATUS_ID_REUSED" },
+  { no: 7, name: "TRANSACTION_STATUS_UNKNOWN" },
+]);
+
+/**
  * Primary connection information parsed from PostgreSQL's primary_conninfo setting
  *
  * @generated from message multipoolermanagerdata.PrimaryConnInfo
@@ -3557,9 +3646,9 @@ export class DropForeignTableGroupResponse extends Message<DropForeignTableGroup
 /**
  * ShardTransaction names the client transaction that a sharded table change
  * belongs to, by the transaction it runs on one shard of the change's
- * tablegroup. It is what that shard's primary can be asked about, to find
- * changes whose transaction ended without telling the catalog (see
- * BeginShardedTableChange); nothing asks yet.
+ * tablegroup. The catalog primary asks that shard's primary what became of
+ * the transaction, to find changes whose transaction ended without telling
+ * the catalog (see BeginShardedTableChange).
  *
  * The gateway reads xact_id and xact_start_usec in the client's transaction
  * on the shard, in one statement, which any role may run:
@@ -3597,7 +3686,10 @@ export class ShardTransaction extends Message<ShardTransaction> {
    * transaction_timestamp(), in microseconds since the Unix epoch. It tells
    * the transaction from another one with the same id: a PostgreSQL that
    * restarts, in place after a crash or as another node after a failover,
-   * can give out again an id whose transaction left nothing behind.
+   * can give out again an id whose transaction left nothing behind. The
+   * gateway reads both with one statement in the transaction
+   * (shardingcatalog.ShardTransactionSQL in go/common), so that the number
+   * is the one the shard computes when it is asked about the transaction.
    *
    * @generated from field: int64 xact_start_usec = 4;
    */
@@ -4118,6 +4210,169 @@ export class AbortShardedTableChangesResponse extends Message<AbortShardedTableC
 
   static equals(a: AbortShardedTableChangesResponse | PlainMessage<AbortShardedTableChangesResponse> | undefined, b: AbortShardedTableChangesResponse | PlainMessage<AbortShardedTableChangesResponse> | undefined): boolean {
     return proto3.util.equals(AbortShardedTableChangesResponse, a, b);
+  }
+}
+
+/**
+ * TransactionRef names a transaction on a shard, as ShardTransaction does.
+ *
+ * @generated from message multipoolermanagerdata.TransactionRef
+ */
+export class TransactionRef extends Message<TransactionRef> {
+  /**
+   * xact_id is the transaction's 64-bit id, pg_current_xact_id().
+   *
+   * @generated from field: int64 xact_id = 1;
+   */
+  xactId = protoInt64.zero;
+
+  /**
+   * xact_start_usec is transaction_timestamp() in the transaction, in
+   * microseconds since the Unix epoch.
+   *
+   * @generated from field: int64 xact_start_usec = 2;
+   */
+  xactStartUsec = protoInt64.zero;
+
+  constructor(data?: PartialMessage<TransactionRef>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.TransactionRef";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "xact_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "xact_start_usec", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): TransactionRef {
+    return new TransactionRef().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): TransactionRef {
+    return new TransactionRef().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): TransactionRef {
+    return new TransactionRef().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: TransactionRef | PlainMessage<TransactionRef> | undefined, b: TransactionRef | PlainMessage<TransactionRef> | undefined): boolean {
+    return proto3.util.equals(TransactionRef, a, b);
+  }
+}
+
+/**
+ * GetTransactionStatusRequest asks a shard's primary what became of
+ * transactions it ran. See the RPC's comment.
+ *
+ * @generated from message multipoolermanagerdata.GetTransactionStatusRequest
+ */
+export class GetTransactionStatusRequest extends Message<GetTransactionStatusRequest> {
+  /**
+   * tablegroup_id, tablegroup and shard name the shard the caller means, as
+   * in RegisterShardPrimaryRequest. A pooler of another shard refuses the
+   * call.
+   *
+   * @generated from field: int64 tablegroup_id = 1;
+   */
+  tablegroupId = protoInt64.zero;
+
+  /**
+   * @generated from field: string tablegroup = 2;
+   */
+  tablegroup = "";
+
+  /**
+   * @generated from field: string shard = 3;
+   */
+  shard = "";
+
+  /**
+   * transactions are the transactions to look up. Their number is not
+   * limited. Each is answered on its own, so a caller with more than it
+   * wants in one request can split them across several calls.
+   *
+   * @generated from field: repeated multipoolermanagerdata.TransactionRef transactions = 4;
+   */
+  transactions: TransactionRef[] = [];
+
+  constructor(data?: PartialMessage<GetTransactionStatusRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.GetTransactionStatusRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "shard", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "transactions", kind: "message", T: TransactionRef, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetTransactionStatusRequest {
+    return new GetTransactionStatusRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetTransactionStatusRequest {
+    return new GetTransactionStatusRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetTransactionStatusRequest {
+    return new GetTransactionStatusRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetTransactionStatusRequest | PlainMessage<GetTransactionStatusRequest> | undefined, b: GetTransactionStatusRequest | PlainMessage<GetTransactionStatusRequest> | undefined): boolean {
+    return proto3.util.equals(GetTransactionStatusRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.GetTransactionStatusResponse
+ */
+export class GetTransactionStatusResponse extends Message<GetTransactionStatusResponse> {
+  /**
+   * consensus_rule is the rule the pooler is primary under.
+   *
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 1;
+   */
+  consensusRule?: RuleNumber;
+
+  /**
+   * statuses has one entry for each of transactions, in order.
+   *
+   * @generated from field: repeated multipoolermanagerdata.TransactionStatus statuses = 2;
+   */
+  statuses: TransactionStatus[] = [];
+
+  constructor(data?: PartialMessage<GetTransactionStatusResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.GetTransactionStatusResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "consensus_rule", kind: "message", T: RuleNumber },
+    { no: 2, name: "statuses", kind: "enum", T: proto3.getEnumType(TransactionStatus), repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetTransactionStatusResponse {
+    return new GetTransactionStatusResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetTransactionStatusResponse {
+    return new GetTransactionStatusResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetTransactionStatusResponse {
+    return new GetTransactionStatusResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetTransactionStatusResponse | PlainMessage<GetTransactionStatusResponse> | undefined, b: GetTransactionStatusResponse | PlainMessage<GetTransactionStatusResponse> | undefined): boolean {
+    return proto3.util.equals(GetTransactionStatusResponse, a, b);
   }
 }
 

@@ -480,6 +480,16 @@ func (s *managerService) AbortShardedTableChanges(ctx context.Context, req *mult
 	return resp, nil
 }
 
+// GetTransactionStatus reports what became of transactions this pooler's
+// PostgreSQL ran.
+func (s *managerService) GetTransactionStatus(ctx context.Context, req *multipoolermanagerdatapb.GetTransactionStatusRequest) (*multipoolermanagerdatapb.GetTransactionStatusResponse, error) {
+	resp, err := s.manager.GetTransactionStatus(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // DropTableGroup records the intent to drop a tablegroup.
 func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	resp, err := s.manager.DropTableGroup(ctx, req)

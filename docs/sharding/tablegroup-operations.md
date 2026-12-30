@@ -268,14 +268,14 @@ written when the statement runs, turned into the table's catalog rows when
 the client commits, and deleted when it rolls back. Whatever would conflict
 with it reads the intents in its own catalog write, and is refused at once.
 
-The gateway runs no loop and retries nothing: it makes each call once, on the
-path of the statement, the commit or the rollback. An intent whose
-transaction ended without the gateway saying so stays until an
-`AbortShardedTableChanges` call removes it: nothing finds it yet (see
-[What is not covered](#what-is-not-covered)).
+An intent whose transaction ended without the gateway saying so is deleted by
+the catalog primary, which asks the shard what became of the transaction. The
+gateway runs no loop and retries nothing: it makes each call once, on the
+path of the statement, the commit or the rollback.
 
-The gateway does not run sharded table DDL yet. The catalog side is in place
-for it, and what follows includes what the gateway has to do.
+The gateway does not run sharded table DDL yet. The catalog side, the status
+call on the shards and the cleanup are in place for it, and what follows
+includes what the gateway has to do.
 
 ### What an intent records
 
@@ -304,11 +304,6 @@ no reader has to know to leave pending rows out.
 An intent is not part of the routing snapshot. Writing or deleting one
 advances neither `routing_version` nor `plan_epoch`, so no gateway reloads
 for it.
-
-The transaction and the rule are recorded so that the shard can be asked what
-became of a transaction that ended without removing its intent. So far the
-catalog only compares the transaction, to tell a transaction's own intents
-from another's.
 
 ### The calls
 
@@ -401,15 +396,16 @@ so the call can be repeated. It changes no snapshot.
 
 3. **At `ROLLBACK`**, or when the transaction fails, the gateway calls
    `AbortShardedTableChanges` with the transaction. If the call fails, or the
-   gateway is gone, the intents stay; see
-   [What is not covered](#what-is-not-covered).
+   gateway is gone, the catalog primary deletes the intents itself.
 
 4. **At `ROLLBACK TO SAVEPOINT`.** The gateway calls
    `AbortShardedTableChanges` with the intents of the statements that were
    rolled back. If the call fails, those intents stay until the transaction
    ends, which harms nothing: a statement the client runs again takes the
    place of the intent it left, the commit deletes every intent of the
-   transaction that it does not list, and a rollback deletes them all.
+   transaction that it does not list, and a rollback deletes them all. The
+   catalog primary could not have deleted them: their transaction is in
+   progress.
 
 ### Statements in one transaction
 
@@ -439,19 +435,185 @@ a reshard will, must therefore treat an intent as `DropTableGroup` does:
 refuse to start while the tablegroup has one, and move the tablegroup out of
 `active` so that no new one is recorded.
 
+### Intents nobody removed
+
+An intent outlives its transaction when the gateway died, when its
+connection to the shard broke, or when the `Abort` call failed. The catalog
+primary finds these. Every 5 seconds it reads the intents, and for each shard
+that has some asks the shard's primary, in one `GetTransactionStatus` call,
+what became of their transactions. It decides each intent from the answer
+alone:
+
+| The shard says                                              | Meaning                                                                                                             | The intent                       |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `IN_PROGRESS`                                               | A session on the shard is running the transaction                                                                   | Stays, however long              |
+| `ABORTED`                                                   | The transaction rolled back, or the PostgreSQL it ran on stopped                                                    | Deleted                          |
+| `NOT_STARTED`                                               | The shard has given no transaction that id: it failed over or restarted, and nothing the transaction wrote survived | Deleted                          |
+| `ID_REUSED`                                                 | The same, and another transaction that is running has the id now                                                    | Deleted                          |
+| `COMMITTED`                                                 | The transaction committed: the gateway is about to commit the intent, or never will                                 | Stays; reported after 30 seconds |
+| `FORGOTTEN`                                                 | The transaction ended so long ago that PostgreSQL no longer keeps how                                               | Stays; reported after 30 seconds |
+| `UNKNOWN`                                                   | Something has the id that cannot be told from the transaction (see below)                                           | Stays; asked again next pass     |
+| No answer, a refusal, or an answer from under an older rule | The shard has no reachable primary, or a deposed one answered                                                       | Stays; asked again next pass     |
+
+The loop only deletes, and only when the shard says the transaction did not
+commit. It never registers a table. A transaction that committed on the
+shards and whose intent is still there is either between the gateway's two
+steps or a commit whose catalog call failed, and the loop cannot tell which
+except by time: every commit is seen like this for a moment, so it waits 30
+seconds before it reports one. After that it logs an error once for the
+intent, counts it as `unresolved`, and leaves it. The intent goes on holding
+its name and its tablegroup, which is what keeps another transaction from
+creating a second table of the name on top of the first.
+
+The loop keeps nothing between passes but how long it has seen each such
+intent. It keeps that through a pass in which the intent's shard gave no
+usable answer, so an intent is not counted from the start again, or reported
+a second time, when its shard comes back. A catalog primary that takes over
+starts counting again, so a report may come one grace period later than it
+would have.
+
+### How a shard knows a transaction
+
+`GetTransactionStatus` is answered only by the shard's elected primary, for
+its own shard, from two reads of its PostgreSQL, in this order:
+
+1. **What has each id now**: the sessions in `pg_stat_activity` whose
+   `backend_xid` is the id, each with its `xact_start`, and the prepared
+   transactions in `pg_prepared_xacts` that have it. The pooler reads these
+   as a superuser, which sees every session's.
+2. **How each id ended**: `pg_xact_status(id)`, guarded, because that
+   function raises an error for an id PostgreSQL has not given out. An id at
+   or above the snapshot's `xmax` reads as _not ended_, and a NULL, which
+   PostgreSQL returns for an id whose status it has discarded, as
+   _forgotten_.
+
+| A session has the id, and its start is the transaction's | Something else has the id                      | The id's status          | Answer        |
+| -------------------------------------------------------- | ---------------------------------------------- | ------------------------ | ------------- |
+| yes                                                      | any                                            | any                      | `IN_PROGRESS` |
+| no                                                       | a prepared transaction                         | any                      | `UNKNOWN`     |
+| no                                                       | a session that shows no start time             | any                      | `UNKNOWN`     |
+| no                                                       | any                                            | committed                | `COMMITTED`   |
+| no                                                       | any                                            | aborted                  | `ABORTED`     |
+| no                                                       | any                                            | forgotten                | `FORGOTTEN`   |
+| no                                                       | a session whose transaction began another time | in progress or not ended | `ID_REUSED`   |
+| no                                                       | nothing                                        | not ended                | `NOT_STARTED` |
+| no                                                       | nothing                                        | in progress              | `UNKNOWN`     |
+
+The first row that matches is the answer. The order of the reads is what
+makes the first and the last three rows right.
+A transaction found running in the first read is in progress, whatever the
+second says a moment later. One not found running had ended, or had never run
+on this PostgreSQL, by the time the second read was made, so a status of
+_not ended_ with nothing holding the id means the id was never given out
+here. The last row is a transaction that began, or ended, between the two
+reads.
+
+A session shows no start time when it runs with `track_activities` off. It
+has the id and cannot be told from the transaction asked about, so the
+answer is `UNKNOWN` and the intent stays. Without that row the transaction
+would read as never started, and the intent of an open transaction would be
+deleted.
+
+#### Why the id is not enough
+
+A transaction id names a transaction only on the PostgreSQL that gave it out,
+and only while that PostgreSQL remembers giving it out. A transaction that
+has written nothing to disk leaves no trace when its PostgreSQL stops: after
+a crash and restart, or on the standby that takes over, the next transaction
+can be given the same id. The intent would then follow a stranger.
+
+So the intent also records when the transaction began, and the shard matches
+it against the start time of the session that has the id. Both numbers come
+from the same clock reading: `transaction_timestamp()` in the transaction is
+`pg_stat_activity.xact_start` of its session, and both sides compute
+microseconds since the epoch with the same expression. The gateway reads the
+id and the start time with one statement in the client's transaction,
+`shardingcatalog.ShardTransactionSQL`, which is built from the expression the
+pooler uses. A gateway that sent a time of its own would have every running
+transaction read as `ID_REUSED`.
+
+Two other markers were tried first, and neither works:
+
+- **The consensus rule.** "The shard's primary is on a newer rule than the
+  intent, so the transaction is gone" is wrong in both directions. The rule
+  changes whenever the shard's cohort or durability policy does, with the
+  primary and every open transaction in place. And it does not change when
+  the primary's PostgreSQL crashes and restarts in place, which ends every
+  transaction.
+- **PostgreSQL's start time.** `pg_postmaster_start_time()` does not change
+  across a crash restart: with `restart_after_crash` on, which is the
+  default, the postmaster survives and only restarts its children. Measured
+  on PostgreSQL 18: after `kill -9` of a backend the start time was the same
+  to the microsecond, the open transaction was gone, and the next transaction
+  was given its id and committed.
+
+The same experiment showed why the status read needs the first read: a
+transaction that is running and is newer than every transaction that has
+ended has an id at or above `xmax`, and reads as _not ended_. Taken alone
+that looks like an id that was never given out.
+
+#### What the rule is for
+
+The rule is kept as a guard on who is answering, and nothing more. A deposed
+primary that has not learned of its successor still believes it is the
+primary, and would say of a transaction that began on its successor that it
+never started. The intent records the rule the gateway knew the shard to be
+served under when the statement ran, the answer carries the rule the
+answering pooler is primary under, and the loop discards an answer from
+under an older one. The gateway reached the transaction's primary under the
+rule it recorded, so a pooler on an older rule is not that primary.
+
+### Following it
+
+| Signal                                             | Meaning                                                                                                                                             |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mg.pooler.table_intents{status="in_progress"}`    | Intents whose transaction is open. A value that stays up is a long transaction with sharded DDL in it                                               |
+| `mg.pooler.table_intents{status="committing"}`     | Intents whose transaction committed less than 30 seconds ago                                                                                        |
+| `mg.pooler.table_intents{status="unresolved"}`     | Intents left by a transaction that may have committed. Anything above zero needs an operator                                                        |
+| `mg.pooler.table_intents{status="unchecked"}`      | Intents whose shard gave no usable answer on the last pass. A value that stays up is a shard without a reachable primary                            |
+| `mg.pooler.table_intents.deleted`                  | Intents the loop deleted                                                                                                                            |
+| Error log `a sharded table intent was left behind` | Once per `unresolved` intent, with the intent, the table, the shard and the transaction id                                                          |
+| Warning log `sharded table intents pass failed`    | A pass could not read the intents or ask some shard. Logged when the failure starts and changes, and `succeeded again` when it ends, not every pass |
+
+Only the catalog primary reports the gauge. An `unresolved` or `unchecked`
+value that stays above zero is worth an alert: either way an intent is
+holding a table's name and its tablegroup, and something is broken.
+
+For an `unresolved` intent, look at the shards. If they have what the
+statement did (the table of a `create`, no table of a `drop`), the
+transaction committed and the catalog is behind:
+`CommitShardedTableChanges` with the intent's id brings it up to date. The
+intent was kept so that this stays possible. If they do not, the transaction
+did not commit, and `AbortShardedTableChanges` removes the intent.
+
 ### What is not covered
 
 - **The commit is not atomic.** The gateway commits the shards and then the
   catalog. If the second step fails, the shards have a table the catalog
   lacks, or lack one it has, until someone repeats the call. The intent
-  stays and keeps the name held. Closing this is the job of two-phase commit,
-  in which committing the intent becomes one of the transaction's
-  participants.
-- **Intents nobody removed.** An intent outlives its transaction when the
-  gateway died, when its connection to the shard broke, or when the `Abort`
-  call failed. It then holds the table's name and its tablegroup until an
-  `AbortShardedTableChanges` call names it. Finding such intents is not built
-  yet.
+  stays, is reported, and keeps the name held. Closing this is the job of
+  two-phase commit, in which committing the intent becomes one of the
+  transaction's participants; the reconciler will not grow into it.
+- **Only one shard is asked.** The intent names the transaction on the first
+  shard of the tablegroup. A transaction that committed there and failed on
+  another shard is the same gap seen from the other side.
+- **A replacement across tablegroups.** A transaction that drops a table in
+  one tablegroup and creates one of its name in another has two intents, and
+  each names the transaction on a shard of its own tablegroup. If the drop's
+  shard rolls back and the create's commits, the catalog primary deletes the
+  `drop` intent, and the `create` intent goes with it (`replaces_intent_id`
+  is `ON DELETE CASCADE`). The catalog still has the table in the first
+  tablegroup, which is what the shards there have. The table the other
+  tablegroup's shards created is left over, and nothing reports it. Two-phase
+  commit closes this once it spans both tablegroups, so that the two shards
+  end alike.
+- **A reused id that committed.** If a shard's PostgreSQL stops after it gave
+  the transaction its id and before anything the transaction wrote reached
+  disk or a standby, the id can be given to another transaction. While that
+  one runs, the shard answers `ID_REUSED` and the intent is deleted. Once it
+  has committed, the shard can only say that the id committed, and the intent
+  of a transaction that never did is reported as `unresolved`. It errs
+  towards keeping the intent, and is resolved as above.
 - **Checks the catalog cannot make.** That the key column exists, is
   `NOT NULL` and has a type the shard index accepts is left to the gateway,
   which sees the statement.
@@ -476,6 +638,28 @@ client's was open, a function any role could call, and every catalog writer
 to know which lock strength to use so as not to wait for a client. It also
 reserved no name: two transactions could create the same table and learn of
 it at the second commit.
+
+With intents, the open question is how the catalog primary learns that a
+transaction is gone. The alternative to asking the shard is asking the
+gateway:
+
+- The intent records the gateway that wrote it, that gateway's incarnation,
+  and a token for the transaction.
+- The catalog primary sends a signal with a cutoff on the health stream the
+  gateways already hold open, and each gateway answers with the tokens of its
+  open transactions. An intent older than the cutoff whose token is not in
+  its gateway's answer is deleted, as is every intent of a gateway whose
+  incarnation is gone.
+
+It was not chosen because it makes the gateway part of the cleanup. A
+gateway that is partitioned from the catalog primary but still serving
+clients looks the same as one that died, so deleting needs a lease or a
+fence on the gateway's side; the cutoff exists to close a race between a new
+transaction and an answer already in flight; and it adds a message in the
+pooler-to-gateway direction that nothing else uses. Asking the shard needs
+none of that: the shard's PostgreSQL is the authority on whether the
+transaction committed, it is reachable whenever the shard is, and the answer
+is the same whether the gateway is alive or not.
 
 ## Foreign tablegroups
 

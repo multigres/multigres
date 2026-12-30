@@ -71,7 +71,8 @@ func (c routingClients) catalog(t *testing.T) *shardingcatalog.Snapshot {
 
 // clientTransaction is the identity of a client transaction on the first
 // shard of a tablegroup, as a gateway would read it there. No such
-// transaction runs: the shards of this test have no pooler.
+// transaction runs: the shards of this test have no pooler, so the catalog
+// primary cannot ask what became of it and leaves its intents alone.
 func clientTransaction(tablegroup, shard string, xactID int64) *mdpb.ShardTransaction {
 	return &mdpb.ShardTransaction{
 		Tablegroup: tablegroup, Shard: shard, XactId: xactID, XactStartUsec: 1_700_000_000_000_000 + xactID,
@@ -319,6 +320,13 @@ func TestShardedTable_RPCs(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotEqual(t, first, orders)
 		assert.Equal(t, []int64{orders}, intentIDs(t, db), "one intent holds the name")
+
+		// The shard of commerce the intent names has no pooler to ask about
+		// the transaction: the catalog primary leaves an intent it cannot
+		// check where it is.
+		for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+			require.Equal(t, []int64{orders}, intentIDs(t, db), "an intent whose shard cannot be asked was deleted")
+		}
 	})
 
 	t.Run("committing a transaction's intents registers its tables together", func(t *testing.T) {

@@ -142,6 +142,24 @@ type managerMetrics struct {
 	// binary added, as after a rollback, and a dropped column loses its data.
 	catalogBreakingChanges metric.Int64Counter
 
+	// tableIntents is a gauge of the sharded table intents the catalog holds,
+	// as the catalog primary's last pass found them (table_intent_loop.go),
+	// labelled by status: in_progress (the transaction is open), committing
+	// (the transaction has just ended and may have committed: its gateway is
+	// about to commit the intent), unresolved (the same for longer than the
+	// grace period: the gateway never told the catalog, which nothing
+	// repairs, so any value above zero needs attention), and unchecked (the
+	// shard could not be asked). Its value comes from
+	// tableIntentsSnapshot, as logicalFailoverSlots' does from its snapshot.
+	// Only the catalog primary reports it.
+	tableIntentsSnapshot atomic.Pointer[tableIntentCounts]
+	tableIntents         metric.Int64ObservableGauge
+
+	// tableIntentsDeleted counts the intents the catalog primary deleted
+	// because the shard said their transaction did not commit: intents a
+	// gateway wrote and never removed.
+	tableIntentsDeleted metric.Int64Counter
+
 	// shardPrimaryRegistrationWait is how long a routing primary's catalog read
 	// waited for its registration as its shard's primary in the catalog,
 	// labelled by status: registered, or timed_out when the wait hit its
@@ -268,6 +286,12 @@ func newManagerMetrics() (*managerMetrics, error) {
 		metric.WithUnit("s"),
 	)
 
+	intentsDeleted, intentsDeletedErr := meter.Int64Counter(
+		"mg.pooler.table_intents.deleted",
+		metric.WithDescription("Sharded table intents the catalog primary deleted because their transaction ended without committing"),
+		metric.WithUnit("{intent}"),
+	)
+
 	m := &managerMetrics{
 		rewindCheckpointWait:         wait,
 		rewindExecutionDuration:      exec,
@@ -277,8 +301,9 @@ func newManagerMetrics() (*managerMetrics, error) {
 		servingPrimaryEnsures:        ensures,
 		catalogBreakingChanges:       breakingChanges,
 		shardPrimaryRegistrationWait: registrationWait,
+		tableIntentsDeleted:          intentsDeleted,
 	}
-	errs := []error{waitErr, execErr, failoverDurationErr, failoverCountErr, slotsDroppedErr, ensuresErr, breakingChangesErr, registrationWaitErr}
+	errs := []error{waitErr, execErr, failoverDurationErr, failoverCountErr, slotsDroppedErr, ensuresErr, breakingChangesErr, registrationWaitErr, intentsDeletedErr}
 
 	// Steady-state failover-slot readiness, labelled by status (ready/unready),
 	// so an operator can see whether a node is failover-ready before it is ever
@@ -309,6 +334,34 @@ func newManagerMetrics() (*managerMetrics, error) {
 			slots,
 		); err != nil {
 			errs = append(errs, fmt.Errorf("logical failover slots callback: %w", err))
+		}
+	}
+
+	// The sharded table intents the catalog holds, by status. An unresolved
+	// one is a table the shards and the catalog may disagree about.
+	intents, intentsErr := meter.Int64ObservableGauge(
+		"mg.pooler.table_intents",
+		metric.WithDescription("Sharded table intents in the catalog as the catalog primary last found them, labelled by status (in_progress, committing, unresolved, unchecked)"),
+		metric.WithUnit("{intent}"),
+	)
+	errs = append(errs, intentsErr)
+	if intentsErr == nil {
+		m.tableIntents = intents
+		if _, err := meter.RegisterCallback(
+			func(_ context.Context, o metric.Observer) error {
+				counts := m.tableIntentsSnapshot.Load()
+				if counts == nil {
+					return nil
+				}
+				o.ObserveInt64(m.tableIntents, int64(counts.open), metric.WithAttributes(attribute.String("status", "in_progress")))
+				o.ObserveInt64(m.tableIntents, int64(counts.committing), metric.WithAttributes(attribute.String("status", "committing")))
+				o.ObserveInt64(m.tableIntents, int64(counts.unresolved), metric.WithAttributes(attribute.String("status", "unresolved")))
+				o.ObserveInt64(m.tableIntents, int64(counts.unchecked), metric.WithAttributes(attribute.String("status", "unchecked")))
+				return nil
+			},
+			intents,
+		); err != nil {
+			errs = append(errs, fmt.Errorf("table intents callback: %w", err))
 		}
 	}
 
@@ -406,4 +459,25 @@ func (m *managerMetrics) recordShardPrimaryRegistrationWait(ctx context.Context,
 		status = "timed_out"
 	}
 	m.shardPrimaryRegistrationWait.Record(ctx, d.Seconds(), metric.WithAttributes(attribute.String("status", status)))
+}
+
+// setTableIntents publishes the sharded table intents the catalog primary's
+// last pass found, for the mg.pooler.table_intents gauge; nil publishes
+// nothing, for a pooler that is not the catalog primary. Nil-receiver safe
+// and safe to call concurrently with metric collection.
+func (m *managerMetrics) setTableIntents(counts *tableIntentCounts) {
+	if m == nil {
+		return
+	}
+	m.tableIntentsSnapshot.Store(counts)
+}
+
+// recordTableIntentsDeleted counts the sharded table intents the catalog
+// primary deleted for a transaction that did not commit. Nil-receiver safe; a
+// zero count is a no-op.
+func (m *managerMetrics) recordTableIntentsDeleted(ctx context.Context, n int) {
+	if m == nil || m.tableIntentsDeleted == nil || n == 0 {
+		return
+	}
+	m.tableIntentsDeleted.Add(ctx, int64(n))
 }

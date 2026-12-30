@@ -82,14 +82,16 @@ func (pm *MultipoolerManager) StartTableGroupOperations() {
 	pm.startTableGroupOperationsLocked()
 }
 
-// startTableGroupOperationsLocked launches the loop on the current pm.ctx.
-// Caller must hold pm.mu. Only the catalog shard has the tables, so any other
-// shard skips it entirely.
+// startTableGroupOperationsLocked launches the loop on the current pm.ctx,
+// and with it the sharded table intent loop (table_intent_loop.go), which
+// runs wherever this one does. Caller must hold pm.mu. Only the catalog shard
+// has the tables, so any other shard skips both entirely.
 func (pm *MultipoolerManager) startTableGroupOperationsLocked() {
 	if !pm.isCatalogShard() {
 		return
 	}
 	go pm.runTableGroupOperations(telemetry.WithTask(pm.ctx, "tablegroup-operations"))
+	go pm.runTableIntents(telemetry.WithTask(pm.ctx, "table-intents"))
 }
 
 // runTableGroupOperations runs a pass immediately and then every

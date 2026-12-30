@@ -376,6 +376,19 @@ func (c *Client) RegisterShardPrimary(ctx context.Context, pooler *clustermetada
 	return conn.managerClient.RegisterShardPrimary(ctx, request)
 }
 
+// GetTransactionStatus asks a shard's primary pooler what became of transactions its PostgreSQL ran.
+func (c *Client) GetTransactionStatus(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.GetTransactionStatusRequest) (*multipoolermanagerdatapb.GetTransactionStatusResponse, error) {
+	conn, closer, err := c.dialPersistent(ctx, pooler)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = closer()
+	}()
+
+	return conn.managerClient.GetTransactionStatus(ctx, request)
+}
+
 //
 // Manager Service Methods - PostgreSQL Configuration Reload
 //

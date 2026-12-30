@@ -51,11 +51,9 @@ import (
 // (catalog_store.go), like every other catalog write.
 //
 // The gateway makes each of those calls once. An intent that none of them
-// removed, because the gateway or the call failed, stays until an
-// AbortShardedTableChanges call names it: nothing finds it yet. An intent
-// names its transaction as the shard knows it so that the catalog primary
-// can, by asking the shard what became of the transaction
-// (docs/sharding/tablegroup-operations.md).
+// removed, because the gateway or the call failed, is found by the catalog
+// primary, which asks the shard what became of the intent's transaction
+// (table_intent_loop.go).
 //
 // What the catalog cannot see is left to the gateway: that the key column
 // exists in the table, is NOT NULL and has a type the shard index accepts.
@@ -365,10 +363,12 @@ func errTableChangePending(schema, table, doing string) error {
 }
 
 // errTableIntentNotRecorded refuses a call that names an intent the catalog
-// does not have: an earlier call committed, aborted or replaced it.
+// does not have: the catalog primary deleted it because the shard said its
+// transaction did not commit, or an earlier call committed, aborted or
+// replaced it.
 func errTableIntentNotRecorded(id int64) error {
 	return mterrors.Errorf(mtrpcpb.Code_NOT_FOUND,
-		"sharded table intent %d is not recorded: it was committed, aborted or replaced before", id)
+		"sharded table intent %d is not recorded: its transaction was found to have ended, or it was committed, aborted or replaced before", id)
 }
 
 // beginRegistrationTx writes the create intent of one registration, and

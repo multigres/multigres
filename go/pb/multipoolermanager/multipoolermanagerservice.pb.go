@@ -39,7 +39,7 @@ var File_multipoolermanagerservice_proto protoreflect.FileDescriptor
 
 const file_multipoolermanagerservice_proto_rawDesc = "" +
 	"\n" +
-	"\x1fmultipoolermanagerservice.proto\x12\x12multipoolermanager\x1a\x1cmultipoolermanagerdata.proto2\xfa\x1b\n" +
+	"\x1fmultipoolermanagerservice.proto\x12\x12multipoolermanager\x1a\x1cmultipoolermanagerdata.proto2\xfe\x1c\n" +
 	"\x12MultipoolerManager\x12c\n" +
 	"\n" +
 	"WaitForLSN\x12).multipoolermanagerdata.WaitForLSNRequest\x1a*.multipoolermanagerdata.WaitForLSNResponse\x12u\n" +
@@ -68,7 +68,8 @@ const file_multipoolermanagerservice_proto_rawDesc = "" +
 	"\x15DropForeignTableGroup\x124.multipoolermanagerdata.DropForeignTableGroupRequest\x1a5.multipoolermanagerdata.DropForeignTableGroupResponse\x12\x8a\x01\n" +
 	"\x17BeginShardedTableChange\x126.multipoolermanagerdata.BeginShardedTableChangeRequest\x1a7.multipoolermanagerdata.BeginShardedTableChangeResponse\x12\x90\x01\n" +
 	"\x19CommitShardedTableChanges\x128.multipoolermanagerdata.CommitShardedTableChangesRequest\x1a9.multipoolermanagerdata.CommitShardedTableChangesResponse\x12\x8d\x01\n" +
-	"\x18AbortShardedTableChanges\x127.multipoolermanagerdata.AbortShardedTableChangesRequest\x1a8.multipoolermanagerdata.AbortShardedTableChangesResponse\x12r\n" +
+	"\x18AbortShardedTableChanges\x127.multipoolermanagerdata.AbortShardedTableChangesRequest\x1a8.multipoolermanagerdata.AbortShardedTableChangesResponse\x12\x81\x01\n" +
+	"\x14GetTransactionStatus\x123.multipoolermanagerdata.GetTransactionStatusRequest\x1a4.multipoolermanagerdata.GetTransactionStatusResponse\x12r\n" +
 	"\x0fListTableGroups\x12..multipoolermanagerdata.ListTableGroupsRequest\x1a/.multipoolermanagerdata.ListTableGroupsResponse\x12{\n" +
 	"\x12GetShardingCatalog\x121.multipoolermanagerdata.GetShardingCatalogRequest\x1a2.multipoolermanagerdata.GetShardingCatalogResponse\x12u\n" +
 	"\x10GetSchemaCatalog\x12/.multipoolermanagerdata.GetSchemaCatalogRequest\x1a0.multipoolermanagerdata.GetSchemaCatalogResponse\x12\x88\x01\n" +
@@ -101,40 +102,42 @@ var file_multipoolermanagerservice_proto_goTypes = []any{
 	(*multipoolermanagerdata.BeginShardedTableChangeRequest)(nil),     // 23: multipoolermanagerdata.BeginShardedTableChangeRequest
 	(*multipoolermanagerdata.CommitShardedTableChangesRequest)(nil),   // 24: multipoolermanagerdata.CommitShardedTableChangesRequest
 	(*multipoolermanagerdata.AbortShardedTableChangesRequest)(nil),    // 25: multipoolermanagerdata.AbortShardedTableChangesRequest
-	(*multipoolermanagerdata.ListTableGroupsRequest)(nil),             // 26: multipoolermanagerdata.ListTableGroupsRequest
-	(*multipoolermanagerdata.GetShardingCatalogRequest)(nil),          // 27: multipoolermanagerdata.GetShardingCatalogRequest
-	(*multipoolermanagerdata.GetSchemaCatalogRequest)(nil),            // 28: multipoolermanagerdata.GetSchemaCatalogRequest
-	(*multipoolermanagerdata.ManagerHealthStreamClientMessage)(nil),   // 29: multipoolermanagerdata.ManagerHealthStreamClientMessage
-	(*multipoolermanagerdata.WaitForLSNResponse)(nil),                 // 30: multipoolermanagerdata.WaitForLSNResponse
-	(*multipoolermanagerdata.StartReplicationResponse)(nil),           // 31: multipoolermanagerdata.StartReplicationResponse
-	(*multipoolermanagerdata.StopReplicationResponse)(nil),            // 32: multipoolermanagerdata.StopReplicationResponse
-	(*multipoolermanagerdata.StatusResponse)(nil),                     // 33: multipoolermanagerdata.StatusResponse
-	(*multipoolermanagerdata.BackupResponse)(nil),                     // 34: multipoolermanagerdata.BackupResponse
-	(*multipoolermanagerdata.GetBackupsResponse)(nil),                 // 35: multipoolermanagerdata.GetBackupsResponse
-	(*multipoolermanagerdata.GetBackupByJobIdResponse)(nil),           // 36: multipoolermanagerdata.GetBackupByJobIdResponse
-	(*multipoolermanagerdata.ExpireBackupsResponse)(nil),              // 37: multipoolermanagerdata.ExpireBackupsResponse
-	(*multipoolermanagerdata.VerifyBackupsResponse)(nil),              // 38: multipoolermanagerdata.VerifyBackupsResponse
-	(*multipoolermanagerdata.ResignLeadershipResponse)(nil),           // 39: multipoolermanagerdata.ResignLeadershipResponse
-	(*multipoolermanagerdata.SetPostgresRestartsEnabledResponse)(nil), // 40: multipoolermanagerdata.SetPostgresRestartsEnabledResponse
-	(*multipoolermanagerdata.ReconcileFollowersResponse)(nil),         // 41: multipoolermanagerdata.ReconcileFollowersResponse
-	(*multipoolermanagerdata.FenceScopesResponse)(nil),                // 42: multipoolermanagerdata.FenceScopesResponse
-	(*multipoolermanagerdata.UnfenceScopesResponse)(nil),              // 43: multipoolermanagerdata.UnfenceScopesResponse
-	(*multipoolermanagerdata.RefreshCatalogResponse)(nil),             // 44: multipoolermanagerdata.RefreshCatalogResponse
-	(*multipoolermanagerdata.AckFencesResponse)(nil),                  // 45: multipoolermanagerdata.AckFencesResponse
-	(*multipoolermanagerdata.RegisterShardPrimaryResponse)(nil),       // 46: multipoolermanagerdata.RegisterShardPrimaryResponse
-	(*multipoolermanagerdata.ReloadConfigResponse)(nil),               // 47: multipoolermanagerdata.ReloadConfigResponse
-	(*multipoolermanagerdata.CreateTableGroupResponse)(nil),           // 48: multipoolermanagerdata.CreateTableGroupResponse
-	(*multipoolermanagerdata.CreateForeignTableGroupResponse)(nil),    // 49: multipoolermanagerdata.CreateForeignTableGroupResponse
-	(*multipoolermanagerdata.GetOperationResponse)(nil),               // 50: multipoolermanagerdata.GetOperationResponse
-	(*multipoolermanagerdata.DropTableGroupResponse)(nil),             // 51: multipoolermanagerdata.DropTableGroupResponse
-	(*multipoolermanagerdata.DropForeignTableGroupResponse)(nil),      // 52: multipoolermanagerdata.DropForeignTableGroupResponse
-	(*multipoolermanagerdata.BeginShardedTableChangeResponse)(nil),    // 53: multipoolermanagerdata.BeginShardedTableChangeResponse
-	(*multipoolermanagerdata.CommitShardedTableChangesResponse)(nil),  // 54: multipoolermanagerdata.CommitShardedTableChangesResponse
-	(*multipoolermanagerdata.AbortShardedTableChangesResponse)(nil),   // 55: multipoolermanagerdata.AbortShardedTableChangesResponse
-	(*multipoolermanagerdata.ListTableGroupsResponse)(nil),            // 56: multipoolermanagerdata.ListTableGroupsResponse
-	(*multipoolermanagerdata.GetShardingCatalogResponse)(nil),         // 57: multipoolermanagerdata.GetShardingCatalogResponse
-	(*multipoolermanagerdata.GetSchemaCatalogResponse)(nil),           // 58: multipoolermanagerdata.GetSchemaCatalogResponse
-	(*multipoolermanagerdata.ManagerHealthStreamResponse)(nil),        // 59: multipoolermanagerdata.ManagerHealthStreamResponse
+	(*multipoolermanagerdata.GetTransactionStatusRequest)(nil),        // 26: multipoolermanagerdata.GetTransactionStatusRequest
+	(*multipoolermanagerdata.ListTableGroupsRequest)(nil),             // 27: multipoolermanagerdata.ListTableGroupsRequest
+	(*multipoolermanagerdata.GetShardingCatalogRequest)(nil),          // 28: multipoolermanagerdata.GetShardingCatalogRequest
+	(*multipoolermanagerdata.GetSchemaCatalogRequest)(nil),            // 29: multipoolermanagerdata.GetSchemaCatalogRequest
+	(*multipoolermanagerdata.ManagerHealthStreamClientMessage)(nil),   // 30: multipoolermanagerdata.ManagerHealthStreamClientMessage
+	(*multipoolermanagerdata.WaitForLSNResponse)(nil),                 // 31: multipoolermanagerdata.WaitForLSNResponse
+	(*multipoolermanagerdata.StartReplicationResponse)(nil),           // 32: multipoolermanagerdata.StartReplicationResponse
+	(*multipoolermanagerdata.StopReplicationResponse)(nil),            // 33: multipoolermanagerdata.StopReplicationResponse
+	(*multipoolermanagerdata.StatusResponse)(nil),                     // 34: multipoolermanagerdata.StatusResponse
+	(*multipoolermanagerdata.BackupResponse)(nil),                     // 35: multipoolermanagerdata.BackupResponse
+	(*multipoolermanagerdata.GetBackupsResponse)(nil),                 // 36: multipoolermanagerdata.GetBackupsResponse
+	(*multipoolermanagerdata.GetBackupByJobIdResponse)(nil),           // 37: multipoolermanagerdata.GetBackupByJobIdResponse
+	(*multipoolermanagerdata.ExpireBackupsResponse)(nil),              // 38: multipoolermanagerdata.ExpireBackupsResponse
+	(*multipoolermanagerdata.VerifyBackupsResponse)(nil),              // 39: multipoolermanagerdata.VerifyBackupsResponse
+	(*multipoolermanagerdata.ResignLeadershipResponse)(nil),           // 40: multipoolermanagerdata.ResignLeadershipResponse
+	(*multipoolermanagerdata.SetPostgresRestartsEnabledResponse)(nil), // 41: multipoolermanagerdata.SetPostgresRestartsEnabledResponse
+	(*multipoolermanagerdata.ReconcileFollowersResponse)(nil),         // 42: multipoolermanagerdata.ReconcileFollowersResponse
+	(*multipoolermanagerdata.FenceScopesResponse)(nil),                // 43: multipoolermanagerdata.FenceScopesResponse
+	(*multipoolermanagerdata.UnfenceScopesResponse)(nil),              // 44: multipoolermanagerdata.UnfenceScopesResponse
+	(*multipoolermanagerdata.RefreshCatalogResponse)(nil),             // 45: multipoolermanagerdata.RefreshCatalogResponse
+	(*multipoolermanagerdata.AckFencesResponse)(nil),                  // 46: multipoolermanagerdata.AckFencesResponse
+	(*multipoolermanagerdata.RegisterShardPrimaryResponse)(nil),       // 47: multipoolermanagerdata.RegisterShardPrimaryResponse
+	(*multipoolermanagerdata.ReloadConfigResponse)(nil),               // 48: multipoolermanagerdata.ReloadConfigResponse
+	(*multipoolermanagerdata.CreateTableGroupResponse)(nil),           // 49: multipoolermanagerdata.CreateTableGroupResponse
+	(*multipoolermanagerdata.CreateForeignTableGroupResponse)(nil),    // 50: multipoolermanagerdata.CreateForeignTableGroupResponse
+	(*multipoolermanagerdata.GetOperationResponse)(nil),               // 51: multipoolermanagerdata.GetOperationResponse
+	(*multipoolermanagerdata.DropTableGroupResponse)(nil),             // 52: multipoolermanagerdata.DropTableGroupResponse
+	(*multipoolermanagerdata.DropForeignTableGroupResponse)(nil),      // 53: multipoolermanagerdata.DropForeignTableGroupResponse
+	(*multipoolermanagerdata.BeginShardedTableChangeResponse)(nil),    // 54: multipoolermanagerdata.BeginShardedTableChangeResponse
+	(*multipoolermanagerdata.CommitShardedTableChangesResponse)(nil),  // 55: multipoolermanagerdata.CommitShardedTableChangesResponse
+	(*multipoolermanagerdata.AbortShardedTableChangesResponse)(nil),   // 56: multipoolermanagerdata.AbortShardedTableChangesResponse
+	(*multipoolermanagerdata.GetTransactionStatusResponse)(nil),       // 57: multipoolermanagerdata.GetTransactionStatusResponse
+	(*multipoolermanagerdata.ListTableGroupsResponse)(nil),            // 58: multipoolermanagerdata.ListTableGroupsResponse
+	(*multipoolermanagerdata.GetShardingCatalogResponse)(nil),         // 59: multipoolermanagerdata.GetShardingCatalogResponse
+	(*multipoolermanagerdata.GetSchemaCatalogResponse)(nil),           // 60: multipoolermanagerdata.GetSchemaCatalogResponse
+	(*multipoolermanagerdata.ManagerHealthStreamResponse)(nil),        // 61: multipoolermanagerdata.ManagerHealthStreamResponse
 }
 var file_multipoolermanagerservice_proto_depIdxs = []int32{
 	0,  // 0: multipoolermanager.MultipoolerManager.WaitForLSN:input_type -> multipoolermanagerdata.WaitForLSNRequest
@@ -163,42 +166,44 @@ var file_multipoolermanagerservice_proto_depIdxs = []int32{
 	23, // 23: multipoolermanager.MultipoolerManager.BeginShardedTableChange:input_type -> multipoolermanagerdata.BeginShardedTableChangeRequest
 	24, // 24: multipoolermanager.MultipoolerManager.CommitShardedTableChanges:input_type -> multipoolermanagerdata.CommitShardedTableChangesRequest
 	25, // 25: multipoolermanager.MultipoolerManager.AbortShardedTableChanges:input_type -> multipoolermanagerdata.AbortShardedTableChangesRequest
-	26, // 26: multipoolermanager.MultipoolerManager.ListTableGroups:input_type -> multipoolermanagerdata.ListTableGroupsRequest
-	27, // 27: multipoolermanager.MultipoolerManager.GetShardingCatalog:input_type -> multipoolermanagerdata.GetShardingCatalogRequest
-	28, // 28: multipoolermanager.MultipoolerManager.GetSchemaCatalog:input_type -> multipoolermanagerdata.GetSchemaCatalogRequest
-	29, // 29: multipoolermanager.MultipoolerManager.ManagerHealthStream:input_type -> multipoolermanagerdata.ManagerHealthStreamClientMessage
-	30, // 30: multipoolermanager.MultipoolerManager.WaitForLSN:output_type -> multipoolermanagerdata.WaitForLSNResponse
-	31, // 31: multipoolermanager.MultipoolerManager.StartReplication:output_type -> multipoolermanagerdata.StartReplicationResponse
-	32, // 32: multipoolermanager.MultipoolerManager.StopReplication:output_type -> multipoolermanagerdata.StopReplicationResponse
-	33, // 33: multipoolermanager.MultipoolerManager.Status:output_type -> multipoolermanagerdata.StatusResponse
-	34, // 34: multipoolermanager.MultipoolerManager.Backup:output_type -> multipoolermanagerdata.BackupResponse
-	35, // 35: multipoolermanager.MultipoolerManager.GetBackups:output_type -> multipoolermanagerdata.GetBackupsResponse
-	36, // 36: multipoolermanager.MultipoolerManager.GetBackupByJobId:output_type -> multipoolermanagerdata.GetBackupByJobIdResponse
-	37, // 37: multipoolermanager.MultipoolerManager.ExpireBackups:output_type -> multipoolermanagerdata.ExpireBackupsResponse
-	38, // 38: multipoolermanager.MultipoolerManager.VerifyBackups:output_type -> multipoolermanagerdata.VerifyBackupsResponse
-	39, // 39: multipoolermanager.MultipoolerManager.ResignLeadership:output_type -> multipoolermanagerdata.ResignLeadershipResponse
-	40, // 40: multipoolermanager.MultipoolerManager.SetPostgresRestartsEnabled:output_type -> multipoolermanagerdata.SetPostgresRestartsEnabledResponse
-	41, // 41: multipoolermanager.MultipoolerManager.ReconcileFollowers:output_type -> multipoolermanagerdata.ReconcileFollowersResponse
-	42, // 42: multipoolermanager.MultipoolerManager.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
-	43, // 43: multipoolermanager.MultipoolerManager.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
-	44, // 44: multipoolermanager.MultipoolerManager.RefreshCatalog:output_type -> multipoolermanagerdata.RefreshCatalogResponse
-	45, // 45: multipoolermanager.MultipoolerManager.AckFences:output_type -> multipoolermanagerdata.AckFencesResponse
-	46, // 46: multipoolermanager.MultipoolerManager.RegisterShardPrimary:output_type -> multipoolermanagerdata.RegisterShardPrimaryResponse
-	47, // 47: multipoolermanager.MultipoolerManager.ReloadConfig:output_type -> multipoolermanagerdata.ReloadConfigResponse
-	48, // 48: multipoolermanager.MultipoolerManager.CreateTableGroup:output_type -> multipoolermanagerdata.CreateTableGroupResponse
-	49, // 49: multipoolermanager.MultipoolerManager.CreateForeignTableGroup:output_type -> multipoolermanagerdata.CreateForeignTableGroupResponse
-	50, // 50: multipoolermanager.MultipoolerManager.GetOperation:output_type -> multipoolermanagerdata.GetOperationResponse
-	51, // 51: multipoolermanager.MultipoolerManager.DropTableGroup:output_type -> multipoolermanagerdata.DropTableGroupResponse
-	52, // 52: multipoolermanager.MultipoolerManager.DropForeignTableGroup:output_type -> multipoolermanagerdata.DropForeignTableGroupResponse
-	53, // 53: multipoolermanager.MultipoolerManager.BeginShardedTableChange:output_type -> multipoolermanagerdata.BeginShardedTableChangeResponse
-	54, // 54: multipoolermanager.MultipoolerManager.CommitShardedTableChanges:output_type -> multipoolermanagerdata.CommitShardedTableChangesResponse
-	55, // 55: multipoolermanager.MultipoolerManager.AbortShardedTableChanges:output_type -> multipoolermanagerdata.AbortShardedTableChangesResponse
-	56, // 56: multipoolermanager.MultipoolerManager.ListTableGroups:output_type -> multipoolermanagerdata.ListTableGroupsResponse
-	57, // 57: multipoolermanager.MultipoolerManager.GetShardingCatalog:output_type -> multipoolermanagerdata.GetShardingCatalogResponse
-	58, // 58: multipoolermanager.MultipoolerManager.GetSchemaCatalog:output_type -> multipoolermanagerdata.GetSchemaCatalogResponse
-	59, // 59: multipoolermanager.MultipoolerManager.ManagerHealthStream:output_type -> multipoolermanagerdata.ManagerHealthStreamResponse
-	30, // [30:60] is the sub-list for method output_type
-	0,  // [0:30] is the sub-list for method input_type
+	26, // 26: multipoolermanager.MultipoolerManager.GetTransactionStatus:input_type -> multipoolermanagerdata.GetTransactionStatusRequest
+	27, // 27: multipoolermanager.MultipoolerManager.ListTableGroups:input_type -> multipoolermanagerdata.ListTableGroupsRequest
+	28, // 28: multipoolermanager.MultipoolerManager.GetShardingCatalog:input_type -> multipoolermanagerdata.GetShardingCatalogRequest
+	29, // 29: multipoolermanager.MultipoolerManager.GetSchemaCatalog:input_type -> multipoolermanagerdata.GetSchemaCatalogRequest
+	30, // 30: multipoolermanager.MultipoolerManager.ManagerHealthStream:input_type -> multipoolermanagerdata.ManagerHealthStreamClientMessage
+	31, // 31: multipoolermanager.MultipoolerManager.WaitForLSN:output_type -> multipoolermanagerdata.WaitForLSNResponse
+	32, // 32: multipoolermanager.MultipoolerManager.StartReplication:output_type -> multipoolermanagerdata.StartReplicationResponse
+	33, // 33: multipoolermanager.MultipoolerManager.StopReplication:output_type -> multipoolermanagerdata.StopReplicationResponse
+	34, // 34: multipoolermanager.MultipoolerManager.Status:output_type -> multipoolermanagerdata.StatusResponse
+	35, // 35: multipoolermanager.MultipoolerManager.Backup:output_type -> multipoolermanagerdata.BackupResponse
+	36, // 36: multipoolermanager.MultipoolerManager.GetBackups:output_type -> multipoolermanagerdata.GetBackupsResponse
+	37, // 37: multipoolermanager.MultipoolerManager.GetBackupByJobId:output_type -> multipoolermanagerdata.GetBackupByJobIdResponse
+	38, // 38: multipoolermanager.MultipoolerManager.ExpireBackups:output_type -> multipoolermanagerdata.ExpireBackupsResponse
+	39, // 39: multipoolermanager.MultipoolerManager.VerifyBackups:output_type -> multipoolermanagerdata.VerifyBackupsResponse
+	40, // 40: multipoolermanager.MultipoolerManager.ResignLeadership:output_type -> multipoolermanagerdata.ResignLeadershipResponse
+	41, // 41: multipoolermanager.MultipoolerManager.SetPostgresRestartsEnabled:output_type -> multipoolermanagerdata.SetPostgresRestartsEnabledResponse
+	42, // 42: multipoolermanager.MultipoolerManager.ReconcileFollowers:output_type -> multipoolermanagerdata.ReconcileFollowersResponse
+	43, // 43: multipoolermanager.MultipoolerManager.FenceScopes:output_type -> multipoolermanagerdata.FenceScopesResponse
+	44, // 44: multipoolermanager.MultipoolerManager.UnfenceScopes:output_type -> multipoolermanagerdata.UnfenceScopesResponse
+	45, // 45: multipoolermanager.MultipoolerManager.RefreshCatalog:output_type -> multipoolermanagerdata.RefreshCatalogResponse
+	46, // 46: multipoolermanager.MultipoolerManager.AckFences:output_type -> multipoolermanagerdata.AckFencesResponse
+	47, // 47: multipoolermanager.MultipoolerManager.RegisterShardPrimary:output_type -> multipoolermanagerdata.RegisterShardPrimaryResponse
+	48, // 48: multipoolermanager.MultipoolerManager.ReloadConfig:output_type -> multipoolermanagerdata.ReloadConfigResponse
+	49, // 49: multipoolermanager.MultipoolerManager.CreateTableGroup:output_type -> multipoolermanagerdata.CreateTableGroupResponse
+	50, // 50: multipoolermanager.MultipoolerManager.CreateForeignTableGroup:output_type -> multipoolermanagerdata.CreateForeignTableGroupResponse
+	51, // 51: multipoolermanager.MultipoolerManager.GetOperation:output_type -> multipoolermanagerdata.GetOperationResponse
+	52, // 52: multipoolermanager.MultipoolerManager.DropTableGroup:output_type -> multipoolermanagerdata.DropTableGroupResponse
+	53, // 53: multipoolermanager.MultipoolerManager.DropForeignTableGroup:output_type -> multipoolermanagerdata.DropForeignTableGroupResponse
+	54, // 54: multipoolermanager.MultipoolerManager.BeginShardedTableChange:output_type -> multipoolermanagerdata.BeginShardedTableChangeResponse
+	55, // 55: multipoolermanager.MultipoolerManager.CommitShardedTableChanges:output_type -> multipoolermanagerdata.CommitShardedTableChangesResponse
+	56, // 56: multipoolermanager.MultipoolerManager.AbortShardedTableChanges:output_type -> multipoolermanagerdata.AbortShardedTableChangesResponse
+	57, // 57: multipoolermanager.MultipoolerManager.GetTransactionStatus:output_type -> multipoolermanagerdata.GetTransactionStatusResponse
+	58, // 58: multipoolermanager.MultipoolerManager.ListTableGroups:output_type -> multipoolermanagerdata.ListTableGroupsResponse
+	59, // 59: multipoolermanager.MultipoolerManager.GetShardingCatalog:output_type -> multipoolermanagerdata.GetShardingCatalogResponse
+	60, // 60: multipoolermanager.MultipoolerManager.GetSchemaCatalog:output_type -> multipoolermanagerdata.GetSchemaCatalogResponse
+	61, // 61: multipoolermanager.MultipoolerManager.ManagerHealthStream:output_type -> multipoolermanagerdata.ManagerHealthStreamResponse
+	31, // [31:62] is the sub-list for method output_type
+	0,  // [0:31] is the sub-list for method input_type
 	0,  // [0:0] is the sub-list for extension type_name
 	0,  // [0:0] is the sub-list for extension extendee
 	0,  // [0:0] is the sub-list for field type_name

@@ -962,9 +962,9 @@ message DropForeignTableGroupResponse {
 
 // ShardTransaction names the client transaction that a sharded table change
 // belongs to, by the transaction it runs on one shard of the change's
-// tablegroup. It is what that shard's primary can be asked about, to find
-// changes whose transaction ended without telling the catalog (see
-// BeginShardedTableChange); nothing asks yet.
+// tablegroup. The catalog primary asks that shard's primary what became of
+// the transaction, to find changes whose transaction ended without telling
+// the catalog (see BeginShardedTableChange).
 //
 // The gateway reads xact_id and xact_start_usec in the client's transaction
 // on the shard, in one statement, which any role may run:
@@ -984,7 +984,10 @@ message ShardTransaction {
   // transaction_timestamp(), in microseconds since the Unix epoch. It tells
   // the transaction from another one with the same id: a PostgreSQL that
   // restarts, in place after a crash or as another node after a failover,
-  // can give out again an id whose transaction left nothing behind.
+  // can give out again an id whose transaction left nothing behind. The
+  // gateway reads both with one statement in the transaction
+  // (shardingcatalog.ShardTransactionSQL in go/common), so that the number
+  // is the one the shard computes when it is asked about the transaction.
   int64 xact_start_usec = 4;
   // consensus_rule is the rule the gateway knew the shard's primary to be
   // primary under when it began the transaction there. A pooler that is
@@ -1100,6 +1103,73 @@ message AbortShardedTableChangesRequest {
 }
 
 message AbortShardedTableChangesResponse {
+}
+
+// TransactionStatus is what became of a transaction on a shard's PostgreSQL:
+// the transaction a caller names by its id and its start time, which is not
+// always the one that has the id now.
+enum TransactionStatus {
+  TRANSACTION_STATUS_UNSPECIFIED = 0;
+  // A session is running the transaction: one has the id, in a transaction
+  // that began at the start time.
+  TRANSACTION_STATUS_IN_PROGRESS = 1;
+  // A transaction of the id committed. It is the one named, unless the id
+  // was given out twice (see TRANSACTION_STATUS_ID_REUSED) and the second
+  // transaction is the one that committed, which this PostgreSQL cannot tell
+  // apart.
+  TRANSACTION_STATUS_COMMITTED = 2;
+  // The transaction rolled back, or was in progress when its PostgreSQL
+  // stopped. If the id was given out twice, both transactions ended without
+  // committing.
+  TRANSACTION_STATUS_ABORTED = 3;
+  // A transaction of the id ended so long ago that PostgreSQL no longer
+  // keeps how (pg_xact_status returns NULL).
+  TRANSACTION_STATUS_FORGOTTEN = 4;
+  // This PostgreSQL has no transaction of the id: none is running, and none
+  // has ended. The transaction ran on a PostgreSQL that stopped, and nothing
+  // it wrote outlived it.
+  TRANSACTION_STATUS_NOT_STARTED = 5;
+  // Another transaction has the id: one is running that began at another
+  // time. The transaction named ran on a PostgreSQL that stopped, and
+  // nothing it wrote outlived it, or the id would not have been given out
+  // again.
+  TRANSACTION_STATUS_ID_REUSED = 6;
+  // Something has the id that cannot be told from the transaction named: a
+  // prepared transaction, which has no start time, a session that does not
+  // show its own (track_activities is off), or a transaction that began or
+  // ended while the answer was read. Ask again.
+  TRANSACTION_STATUS_UNKNOWN = 7;
+}
+
+// TransactionRef names a transaction on a shard, as ShardTransaction does.
+message TransactionRef {
+  // xact_id is the transaction's 64-bit id, pg_current_xact_id().
+  int64 xact_id = 1;
+  // xact_start_usec is transaction_timestamp() in the transaction, in
+  // microseconds since the Unix epoch.
+  int64 xact_start_usec = 2;
+}
+
+// GetTransactionStatusRequest asks a shard's primary what became of
+// transactions it ran. See the RPC's comment.
+message GetTransactionStatusRequest {
+  // tablegroup_id, tablegroup and shard name the shard the caller means, as
+  // in RegisterShardPrimaryRequest. A pooler of another shard refuses the
+  // call.
+  int64 tablegroup_id = 1;
+  string tablegroup = 2;
+  string shard = 3;
+  // transactions are the transactions to look up. Their number is not
+  // limited. Each is answered on its own, so a caller with more than it
+  // wants in one request can split them across several calls.
+  repeated TransactionRef transactions = 4;
+}
+
+message GetTransactionStatusResponse {
+  // consensus_rule is the rule the pooler is primary under.
+  clustermetadata.RuleNumber consensus_rule = 1;
+  // statuses has one entry for each of transactions, in order.
+  repeated TransactionStatus statuses = 2;
 }
 
 // ListTableGroupsRequest lists the tablegroups the provisioner should have

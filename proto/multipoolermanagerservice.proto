@@ -342,8 +342,9 @@ service MultipoolerManager {
   // snapshot, which reserves the table's name and keeps its tablegroup from
   // being dropped. CommitShardedTableChanges turns intents into the
   // catalog's tables when the client commits, and AbortShardedTableChanges
-  // deletes them when it rolls back. An intent neither call has removed
-  // stays recorded: nothing removes it yet.
+  // deletes them when it rolls back. An intent neither call has removed is
+  // deleted by the catalog primary once the shard says its transaction did
+  // not commit.
   //
   // A registration is refused for the default tablegroup (INVALID_ARGUMENT),
   // for a tablegroup or shard index that does not exist (NOT_FOUND), for a
@@ -371,14 +372,15 @@ service MultipoolerManager {
   // deletes them. The intents are applied in the order given and deleted, in
   // one catalog write: all of them commit, at one routing_version, or none
   // does. An intent that is not recorded fails the whole call with
-  // NOT_FOUND: the intent was committed, aborted or replaced before.
+  // NOT_FOUND: the catalog found that its transaction had ended, or the
+  // intent was committed, aborted or replaced before.
   //
   // The commit is not atomic with the shards. The gateway commits the shards
   // and then calls, so a call that fails leaves tables on the shards that
-  // the catalog does not have, with their intents still recorded. The write
-  // does not stop when its caller stops waiting. Closing the window is left
-  // to two-phase commit. Only the catalog shard's elected primary accepts
-  // the call.
+  // the catalog does not have, with their intents still recorded, which the
+  // catalog primary reports and does not remove. The write does not stop
+  // when its caller stops waiting. Closing the window is left to two-phase
+  // commit. Only the catalog shard's elected primary accepts the call.
   rpc CommitShardedTableChanges(multipoolermanagerdata.CommitShardedTableChangesRequest)
       returns (multipoolermanagerdata.CommitShardedTableChangesResponse);
 
@@ -390,6 +392,23 @@ service MultipoolerManager {
   // the call.
   rpc AbortShardedTableChanges(multipoolermanagerdata.AbortShardedTableChangesRequest)
       returns (multipoolermanagerdata.AbortShardedTableChangesResponse);
+
+  // GetTransactionStatus reports what became of transactions the pooler's
+  // PostgreSQL ran, each named by its id and its start time: whether a
+  // session is still running it, or how the id ended (TransactionStatus).
+  // The catalog primary calls it on the primary of the shard a sharded table
+  // intent names, to learn whether the intent's transaction has ended.
+  //
+  // The start time is what makes the answer about that transaction. An id
+  // names one transaction only for as long as its PostgreSQL runs: one that
+  // restarts, in place after a crash or as another node after a failover,
+  // can give the id out again. The answer also carries the consensus rule
+  // the pooler is primary under: only the answer of a pooler that is primary
+  // under the rule the transaction began under, or a newer one, is that of
+  // the shard. Served by the elected primary of the shard the request names;
+  // any other pooler answers FAILED_PRECONDITION.
+  rpc GetTransactionStatus(multipoolermanagerdata.GetTransactionStatusRequest)
+      returns (multipoolermanagerdata.GetTransactionStatusResponse);
 
   // ListTableGroups returns every non-default tablegroup with its shard
   // layout: creating and active ones for the provisioner to provision,

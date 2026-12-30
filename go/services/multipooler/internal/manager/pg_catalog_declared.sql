@@ -269,9 +269,9 @@ CREATE TABLE multigres.shard_primary (
 -- shard of the tablegroup: the shard, the transaction's 64-bit id there
 -- (pg_current_xact_id), and when it began there (transaction_timestamp, in
 -- microseconds since the Unix epoch), since a PostgreSQL that restarts can
--- give the id out again. It is what that shard's primary can be asked about,
--- to find the intent of a transaction that ended without removing it;
--- nothing asks yet.
+-- give the id out again. The catalog primary asks that shard's primary what
+-- became of the transaction and deletes the intent of one that did not
+-- commit (table_intent_loop.go).
 -- coordinator_term and leader_subterm are the consensus rule the shard's
 -- primary served under when the transaction began: the answer of a pooler
 -- that is primary under an older rule is not the shard's.
