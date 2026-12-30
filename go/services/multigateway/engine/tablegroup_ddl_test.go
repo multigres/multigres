@@ -59,6 +59,9 @@ type fakeTableGroupAdmin struct {
 	ops          []fakeOpAnswer
 	getCalls     int
 	databases    []string
+	alterReq     *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest
+	alterRes     *multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse
+	alterErr     error
 }
 
 type fakeOpAnswer struct {
@@ -118,6 +121,14 @@ func (f *fakeTableGroupAdmin) DropForeignTableGroup(ctx context.Context, databas
 		OperationId: resp.GetOperationId(), TablegroupId: resp.GetTablegroupId(),
 		NotFound: resp.GetNotFound(), CancelledCreation: resp.GetCancelledCreation(),
 	}, nil
+}
+
+func (f *fakeTableGroupAdmin) AlterForeignTableGroupTables(_ context.Context, database string, req *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.databases = append(f.databases, database)
+	f.alterReq = req
+	return f.alterRes, f.alterErr
 }
 
 func (f *fakeTableGroupAdmin) GetOperation(_ context.Context, database, _ string) (*multipoolermanagerdatapb.Operation, error) {
