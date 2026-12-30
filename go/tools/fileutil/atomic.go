@@ -15,6 +15,7 @@
 package fileutil
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,11 +33,13 @@ import (
 // writes. If the directory sync fails the new content is already in place but
 // not known to be durable, and an error is returned.
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	return atomicWriteFile(path, data, perm, nil, os.Rename)
+	return atomicWriteFile(path, data, perm, nil, os.Rename, (*os.File).Chown)
 }
 
 // AtomicReplaceFile replaces a regular file durably, preserving its owner,
-// group and permissions. Any failure to copy metadata aborts before rename.
+// group and permissions. Any failure to copy metadata aborts before rename,
+// except that a file granting only its owner access may change group when the
+// caller owns it but may not set the old group.
 func AtomicReplaceFile(path string, data []byte) error {
 	return atomicReplaceFile(path, data, os.Rename)
 }
@@ -53,10 +56,12 @@ func atomicReplaceFile(path string, data []byte, rename func(string, string) err
 	if !ok {
 		return fmt.Errorf("cannot determine owner of %s", path)
 	}
-	return atomicWriteFile(path, data, info.Mode(), owner, rename)
+	return atomicWriteFile(path, data, info.Mode(), owner, rename, (*os.File).Chown)
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode, owner *syscall.Stat_t, rename func(string, string) error) error {
+func atomicWriteFile(path string, data []byte, perm os.FileMode, owner *syscall.Stat_t,
+	rename func(string, string) error, chown func(*os.File, int, int) error,
+) error {
 	dir := filepath.Dir(path)
 	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -76,8 +81,13 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, owner *syscall.
 		}
 		tmpOwner := info.Sys().(*syscall.Stat_t)
 		if tmpOwner.Uid != owner.Uid || tmpOwner.Gid != owner.Gid {
-			if err := tmpFile.Chown(int(owner.Uid), int(owner.Gid)); err != nil {
-				return fmt.Errorf("preserve file ownership: %w", err)
+			if err := chown(tmpFile, int(owner.Uid), int(owner.Gid)); err != nil {
+				// The group changes nobody's access only if neither group nor others
+				// have any: old group members would otherwise gain the others bits.
+				groupIrrelevant := errors.Is(err, os.ErrPermission) && tmpOwner.Uid == owner.Uid && perm&0o077 == 0
+				if !groupIrrelevant {
+					return fmt.Errorf("preserve file ownership: %w", err)
+				}
 			}
 		}
 	}
