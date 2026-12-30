@@ -35,7 +35,7 @@ import (
 // falls through to the IMPORT default — so dropping an activated (EXPORTING)
 // migration ran the IMPORT teardown path: it waited on a source-side slot that does
 // not exist for an export and hung until the caller's deadline (DeadlineExceeded).
-// Worse, the COMPLETING phase tripped the serving gate, so the shard was stranded
+// Worse, the COMPLETING phase held the pooler from serving, so the shard was stranded
 // non-serving (the gateway reported MTF01, the pooler refusing new queries) with no
 // recovery. This drives the exact sequence and asserts the graceful drop completes,
 // restores serving, and tears down the EXPORT-side objects (proving it took the
@@ -83,7 +83,7 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 	_, err = mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
 	require.Error(t, err, "the dropped migration must no longer resolve")
 
-	// Serving is restored: the gate releases once the row is deleted.
+	// The shard serves.
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
 		"after a graceful drop the shard serves again")
 
@@ -104,9 +104,9 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 
 // TestGracefulDropDrainFailurePreservesServing covers the restore-on-failure path:
 // when the drain barrier cannot reach lag zero before the deadline, the drop must
-// not leave the migration stranded in COMPLETING (which the serving gate treats as
-// non-serving). The phase is rolled back to its streaming state so the shard keeps
-// serving, and a later drop — once the link recovers — completes normally.
+// not leave the migration stranded in COMPLETING. The phase is rolled back to its
+// streaming state so the shard keeps serving, and a later drop — once the link
+// recovers — completes normally.
 func TestGracefulDropDrainFailurePreservesServing(t *testing.T) {
 	skipUntilImportsSwitch(t)
 	if testing.Short() {
@@ -158,8 +158,8 @@ func TestGracefulDropDrainFailurePreservesServing(t *testing.T) {
 	dropCancel()
 	require.Error(t, err, "a drop whose drain cannot reach lag zero must fail, not hang")
 
-	// ...and the shard must keep serving: the phase was rolled back to EXPORTING, so
-	// the serving gate releases again and the migration is still present.
+	// ...and the shard must keep serving: the phase was rolled back to EXPORTING
+	// and the migration is still present.
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
 		"a failed drain must not strand the shard non-serving")
 	resp, err := mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})

@@ -170,6 +170,12 @@ type ImportCatalog interface {
 	// unless tables ("schema.table") are still exactly the tables of source.
 	// The tables stay members of source.
 	CreateImport(ctx context.Context, operationID, source string, connectionID, migrationID int64, tables []string, write func(context.Context, executor.InternalTx) error) error
+	// FenceImportTarget returns once the target, the default tablegroup, is
+	// closed to application work by the import operation's admission fence:
+	// everything it admitted before has ended, and it admits nothing new.
+	// CreateImport raises the fence; this raises it again if it is gone, and
+	// waits. When it fails, the fence it waited for is lifted.
+	FenceImportTarget(ctx context.Context, operationID string) error
 	// CancelImport moves the import operation to failed with reason, and runs
 	// write in the same transaction.
 	CancelImport(ctx context.Context, operationID, reason string, write func(context.Context, executor.InternalTx) error) error

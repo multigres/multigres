@@ -140,7 +140,7 @@ func TestImport_RefusesASourceOlderThan15(t *testing.T) {
 		require.NoError(t, err)
 		tc.src.validateInfo = &SourceInfo{ServerVersionNum: 130020, CanCreateSubscription: true}
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
 		assert.Zero(t, drained, "the shard is not drained")
@@ -237,7 +237,7 @@ func TestImport_RefusesSchemasWithoutUsage(t *testing.T) {
 		require.NoError(t, err)
 		tc.src.noUsage = []string{"app"}
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		_ = requirePgCode(t, err, mtrpcpb.Code_PERMISSION_DENIED, mterrors.PgSSInsufficientPrivilege)
 		assert.Zero(t, drained, "the shard is not drained")
@@ -281,7 +281,7 @@ func TestImport_RequiresRolesAndExtensions(t *testing.T) {
 		require.NoError(t, err)
 		tc.tgt.missingRoles = []string{"alice"}
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSUndefinedObject)
 		assert.Zero(t, drained, "the shard is not drained")
@@ -317,7 +317,7 @@ func TestImport_RefusesOwnersWithMoreRightsOnTheTarget(t *testing.T) {
 		tc.src.owners = []RoleRights{{Name: "app"}}
 		tc.tgt.roleRights = []RoleRights{{Name: "app", Superuser: true}}
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
 		assert.Zero(t, drained, "the shard is not drained")
@@ -367,7 +367,7 @@ func TestImport_RefusesReferencesOutsideTheSchemas(t *testing.T) {
 		require.NoError(t, err)
 		tc.src.outside = []OutsideReference{fk}
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
 		assert.Zero(t, drained, "the shard is not drained")
@@ -417,7 +417,7 @@ func TestImportSetup_ChecksTheSchemasAgainBeforeTheDrain(t *testing.T) {
 	tc.log = tc.log[:0]
 	tc.tgt.schemaObjects = map[string][]string{"app": {"table app.items"}}
 	drained := 0
-	tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+	tc.catalog.fenceTarget = func() error { drained++; return nil }
 
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 	_ = requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)

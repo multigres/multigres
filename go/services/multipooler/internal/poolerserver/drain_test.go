@@ -108,7 +108,6 @@ func TestDrain_NoKill(t *testing.T) {
 		require.NoError(t, s.OnStateChange(t.Context(), disabled(servingstate.RoutingRolePrimary)))
 		assert.Zero(t, mock.killCallCount(), "an unmanaged pooler kills nothing")
 		assert.True(t, mock.isSealed(), "work left at the bound fails the drain, which keeps the pools sealed")
-		requireDrainIncomplete(t, s.EnsureDrained(t.Context()))
 	})
 	t.Run("work that ends within the bound succeeds", func(t *testing.T) {
 		mock := newDrainMockPoolManager()
@@ -265,68 +264,4 @@ func TestDrain_SealsWithTheDrainsError(t *testing.T) {
 		require.NoError(t, s.OnStateChange(t.Context(), disabled(servingstate.RoutingRolePrimary)))
 		assert.True(t, mterrors.IsErrorCode(mock.sealErr, mterrors.MTF01.ID), "got %v", mock.sealErr)
 	})
-}
-
-// EnsureDrained returns at once for a pooler whose drain succeeded, or that
-// serves. After a drain that could not end its work, it runs the drain again:
-// it fails while the work is still running, and succeeds, unsealing the
-// pools, once it has ended.
-func TestEnsureDrained(t *testing.T) {
-	mock := newDrainMockPoolManager()
-	s := newTestPoolerWithDrain(mock)
-	s.gracePeriod = 20 * time.Millisecond
-	require.NoError(t, s.OnStateChange(t.Context(), serving(servingstate.RoutingRolePrimary)))
-	require.NoError(t, s.EnsureDrained(t.Context()), "a serving pooler")
-
-	require.NoError(t, s.OnStateChange(t.Context(), disabled(servingstate.RoutingRolePrimary)))
-	require.NoError(t, s.EnsureDrained(t.Context()), "a drain that succeeded")
-
-	require.NoError(t, s.OnStateChange(t.Context(), serving(servingstate.RoutingRolePrimary)))
-	mock.killErr = errors.New("backend 42 did not exit within 50ms")
-	mock.regularAdd(1)
-	require.NoError(t, s.OnStateChange(t.Context(), disabled(servingstate.RoutingRolePrimary)))
-	require.True(t, mock.isSealed(), "precondition: the drain failed")
-
-	requireDrainIncomplete(t, s.EnsureDrained(t.Context()))
-	assert.True(t, mock.isSealed(), "still running: the pools stay sealed")
-	requireMTF01(t, admit(s.StartRequest(nil, RequestSingleQuery)))
-
-	mock.mu.Lock()
-	mock.killErr = nil
-	mock.mu.Unlock()
-	mock.regularAdd(-1)
-	require.NoError(t, s.EnsureDrained(t.Context()))
-	assert.False(t, mock.isSealed(), "the drain ended the work: the pools unseal")
-	assert.False(t, s.IsServing())
-}
-
-// A not-serving drain whose context ends first did not drain the pooler,
-// though the transition completes and it holds no seal: EnsureDrained drains
-// again rather than report the pooler drained.
-func TestEnsureDrained_AfterACancelledDrain(t *testing.T) {
-	mock := newDrainMockPoolManager()
-	s := newTestPoolerWithDrain(mock)
-	s.gracePeriod = 5 * time.Second
-	require.NoError(t, s.OnStateChange(t.Context(), serving(servingstate.RoutingRolePrimary)))
-	mock.reservedAdd(1) // a transaction still open
-
-	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(50*time.Millisecond, cancel)
-	require.NoError(t, s.OnStateChange(ctx, disabled(servingstate.RoutingRolePrimary)))
-	require.False(t, s.IsServing(), "the transition completes")
-	require.False(t, mock.isSealed(), "a cancelled drain holds no seal")
-
-	s.gracePeriod = 20 * time.Millisecond
-	mock.mu.Lock()
-	mock.killErr = errors.New("backend 42 did not exit within 50ms")
-	mock.mu.Unlock()
-	requireDrainIncomplete(t, s.EnsureDrained(t.Context()))
-
-	mock.mu.Lock()
-	mock.killErr = nil
-	mock.onKill = endLent
-	mock.mu.Unlock()
-	require.NoError(t, s.EnsureDrained(t.Context()))
-	require.NoError(t, s.EnsureDrained(t.Context()), "drained: nothing to do")
-	assert.Equal(t, 2, mock.killCallCount(), "the cancelled drain killed nothing; each EnsureDrained drain did")
 }

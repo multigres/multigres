@@ -115,7 +115,7 @@ func TestImport_ChecksLoginVerifiers(t *testing.T) {
 		require.NoError(t, err)
 		tc.src.logins = []RoleVerifier{{Name: "app", verifier: appVerifier}}
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		diag := requirePgCode(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectNotInPrerequisiteState)
 		assert.Equal(t, "Not in the default tablegroup: app.", diag.Detail)

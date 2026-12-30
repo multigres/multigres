@@ -913,6 +913,8 @@ type fakeCatalog struct {
 	migrationIDs map[string]int64
 	// tables maps each created operation to the tables it was given.
 	tables map[string][]string
+	// fenceTarget, when set, answers FenceImportTarget.
+	fenceTarget func() error
 }
 
 func newFakeCatalog() *fakeCatalog {
@@ -976,6 +978,13 @@ func (f *fakeCatalog) CancelImport(ctx context.Context, operationID, reason stri
 	delete(f.created, operationID)
 	f.cancelled = append(f.cancelled, operationID)
 	f.reasons = append(f.reasons, reason)
+	return nil
+}
+
+func (f *fakeCatalog) FenceImportTarget(context.Context, string) error {
+	if f.fenceTarget != nil {
+		return f.fenceTarget()
+	}
 	return nil
 }
 
@@ -1052,12 +1061,10 @@ func newTestCoord(t *testing.T) *testCoord {
 		tableGroupShards: func(_ context.Context, tableGroup string) ([]string, error) {
 			return tc.shards[tableGroup], tc.shardsErr
 		},
-		target:           tc.tgt,
-		logger:           slog.New(slog.DiscardHandler),
-		targetConnInfo:   func(string) (string, error) { return "host=target dbname=app", nil },
-		drainForImport:   func(context.Context) error { return nil },
-		releaseForExport: func(context.Context) error { return nil },
-		now:              func() time.Time { return time.Unix(1_700_000_000, 0) },
+		target:         tc.tgt,
+		logger:         slog.New(slog.DiscardHandler),
+		targetConnInfo: func(string) (string, error) { return "host=target dbname=app", nil },
+		now:            func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
 	c.newSource = func(_ context.Context, src *backingconn.Conn) (migrationSource, error) {
 		tc.dialed = append(tc.dialed, src.DSN())

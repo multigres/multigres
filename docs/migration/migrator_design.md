@@ -144,11 +144,11 @@ barrier, and never on saving and restoring slot state.
 4. **multiadmin is a thin user-facing front door** that forwards operator operations to the Multigres Migrator on
    the database's catalog shard; it holds no workflow state and runs no phase engine. A migration's target is that
    catalog shard today, so it is the same pooler that runs the migration.
-5. **Scope = stream + observe + a symmetric direction switch that gates serving**: quiesce → drain-to-lag-zero → journal
+5. **Scope = stream + observe + a symmetric direction switch that gates application work**: quiesce → drain-to-lag-zero → journal
    handoff LSNs → `setval` sequences on the new source → tear down the current path → establish the reverse path
-   (`copy_data=false`) → flip serving. One operator verb, `set-migration-direction` (EXPORT = go live, IMPORT = roll
+   (`copy_data=false`) → lift or raise the target's fence. One operator verb, `set-migration-direction` (EXPORT = go live, IMPORT = roll
    back), drives the one symmetric flip, so "undo" is just calling it again with the other direction. The target does
-   not serve client queries until the switch to EXPORT (see _[Serving gate](#serving-gate)_). `pause`/`resume` and
+   not serve client queries until the switch to EXPORT (see _[The import fence](#the-import-fence)_). `pause`/`resume` and
    failure-resume are deferred (Roadmap).
 6. **`copy_data` is optional** at subscription setup — create a subscription without the initial copy so data can be
    seeded by other means. Shipped with documentation on how to use it.
@@ -170,9 +170,9 @@ barrier, and never on saving and restoring slot state.
 Single state machine. The migration record lives in a `multigres.migration` row on the target Postgres itself
 (`go/services/multipooler/internal/migration/store.go`), reconciled by the migration coordinator running inside the
 shard's current primary multipooler. It tracks an `active_direction` (which side is currently the publisher); one RPC,
-`SetMigrationDirection(ref, direction)`, sets it. **The target shard's serving state follows `active_direction`:
-while IMPORT (Multigres is the subscriber being populated) the shard does not serve client queries; switching to EXPORT
-is what turns it into a live, serving server** (see _[Serving gate](#serving-gate)_). "Source-side work" below is the
+`SetMigrationDirection(ref, direction)`, sets it. **Whether the target takes application work follows `active_direction`:
+while IMPORT (Multigres is the subscriber being populated) an admission fence keeps application work out; switching to
+EXPORT is what lifts it** (see _[The import fence](#the-import-fence)_). "Source-side work" below is the
 source-side SQL — executed over a DSN to the source shard's gateway (multigres source) or directly to the server
 (non-multigres source).
 
@@ -181,17 +181,17 @@ streaming phase in the IMPORT and EXPORT directions):
 
 ```mermaid
 stateDiagram-v2
-    state "Migration: CREATED<br/>Gateway: NOT_SERVING" as Created
-    state "Migration: VALIDATING<br/>Gateway: NOT_SERVING" as Validating
-    state "Migration: SCHEMA_COPY<br/>Gateway: NOT_SERVING" as SchemaCopy
-    state "Migration: CREATE_PUBLICATION<br/>Gateway: NOT_SERVING" as CreatePublication
-    state "Migration: COPYING<br/>Gateway: NOT_SERVING" as Copying
-    state "Migration: IMPORTING<br/>Gateway: NOT_SERVING" as Importing
-    state "Migration: EXPORTING<br/>Gateway: SERVING" as Exporting
-    state "Migration: SWITCHING_TO_EXPORT<br/>Gateway: NOT_SERVING" as SwitchingToExport
-    state "Migration: SWITCHING_TO_IMPORT<br/>Gateway: NOT_SERVING" as SwitchingToImport
-    state "Migration: COMPLETING<br/>Gateway: NOT_SERVING" as Completing
-    state "Migration: FAILED<br/>Gateway: NOT_SERVING" as Failed
+    state "Migration: CREATED<br/>Target: fenced" as Created
+    state "Migration: VALIDATING<br/>Target: fenced" as Validating
+    state "Migration: SCHEMA_COPY<br/>Target: fenced" as SchemaCopy
+    state "Migration: CREATE_PUBLICATION<br/>Target: fenced" as CreatePublication
+    state "Migration: COPYING<br/>Target: fenced" as Copying
+    state "Migration: IMPORTING<br/>Target: fenced" as Importing
+    state "Migration: EXPORTING<br/>Target: not fenced" as Exporting
+    state "Migration: SWITCHING_TO_EXPORT<br/>Target: fenced" as SwitchingToExport
+    state "Migration: SWITCHING_TO_IMPORT<br/>Target: fenced" as SwitchingToImport
+    state "Migration: COMPLETING<br/>Target: fenced" as Completing
+    state "Migration: FAILED<br/>Target: fenced" as Failed
 
     [*] --> Created: CreateMigration
     Created --> Validating: SetMigrationDirection(IMPORT)
@@ -327,9 +327,9 @@ Notes:
   any earlier would let a stale client reconnect and commit a write the reverse stream could never capture. Until
   then, the read-only GUC and the revoked `CONNECT` are what keep the app out of the source (best effort, as above);
   switching back to IMPORT resets the GUC and restores `CONNECT`. Switching back to IMPORT (EXPORT→IMPORT) needs no
-  GUC on the target: the target's postgres is reachable only through the pooler, so its hard guarantee is the serving
-  gate — switching to IMPORT drains the pooler to non-serving **synchronously** (the same `drainForImport` barrier the
-  initial setup pipeline uses) before the target becomes a subscriber, rather than waiting for the async monitor tick.
+  GUC on the target: the target's postgres is reachable only through the pooler, so its hard guarantee is the import's
+  fence — switching to IMPORT waits until the fence has drained the pooler (`FenceImportTarget`, as the initial setup
+  pipeline does) before the target becomes a subscriber.
   A graceful drop keeps the source a standalone primary, so it uses only the soft read-only drain (no terminate, no
   CONNECT fence).
 
@@ -387,46 +387,38 @@ Notes:
 - A switch makes the new target correct and write-ready and keeps the new standby (old source) current, so the next
   switch back is always safe. It does not move client writes — that is gateway routing (out of scope).
 
-## Serving gate
+## The import fence
 
-A migration exists to move data **into** Multigres, so the target shard must not serve client queries until it holds a
-complete, caught-up copy. Serving is therefore gated on `active_direction`:
+A migration exists to move data **into** Multigres, so the target shard must take no application work until it holds a
+complete, caught-up copy. An admission fence on the default tablegroup, the target, keeps it out (see
+[admission fences](../sharding/admission_fences.md)):
 
-- **IMPORT — not serving.** From `CREATED` through `IMPORTING` (the streaming phase in the IMPORT direction) the target
-  is the subscriber being populated; its pooler advertises a non-serving state, so the shard is not treated as a live
-  server — even after it has caught up. The hold starts as soon as a migration **exists** on the shard (`CREATED`), not
-  only once it is started, so clients cannot change the database while a migration is staged against it.
-- **EXPORT — serving.** `set-migration-direction --direction=export` flips `active_direction` to EXPORT only after the
-  drain barrier, and the shard goes live. Going live is the operator's explicit act; catching up alone does not start
-  serving.
+- **IMPORT: fenced.** The catalog write that creates the import raises the fence, `FENCING`, and makes the source the
+  database's home tablegroup. So clients cannot change the target while a migration is staged against it, and the
+  gateway sends their statements to the source.
+- **EXPORT: not fenced.** The switch to EXPORT must lift the fence once the drain barrier holds. An import does not
+  switch yet, so nothing lifts it but `DROP MIGRATION … FORCE`, in the catalog write that makes `default` the home
+  again.
 
-The application owns the traffic cutover: it stops writing to the source and points at Multigres once the shard is
-active. Multigres does not move client traffic itself (that is gateway routing, out of scope).
+**What a fence does.** The pooler keeps serving: the fence refuses application statements on the primary with `MTF02`
+and lets through what an import needs, such as a login's credential lookup. Replication and the migrator's own
+statements do not pass through the gate. A gateway that planned a statement by an older snapshot waits for a newer one
+and plans it again, so it moves to the source.
 
-**What "not serving" means at the gateway.** The gateway picks the routing primary from liveness plus routing role
-(consensus/recovery), not from serving status, so a non-serving target still _is_ the routing primary. Marking it
-non-serving makes the pooler hold new client work (a buffered-retry signal) and the gateway **buffers** it until
-activation — it does not route elsewhere (there is nowhere else: the source is external). In the normal flow the
-application is still on the source during IMPORT, so there is nothing to buffer; the gate is the safety net that stops a
-stray client from reading a half-copied shard.
-
-**Mechanism (pooler).** The effective serving state is `DRAINING` while an IMPORT migration is active on the shard and
-reconciles to `SERVING` when it flips to EXPORT — the same monitor-reconciled path the divergence hold uses, driven by
-`active_direction` in the migration record (so it survives a pooler restart and a target failover). `DRAINING`
-(transient, monitor-reconcilable) is used rather than `DISABLED` (sticky, reserved for shutdown/demote). The gate
-applies to every pooler in the target shard (primary and standbys read the replicated migration record), so a standby
-will not serve reads of a half-copied shard either. The initial setup pipeline (the first
-`SetMigrationDirection(IMPORT)` call) does not wait for that monitor tick: it drives the pooler to non-serving
-**synchronously** (a drain barrier) before it drops the target tables or creates the subscription, so there is no
-window in which a client can write to a shard that is about to be overwritten by the initial copy; the monitor then
-keeps the hold on every subsequent tick.
+**Mechanism.** The fence is a row in `multigres.admission_fence`, owned by the import's operation, so it survives a
+pooler restart and a failover: a promoted primary reads the fences before it admits anything. The first
+`SetMigrationDirection(IMPORT)` calls `FenceImportTarget` after its read-only checks and before it creates anything on
+the target. It returns once the primary has drained the work it admitted before the fence and acknowledged it, and the
+fence is `FENCED`. So no client write lands in a shard the initial copy is about to fill. If the drain does not finish
+in time, the setup fails and the fence it waited for is lifted; calling it again raises the fence again. The home stays
+the source meanwhile.
 
 ## Migrator operation sequences
 
-These sequences trace the **current implementation**: the migrator coordinator, the manager (postgres monitor + serving
-gate + reconcile poller), and the query pooler run as services inside a single **multipooler**, with migration state in
+These sequences trace the **current implementation**: the migrator coordinator, the manager (postgres monitor +
+fences + reconcile poller), and the query pooler run as services inside a single **multipooler**, with migration state in
 the replicated `multigres.migration` table and `multiadmin` forwarding the operator RPCs. There is one diagram per
-operator action. A `Note over POOL` on the pooler lifeline marks whether it is SERVING client queries or NOT-serving;
+operator action. A `Note over POOL` on the pooler lifeline marks whether the target is fenced;
 migrator SQL runs on the local Postgres over the admin pool, and the source is reached over its DSN.
 
 ### CreateMigration
@@ -442,24 +434,20 @@ sequenceDiagram
         participant POOL as pooler
     end
     participant TGT as Target PG
-    Note over POOL: pooler SERVING
+    Note over POOL: not fenced
     OP->>GW: CREATE MIGRATION accounts FROM v2 INTO default
     GW->>MIG: forward to migrator (MODE_WRITABLE)
     MIG->>MGR: resolve v2's connection (catalog)
     MIG->>MGR: create the import, with the migration row
-    MGR->>TGT: one catalog transaction: INSERT multigres.operation (import),<br/>multigres.migration (phase=CREATED)
+    MGR->>TGT: one catalog transaction: INSERT multigres.operation (import),<br/>its fence on default (FENCING), the source as home,<br/>multigres.migration (phase=CREATED)
+    MGR->>POOL: read the fences again
+    Note over POOL: fenced (a migration exists)
     MIG-->>OP: phase=CREATED
-    Note over MGR,POOL: serving hold — postgres-monitor tick (~5s), async
-    MGR->>TGT: read multigres.migration (a non-EXPORTING migration exists)
-    MGR->>POOL: set serving hold → NOT-serving
-    Note over POOL: pooler NOT-serving (a migration exists)
 ```
 
-Creating a migration takes the shard **non-serving**: as soon as the `CREATED` row exists, the ~5s postgres-monitor sees
-a non-EXPORTING migration and holds serving, so clients cannot change the database while a migration is staged against
-it. The flip is monitor-driven (within one tick); the first `SetMigrationDirection(IMPORT)` call still runs a
-synchronous drain barrier before its destructive setup, and if create is followed immediately by it that barrier
-guarantees non-serving before any table is dropped. `CREATE MIGRATION` is also drivable via `mg` / multiadmin (the RPC
+Creating a migration **fences** the shard in the same catalog write, so clients cannot change the database while a
+migration is staged against it. The first `SetMigrationDirection(IMPORT)` waits until the fence has drained the shard
+before it creates anything there (see _[The import fence](#the-import-fence)_). `CREATE MIGRATION` is also drivable via `mg` / multiadmin (the RPC
 front door, which works at every phase).
 
 A migration is an import from a foreign tablegroup into the default tablegroup, the catalog shard, so the migration
@@ -495,15 +483,15 @@ sequenceDiagram
     participant TGT as Target PG
     participant SRC as Source PG
     Note over MGR: postgres-monitor (~5s) and reconcile poller (~10s) run from pooler registration
-    Note over POOL: pooler SERVING
+    Note over POOL: fenced since CREATE MIGRATION
     APP->>SRC: app still writing to source (direct)
     OP->>MIG: SetMigrationDirection(IMPORT) (via multiadmin)
     MIG->>TGT: UPDATE multigres.migration (phase=VALIDATING)
     MIG->>SRC: validate source (replica identity, wal_level)
-    Note over MIG,POOL: serving barrier, synchronous, before any destructive step
-    MIG->>MGR: drainForImport()
-    MGR->>POOL: force hold, drain to non-serving (blocks)
-    Note over POOL: pooler NOT-serving
+    Note over MIG,POOL: fence barrier, before any destructive step
+    MIG->>MGR: FenceImportTarget()
+    MGR->>POOL: wait until drained and acknowledged (blocks)
+    MGR->>TGT: UPDATE multigres.admission_fence (state=FENCED)
     MIG->>TGT: DROP TABLE target tables
     MIG->>SRC: pg_dump --schema-only
     MIG->>TGT: apply schema DDL
@@ -517,9 +505,9 @@ sequenceDiagram
     MIG->>TGT: read pg_subscription_rel then UPDATE phase=IMPORTING when caught up
 ```
 
-The serving flip is synchronous: this call runs the drain barrier before `DROP TABLE` / `CREATE SUBSCRIPTION`.
-The pooler is drained and non-serving before streaming begins — there is no window in which a client can write to the
-target. The ~5s postgres-monitor only keeps the hold afterward; the ~10s reconcile poller advances `COPYING` →
+This call waits for the fence before `DROP TABLE` / `CREATE SUBSCRIPTION`. The pooler has drained its application work
+and admits none before streaming begins — there is no window in which a client can write to the target. The fence stays
+until the import ends; the ~10s reconcile poller advances `COPYING` →
 `IMPORTING` once the copy catches up. Streaming is Postgres-to-Postgres: `CREATE SUBSCRIPTION` starts the target's apply
 worker, which issues `START_REPLICATION` to the source walsender — the migrator does not carry the stream.
 
@@ -538,10 +526,10 @@ sequenceDiagram
     end
     participant TGT as Target PG
     participant SRC as Source PG
-    Note over POOL: pooler NOT-serving (IMPORTING)
+    Note over POOL: fenced (IMPORTING)
     Note over OP,APP: before the cutover, operator repoints the app to the target
     OP->>APP: change app DSN to target (gateway)
-    APP-xGW: connect or write, blocked 57P03 (still IMPORTING)
+    APP-xGW: write, buffered or refused MTF02 (still IMPORTING)
     OP->>MIG: SetMigrationDirection(EXPORT) (via multiadmin)
     MIG->>TGT: UPDATE phase=SWITCHING_TO_EXPORT (write-ahead intent)
     Note over MIG,SRC: drain barrier, make both sides identical (lag-0)
@@ -558,10 +546,9 @@ sequenceDiagram
     Note over MIG,SRC: only now, immediately before the reverse subscription attaches
     MIG->>SRC: un-quiesce source cluster-wide, terminate any reconnected client
     MIG->>SRC: CREATE SUBSCRIPTION (reverse, create_slot=false)
-    SRC-xGW: START_REPLICATION rejected 57P03, retried until serving
-    Note over MGR,POOL: serving flip, postgres-monitor tick (~5s), async
-    MGR->>POOL: phase EXPORTING, release hold, SERVING
-    Note over POOL: pooler SERVING
+    SRC-xGW: START_REPLICATION refused, retried until the fence is lifted
+    MGR->>POOL: lift the fence
+    Note over POOL: not fenced
     SRC->>GW: START_REPLICATION (retry succeeds)
     GW->>TGT: gateway proxies to target primary walsender
     TGT-->>GW: reverse changes
@@ -594,12 +581,11 @@ already pointed at the gateway sees no error and loses no write. Two mechanisms 
    serving change. Bounding the residual before the source goes read-only keeps the subsequent drain-to-zero short, so
    the whole cutover fits the buffer window.
 
-2. **Synchronous serving flip.** The moment `applySwitch` commits `EXPORTING`, the coordinator flips this pooler to
-   `SERVING` inline (`releaseForMigrationExport` → `StateManager.ReconcileMigrationHold`), rather than waiting for the
-   asynchronous ~5s postgres-monitor tick. Prompt serving-on is what lets the gateway's buffer drain (it releases when
-   the elected leader self-attests PRIMARY + SERVING) inside its window; a slow flip risks the buffer timing out
-   (`MTB02`) and refusing the held queries. The same flip unblocks the reverse subscription, which the source can only
-   attach once the target serves.
+2. **Prompt lift of the fence.** The switch must lift the target's fence as soon as `applySwitch` commits `EXPORTING`,
+   and have the primary read its fences again at once rather than at its next periodic read. Prompt admission is what
+   lets the gateway run the statements it buffers inside its window; a slow lift risks the buffer timing out and
+   refusing them. The same lift unblocks the reverse subscription, which the source can only attach once the target
+   admits it. An import does not switch yet, so this is not implemented.
 
 **The buffer-window / threshold relationship.** The cutover wall-clock is `T_drain + T_flip + T_serve`.
 `T_flip + T_serve` are a handful of catalog operations plus the synchronous flip (a fixed budget). `T_drain` scales with
@@ -641,16 +627,16 @@ sequenceDiagram
     end
     participant TGT as Target PG
     participant SRC as Source PG
-    Note over POOL: pooler SERVING (EXPORTING)
+    Note over POOL: not fenced (EXPORTING)
     APP->>GW: app writes to target
     TGT-->>SRC: reverse stream (via tunnel)
     Note over OP,APP: operator quiesces the app (stop writes) before rolling back
     OP->>APP: stop writes, quiesce
     OP->>MIG: SetMigrationDirection(IMPORT) (via multiadmin)
     MIG->>TGT: UPDATE phase=SWITCHING_TO_IMPORT (write-ahead intent)
-    Note over MGR,POOL: serving flip, postgres-monitor tick (~5s), async
-    MGR->>POOL: phase not EXPORTING, hold, DRAINING
-    Note over POOL: pooler NOT-serving
+    MIG->>MGR: FenceImportTarget()
+    MGR->>POOL: raise the fence, wait until drained
+    Note over POOL: fenced
     Note over MIG,TGT: drain barrier, reverse stream to lag-0
     MIG->>TGT: wait reverse slot confirmed to target LSN (lag-0)
     Note over MIG,SRC: reverse the link
@@ -687,7 +673,7 @@ sequenceDiagram
     end
     participant TGT as Target PG
     participant SRC as Source PG
-    Note over POOL: pooler NOT-serving (active migration)
+    Note over POOL: fenced (active import)
     OP->>MIG: DropMigration (via multiadmin)
     alt default (graceful) requires IMPORTING or EXPORTING
         MIG->>TGT: read status, require caught up (--wait blocks)
@@ -700,17 +686,16 @@ sequenceDiagram
         MIG->>TGT: DROP SUBSCRIPTION or PUBLICATION IF EXISTS
         MIG->>SRC: DROP IF EXISTS (source best-effort)
     end
-    MIG->>TGT: DELETE multigres.migration row
-    Note over MGR,POOL: gate releases, postgres-monitor tick (~5s)
-    MGR->>POOL: no migration row, clear hold, SERVING
-    Note over POOL: pooler SERVING (standalone)
+    MGR->>TGT: one catalog transaction: operation failed, fence deleted,<br/>default the home again, DELETE multigres.migration row
+    MGR->>POOL: read the fences again
+    Note over POOL: not fenced (standalone)
 ```
 
 Graceful drop requires a caught-up state, `IMPORTING` or `EXPORTING` (`--wait` blocks until then): it drains to lag-0 and advances the
 surviving writer's sequences before teardown, leaving the standby consistent. `--force` skips the drain and tears down
 from any phase with `DROP … IF EXISTS` (source best-effort, as it may be unreachable during an abort) to abort a stuck
-migration. Either way, deleting the migration row clears the serving gate; on the next ~5s monitor tick the shard serves
-standalone again. (Shown from a non-serving IMPORT; dropping an `EXPORTING` migration is already serving and stays so.)
+migration. Either way, the write that deletes the migration row lifts the fence, and the shard serves
+standalone again. (Shown from IMPORT; an `EXPORTING` migration has no fence.)
 
 ## Source replication user
 
@@ -911,7 +896,7 @@ flowchart TD
 
 The multipooler and Postgres run together in one pod. The multipooler container hosts three services on one gRPC server
 — the **pooler** (query serving), the **migrator** (migration coordinator), and the **manager** (postgres monitor,
-serving gate, reconcile) — and the **pgctld** container manages the Postgres process; the two containers share PGDATA
+fences, reconcile) — and the **pgctld** container manages the Postgres process; the two containers share PGDATA
 and the unix sockets under `/data/pg_sockets`.
 
 ```mermaid
@@ -925,7 +910,7 @@ flowchart LR
         subgraph MP["multipooler container — one gRPC server"]
             POOL["pooler service<br/>query serving"]
             MIG["migrator service<br/>migration coordinator"]
-            MGR["manager service<br/>monitor, serving gate, reconcile"]
+            MGR["manager service<br/>monitor, fences, reconcile"]
         end
         subgraph PGC["pgctld container"]
             PGCTL["pgctld"]
@@ -1116,9 +1101,8 @@ sequenceDiagram
 promoted standby can see the drop, it can also see the intent. Source-side steps are a different WAL, but they are
 re-driven idempotently, so their ordering does not matter.
 
-**Serving follows the phase.** The serving gate keys on the phase — the shard does not serve while
-`COPYING`/`IMPORTING`/`SWITCHING_TO_IMPORT`/`SWITCHING_TO_EXPORT` (the target is being populated, or the go-live has not
-yet landed), and serves once every migration on it reaches `EXPORTING`.
+**The fence follows the import.** The target's fence belongs to the import's operation, not to a phase: it is raised with
+the operation, and lifted when the import is cancelled (see _[The import fence](#the-import-fence)_).
 
 **Enough state to recover.** Recreating a subscription on resume needs its full conninfo. The IMPORT subscription's
 conninfo is the row's `source_dsn` (stored with password in the superuser-only sidecar, redacted only in projections and
@@ -1232,7 +1216,7 @@ GetConnectionResponse`, `ListConnections(ListConnectionsRequest) → ListConnect
   `operation_id`, `connection_name`, target,
   table selection, `sequence_margin`) and its live `MigrationStatus` (phase, `active_direction`, lag, `caught_up`,
   per-table copy progress, `last_error`); `serving` is not itself a field — it follows `active_direction`/phase (see
-  _[Serving gate](#serving-gate)_) and `SetMigrationDirection` is the one operator verb that drives it.
+  _[The import fence](#the-import-fence)_) and `SetMigrationDirection` is the one operator verb that drives it.
 
 **Which shard multiadmin forwards to.** A database's connections and migrations live on its catalog shard: the single
 shard of its default tablegroup. multiadmin forwards every RPC there. `CreateMigration` takes the database from its
@@ -1355,7 +1339,7 @@ autocommit path and `NewLogicalReplicationConn` for replication-protocol session
    `copy_data=false` creates no rows, `srsubstate` reaches `r`, lag reaches 0, `setval` advances sequences, teardown
    idempotent; `source.Validate` (missing replica identity → reject, `FULL` → warn). The coordinator's state-machine
    transitions (incl. `SetMigrationDirection(EXPORT)` then `SetMigrationDirection(IMPORT)` flipping
-   IMPORT→EXPORT→IMPORT, and the serving hold asserted for IMPORT and cleared for EXPORT) against `fakeStore`/
+   IMPORT→EXPORT→IMPORT, and the fence awaited for IMPORT) against `fakeStore`/
    `fakeTarget`/`fakeSource` test doubles, without a live Postgres. A multiadmin forwarder unit test (resolves the
    target shard's leader pooler, forwards, holds no state).
 2. **End-to-end**, modeled on the existing shard-setup and logical-replication-stream tests:
@@ -1363,9 +1347,9 @@ autocommit path and `NewLogicalReplicationConn` for replication-protocol session
      (source addressed by a Connection whose DSN targets the source shard's gateway); write load during copy; assert
      target equals source via full-table
      identity (row count plus `hashtextextended` content-sum — the no-data-loss invariant);
-     `set-migration-direction --direction=export` (assert the shard flips from non-serving to serving, sequences
+     `set-migration-direction --direction=export` (assert that the target's fence is lifted, sequences
      advanced, next new-source insert does not PK-collide, new writes stream to old source); then
-     `set-migration-direction --direction=import` and assert it flips back to non-serving (the roll-back path).
+     `set-migration-direction --direction=import` and assert that the target is fenced again (the roll-back path).
    - **Failover during migration**: kill/step-down the target (and separately the source) primary mid-copy; assert the
      newly-promoted primary's own coordinator resumes the migration, with the source slot preserved via failover
      slots.

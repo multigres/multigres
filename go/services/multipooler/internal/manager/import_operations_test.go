@@ -97,13 +97,15 @@ func testImportCreation() importCreation {
 
 func TestCreateImportOperation(t *testing.T) {
 	tx := &fakeCatalogTx{results: importSourceResults()}
-	change, err := createImportOperation(context.Background(), tx, testImportCreation())
+	change, err := createImportOperation(context.Background(), tx, 6, testImportCreation())
 	require.NoError(t, err)
 	assert.Equal(t, catalogInvalidatesPlans, change, "the home moved, so cached plans are stale")
 
 	writes := importWrites(tx)
-	require.Len(t, writes, 2, "the tables stay members of the source")
-	assert.Equal(t, fakeCatalogCall{sql: setHomeTableGroupSQL, args: []any{int64(2)}}, writes[1], "the source becomes the home")
+	require.Len(t, writes, 3, "the tables stay members of the source")
+	assert.Equal(t, fakeCatalogCall{sql: insertFenceSQL, args: []any{importOp, int64(1), (*int64)(nil), fenceStateFencing, int64(6)}}, writes[1],
+		"the operation fences the default tablegroup")
+	assert.Equal(t, fakeCatalogCall{sql: setHomeTableGroupSQL, args: []any{int64(2)}}, writes[2], "the source becomes the home")
 	assert.Equal(t, insertImportOperationSQL, writes[0].sql)
 	assert.Equal(t, []any{importOp, importOperationKind, importStatePreparing}, writes[0].args[:3])
 	var request importOperationRequest
@@ -137,7 +139,7 @@ func TestCreateImportOperation_RefusesChangedTables(t *testing.T) {
 			tx := &fakeCatalogTx{results: results}
 			c := testImportCreation()
 			c.tables = tt.tables
-			_, err := createImportOperation(context.Background(), tx, c)
+			_, err := createImportOperation(context.Background(), tx, 6, c)
 			require.Error(t, err)
 			assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 			var diag *mterrors.PgDiagnostic
@@ -154,7 +156,7 @@ func TestCreateImportOperation_CanonicalOperationID(t *testing.T) {
 	tx := &fakeCatalogTx{results: importSourceResults()}
 	c := testImportCreation()
 	c.operationID = "urn:uuid:" + importOp
-	_, err := createImportOperation(context.Background(), tx, c)
+	_, err := createImportOperation(context.Background(), tx, 6, c)
 	require.NoError(t, err)
 	for _, w := range importWrites(tx) {
 		if w.sql == insertImportOperationSQL {
@@ -303,7 +305,7 @@ func TestCreateImportOperation_Refused(t *testing.T) {
 			if tt.usedBy != 0 {
 				tx = operationUsing{fakeCatalogTx: fake, id: tt.usedBy}
 			}
-			_, err := createImportOperation(context.Background(), tx, c)
+			_, err := createImportOperation(context.Background(), tx, 6, c)
 			require.Error(t, err)
 			assert.Equal(t, tt.code, mterrors.Code(err), "error: %v", err)
 			assert.Contains(t, err.Error(), tt.contains)
@@ -401,6 +403,7 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		assert.Equal(t, "COMMIT", env.queries[len(env.queries)-1])
 		assert.NotEmpty(t, env.queriesMatching("SET routing_version = routing_version"),
 			"the versions advance: a snapshot holds the unfinished imports and the home")
+		assert.Len(t, env.queriesMatching("INSERT INTO multigres.admission_fence "), 1, "the default tablegroup is fenced in the same write")
 	})
 	t.Run("the caller's failure rolls back", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
@@ -423,6 +426,19 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		require.Error(t, err)
 		assert.Empty(t, env.queriesMatching("COMMIT"))
 	})
+}
+
+// Once the import's fence is FENCED, its target is closed: nothing is written
+// or waited for, whatever version the fence was raised at.
+func TestFenceImportTarget_AlreadyFenced(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	results := shardingCatalogResults()
+	results[selectFencesSQL] = fenceResult([]any{int64(9), importOp, int64(1), nil, fenceStateFenced, int64(4)})
+	env.expectCatalogWrite(results)
+
+	require.NoError(t, env.pm.FenceImportTarget(t.Context(), importOp))
+	assert.Empty(t, env.queriesMatching("INSERT INTO multigres.admission_fence "))
+	assert.Empty(t, env.queriesMatching("SET routing_version = routing_version"))
 }
 
 func TestCancelImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {

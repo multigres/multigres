@@ -254,8 +254,8 @@ set `routingRole`, `servingStatus=SERVING` and `drainPhase=drainNone`.
 
 Every drain of the pooler runs the same routine (`runDrain` in
 `poolerserver/drain.go`): the not-serving drain above, used by demotion,
-graceful shutdown, pause and the serving holds (migration IMPORT, suspected
-divergence), and the fence drain of a fenced primary (see
+graceful shutdown, pause and the serving hold of a suspected
+divergence, and the fence drain of a fenced primary (see
 [admission fences](../sharding/admission_fences.md#how-poolers-enforce-fences)).
 They differ only in what bounds them, which phase they move, and which error
 they refuse work with.
@@ -282,7 +282,7 @@ backend has to be terminated.
 
 A drain that reports drained while any of this can still run breaks what
 its caller relies on: a fence's caller moves the scope's data once
-`RefreshCatalog` succeeds, and the IMPORT hold's caller drops target tables.
+`RefreshCatalog` succeeds.
 
 ### The steps
 
@@ -396,14 +396,6 @@ was for ends, or a later drain succeeds.
   (`outcome=failed`), not returned: demotion, resignation, shutdown, pause and
   the divergence hold all carry on, since none of them acts on it. The pools
   stay sealed until the pooler serves again.
-- **The migration IMPORT hold** is the one caller that must know: it drops
-  target tables next. After draining the pooler it calls `EnsureDrained`,
-  which returns at once if the drain succeeded, and otherwise runs the drain
-  again, refusing everything from the start. "Otherwise" includes a drain
-  whose caller's context ended first: it holds no seal, but it did not drain
-  the pooler either. If the drain still does not drain the pooler,
-  `EnsureDrained` returns its error, and the migration coordinator retries
-  before touching the tables.
 - **Fence drain:** the gate stays draining, refusing all new work, and the
   next read that finds the fence drains again. See
   [admission fences](../sharding/admission_fences.md#how-poolers-enforce-fences).
@@ -504,7 +496,7 @@ work left (above) and the NOT_SERVING transition completes.
 - **`poolerserver/drain_test.go`**: a timed-out drain that ends its work,
   an unconfirmed kill, no-kill mode, the drain's error on the seal, the
   fence drain failing, retrying, being lifted and being cancelled while it
-  ends the work, several drains holding the seal, and `EnsureDrained`
+  ends the work, and several drains holding the seal
 - **`endtoend/multipooler/fence_gate_test.go`**: a `pg_sleep` single query
   still running at the fence drain's timeout is killed, and its backend is
   gone when `RefreshCatalog` succeeds

@@ -34,11 +34,9 @@ const testDSN = "host=src.example.com port=5432 user=repl password=s3cr3t dbname
 func TestNewCoordinator(t *testing.T) {
 	tableGroupShards := func(context.Context, string) ([]string, error) { return []string{"0-inf"}, nil }
 	targetConnInfo := func(string) (string, error) { return "host=target", nil }
-	drainForImport := func(context.Context) error { return nil }
-	releaseForExport := func(context.Context) error { return nil }
 
 	catalog := newFakeCatalog()
-	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), catalog, tableGroupShards, targetConnInfo, drainForImport, releaseForExport)
+	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), catalog, tableGroupShards, targetConnInfo)
 
 	require.NotNil(t, c.store)
 	require.Equal(t, ImportCatalog(catalog), c.catalog)
@@ -47,8 +45,6 @@ func TestNewCoordinator(t *testing.T) {
 	require.NotNil(t, c.now)
 	require.NotNil(t, c.tableGroupShards)
 	require.NotNil(t, c.targetConnInfo)
-	require.NotNil(t, c.drainForImport)
-	require.NotNil(t, c.releaseForExport)
 
 	info, err := c.targetConnInfo("appdb")
 	require.NoError(t, err)

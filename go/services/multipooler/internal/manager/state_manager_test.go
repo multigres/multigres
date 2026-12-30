@@ -490,45 +490,35 @@ func TestStateManager_HasDrift(t *testing.T) {
 
 	t.Run("primary drift reconciles", func(t *testing.T) {
 		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING, servingstate.HoldNone)
-		assert.True(t, ssm.hasDrift(pgmode.InRecovery, false, false))
+		assert.True(t, ssm.hasDrift(pgmode.InRecovery, false))
 	})
 
 	t.Run("draining reconciles when WAL is trusted", func(t *testing.T) {
 		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldNone)
-		assert.True(t, ssm.hasDrift(pgmode.Primary, false, false))
+		assert.True(t, ssm.hasDrift(pgmode.Primary, false))
 	})
 
 	t.Run("draining is stable while divergence is suspected", func(t *testing.T) {
 		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldSuspectedDivergence)
-		assert.False(t, ssm.hasDrift(pgmode.Primary, true, false))
+		assert.False(t, ssm.hasDrift(pgmode.Primary, true))
 	})
 
 	t.Run("disabled is left alone", func(t *testing.T) {
 		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DISABLED, servingstate.HoldNone)
-		assert.False(t, ssm.hasDrift(pgmode.Primary, false, false))
+		assert.False(t, ssm.hasDrift(pgmode.Primary, false))
 	})
 
 	t.Run("no drift is a no-op", func(t *testing.T) {
 		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING, servingstate.HoldNone)
-		assert.False(t, ssm.hasDrift(pgmode.Primary, false, false))
-	})
-
-	t.Run("migration hold drifts serving to draining", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_SERVING, servingstate.HoldNone)
-		assert.True(t, ssm.hasDrift(pgmode.Primary, false, true))
-	})
-
-	t.Run("draining is stable under a migration hold", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldMigrationImport)
-		assert.False(t, ssm.hasDrift(pgmode.Primary, false, true))
+		assert.False(t, ssm.hasDrift(pgmode.Primary, false))
 	})
 
 	// The status is identical either way, so only the hold can report this
 	// drift — and it has to, or the query gate keeps telling refused clients
 	// about the hold that has already been replaced.
 	t.Run("a draining pooler drifts when the hold holding it changes", func(t *testing.T) {
-		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldMigrationImport)
-		assert.True(t, ssm.hasDrift(pgmode.Primary, true, false))
+		ssm := newFannedOut(t, clustermetadatapb.PoolerServingStatus_DRAINING, servingstate.HoldPostgresRestart)
+		assert.True(t, ssm.hasDrift(pgmode.Primary, true))
 	})
 }
 
@@ -544,7 +534,7 @@ func TestStateManager_FixDrift(t *testing.T) {
 		}))
 		require.Equal(t, clustermetadatapb.PoolerType_PRIMARY, r.Type())
 
-		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.InRecovery, false, false))
+		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.InRecovery, false))
 		assert.Equal(t, clustermetadatapb.PoolerType_REPLICA, r.Type())
 		assert.Equal(t, clustermetadatapb.PoolerServingStatus_SERVING, r.ServingStatus())
 	})
@@ -553,7 +543,7 @@ func TestStateManager_FixDrift(t *testing.T) {
 		r := newTestRecord(clustermetadatapb.PoolerType_PRIMARY, clustermetadatapb.PoolerServingStatus_DRAINING)
 		ssm := NewStateManager(newTestLogger(), r, selfLeaderConsensusStatus)
 
-		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.Primary, false, false))
+		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.Primary, false))
 		assert.Equal(t, clustermetadatapb.PoolerServingStatus_SERVING, r.ServingStatus())
 		assert.Equal(t, clustermetadatapb.PoolerType_PRIMARY, r.Type())
 	})
@@ -562,28 +552,9 @@ func TestStateManager_FixDrift(t *testing.T) {
 		r := newTestRecord(clustermetadatapb.PoolerType_REPLICA, clustermetadatapb.PoolerServingStatus_SERVING)
 		ssm := NewStateManager(newTestLogger(), r, nilConsensusStatus)
 
-		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.InRecovery, true, false))
+		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.InRecovery, true))
 		assert.Equal(t, clustermetadatapb.PoolerServingStatus_DRAINING, r.ServingStatus())
 		assert.Equal(t, clustermetadatapb.PoolerType_REPLICA, r.Type())
-	})
-
-	t.Run("migration hold forces serving to draining", func(t *testing.T) {
-		r := newTestRecord(clustermetadatapb.PoolerType_PRIMARY, clustermetadatapb.PoolerServingStatus_SERVING)
-		ssm := NewStateManager(newTestLogger(), r, selfLeaderConsensusStatus)
-		require.NoError(t, ssm.Mutate(newActionLockedCtx(t), func(s *servingStateMutation) {
-			s.PostgresMode = pgmode.Primary
-			s.ServingStatus = clustermetadatapb.PoolerServingStatus_SERVING
-		}))
-		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.Primary, false, true))
-		assert.Equal(t, clustermetadatapb.PoolerServingStatus_DRAINING, r.ServingStatus())
-		assert.Equal(t, clustermetadatapb.PoolerType_PRIMARY, r.Type())
-	})
-
-	t.Run("draining completes to serving when migration hold clears", func(t *testing.T) {
-		r := newTestRecord(clustermetadatapb.PoolerType_PRIMARY, clustermetadatapb.PoolerServingStatus_DRAINING)
-		ssm := NewStateManager(newTestLogger(), r, selfLeaderConsensusStatus)
-		require.NoError(t, ssm.fixDrift(newActionLockedCtx(t), pgmode.Primary, false, false))
-		assert.Equal(t, clustermetadatapb.PoolerServingStatus_SERVING, r.ServingStatus())
 	})
 }
 

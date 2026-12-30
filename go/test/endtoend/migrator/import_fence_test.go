@@ -31,23 +31,21 @@ import (
 	"github.com/multigres/multigres/go/test/utils"
 )
 
-// TestServingGate exercises the serving gate across the full workflow from the
-// design document: a shard that is the target of an IMPORT migration must not
-// serve client queries until it is activated (switched to EXPORT), and going back
-// to IMPORT stops serving again. Serving is observed on the pooler's health stream
-// (the signal the gateway consumes), not through a direct-to-Postgres connection —
-// the gate lives in the pooler, so it advertises DRAINING while importing and
-// SERVING once activated.
+// TestImportFence follows the admission fence of the default tablegroup, the
+// target, across the full workflow from the design document: the target takes
+// no application work until it is activated (switched to EXPORT), and going
+// back to IMPORT closes it again. The pooler itself keeps serving throughout,
+// so logins still work.
 //
-//	CREATED (migration exists) -> not serving (DRAINING)
-//	IMPORTING -> not serving (DRAINING)
-//	activate (EXPORT) -> serving (SERVING)
-//	deactivate (IMPORT) -> not serving (DRAINING)
-//	drop -> serving (standalone)
-func TestServingGate(t *testing.T) {
+//	CREATED (migration exists) -> fenced (FENCING, or FENCED)
+//	IMPORTING -> FENCED
+//	activate (EXPORT) -> no fence
+//	deactivate (IMPORT) -> FENCED
+//	drop -> no fence (standalone)
+func TestImportFence(t *testing.T) {
 	skipUntilImportsSwitch(t)
 	if testing.Short() {
-		t.Skip("skipping Multigres Migrator serving-gate e2e in short mode")
+		t.Skip("skipping Multigres Migrator import-fence e2e in short mode")
 	}
 	if !utils.HasPostgreSQLBinaries() {
 		t.Skip("PostgreSQL client/server binaries not on PATH")
@@ -88,10 +86,9 @@ func TestServingGate(t *testing.T) {
 	id := createResp.GetMigration().GetId()
 
 	// As soon as a migration exists on the shard — even CREATED, before it is
-	// started — the pooler stops serving, so clients cannot change the database
+	// started — the target is fenced, so clients cannot change the database
 	// while a migration is staged against it.
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_DRAINING,
-		"a CREATED migration must hold serving (non-serving)")
+	require.NotEmpty(t, targetFence(t, setup), "a CREATED migration must fence the target")
 
 	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT})
 	require.NoError(t, err)
@@ -101,34 +98,49 @@ func TestServingGate(t *testing.T) {
 		return err == nil && resp.GetStatus().GetCaughtUp()
 	}, 60*time.Second, 500*time.Millisecond, "IMPORT must catch up")
 
-	// IMPORTING: the target must NOT serve, even once caught up.
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_DRAINING,
-		"IMPORTING target must not serve (DRAINING) even when caught up")
+	// IMPORTING: the target stays fenced, even once caught up.
+	requireTargetFence(t, setup, "FENCED", "an IMPORTING target must stay fenced even when caught up")
+	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
+		"the fence leaves the pooler serving")
 
 	// activate -> EXPORTING: the target goes live.
 	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT})
 	require.NoError(t, err)
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
-		"activate (EXPORT) must make the target serve")
+	requireTargetFence(t, setup, "", "activate (EXPORT) must lift the fence")
 
-	// deactivate -> IMPORTING: back to not serving.
+	// deactivate -> IMPORTING: fenced again.
 	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT})
 	require.NoError(t, err)
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_DRAINING,
-		"deactivate (IMPORT) must stop serving again")
+	requireTargetFence(t, setup, "FENCED", "deactivate (IMPORT) must fence the target again")
 
-	// drop -> the migration is gone, so the gate releases and the shard serves as a
-	// standalone shard. Force tears down immediately (skipping the caught-up/drain
-	// barrier) — this test only cares that the serving hold clears after the drop.
+	// drop -> the migration is gone, so the fence is lifted and the shard serves as
+	// a standalone shard. Force tears down immediately (skipping the caught-up/drain
+	// barrier) — this test only cares that the fence is gone after the drop.
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
 	require.NoError(t, err)
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
-		"after drop the shard serves again")
+	requireTargetFence(t, setup, "", "the drop must lift the fence")
+}
+
+// targetFence returns the state of the admission fence on the default
+// tablegroup, the target of every import; empty when it has none.
+func targetFence(t *testing.T, setup *shardsetup.ShardSetup) string {
+	t.Helper()
+	var state string
+	require.NoError(t, setup.ConnectPrimaryAdmin(t).QueryRow(t.Context(),
+		`SELECT coalesce(string_agg(f.state, ','), '') FROM multigres.admission_fence f
+JOIN multigres.tablegroup t USING (tablegroup_id) WHERE t.name = 'default'`).Scan(&state))
+	return state
+}
+
+// requireTargetFence checks targetFence.
+func requireTargetFence(t *testing.T, setup *shardsetup.ShardSetup, want, msg string) {
+	t.Helper()
+	require.Equal(t, want, targetFence(t, setup), msg)
 }
 
 // requireServingStatus polls the pooler's health stream until its advertised
-// serving status equals want. The serving gate reconciles on the postgres
-// monitor's tick, so allow a generous window.
+// serving status equals want. The status follows the postgres monitor's tick,
+// so allow a generous window.
 func requireServingStatus(t *testing.T, ctx context.Context, grpcPort int, want clustermetadatapb.PoolerServingStatus, msg string) {
 	t.Helper()
 	require.Eventually(t, func() bool {

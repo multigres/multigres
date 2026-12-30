@@ -32,11 +32,10 @@ import (
 
 // TestImportServesTheSourceThroughTheGateway checks what a client of the
 // gateway sees of an import: from CREATE MIGRATION the source serves every
-// statement of an open session, while the default tablegroup copies it, and
-// once the import is cancelled the default tablegroup serves again. The system
-// identifier says which PostgreSQL ran a statement. It opens no session during
-// the import: a login reads its credentials from the default tablegroup, which
-// the import keeps from serving.
+// statement of every session, opened before the import or during it, while the
+// default tablegroup, fenced, copies it, and once the import is cancelled the
+// default tablegroup serves again. The system identifier says which PostgreSQL
+// ran a statement.
 func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -104,6 +103,7 @@ func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 	require.Equal(t, "the default tablegroup already has tables", diag.Message)
 	require.Contains(t, diag.Detail, "Tables: kept.notes.")
 	require.Equal(t, defaultID, text(gw, systemID), "a refused import leaves the home")
+	require.Empty(t, targetFence(t, setup), "a refused import fences nothing")
 	_, err = admin.Exec(ctx, "DROP SCHEMA kept CASCADE")
 	require.NoError(t, err)
 
@@ -112,8 +112,10 @@ func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 	id := created.GetMigration().GetId()
 	waitForGateway()
 
-	// Two sessions, both open since before the import.
-	for name, conn := range map[string]*pgx.Conn{"used session": gw, "fresh session": fresh} {
+	require.NotEmpty(t, targetFence(t, setup), "the import fences the default tablegroup")
+
+	// Two sessions open since before the import, and one that logs in during it.
+	for name, conn := range map[string]*pgx.Conn{"used session": gw, "fresh session": fresh, "new session": login()} {
 		require.Equal(t, sourceID, text(conn, systemID), "%s: the source serves", name)
 		_, err = conn.Exec(ctx, "SET statement_timeout = '25s'")
 		require.NoError(t, err, name)
@@ -124,7 +126,7 @@ func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 		require.NoError(t, err, name)
 		require.NoError(t, tx.Commit(ctx), name)
 	}
-	require.Equal(t, "5", text(src, "SELECT count(*)::text FROM public.orders"), "writes through the gateway reach the source")
+	require.Equal(t, "6", text(src, "SELECT count(*)::text FROM public.orders"), "writes through the gateway reach the source")
 
 	// The copy runs while the source serves, and carries what the gateway
 	// writes meanwhile.
@@ -132,22 +134,20 @@ func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 		Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT,
 	})
 	require.NoError(t, err, "last_error=%s", started.GetStatus().GetLastError())
+	require.Equal(t, "FENCED", targetFence(t, setup), "the copy starts once the default tablegroup is fenced")
 	_, err = gw.Exec(ctx, "INSERT INTO orders (v) VALUES ('during the copy')")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		var n int
-		return admin.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n) == nil && n == 6
+		return admin.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n) == nil && n == 7
 	}, 60*time.Second, 250*time.Millisecond, "the default tablegroup receives every row")
 	require.Equal(t, sourceID, text(gw, systemID), "the source still serves")
+	require.Equal(t, sourceID, text(login(), systemID), "a session opened during the copy reaches the source")
 
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
 	require.NoError(t, err)
 	waitForGateway()
-	// The default tablegroup serves again when its monitor next sees that the
-	// migration is gone.
-	require.Eventually(t, func() bool {
-		var id string
-		return gw.QueryRow(ctx, systemID).Scan(&id) == nil && id == defaultID
-	}, 60*time.Second, 250*time.Millisecond, "default serves once the import is cancelled")
+	require.Empty(t, targetFence(t, setup), "cancelling lifts the fence")
+	require.Equal(t, defaultID, text(gw, systemID), "default serves once the import is cancelled")
 	require.Equal(t, defaultID, text(login(), systemID), "a new session too")
 }

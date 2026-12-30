@@ -56,9 +56,6 @@ const (
 	// HoldSuspectedDivergence means this standby's WAL is suspected to have
 	// diverged from the leader's, so it is held until a rewind repairs it.
 	HoldSuspectedDivergence
-	// HoldMigrationImport means a migration is importing into this shard, so the
-	// target must not serve a half-copied dataset.
-	HoldMigrationImport
 	// HoldPostgresRestart means postgres is being restarted, so serving is
 	// retracted until its role and WAL safety are known again.
 	HoldPostgresRestart
@@ -75,8 +72,6 @@ func (h ServingHold) String() string {
 		return "none"
 	case HoldSuspectedDivergence:
 		return "suspected-divergence"
-	case HoldMigrationImport:
-		return "migration-import"
 	case HoldPostgresRestart:
 		return "postgres-restart"
 	case HoldPlannedFailover:
@@ -92,8 +87,6 @@ func (h ServingHold) Reason() string {
 	switch h {
 	case HoldSuspectedDivergence:
 		return "this standby's WAL is suspected to have diverged and is held until a rewind repairs it"
-	case HoldMigrationImport:
-		return "a migration is importing into this shard"
 	case HoldPostgresRestart:
 		return "postgres is restarting"
 	case HoldPlannedFailover:
