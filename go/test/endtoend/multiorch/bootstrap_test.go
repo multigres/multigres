@@ -345,8 +345,8 @@ func TestBootstrapInitialization(t *testing.T) {
 		require.NoError(t, err, "Should remove pg_data directory")
 		t.Logf("Removed pg_data directory: %s", pgDataDir)
 
-		// Restart multipooler (should auto-restore from backup)
-		require.NoError(t, standbyInst.Multipooler.Start(t.Context(), t), "Should restart multipooler")
+		// Keep the restored standby alive through the remaining checks and shard cleanup.
+		require.NoError(t, standbyInst.Multipooler.Start(setup.Context(), t), "Should restart multipooler")
 		t.Logf("Restarted multipooler for %s (should auto-restore)", standbyName)
 
 		// Wait for multipooler to be ready
@@ -368,9 +368,14 @@ func TestBootstrapInitialization(t *testing.T) {
 				if !r.Status.PostgresReady {
 					return false, "postgres not running"
 				}
+				// Postgres can be ready while pgBackRest is still fetching WAL.
+				// Wait for streaming so teardown doesn't race an async archive-get.
+				if state := r.Status.GetReplicationStatus().GetWalReceiverStatus(); state != "streaming" {
+					return false, fmt.Sprintf("waiting for WAL streaming (wal_receiver=%q)", state)
+				}
 				return true, ""
 			},
-			"auto-restore should complete within timeout",
+			"restored standby should resume streaming",
 		)
 		testtiming.Record(t, "standby auto-restore", time.Since(restoreStart), utils.ScaleTimeout(autoRestoreTimeout))
 
