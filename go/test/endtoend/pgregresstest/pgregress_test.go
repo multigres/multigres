@@ -492,8 +492,10 @@ func TestPostgreSQLRegression(t *testing.T) {
 				Results: results,
 			})
 
-			if err != nil && results.TotalTests == 0 {
-				t.Fatalf("External test harness failed to execute: %v", err)
+			// RunExternalTests stops at a harness error, so the extensions after
+			// it never ran, even when earlier ones have results.
+			if err != nil {
+				t.Fatalf("External test harness stopped early: %v", err)
 			}
 		})
 	}
