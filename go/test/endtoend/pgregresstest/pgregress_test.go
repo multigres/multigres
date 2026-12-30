@@ -34,7 +34,7 @@ import (
 // multigres cluster.
 //
 // This test performs the following steps:
-// 1. Checks out PostgreSQL source code (pgbuilder.PostgresVersion) from GitHub
+// 1. Checks out PostgreSQL source code (pgbuilder.PostgresVersion()) from GitHub
 // 2. Builds PostgreSQL using ./configure and make
 // 3. Builds isolation test tools and the libpq_pipeline program (only when their suites will run)
 // 4. Prepends the built PostgreSQL bin directory to PATH

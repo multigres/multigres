@@ -70,7 +70,7 @@ type VerifyInput struct {
 	// Name is the bare test name (e.g. "boolean").
 	Name string
 	// ExpectedPath points at postgres's checked-in expected output
-	// (e.g. /tmp/multigres_pg_cache/source/postgres/src/test/regress/expected/boolean.out).
+	// (e.g. /tmp/multigres_pg_cache/source/REL_17_12/postgres/src/test/regress/expected/boolean.out).
 	ExpectedPath string
 	// ActualPath points at the output produced by this test run
 	// (e.g. <buildDir>/src/test/regress/results/boolean.out).

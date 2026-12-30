@@ -105,9 +105,8 @@ jobs:
           fi
           echo "PostgreSQL ${POSTGRES_MAJOR} image: ${image}"
           echo "MULTIGRES_POSTGRES_IMAGE=${image}" >> "$GITHUB_ENV"
-          if [ "${POSTGRES_MAJOR}" != "${POSTGRES_DEFAULT_MAJOR}" ]; then
-            echo "MULTIGRES_TEST_POSTGRES_MAJOR=${POSTGRES_MAJOR}" >> "$GITHUB_ENV"
-          fi
+          version_var="POSTGRES_${POSTGRES_MAJOR}_VERSION"
+          echo "MULTIGRES_TEST_POSTGRES_VERSION=${!version_var}" >> "$GITHUB_ENV"
 
       - name: Build and start the Multigres cluster
         run: docker compose up -d --build

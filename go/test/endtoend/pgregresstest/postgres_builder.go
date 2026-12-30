@@ -40,14 +40,6 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// Re-export pgbuilder constants so existing callers and scripts that reference
-// pgregresstest.PostgresVersion / PostgresGitRepo keep working unchanged.
-const (
-	PostgresGitRepo  = pgbuilder.PostgresGitRepo
-	PostgresVersion  = pgbuilder.PostgresVersion
-	PostgresCacheDir = pgbuilder.PostgresCacheDir
-)
-
 // PostgresBuilder wraps pgbuilder.Builder with regression/isolation-suite
 // specific helpers (run tests, parse TAP output, render reports).
 //
@@ -1558,10 +1550,9 @@ func (pb *PostgresBuilder) PrepareExpectedVariants(ctx context.Context) error {
 
 // pgMajorDir returns the directory name under testdata/ that holds patches for
 // the PostgreSQL version this test targets. Pinned to pg17 today; add a case
-// when PostgresVersion advances.
+// when another major gets its own patches.
 func pgMajorDir() string {
-	// "REL_17_12" → "pg17"
-	if strings.HasPrefix(PostgresVersion, "REL_17") {
+	if pgbuilder.PgMajorVersion() == "17" {
 		return "pg17"
 	}
 	// Unknown version: fall back to pg17 and let the test fail if patches
