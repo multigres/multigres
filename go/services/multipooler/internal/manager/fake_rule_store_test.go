@@ -27,6 +27,7 @@ import (
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
+	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
 // testBootstrapPolicy returns a minimal valid durability policy for use in tests.
@@ -53,6 +54,10 @@ func (noopSyncStandbyManager) NeedsApply(_ context.Context, _ commonconsensus.Po
 	return false, nil
 }
 
+func (noopSyncStandbyManager) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+	return nil
+}
+
 // fakeRuleStore is a test double for consensus.RuleStorer that returns a preset position
 // without hitting postgres. Both ObservePosition and UpdateRule return pos
 // (or observeErr/updateErr when set). UpdateRule records all calls in updates.
@@ -71,10 +76,15 @@ type fakeRuleStore struct {
 	updateErrAfterHook error
 	updates            []*consensus.RuleUpdateBuilder
 	inconsistentGUC    bool
-	reconcileGUCCalled bool
-	reconcileGUCErr    error
-	clearSyncCalled    bool
-	clearSyncErr       error
+
+	stuckProposalHasQuorum    bool
+	checkProposalDurableCalls int
+	decideStuckProposalCalled bool
+	decideStuckProposalErr    error
+	reconcileGUCCalled        bool
+	reconcileGUCErr           error
+	clearSyncCalled           bool
+	clearSyncErr              error
 }
 
 func (f *fakeRuleStore) observePositionCallCount() int {
@@ -172,6 +182,33 @@ func (f *fakeRuleStore) ReconcileGUC(_ context.Context, _ bool) error {
 	defer f.mu.Unlock()
 	f.reconcileGUCCalled = true
 	return f.reconcileGUCErr
+}
+
+func (f *fakeRuleStore) CheckProposalDurable(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkProposalDurableCalls++
+	if !f.stuckProposalHasQuorum {
+		return errors.New("no quorum holds the proposal")
+	}
+	return nil
+}
+
+func (f *fakeRuleStore) CheckFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
+	return nil
+}
+
+func (f *fakeRuleStore) DecideStuckProposal(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.decideStuckProposalCalled = true
+	if f.decideStuckProposalErr != nil {
+		return f.decideStuckProposalErr
+	}
+	if proposal := f.pos.GetPosition().GetProposal(); proposal != nil {
+		f.pos = &clustermetadatapb.PoolerPosition{Position: &clustermetadatapb.RulePosition{Decision: proposal}}
+	}
+	return nil
 }
 
 func (f *fakeRuleStore) ClearSyncStandby(_ context.Context) error {
