@@ -774,7 +774,7 @@ func TestCatalogDeclaration_BreakingChangesAreListed(t *testing.T) {
 			c := s.createDB(t, ctx, "have", from.stmts...)
 			have := introspectCatalog(t, ctx, c)
 			if from.name == "ever_declared" {
-				assert.Empty(t, notIn(have, declared),
+				assert.Empty(t, missingFrom(have, declared),
 					"pg_catalog_declared.sql declares what %s does not have; add each to that file, as the declaration writes it", catalogEverDeclaredPath)
 			}
 
@@ -806,10 +806,10 @@ func TestCatalogDeclaration_BreakingChangesAreListed(t *testing.T) {
 	}
 }
 
-// notIn returns what want has that have lacks, by name: tables, columns,
+// missingFrom returns what want has that have lacks, by name: tables, columns,
 // views, functions, composite types and attributes, sorted. It does not
 // compare what both have.
-func notIn(have, want *schemadiff.Schema) []string {
+func missingFrom(have, want *schemadiff.Schema) []string {
 	var missing []string
 	for name, table := range want.Tables {
 		h, ok := have.Tables[name]
