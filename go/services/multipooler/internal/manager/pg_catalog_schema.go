@@ -150,6 +150,24 @@ WHERE f.operation_id = o.operation_id AND o.state IN ('` + opStateDone + `', '` 
 		},
 		change: catalogInvalidatesPlans,
 	},
+	{
+		// Format 4 adds catalog_state.home_tablegroup_id, the database's home
+		// tablegroup (home_tablegroup.go). The convergence would add the
+		// column by itself; the format is what keeps it. Without it, a binary
+		// from before the column that becomes the primary, as in a rollback
+		// or a failover during a roll, converges the catalog to its own
+		// declaration and drops the column, and the home an import had set
+		// reads as the default tablegroup once a newer binary is the primary
+		// again. At a format newer than it knows, that binary leaves the
+		// catalog alone. The convergence adds the column's foreign key. On a
+		// fresh shard catalog_state does not exist yet and the statement is a
+		// no-op. A NULL home is the default tablegroup, which is what every
+		// snapshot said before, so no version advances.
+		version: 4,
+		statements: []string{
+			`ALTER TABLE IF EXISTS multigres.catalog_state ADD COLUMN IF NOT EXISTS home_tablegroup_id bigint`,
+		},
+	},
 	// multigres.routing_rule is no longer declared, but no migration drops
 	// it: binaries from before routing rules were removed read it to load the
 	// catalog, so a catalog without it would leave them unable to serve as
