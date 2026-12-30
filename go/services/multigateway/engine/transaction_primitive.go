@@ -59,7 +59,10 @@ type TransactionPrimitive struct {
 	// Query is the original Query string for this statement.
 	Query string
 
-	// TableGroup is the target tablegroup (used for COMMIT/ROLLBACK routing).
+	// TableGroup is the tablegroup of the statements that reach a backend
+	// outside the session's running transaction: the home tablegroup, and for
+	// PREPARE TRANSACTION, COMMIT PREPARED and ROLLBACK PREPARED the default
+	// tablegroup (see planTransactionStmt).
 	TableGroup string
 
 	// metrics records transaction duration and count. Nil-safe: if nil,
@@ -507,6 +510,20 @@ func (t *TransactionPrimitive) executePrepareTransaction(
 	callback func(context.Context, *sqltypes.Result) error,
 ) error {
 	state.PendingBeginQuery = ""
+
+	// COMMIT PREPARED and ROLLBACK PREPARED name nothing that says where the
+	// prepared transaction is, and may come from another session, so they are
+	// always sent to t.TableGroup, the default tablegroup (see
+	// planTransactionStmt). A transaction prepared anywhere else could not be
+	// concluded through the gateway and would hold its locks, so it is
+	// refused. A PREPARE TRANSACTION that fails ends the transaction as a
+	// rollback, in PostgreSQL and here.
+	if txn := state.TransactionShard(); txn != nil && txn.GetTableGroup() != t.TableGroup {
+		t.rollbackPrepareTransactionState(ctx, exec, conn, state)
+		return mterrors.NewFeatureNotSupported(fmt.Sprintf(
+			"PREPARE TRANSACTION is not supported in a transaction on tablegroup %q: a prepared transaction is committed or rolled back on the %q tablegroup, so only a transaction that runs there can be prepared",
+			txn.GetTableGroup(), t.TableGroup))
+	}
 
 	var preparedResult *sqltypes.Result
 	err := exec.StreamExecute(ctx, conn, t.TableGroup, constants.DefaultShard, t.Query, nil, state, info, false,

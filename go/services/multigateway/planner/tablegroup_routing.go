@@ -280,9 +280,10 @@ func onlyShardOf(group *shardingcatalog.TableGroup, table *ast.RangeVar) (routeT
 //   - SET, RESET and SHOW are answered by the gateway, or sent to the home
 //     tablegroup;
 //   - transaction control runs on the reserved connections the transaction
-//     holds, and what reaches a backend outside one (a savepoint that opens a
-//     deferred transaction, PREPARE TRANSACTION and its conclusion) goes to
-//     the home tablegroup;
+//     holds, and a savepoint that opens a deferred transaction goes to the
+//     home tablegroup. COMMIT PREPARED and ROLLBACK PREPARED go to the
+//     default tablegroup, the only one a transaction can be prepared on (see
+//     planTransactionStmt);
 //   - DISCARD, DEALLOCATE and CLOSE act on session state, which lives on the
 //     home tablegroup;
 //   - LISTEN and UNLISTEN are served by the gateway, and NOTIFY goes to the

@@ -546,10 +546,12 @@ func TestPlan_FollowsTheHomeTablegroup(t *testing.T) {
 		{"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "billing"},
 		{"SHOW work_mem", "billing"},
 		{"SAVEPOINT s", "billing"},
-		{"PREPARE TRANSACTION 'gid'", "billing"},
-		{"COMMIT PREPARED 'gid'", "billing"},
 		// Placed tables stay where they are placed, the catalog's own tables
-		// on default, and NOTIFY where the gateway listens.
+		// on default, NOTIFY where the gateway listens, and prepared
+		// transactions where they are concluded.
+		{"PREPARE TRANSACTION 'gid'", "default"},
+		{"COMMIT PREPARED 'gid'", "default"},
+		{"ROLLBACK PREPARED 'gid'", "default"},
 		{"SELECT * FROM settings", "default"},
 		{"SELECT * FROM orders", "legacy"},
 		{"SELECT * FROM multigres.tablegroup", "default"},
