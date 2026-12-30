@@ -18,18 +18,6 @@
 -- declaration: no change to them is breaking. Statements come in dependency
 -- order, as in the declaration.
 
--- The catalog's format (catalogMigrations), the versions of the routing
--- snapshot (routing_snapshot.go), and definition_hash: the
--- catalogDefinitionHash of the binary that last completed a full ensure,
--- NULL until one has.
-CREATE TABLE multigres.catalog_state (
-	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-	format_version  integer NOT NULL,
-	routing_version bigint  NOT NULL DEFAULT 0,
-	plan_epoch      bigint  NOT NULL DEFAULT 1,
-	definition_hash text
-);
-
 -- A tablegroup is sharded exactly when it has more than one shard; that is
 -- derived from shard rows, never stored.
 CREATE TABLE multigres.tablegroup (
@@ -37,6 +25,22 @@ CREATE TABLE multigres.tablegroup (
 	name          text NOT NULL UNIQUE,
 	state         text NOT NULL CHECK (state IN ('creating', 'active', 'dropping')),
 	created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- The catalog's format (catalogMigrations), the versions of the routing
+-- snapshot (routing_snapshot.go), and definition_hash: the
+-- catalogDefinitionHash of the binary that last completed a full ensure,
+-- NULL until one has. home_tablegroup_id is the database's home tablegroup
+-- (home_tablegroup.go): the one that serves a statement that names no table,
+-- and every table the catalog does not place. NULL is the default tablegroup.
+CREATE TABLE multigres.catalog_state (
+	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+	format_version  integer NOT NULL,
+	routing_version bigint  NOT NULL DEFAULT 0,
+	plan_epoch      bigint  NOT NULL DEFAULT 1,
+	definition_hash text,
+	home_tablegroup_id bigint CONSTRAINT catalog_state_home_tablegroup_id_fkey
+		REFERENCES multigres.tablegroup (tablegroup_id)
 );
 
 -- range_start NULL = start of keyspace; range_end NULL = end (exclusive).

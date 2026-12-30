@@ -402,7 +402,7 @@ starts.
 3. **Look up** each table in one catalog snapshot, read once for the
    statement. A table in the `multigres` schema belongs to `default`, where
    the catalog lives. A table the catalog doesn't place belongs to the
-   catalog's **home tablegroup**, which is `default`.
+   catalog's **home tablegroup**.
 4. **Route:**
 
    | The statement names                               | It goes to                |
@@ -419,8 +419,21 @@ The catalog snapshot, not the planner, says where things go
 (`go/common/shardingcatalog`): `Home` is the home tablegroup, `TableGroupOf`
 is the tablegroup that serves a table, and `SingleDestination` is true when
 every statement goes to the home tablegroup whatever it names, so the gateway
-skips the lookup. The home tablegroup is `default` everywhere below; `Home` is
-the one place that says so.
+skips the lookup.
+
+The home tablegroup is a catalog value,
+`multigres.catalog_state.home_tablegroup_id`, which the snapshot carries. NULL
+is `default`. It is always an active tablegroup with exactly one active shard:
+every catalog write checks that, so no write commits a home that is not, and a
+tablegroup cannot be dropped while it is the home. An import moves the home to
+its foreign tablegroup while it runs, so that everything no table places
+reaches the external database, and back to `default` at the cutover
+(`setHomeTableGroupTx` on the catalog primary). Moving it advances
+`plan_epoch`, since every cached plan that routed by the home is stale. The
+column came with catalog format 4, so a binary from before it that becomes the
+primary leaves the catalog alone and the home survives a rollback. Logins
+and catalog reads go to `default` wherever the home is. The home tablegroup is
+`default` everywhere below.
 
 The same rule applies on every path that reaches a shard: a simple query;
 Parse (inside a transaction, where it is sent to a backend at once), Describe

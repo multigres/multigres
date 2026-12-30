@@ -128,6 +128,10 @@ func (f *fakeCatalogTx) QueryArgs(_ context.Context, sql string, args ...any) (*
 	if r, ok := f.results[sql]; ok {
 		return r, nil
 	}
+	if sql == snapshotHomeQuery {
+		// The default tablegroup is the home unless a test says otherwise.
+		return mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{0}}), nil
+	}
 	return mock.MakeQueryResult(nil, nil), nil
 }
 
@@ -141,7 +145,7 @@ func (f *fakeCatalogTx) writes() []fakeCatalogCall {
 		switch c.sql {
 		case selectTablegroupsSQL, selectShardsSQL, selectOperationSQL, selectFencesSQL, selectFenceAcksSQL, selectShardPrimariesSQL,
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery, snapshotShardIndicesQuery,
-			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery:
+			snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, snapshotHomeQuery:
 			continue
 		}
 		out = append(out, c)

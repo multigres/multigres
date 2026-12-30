@@ -95,6 +95,13 @@ const catalogFormat1SQL = "DROP TABLE IF EXISTS multigres.shard, multigres.table
 // it, or has no catalog_state (legacy).
 const catalogFormat3SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ALTER COLUMN plan_epoch SET DEFAULT 1"
 
+// catalogFormat4SQL is the statement of catalog format 4, which a full ensure
+// runs before the convergence on every catalog older than format 4: it adds
+// the home tablegroup column, whose foreign key the convergence then adds. It
+// changes nothing on a catalog that already has the column, or has no
+// catalog_state (legacy).
+const catalogFormat4SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ADD COLUMN IF NOT EXISTS home_tablegroup_id bigint"
+
 // catalogEverDeclaredPath is a script, in the declaration's format, of
 // everything the declaration has declared since pr1807: see the top of the
 // file, and TestCatalogDeclaration_BreakingChangesAreListed.
@@ -518,11 +525,12 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 // nothing against the declaration, so that a second convergence has nothing
 // to do. Legacy first runs format 1, which a diff cannot do for it
 // (TestCatalogHistory_LegacyNeedsAMigration), and loses its seed rows with
-// the tables format 1 drops; every snapshot runs format 3, as the ensure does
-// before the convergence. pr1777 then, and pr1807, the last shape
-// catalogTables created, and current already have everything, so switching
-// the ensure from catalogTables to the convergence changes nothing on an
-// up-to-date catalog. A snapshot that has routing_rule keeps it: the
+// the tables format 1 drops; every snapshot runs formats 3 and 4, as the
+// ensure does before the convergence. pr1777 then, and pr1807, the last shape
+// catalogTables created, lack only the foreign key of the home tablegroup
+// column format 4 adds, and current already has everything, so the
+// convergence changes nothing on an up-to-date catalog. A snapshot that has
+// routing_rule keeps it: the
 // declaration no longer has it, and no migration drops it, since binaries
 // from before routing rules were removed read it.
 func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
@@ -537,10 +545,15 @@ func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 			if snap.name == "legacy" {
 				stmts = append(stmts, catalogFormat1SQL)
 			}
-			stmts = append(stmts, catalogFormat3SQL)
+			stmts = append(stmts, catalogFormat3SQL, catalogFormat4SQL)
 			c := s.createDB(t, ctx, "have", stmts...)
 			applied := convergeCatalog(t, ctx, c)
-			if snap.name == "pr1777" || snap.name == "pr1807" || snap.name == "current" {
+			switch snap.name {
+			case "pr1777", "pr1807":
+				assert.Equal(t, []string{
+					"ALTER TABLE catalog_state ADD CONSTRAINT catalog_state_home_tablegroup_id_fkey FOREIGN KEY (home_tablegroup_id) REFERENCES tablegroup(tablegroup_id)",
+				}, changeSQL(applied))
+			case "current":
 				assert.Empty(t, changeSQL(applied))
 			}
 			if snap.name != "legacy" {
@@ -727,7 +740,7 @@ func TestCatalogDeclaration_ScratchDependsOnNothingLive(t *testing.T) {
 // legacy is left out: format 1 drops its tables before any convergence
 // (TestCatalogHistory_LegacyNeedsAMigration).
 //
-// A frozen snapshot is seeded and has run format 3, as in
+// A frozen snapshot is seeded and has run formats 3 and 4, as in
 // TestCatalogDeclaration_ConvergesEveryCatalog, so its convergence must also
 // apply over the seed rows. The ever_declared catalog is empty, since
 // today's seed need not fit the columns it keeps. It closes the gap the
@@ -758,7 +771,7 @@ func TestCatalogDeclaration_BreakingChangesAreListed(t *testing.T) {
 	}
 	var catalogs []catalog
 	for _, snap := range all[1 : len(all)-1] { // without legacy and current
-		catalogs = append(catalogs, catalog{snap.name, slices.Concat(snap.tables, snap.seed, []string{catalogFormat3SQL})})
+		catalogs = append(catalogs, catalog{snap.name, slices.Concat(snap.tables, snap.seed, []string{catalogFormat3SQL, catalogFormat4SQL})})
 	}
 	catalogs = append(catalogs, catalog{"ever_declared", ever})
 	for name := range catalogBreakingChanges {

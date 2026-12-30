@@ -145,6 +145,8 @@ type Fence struct {
 //     an active tablegroup has no active shards;
 //   - the default tablegroup is missing, not active, or has any active shard
 //     other than the single shard 0-inf;
+//   - the home tablegroup does not exist, is not active, or does not have
+//     exactly one active shard;
 //   - a table has more than one active primary shard key;
 //   - a fence's id is repeated, a reference does not resolve, its shard is not
 //     in its tablegroup, its state is unknown, or two fences have the same
@@ -192,10 +194,16 @@ func New(pb *shardingcatalogpb.Snapshot) (*Snapshot, error) {
 		return nil, err
 	}
 
-	// The home tablegroup is the default one. This is the one place that says
-	// so: every reader takes it from Home.
+	// This is the one place that decides the home tablegroup: every reader
+	// takes it from Home. A home other than the tablegroup that hosts the
+	// catalog makes two destinations, since the catalog's own tables stay
+	// where they are.
 	s.catalog = s.tableGroupsByName[constants.DefaultTableGroup]
-	s.home = s.catalog
+	home, err := s.resolveHome(pb.GetHomeTablegroupId())
+	if err != nil {
+		return nil, err
+	}
+	s.home = home
 	s.singleDestination = s.home == s.catalog
 
 	tablesByID := make(map[int64]*Table, len(pb.GetTables()))
@@ -414,6 +422,28 @@ func (s *Snapshot) validateDefault() error {
 	return nil
 }
 
+// resolveHome returns the home tablegroup the snapshot names by catalog id,
+// where 0 is the default tablegroup. Every statement sent to the home goes to
+// one shard, so the home must be active and have exactly one active shard.
+// It runs after validateDefault, which has checked that of the default
+// tablegroup.
+func (s *Snapshot) resolveHome(id int64) (*TableGroup, error) {
+	if id == 0 {
+		return s.catalog, nil
+	}
+	g, ok := s.tableGroupsByID[id]
+	if !ok {
+		return nil, mterrors.NewInvalidShardingCatalogSnapshot("the home tablegroup %d does not exist", id)
+	}
+	if g.state != shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE {
+		return nil, mterrors.NewInvalidShardingCatalogSnapshot("the home tablegroup %q is %s, not active", g.name, g.state)
+	}
+	if len(g.activeShards) != 1 {
+		return nil, mterrors.NewInvalidShardingCatalogSnapshot("the home tablegroup %q has %d active shards, not exactly one", g.name, len(g.activeShards))
+	}
+	return g, nil
+}
+
 // RoutingVersion is the catalog's routing_version when the snapshot was read.
 func (s *Snapshot) RoutingVersion() int64 { return s.routingVersion }
 
@@ -466,7 +496,9 @@ func (s *Snapshot) HasTablesInSchema(schema string) bool {
 
 // Home returns the home tablegroup: the one that serves every statement
 // nothing sends elsewhere, which is a statement that names no table, and a
-// table the catalog does not place. It is the default tablegroup.
+// table the catalog does not place. It is the tablegroup the catalog names as
+// the home (Snapshot.home_tablegroup_id), which is the default tablegroup
+// when it names none. It is active and has exactly one active shard.
 func (s *Snapshot) Home() *TableGroup { return s.home }
 
 // TableGroupOf returns the tablegroup that serves the table with the given

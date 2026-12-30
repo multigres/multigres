@@ -81,6 +81,30 @@ func requireFeatureNotSupported(t *testing.T, err error, msg string) {
 	assert.Contains(t, pgErr.Message, msg)
 }
 
+// connectGateway logs in to the setup's gateway as the test user, on a
+// connection whose statements use mode by default and which is closed when
+// the test ends.
+func connectGateway(t *testing.T, s *ShardSetup, mode pgx.QueryExecMode) *pgx.Conn {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(GetTestUserDSN("localhost", s.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5"))
+	require.NoError(t, err)
+	cfg.DefaultQueryExecMode = mode
+	conn, err := pgx.ConnectConfig(t.Context(), cfg)
+	require.NoError(t, err, "log in through the gateway")
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+// servedBy runs query on conn and returns the one text value it selects,
+// which in these tests names the shard that served it.
+func servedBy(t *testing.T, conn *pgx.Conn, query string, args ...any) string {
+	t.Helper()
+	qctx := utils.WithTimeout(t, 30*time.Second)
+	var where string
+	require.NoError(t, conn.QueryRow(qctx, query, args...).Scan(&where), query)
+	return where
+}
+
 // TestGatewayRoutesStatementsBetweenTablegroups runs statements through the
 // gateway against three tablegroups: default, a second managed unsharded
 // tablegroup, and a foreign tablegroup served from an external PostgreSQL.
@@ -162,20 +186,7 @@ func TestGatewayRoutesStatementsBetweenTablegroups(t *testing.T) {
 
 	connect := func(t *testing.T, mode pgx.QueryExecMode) *pgx.Conn {
 		t.Helper()
-		cfg, err := pgx.ParseConfig(GetTestUserDSN("localhost", s.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5"))
-		require.NoError(t, err)
-		cfg.DefaultQueryExecMode = mode
-		conn, err := pgx.ConnectConfig(ctx, cfg)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close(context.Background()) })
-		return conn
-	}
-	servedBy := func(t *testing.T, conn *pgx.Conn, query string, args ...any) string {
-		t.Helper()
-		qctx := utils.WithTimeout(t, 30*time.Second)
-		var where string
-		require.NoError(t, conn.QueryRow(qctx, query, args...).Scan(&where), query)
-		return where
+		return connectGateway(t, s, mode)
 	}
 
 	// Before any table is placed, every statement is served by default.

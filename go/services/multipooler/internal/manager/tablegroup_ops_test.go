@@ -84,6 +84,14 @@ func newTableGroupTestEnv(t *testing.T, tableGroup, shard string) *tableGroupTes
 		shutdownCtx:  t.Context(),
 	}
 	env.pm.stateManager.pgMode = pgmode.Primary
+	// Every snapshot read ends with the home tablegroup, and every drop checks
+	// that its tablegroup is not the home. Here the home is the default
+	// tablegroup. Neither read is recorded in env.queries; a test about the
+	// home answers them itself first (expectHome, expectIsHome).
+	env.qs.AddQueryPattern("^"+regexp.QuoteMeta(snapshotHomeQuery)+"$",
+		mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{int64(0)}}))
+	env.qs.AddQueryPattern("^"+regexp.QuoteMeta(selectIsHomeTableGroupSQL)+"$",
+		mock.MakeQueryResult([]string{"?column?"}, nil))
 	return env
 }
 
@@ -155,6 +163,13 @@ func (env *tableGroupTestEnv) expectLock() {
 // expectAdvance registers the routing_version increment, returning version.
 func (env *tableGroupTestEnv) expectAdvance(version int64) {
 	env.expect("UPDATE multigres.catalog_state SET routing_version", []string{"routing_version", "plan_epoch"}, [][]any{{version, int64(0)}})
+}
+
+// expectAdvanceBoth registers the increment of routing_version and plan_epoch
+// together, returning the versions 5 and 3.
+func (env *tableGroupTestEnv) expectAdvanceBoth() {
+	env.expect("SET routing_version = routing_version \\+ 1, plan_epoch = plan_epoch \\+ 1",
+		[]string{"routing_version", "plan_epoch"}, [][]any{{int64(5), int64(3)}})
 }
 
 // expectCommit registers COMMIT, so it shows in env.queries.
