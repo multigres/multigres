@@ -15,7 +15,6 @@
 package migrator
 
 import (
-	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -28,15 +27,13 @@ import (
 	"github.com/multigres/multigres/go/test/utils"
 )
 
-// TestGracefulDropOfImportingMigration is the IMPORT-direction counterpart to
-// TestGracefulDropOfActivatedMigrationRestoresServing: a graceful (non-force) drop
-// of a caught-up but not-yet-activated (IMPORTING) migration must run the IMPORT
-// drain barrier — quiesce the source, wait the source slot confirmed, advance the
-// target's sequences — then tear down the IMPORT-side objects (the target
-// subscription and the source publication) and restore serving. The existing drop
-// tests drain and tear down the EXPORT side; this drives the symmetric IMPORT path.
-func TestGracefulDropOfImportingMigration(t *testing.T) {
-	skipUntilImportsSwitch(t)
+// TestDropOfImportingMigration covers DROP MIGRATION of an import that is not
+// on its target: before the first switch, and after a switch to the target
+// and back. A graceful drop would complete the import, which only an import
+// on its target can do, so it is refused; DROP ... FORCE cancels the import.
+// The cancellation ends the import's operation failed, lifts its fences,
+// tears down the import link, and leaves the source the home, with the tables.
+func TestDropOfImportingMigration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator drop e2e in short mode")
 	}
@@ -45,7 +42,10 @@ func TestGracefulDropOfImportingMigration(t *testing.T) {
 	}
 	ctx := t.Context()
 
-	setup, cleanup := shardsetup.NewIsolated(t, shardsetup.WithMultipoolerCount(2))
+	setup, cleanup := shardsetup.NewIsolated(t,
+		shardsetup.WithMultipoolerCount(2),
+		shardsetup.WithMultipoolerExtraArgs("--enable-slot-based-replication=true"),
+	)
 	defer cleanup()
 	primary := setup.GetPrimary(t)
 	shardsetup.WaitForManagerReady(t, primary.Multipooler)
@@ -57,53 +57,67 @@ func TestGracefulDropOfImportingMigration(t *testing.T) {
 
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
+	srcTG := createTestSource(t, ctx, setup, mt, sourceDSN(srcPort))
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
 			Target:           importTarget(targetDB),
-			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			SourceTablegroup: srcTG,
 			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)
 	id := createResp.GetMigration().GetId()
 
-	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT})
-	require.NoError(t, err)
+	setDirection := func(dir migratorpb.MigrationDirection) {
+		t.Helper()
+		_, err := mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: dir})
+		require.NoError(t, err)
+	}
+	requireGracefulRefused := func(msg string) {
+		t.Helper()
+		_, err := mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id)})
+		require.Error(t, err, msg)
+		require.Contains(t, err.Error(), "has not switched to its target", msg)
+		_, err = mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
+		require.NoError(t, err, "a refused drop keeps the migration")
+	}
+
+	setDirection(migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT)
 	require.Eventually(t, func() bool {
 		resp, err := mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
 		return err == nil && resp.GetStatus().GetCaughtUp()
 	}, 60*time.Second, 500*time.Millisecond, "IMPORT must catch up")
+	requireGracefulRefused("before the switch")
 
-	// An IMPORTING migration fences its target, whose pooler keeps serving.
-	requireTargetFence(t, setup, "FENCED", "an IMPORTING target must be fenced")
+	setDirection(migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT)
+	setDirection(migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT)
+	require.Eventually(t, func() bool {
+		resp, err := mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
+		return err == nil && resp.GetStatus().GetCaughtUp()
+	}, 60*time.Second, 500*time.Millisecond, "IMPORT must catch up after the switch back")
+	requireGracefulRefused("after the switch back")
+	requireTargetFence(t, setup, "FENCED", "an IMPORTING target is fenced")
 
-	// Graceful (non-force) drop: this drains the IMPORT link to lag zero (source
-	// read-only, source slot confirmed, target sequences advanced) and tears down
-	// the IMPORT-side objects. Bound it so a regression fails as a timeout.
-	dropCtx, dropCancel := context.WithTimeout(ctx, 45*time.Second)
-	defer dropCancel()
-	_, err = mt.DropMigration(dropCtx, &migratorpb.DropMigrationRequest{Ref: idRef(id)})
-	require.NoError(t, err, "graceful drop of a caught-up IMPORTING migration must complete")
+	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
+	require.NoError(t, err, "DROP ... FORCE cancels the import")
 
-	// The migration is gone and its fence is lifted.
 	_, err = mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
 	require.Error(t, err, "the dropped migration must no longer resolve")
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
-		"after a graceful drop the shard serves")
-	requireTargetFence(t, setup, "", "a graceful drop must lift the fence")
+	admin := setup.ConnectPrimaryAdmin(t)
+	var failed, fences int
+	require.NoError(t, admin.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state = 'failed') FROM multigres.operation WHERE kind = 'import'`).Scan(&failed))
+	require.Equal(t, 1, failed, "the import's operation ends failed")
+	require.NoError(t, admin.QueryRow(ctx, `SELECT count(*) FROM multigres.admission_fence`).Scan(&fences))
+	require.Zero(t, fences, "a cancelled import leaves no fence")
+	require.Equal(t, srcTG, homeTableGroup(t, ctx, admin), "the source stays the home")
+	require.Contains(t, tablegroupMembers(t, ctx, admin, srcTG), "public.orders", "the tables stay in the source")
+	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING, "the shard serves")
 
-	// Correct IMPORT-direction teardown on the surviving (target) side: the target
-	// subscription is dropped. The source side is intentionally left quiesced — the
-	// drain set the old database read-only and the drop does not un-quiesce it (the
-	// migration has cut over to Multigres; writes must not resume on the abandoned
-	// source), so the source-side publication teardown is best-effort and may remain.
 	tc := targetConn(t, ctx, primary, targetDB)
 	defer tc.Close()
 	require.Eventually(t, func() bool {
-		subs := scalarInt(t, ctx, tc,
-			"SELECT count(*) FROM pg_subscription WHERE subname = 'mt_sub_"+strconv.FormatInt(id, 10)+"'")
-		t.Logf("after import drop: target subscriptions=%d", subs)
-		return subs == 0
-	}, 30*time.Second, 500*time.Millisecond, "IMPORT target subscription must be torn down")
+		return scalarInt(t, ctx, tc,
+			"SELECT count(*) FROM pg_subscription WHERE subname = 'mt_sub_"+strconv.FormatInt(id, 10)+"'") == 0
+	}, 30*time.Second, 500*time.Millisecond, "the import link is torn down")
 }

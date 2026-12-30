@@ -91,8 +91,8 @@ func routingVersion(t *testing.T, ctx context.Context, admin *pgx.Conn) int64 {
 
 // TestImportCatalogOperation checks the catalog side of an import: the
 // migration and its import operation are created together, and the tables
-// stay members of the source; an import is refused what it cannot do yet,
-// and tables that no longer match the external database; DROP ... FORCE
+// stay members of the source; a graceful drop before the switch is refused,
+// and so are tables that no longer match the external database; DROP ... FORCE
 // cancels the operation with the migration, moves no table and leaves the
 // source the home, from where it can be imported again; and the source is
 // dropped only after ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES deregisters
@@ -191,11 +191,7 @@ func TestImportCatalogOperation(t *testing.T) {
 		FROM multigres.migration_tables WHERE migration_id = $1`, mig.GetId()).Scan(&listed))
 	require.ElementsMatch(t, keys(members), listed, "the migration stores the source's tables")
 
-	// An import does not switch or complete yet.
-	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{
-		Ref: nameRef("v2_in"), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT,
-	})
-	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	// An import completes only once it has switched to its target.
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: nameRef("v2_in")})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	require.Equal(t, "preparing", readImportCatalog(t, ctx, admin, opID).state, "a refused drop keeps the operation")

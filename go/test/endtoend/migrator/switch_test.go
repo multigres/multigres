@@ -33,7 +33,6 @@ import (
 // no-op (self-guarding, not an error — "if the current direction is already
 // correct, it is a no-op").
 func TestActivateDeactivateMigration(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator switch e2e in short mode")
 	}

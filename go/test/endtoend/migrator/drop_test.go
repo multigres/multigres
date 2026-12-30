@@ -41,7 +41,6 @@ import (
 // restores serving, and tears down the EXPORT-side objects (proving it took the
 // correct, export, direction rather than the import one).
 func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator drop e2e in short mode")
 	}
@@ -71,6 +70,14 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
 		"activate (EXPORT) must make the target serve")
 
+	// The switch detached the import's subscription from its slot on the
+	// source and dropped it; the slot is dropped once the reverse link is up.
+	sc := dialSource(t, ctx, srcPort)
+	require.Eventually(t, func() bool {
+		return scalarInt(t, ctx, sc, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'mt_sub_"+strconv.FormatInt(id, 10)+"'") == 0
+	}, 30*time.Second, 500*time.Millisecond, "the import's slot on the source must be dropped")
+	_ = sc.Close()
+
 	// Graceful (non-force) drop of the activated (EXPORTING) migration. Before the
 	// fix this hung on the wrong (import) drain and never returned; bound it so a
 	// regression fails as a timeout rather than hanging the whole suite.
@@ -79,9 +86,18 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 	_, err := mt.DropMigration(dropCtx, &migratorpb.DropMigrationRequest{Ref: idRef(id)})
 	require.NoError(t, err, "graceful drop of an EXPORTING migration must complete, not hang on the wrong drain")
 
-	// The migration is gone.
+	// The migration is gone, and the import is complete: its operation is
+	// done, its fences are gone, and default is the home.
 	_, err = mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
 	require.Error(t, err, "the dropped migration must no longer resolve")
+	admin := setup.ConnectPrimaryAdmin(t)
+	var done, fences int
+	require.NoError(t, admin.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state = 'done') FROM multigres.operation WHERE kind = 'import'`).Scan(&done))
+	require.Equal(t, 1, done, "the import's operation ends done")
+	require.NoError(t, admin.QueryRow(ctx, `SELECT count(*) FROM multigres.admission_fence`).Scan(&fences))
+	require.Zero(t, fences, "a completed import leaves no fence")
+	require.Equal(t, "default", homeTableGroup(t, ctx, admin))
+	require.Contains(t, tablegroupMembers(t, ctx, admin, "default"), "public.orders", "the tables stay in default")
 
 	// The shard serves.
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
@@ -108,7 +124,6 @@ func TestGracefulDropOfActivatedMigrationRestoresServing(t *testing.T) {
 // streaming state so the shard keeps serving, and a later drop — once the link
 // recovers — completes normally.
 func TestGracefulDropDrainFailurePreservesServing(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator drop e2e in short mode")
 	}
