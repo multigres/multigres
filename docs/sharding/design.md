@@ -439,8 +439,14 @@ statements that act on it name no table and go to the home with it: `SET`,
 `RESET` and `SHOW` when they reach a backend, `CLOSE`, `DISCARD`,
 `DEALLOCATE`, and a savepoint that opens a deferred transaction. What stays on
 `default` wherever the home is: logins, catalog reads, tablegroup and
-migration DDL, and `NOTIFY`, since the gateway listens there. The home
-tablegroup is `default` everywhere below.
+migration DDL, and `NOTIFY`, since the gateway listens there.
+
+Prepared transactions are on `default` only. `COMMIT PREPARED` and `ROLLBACK
+PREPARED` name nothing that says where the transaction is, and may come from
+another session, so they always go to `default`; `PREPARE TRANSACTION` in a
+transaction that runs on any other tablegroup is refused with SQLSTATE
+`0A000` and rolls the transaction back. The home tablegroup is `default`
+everywhere below.
 
 The same rule applies on every path that reaches a shard: a simple query;
 Parse (inside a transaction, where it is sent to a backend at once), Describe
