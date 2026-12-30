@@ -208,7 +208,7 @@ func addCatalogMigrationEnsure(m *mock.QueryService, fkErr error) {
 	}
 	m.AddQueryPatternOnce(exactPattern(migration.AddConnectionForeignKeySQL), mock.MakeQueryResult(nil, nil))
 	m.AddQueryPatternOnce(regexp.QuoteMeta(migration.CreateStatMigrationViewSQL), mock.MakeQueryResult(nil, nil))
-	m.AddQueryPatternOnce(regexp.QuoteMeta(migration.GrantStatMigrationSQL), mock.MakeQueryResult(nil, nil))
+	m.AddQueryPatternOnce(regexp.QuoteMeta(migration.RevokeStatMigrationSQL), mock.MakeQueryResult(nil, nil))
 }
 
 // catalogDefinitionReadPattern matches the read ensureCatalogShard's fast path
@@ -547,7 +547,7 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 			assert.Greater(t, view, fkey, "stat_migration must be created after the foreign key: %v", queries)
 			// The definition hash is recorded last, once everything it covers
 			// is in place.
-			assert.Contains(t, queries[len(queries)-2], migration.GrantStatMigrationSQL)
+			assert.Contains(t, queries[len(queries)-2], migration.RevokeStatMigrationSQL)
 			assert.Equal(t, recordCatalogDefinitionSQL, queries[len(queries)-1])
 		})
 	}
@@ -620,7 +620,7 @@ func TestEnsureSidecarSchemas_ProbeGrantFailureDoesNotBlock(t *testing.T) {
 
 	require.NoError(t, pm.ensureSidecarSchemas(context.Background(), nil))
 	require.NoError(t, mockQueryService.ExpectationsWereMet(), "the grant should have been attempted")
-	assert.True(t, slices.ContainsFunc(queries, func(q string) bool { return strings.Contains(q, migration.GrantStatMigrationSQL) }),
+	assert.True(t, slices.ContainsFunc(queries, func(q string) bool { return strings.Contains(q, migration.RevokeStatMigrationSQL) }),
 		"the catalog ensure should run after a failed grant")
 }
 

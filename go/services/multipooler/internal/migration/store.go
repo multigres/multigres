@@ -102,6 +102,7 @@ func (s *Store) EnsureSchemaForTenure(ctx context.Context) error {
 
 // Skip only the specific operations proven unnecessary by catalog reads.
 // Future appended upgrade steps still execute, including on non-catalog shards.
+// It returns "" for a statement that a later one supersedes, which never runs.
 func migrationSchemaDDL(stmt string, tenure bool) string {
 	var needed string
 	switch stmt {
@@ -113,11 +114,15 @@ func migrationSchemaDDL(stmt string, tenure bool) string {
 		if !tenure {
 			return ensureStatMigrationViewSQL
 		}
-		// Let CREATE OR REPLACE VIEW reject a same-named non-view before GRANT.
+		// Let CREATE OR REPLACE VIEW reject a same-named non-view before REVOKE.
 		needed = "NOT EXISTS (SELECT FROM pg_class WHERE oid = to_regclass('multigres.stat_migration') AND relkind = 'v')"
 	case GrantStatMigrationSQL:
-		needed = `NOT EXISTS (SELECT 1 FROM pg_class c, aclexplode(c.relacl) a
-    WHERE c.oid = to_regclass('multigres.stat_migration') AND a.grantee = 0 AND a.privilege_type = 'SELECT')`
+		return "" // superseded by RevokeStatMigrationSQL
+	case RevokeStatMigrationSQL:
+		// Also run once on a new view, so that its stored ACL is the one an
+		// upgraded view gets.
+		needed = `EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass('multigres.stat_migration')
+    AND (c.relacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee = 0 AND a.privilege_type = 'SELECT')))`
 	default:
 		return stmt
 	}
@@ -126,7 +131,11 @@ func migrationSchemaDDL(stmt string, tenure bool) string {
 
 func (s *Store) ensureSchema(ctx context.Context, tenure bool) error {
 	run := func(stmt string) error {
-		_, err := s.qs.QueryAdmin(ctx, migrationSchemaDDL(stmt, tenure))
+		ddl := migrationSchemaDDL(stmt, tenure)
+		if ddl == "" {
+			return nil
+		}
+		_, err := s.qs.QueryAdmin(ctx, ddl)
 		return err
 	}
 	if _, err := shardref.Ensure(ctx, s.qs); err != nil {
@@ -171,6 +180,7 @@ var (
 		{"add foreign key to connections", AddConnectionForeignKeySQL},
 		{"create stat_migration view", CreateStatMigrationViewSQL},
 		{"grant stat_migration", GrantStatMigrationSQL},
+		{"revoke stat_migration from public", RevokeStatMigrationSQL},
 	}
 )
 

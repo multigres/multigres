@@ -111,3 +111,5 @@ GROUP BY m.migration_id, m.migration_name, c.name, m.migration_target,
 	 m.migration_phase, m.direction, m.last_error, lag.lag_bytes, lag.lag_seconds;
 
 GRANT SELECT ON multigres.stat_migration TO PUBLIC;
+
+REVOKE SELECT ON multigres.stat_migration FROM PUBLIC;

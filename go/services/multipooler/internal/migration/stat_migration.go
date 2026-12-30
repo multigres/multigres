@@ -16,9 +16,9 @@ package migration
 
 // multigres.stat_migration is a real Postgres view exposing migration status —
 // identity, target, phase/direction, copy/stream progress, and replication lag
-// — without the source credential multigres.migration carries, so it is safe
-// to grant to PUBLIC and query directly against the target Postgres, not just
-// through the gateway's gRPC path.
+// — without the source credential multigres.connections carries. It shows every
+// owner's migrations, so only a superuser may query it directly; any other role
+// goes through the gateway's gRPC path, which checks ownership.
 //
 // migration_target is stored as a genuine structured composite
 // (multigres.shard_ref, mirroring clustermetadata.ShardRef), so this view
@@ -96,10 +96,13 @@ BEGIN
   END IF;
 END $migration_schema$`
 
-// GrantStatMigrationSQL makes the view readable by any role, unlike
-// multigres.migration/connections/migration_journal, which carry a
-// source DSN/password and deliberately get no PUBLIC grant: stat_migration
-// exposes only connection_name, never the DSN, so it is safe for the gateway's
-// own serving connection and any operator to query directly. GRANT is
-// idempotent on its own.
+// GrantStatMigrationSQL let every role read the view, and with it every owner's
+// migrations. It stays in SchemaSQL because that list is append-only, but
+// EnsureSchema never runs it: RevokeStatMigrationSQL supersedes it.
 const GrantStatMigrationSQL = `GRANT SELECT ON multigres.stat_migration TO PUBLIC`
+
+// RevokeStatMigrationSQL leaves the view to superusers. Which migrations a role
+// may see depends on the owner of the migration's connection, and only the
+// coordinator decides that (see CheckConnectionOwnership). Other roles read
+// their migrations through the gateway, which asks the coordinator.
+const RevokeStatMigrationSQL = `REVOKE SELECT ON multigres.stat_migration FROM PUBLIC`

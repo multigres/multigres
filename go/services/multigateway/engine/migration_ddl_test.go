@@ -71,6 +71,8 @@ type fakeMigrator struct {
 
 	conns      map[string]*migratorpb.Connection
 	nextConnID int64
+	listConns  *migratorpb.ListConnectionsRequest
+	dropConn   *migratorpb.DropConnectionRequest
 }
 
 // checkConnectionExists simulates the real coordinator's CreateMigration
@@ -150,7 +152,8 @@ func (f *fakeMigrator) GetConnection(_ context.Context, in *migratorpb.GetConnec
 	return nil, status.Error(codes.NotFound, "connection not found")
 }
 
-func (f *fakeMigrator) ListConnections(_ context.Context, _ *migratorpb.ListConnectionsRequest, _ ...grpc.CallOption) (*migratorpb.ListConnectionsResponse, error) {
+func (f *fakeMigrator) ListConnections(_ context.Context, in *migratorpb.ListConnectionsRequest, _ ...grpc.CallOption) (*migratorpb.ListConnectionsResponse, error) {
+	f.listConns = in
 	out := make([]*migratorpb.Connection, 0, len(f.conns))
 	for _, c := range f.conns {
 		out = append(out, c)
@@ -159,6 +162,7 @@ func (f *fakeMigrator) ListConnections(_ context.Context, _ *migratorpb.ListConn
 }
 
 func (f *fakeMigrator) DropConnection(_ context.Context, in *migratorpb.DropConnectionRequest, _ ...grpc.CallOption) (*migratorpb.DropConnectionResponse, error) {
+	f.dropConn = in
 	name := in.GetRef().GetName()
 	if _, ok := f.conns[name]; !ok {
 		if in.GetIfExists() {
@@ -446,6 +450,42 @@ func TestMigrationDDL_PhaseImportSetsCallerRole(t *testing.T) {
 	require.NoError(t, execErr)
 	require.NotNil(t, fake.direction)
 	assert.Equal(t, "app", fake.direction.GetCallerRole())
+}
+
+// TestMigrationDDL_ReadsAndConnectionDropsSetCallerRole: SHOW CONNECTION[S],
+// DROP CONNECTION and multigres.stat_migration carry the caller's role, so the
+// coordinator shows and drops only what the caller may use. Without it the
+// coordinator skips its ownership check, and any role that may manage
+// migrations could list every connection and every migration and drop
+// another owner's connection.
+func TestMigrationDDL_ReadsAndConnectionDropsSetCallerRole(t *testing.T) {
+	fake := &fakeMigrator{
+		conns:      map[string]*migratorpb.Connection{"c": {Id: 1, Name: "c", Dsn: "host=x"}},
+		migrations: []*migratorpb.GetMigrationResponse{{Migration: &migratorpb.MigrationRecord{Id: 7, Name: "m"}}},
+	}
+	backend := newTestBackend(fake)
+	runAs := func(sql string) {
+		t.Helper()
+		stmts, err := parser.ParseSQL(sql)
+		require.NoError(t, err)
+		p := NewMigrationDDL(sql, stmts[0], backend)
+		require.NoError(t, p.StreamExecute(context.Background(), nil, privilegedTestConnAs("app"), nil, nil, PlanExecInfo{},
+			func(context.Context, *sqltypes.Result) error { return nil }))
+	}
+
+	runAs("SHOW CONNECTION c")
+	assert.Equal(t, "app", fake.listConns.GetCallerRole(), "SHOW CONNECTION")
+
+	runAs("SELECT * FROM multigres.stat_migration WHERE migration_name = 'm'")
+	assert.Equal(t, "app", fake.get.GetCallerRole(), "stat_migration by name")
+
+	fake.get, fake.list = nil, nil
+	runAs("SELECT * FROM multigres.stat_migration")
+	assert.Equal(t, "app", fake.list.GetCallerRole(), "stat_migration ListMigrations")
+	assert.Equal(t, "app", fake.get.GetCallerRole(), "stat_migration GetMigration")
+
+	runAs("DROP CONNECTION c")
+	assert.Equal(t, "app", fake.dropConn.GetCallerRole(), "DROP CONNECTION")
 }
 
 func TestMigrationDDL_LifecycleAndDrop(t *testing.T) {

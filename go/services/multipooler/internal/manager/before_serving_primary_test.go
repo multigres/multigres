@@ -771,22 +771,22 @@ func TestEnsureSidecarSchemas_StaleCatalogHash(t *testing.T) {
 	require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
 	require.Equal(t, catalogDefinitionHash, read(recordedHash))
 	require.Equal(t, originalDefinition, read(definition))
-	require.Equal(t, originalACLXmin, read(aclXmin), "the existing PUBLIC grant must not rewrite pg_class")
+	require.Equal(t, originalACLXmin, read(aclXmin), "a view PUBLIC cannot read must not rewrite pg_class")
 	require.NoError(t, reader.QueryMultiStatement(ctx, "ROLLBACK"))
 	require.NoError(t, writer.QueryMultiStatement(ctx, "ROLLBACK"))
 
-	// An older definition with the same columns still needs replacement, and a
-	// missing grant needs repair.
+	// An older definition with the same columns still needs replacement, and an
+	// older binary's grant to PUBLIC needs revoking.
 	oldDefinition := strings.Replace(migration.CreateStatMigrationViewSQL, "\tm.last_error\nFROM", "\tNULL::text AS last_error\nFROM", 1)
 	require.NotEqual(t, migration.CreateStatMigrationViewSQL, oldDefinition)
 	exec(oldDefinition)
 	require.NotEqual(t, originalDefinition, read(definition))
-	exec("REVOKE SELECT ON multigres.stat_migration FROM PUBLIC")
-	require.Equal(t, "f", read(publicSelect))
+	exec(migration.GrantStatMigrationSQL)
+	require.Equal(t, "t", read(publicSelect))
 	exec(stale)
 	require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
 	require.Equal(t, originalDefinition, read(definition))
-	require.Equal(t, "t", read(publicSelect))
+	require.Equal(t, "f", read(publicSelect))
 	require.Equal(t, catalogDefinitionHash, read(recordedHash))
 }
 
