@@ -431,9 +431,16 @@ reaches the external database, and back to `default` at the cutover
 (`setHomeTableGroupTx` on the catalog primary). Moving it advances
 `plan_epoch`, since every cached plan that routed by the home is stale. The
 column came with catalog format 4, so a binary from before it that becomes the
-primary leaves the catalog alone and the home survives a rollback. Logins
-and catalog reads go to `default` wherever the home is. The home tablegroup is
-`default` everywhere below.
+primary leaves the catalog alone and the home survives a rollback.
+
+Session state lives on the home tablegroup: temporary tables, `WITH HOLD`
+cursors, session advisory locks and the backend a pinned session holds. The
+statements that act on it name no table and go to the home with it: `SET`,
+`RESET` and `SHOW` when they reach a backend, `CLOSE`, `DISCARD`,
+`DEALLOCATE`, and a savepoint that opens a deferred transaction. What stays on
+`default` wherever the home is: logins, catalog reads, tablegroup and
+migration DDL, and `NOTIFY`, since the gateway listens there. The home
+tablegroup is `default` everywhere below.
 
 The same rule applies on every path that reaches a shard: a simple query;
 Parse (inside a transaction, where it is sent to a backend at once), Describe
