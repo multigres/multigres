@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/multigres/multigres/go/common/pgprotocol/client"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
@@ -563,24 +564,33 @@ func TestSetConfigCrossClientLeak(t *testing.T) {
 
 	const leakVal = "256MB"
 
-	// probeForLeak opens a fresh client on bucketSQL and keeps acquiring
-	// connections — regular (plain query) and reserved (transaction) — until one
-	// lands on targetPID, then asserts that backend does not carry work_mem the
-	// probe never set. A leaked backend keeps a stale label in the probe's bucket,
-	// so it is reliably reused; fails if the target is never reached.
+	// probeForLeak looks for targetPID among the backends the pooler hands to
+	// fresh clients on bucketSQL, and asserts that it does not carry a work_mem
+	// that no probe set. It fails if it never reaches the target.
+	//
+	// Each probe runs a plain query (regular pool) and then opens a transaction
+	// (reserved pool), which it keeps open, so the next probe is handed a
+	// different reserved backend. A probe that released its backend between
+	// attempts would be handed the same one again. The pool serves a settings map
+	// from one of eight stacks before it looks at its clean backends, and which
+	// stack follows from how many maps the pooler has seen so far. So an idle
+	// backend that an earlier test left on the probe's stack is all such a probe
+	// ever gets, while a target that was reset on release (resetAndRelease) waits
+	// among the clean ones.
+	//
+	// The regular pool needs no such walk: a backend released there keeps
+	// connection A's label, so it lies on top of the probe's stack.
 	probeForLeak := func(t *testing.T, ctx context.Context, bucketSQL, targetPID string) {
 		t.Helper()
-		probe := connectClientToGateway(t, ctx, setup.ClientPort())
-		defer probe.Close()
-		_, err := probe.Query(ctx, bucketSQL)
-		require.NoError(t, err)
 
+		var seen []string
 		checkHit := func(pool string, results []*sqltypes.Result) bool {
 			require.NotEmpty(t, results)
 			require.NotEmpty(t, results[0].Rows)
 			pid := string(results[0].Rows[0].Values[0])
 			workMem := string(results[0].Rows[0].Values[1])
 			if pid != targetPID {
+				seen = append(seen, pool+":"+pid)
 				return false
 			}
 			t.Logf("probe reused target backend pid %s via %s pool: work_mem=%s", pid, pool, workMem)
@@ -589,8 +599,24 @@ func TestSetConfigCrossClientLeak(t *testing.T) {
 			return true
 		}
 
-		const maxTries = 400
-		for range maxTries {
+		// End each transaction before its client closes, so that the backends
+		// are back in the pool when the next test starts.
+		var probes []*client.Conn
+		defer func() {
+			for _, probe := range probes {
+				_, _ = probe.Query(ctx, "ROLLBACK")
+				probe.Close()
+			}
+		}()
+
+		// The backends idle on one stack are a handful at most.
+		const maxProbes = 8
+		for range maxProbes {
+			probe := connectClientToGateway(t, ctx, setup.ClientPort())
+			probes = append(probes, probe)
+			_, err := probe.Query(ctx, bucketSQL)
+			require.NoError(t, err)
+
 			reg, err := probe.Query(ctx, "SELECT pg_backend_pid()::text, current_setting('work_mem')")
 			require.NoError(t, err)
 			if checkHit("regular", reg) {
@@ -600,13 +626,12 @@ func TestSetConfigCrossClientLeak(t *testing.T) {
 			require.NoError(t, err)
 			res, err := probe.Query(ctx, "SELECT pg_backend_pid()::text, current_setting('work_mem')")
 			require.NoError(t, err)
-			_, cerr := probe.Query(ctx, "COMMIT")
-			require.NoError(t, cerr)
 			if checkHit("reserved", res) {
 				return
 			}
 		}
-		t.Fatalf("probe never reused target backend (pid %s) within %d attempts", targetPID, maxTries)
+		t.Fatalf("probe never reached target backend (pid %s) with %d transactions held open; it was handed %v",
+			targetPID, maxProbes, seen)
 	}
 
 	// runSetConfigPortal runs `SELECT set_config('work_mem', leakVal, false),
