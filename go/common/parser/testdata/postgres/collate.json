@@ -328,17 +328,17 @@
   {
     "comment": "collate - Statement 75",
     "query": "SELECT * FROM collate_test10 WHERE (x, y) NOT IN (SELECT y, x FROM collate_test10)",
-    "expected": "SELECT * FROM collate_test10 WHERE NOT (x, y) IN (SELECT y, x FROM collate_test10)"
+    "expected": "SELECT * FROM collate_test10 WHERE (x, y) NOT IN (SELECT y, x FROM collate_test10)"
   },
   {
     "comment": "collate - Statement 76",
     "query": "SELECT * FROM collate_test10 WHERE (x COLLATE \"POSIX\", y COLLATE \"C\") NOT IN (SELECT y, x FROM collate_test10)",
-    "expected": "SELECT * FROM collate_test10 WHERE NOT (x COLLATE \"POSIX\", y COLLATE \"C\") IN (SELECT y, x FROM collate_test10)"
+    "expected": "SELECT * FROM collate_test10 WHERE (x COLLATE \"POSIX\", y COLLATE \"C\") NOT IN (SELECT y, x FROM collate_test10)"
   },
   {
     "comment": "collate - Statement 77",
     "query": "SELECT * FROM collate_test10 WHERE (x, y) NOT IN (SELECT y COLLATE \"C\", x COLLATE \"POSIX\" FROM collate_test10)",
-    "expected": "SELECT * FROM collate_test10 WHERE NOT (x, y) IN (SELECT y COLLATE \"C\", x COLLATE \"POSIX\" FROM collate_test10)"
+    "expected": "SELECT * FROM collate_test10 WHERE (x, y) NOT IN (SELECT y COLLATE \"C\", x COLLATE \"POSIX\" FROM collate_test10)"
   },
   {
     "comment": "collate - Statement 78",

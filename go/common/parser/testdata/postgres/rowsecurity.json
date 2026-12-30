@@ -1321,7 +1321,7 @@
   {
     "comment": "rowsecurity - Statement 284",
     "query": "CREATE POLICY p3 ON z1 AS RESTRICTIVE USING (a NOT IN (SELECT a FROM z1_blacklist))",
-    "expected": "CREATE POLICY p3 ON z1 AS RESTRICTIVE FOR all TO PUBLIC USING ( NOT a IN (SELECT a FROM z1_blacklist) )"
+    "expected": "CREATE POLICY p3 ON z1 AS RESTRICTIVE FOR all TO PUBLIC USING ( a NOT IN (SELECT a FROM z1_blacklist) )"
   },
   {
     "comment": "rowsecurity - Statement 285",

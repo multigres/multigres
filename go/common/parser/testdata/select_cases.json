@@ -101,6 +101,39 @@
     "expected": "SELECT @a FROM t"
   },
   {
+    "comment": "NOT IN subquery",
+    "query": "SELECT a FROM t WHERE a NOT IN (SELECT b FROM u)"
+  },
+  {
+    "comment": "NOT IN subquery tested with IS NULL",
+    "query": "SELECT a NOT IN (SELECT b FROM u) IS NULL FROM t"
+  },
+  {
+    "comment": "NOT IN subquery tested with IS NOT TRUE",
+    "query": "SELECT a FROM t WHERE a NOT IN (SELECT b FROM u) IS NOT TRUE"
+  },
+  {
+    "comment": "NOT IN subquery as the left operand of an operator",
+    "query": "SELECT a NOT IN (SELECT b FROM u) || 'x' FROM t"
+  },
+  {
+    "comment": "Prefix NOT applies to the whole IS NULL test",
+    "query": "SELECT NOT a IN (SELECT b FROM u) IS NULL FROM t"
+  },
+  {
+    "comment": "Prefix NOT stays in front after an operator that binds tighter than IN",
+    "query": "SELECT 'x' || NOT a IN (SELECT b FROM u) FROM t"
+  },
+  {
+    "comment": "Prefix NOT stays in front after a qualified operator",
+    "query": "SELECT 'x' OPERATOR(pg_catalog.||) NOT a IN (SELECT b FROM u) FROM t"
+  },
+  {
+    "comment": "Prefix NOT after a comparison",
+    "query": "SELECT c = NOT a IN (SELECT b FROM u) FROM t",
+    "expected": "SELECT c = a NOT IN (SELECT b FROM u) FROM t"
+  },
+  {
     "comment": "Complex arithmetic",
     "query": "SELECT ((1 + 2) * 3)"
   },

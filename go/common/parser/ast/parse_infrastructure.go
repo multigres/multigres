@@ -189,6 +189,31 @@ func opNameOrOperatorSyntax(name *NodeList) string {
 	return fmt.Sprintf("OPERATOR(%s)", strings.Join(parts, "."))
 }
 
+// rightOperandString deparses the right operand of a binary operator. An operator
+// that binds tighter than IN would take the left side of "x NOT IN (subquery)" for
+// itself, so there the NOT is printed in front: "a || NOT x IN (subquery)".
+func (a *A_Expr) rightOperandString() string {
+	if b, ok := a.Rexpr.(*BoolExpr); ok {
+		if s, ok := b.notInSubquery(); ok && !a.isComparison() {
+			return "NOT " + s.SqlString()
+		}
+	}
+	return a.Rexpr.SqlString()
+}
+
+// isComparison reports whether the operator is one of those that bind looser than
+// IN, BETWEEN and LIKE in the PostgreSQL grammar.
+func (a *A_Expr) isComparison() bool {
+	if a.Name.Len() != 1 {
+		return false
+	}
+	switch a.opName() {
+	case "<", ">", "=", "<=", ">=", "<>":
+		return true
+	}
+	return false
+}
+
 // SqlString returns the SQL representation of the A_Expr
 func (a *A_Expr) SqlString() string {
 	switch a.Kind {
@@ -205,7 +230,7 @@ func (a *A_Expr) SqlString() string {
 			// Format the expression with OPERATOR syntax
 			if a.Lexpr != nil && a.Rexpr != nil {
 				leftStr := a.Lexpr.SqlString()
-				rightStr := a.Rexpr.SqlString()
+				rightStr := a.rightOperandString()
 				return fmt.Sprintf("%s %s %s", leftStr, qualifiedOp, rightStr)
 			}
 			// Unary qualified operator (rare but possible)
@@ -243,7 +268,7 @@ func (a *A_Expr) SqlString() string {
 		// Binary operators
 		if a.Lexpr != nil && a.Rexpr != nil {
 			leftStr := a.Lexpr.SqlString()
-			rightStr := a.Rexpr.SqlString()
+			rightStr := a.rightOperandString()
 			return fmt.Sprintf("%s %s %s", leftStr, op, rightStr)
 		}
 

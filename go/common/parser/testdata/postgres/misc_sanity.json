@@ -17,11 +17,11 @@
   {
     "comment": "misc_sanity - Statement 4",
     "query": "SELECT relname FROM pg_class WHERE relnamespace = 'pg_catalog'::regnamespace AND relkind = 'r' AND pg_class.oid NOT IN (SELECT indrelid FROM pg_index WHERE indisprimary) ORDER BY 1",
-    "expected": "SELECT relname FROM pg_class WHERE relnamespace = CAST('pg_catalog' AS regnamespace) AND relkind = 'r' AND NOT pg_class.oid IN (SELECT indrelid FROM pg_index WHERE indisprimary) ORDER BY 1"
+    "expected": "SELECT relname FROM pg_class WHERE relnamespace = CAST('pg_catalog' AS regnamespace) AND relkind = 'r' AND pg_class.oid NOT IN (SELECT indrelid FROM pg_index WHERE indisprimary) ORDER BY 1"
   },
   {
     "comment": "misc_sanity - Statement 5",
     "query": "SELECT relname FROM pg_class c JOIN pg_index i ON c.oid = i.indexrelid WHERE relnamespace = 'pg_catalog'::regnamespace AND relkind = 'i' AND i.indisunique AND c.oid NOT IN (SELECT conindid FROM pg_constraint) ORDER BY 1",
-    "expected": "SELECT relname FROM pg_class AS c INNER JOIN pg_index AS i ON c.oid = i.indexrelid WHERE relnamespace = CAST('pg_catalog' AS regnamespace) AND relkind = 'i' AND i.indisunique AND NOT c.oid IN (SELECT conindid FROM pg_constraint) ORDER BY 1"
+    "expected": "SELECT relname FROM pg_class AS c INNER JOIN pg_index AS i ON c.oid = i.indexrelid WHERE relnamespace = CAST('pg_catalog' AS regnamespace) AND relkind = 'i' AND i.indisunique AND c.oid NOT IN (SELECT conindid FROM pg_constraint) ORDER BY 1"
   }
 ]

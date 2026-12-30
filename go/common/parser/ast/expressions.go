@@ -446,6 +446,9 @@ func (b *BoolExpr) SqlString() string {
 
 	case NOT_EXPR:
 		if len(b.Args.Items) > 0 && b.Args.Items[0] != nil {
+			if s, ok := b.notInSubquery(); ok {
+				return fmt.Sprintf("%s NOT IN (%s)", s.Testexpr.SqlString(), s.Subselect.SqlString())
+			}
 			return "NOT " + b.Args.Items[0].SqlString()
 		}
 
@@ -454,6 +457,17 @@ func (b *BoolExpr) SqlString() string {
 	}
 
 	return ""
+}
+
+// notInSubquery returns the sublink of "expr NOT IN (subquery)", which the
+// grammar builds as NOT on top of the IN sublink. A prefix NOT binds looser than
+// what may follow the expression: "NOT a IN (...) IS NULL" negates the IS NULL.
+func (b *BoolExpr) notInSubquery() (*SubLink, bool) {
+	if b.Boolop != NOT_EXPR || b.Args == nil || len(b.Args.Items) != 1 {
+		return nil, false
+	}
+	s, ok := b.Args.Items[0].(*SubLink)
+	return s, ok && s.SubLinkType == ANY_SUBLINK && s.OperName == nil && s.Testexpr != nil
 }
 
 // ==============================================================================
