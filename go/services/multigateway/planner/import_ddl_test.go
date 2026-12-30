@@ -131,6 +131,65 @@ func TestChangesSchema(t *testing.T) {
 	}
 }
 
+func TestChangesRoles(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE ROLE app",
+		"CREATE USER app PASSWORD 'secret'",
+		"ALTER ROLE app LOGIN",
+		"ALTER USER app PASSWORD 'secret'",
+		"ALTER ROLE app SET search_path = app",
+		"ALTER ROLE ALL SET work_mem = '64MB'",
+		"ALTER ROLE app RENAME TO app2",
+		"DROP ROLE app",
+		"DROP USER IF EXISTS app",
+		"GRANT app TO other",
+		"REVOKE app FROM other",
+	} {
+		assert.True(t, changesRoles(parseOne(t, sql)), sql)
+	}
+	for _, sql := range []string{
+		"SET ROLE app",
+		"RESET ROLE",
+		"SET SESSION AUTHORIZATION app",
+		"GRANT SELECT ON t TO app",
+		"ALTER TABLE t RENAME TO u",
+		"SELECT 1",
+	} {
+		assert.False(t, changesRoles(parseOne(t, sql)), sql)
+	}
+}
+
+func TestPlan_RefusesRoleChangesWhileImporting(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil))
+	p := NewPlanner("default", logger, nil)
+	p.SetShardingCatalog(fakeCatalog{
+		"app":   testSnapshot(t, testImportOperation),
+		"other": testSnapshot(t),
+	})
+	conn := func(db string) *server.Conn {
+		return server.NewTestConn(&bytes.Buffer{}, server.WithTestDatabase(db)).Conn
+	}
+
+	for _, sql := range []string{"CREATE ROLE app LOGIN", "ALTER ROLE app RENAME TO app2"} {
+		_, err := p.Plan(sql, parseOne(t, sql), conn("app"), PlanOptions{})
+		require.Error(t, err, sql)
+		var diag *mterrors.PgDiagnostic
+		require.True(t, errors.As(err, &diag), "%T: %v", err, err)
+		assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+		assert.Equal(t, "role changes are not allowed while a migration imports into this database", diag.Message, sql)
+		assert.Contains(t, diag.Detail, testImportOperation)
+		assert.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE")
+	}
+
+	sql := "SET ROLE app"
+	_, err := p.Plan(sql, parseOne(t, sql), conn("app"), PlanOptions{})
+	assert.NoError(t, err, "SET ROLE changes only the session")
+
+	sql = "CREATE ROLE app LOGIN"
+	_, err = p.Plan(sql, parseOne(t, sql), conn("other"), PlanOptions{})
+	assert.NoError(t, err, "no import into other")
+}
+
 func TestPlan_RefusesSchemaChangesWhileImporting(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil))
 	p := NewPlanner("default", logger, nil)

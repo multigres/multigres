@@ -29,8 +29,8 @@ import (
 )
 
 // TestSchemaChangesRefusedDuringImport checks that the gateway refuses schema
-// changes while the catalog has an unfinished import, lets everything else
-// through, and allows schema changes again once the import ends. The import
+// and role changes while the catalog has an unfinished import, lets everything else
+// through, and allows both again once the import ends. The import
 // is a catalog fixture: its operation row and an advanced routing_version,
 // what creating an import and ending it write.
 func TestSchemaChangesRefusedDuringImport(t *testing.T) {
@@ -70,6 +70,10 @@ func TestSchemaChangesRefusedDuringImport(t *testing.T) {
 	assert.Contains(t, pgErr.Detail, operation)
 	assert.Contains(t, pgErr.Hint, "DROP MIGRATION ... FORCE")
 
+	pgErr = requirePgCode(t, gw.exec(t, "CREATE ROLE import_ddl_app LOGIN"), "55000")
+	assert.Equal(t, "role changes are not allowed while a migration imports into this database", pgErr.Message)
+	assert.Contains(t, pgErr.Detail, operation)
+
 	require.NoError(t, gw.exec(t, "INSERT INTO orders VALUES (1)"), "data changes go on")
 	require.NoError(t, gw.exec(t, "CREATE TEMP TABLE scratch (id int)"), "temporary objects last only for the session")
 
@@ -79,4 +83,5 @@ func TestSchemaChangesRefusedDuringImport(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return gw.exec(t, "CREATE TABLE items (id int PRIMARY KEY)") == nil
 	}, 30*time.Second, 250*time.Millisecond, "schema changes are allowed again once the import ends")
+	require.NoError(t, gw.exec(t, "CREATE ROLE import_ddl_app LOGIN"), "and so are role changes")
 }

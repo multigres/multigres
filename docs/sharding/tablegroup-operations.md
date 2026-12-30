@@ -290,8 +290,8 @@ Membership is plain placement, which no operation owns.
 The routing snapshot lists each unfinished import (`Snapshot.operations`).
 Only `DROP MIGRATION` finishes an import's operation; switching does not.
 Creating an import and ending it both advance `routing_version`, so the list
-changes only when `routing_version` advances. A gateway refuses schema changes
-while the list is not empty (see [the tablegroup DDL](ddl.md)). The list
+changes only when `routing_version` advances. A gateway refuses schema and role
+changes while the list is not empty (see [the tablegroup DDL](ddl.md)). The list
 carries only imports, because other operations change state without advancing
 `routing_version`.
 
