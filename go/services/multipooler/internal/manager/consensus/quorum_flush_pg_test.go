@@ -16,6 +16,10 @@ package consensus
 
 import (
 	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +28,7 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/tools/executil"
@@ -40,8 +45,20 @@ type walReceiver struct {
 
 func startWALReceiver(t *testing.T, appName string) *walReceiver {
 	t.Helper()
-	cmd := executil.Command(context.Background(), "pg_receivewal", "--synchronous", "--no-loop", "-D", t.TempDir(),
+	r := launchWALReceiver(t, appName, "--synchronous")
+	require.Eventually(t, func() bool {
+		return queryText(t, "SELECT count(*)::text FROM pg_stat_replication WHERE state = 'streaming' AND flush_lsn IS NOT NULL AND application_name = '"+appName+"'") == "1"
+	}, 10*time.Second, 20*time.Millisecond, "the receiver never started streaming")
+	return r
+}
+
+// launchWALReceiver starts a pg_receivewal without waiting for it to stream. Without
+// --synchronous it never reports what it has flushed.
+func launchWALReceiver(t *testing.T, appName string, args ...string) *walReceiver {
+	t.Helper()
+	args = append(args, "--no-loop", "-D", t.TempDir(),
 		"-d", "host="+pgTestFixture.socketDir+" user=postgres application_name="+appName)
+	cmd := executil.Command(context.Background(), "pg_receivewal", args...)
 	require.NoError(t, cmd.Start())
 	r := &walReceiver{t: t, cmd: cmd}
 	t.Cleanup(func() {
@@ -55,9 +72,6 @@ func startWALReceiver(t *testing.T, appName string) *walReceiver {
 			return queryText(t, "SELECT count(*)::text FROM pg_stat_replication WHERE application_name = '"+appName+"'") == "0"
 		}, 10*time.Second, 20*time.Millisecond)
 	})
-	require.Eventually(t, func() bool {
-		return queryText(t, "SELECT count(*)::text FROM pg_stat_replication WHERE state = 'streaming' AND flush_lsn IS NOT NULL AND application_name = '"+appName+"'") == "1"
-	}, 10*time.Second, 20*time.Millisecond, "the receiver never started streaming")
 	return r
 }
 
@@ -67,10 +81,15 @@ func (r *walReceiver) resume() { require.NoError(r.t, r.cmd.Resume()) }
 // queryText runs a query that returns one text value, on a connection of its own.
 func queryText(t *testing.T, sql string) string {
 	t.Helper()
+	return pgTestFixture.queryText(t, sql)
+}
+
+func (f *pgPostgresFixture) queryText(t *testing.T, sql string) string {
+	t.Helper()
 	// Not the test's context: cleanups call this after it has ended.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := pgTestFixture.newClientConn(ctx)
+	conn, err := f.newClientConn(ctx)
 	require.NoError(t, err)
 	defer conn.Close()
 	results, err := conn.QueryArgs(ctx, sql)
@@ -142,6 +161,89 @@ func TestCheckFlushed_PG(t *testing.T) {
 	eventually(pair, missing)
 }
 
+// TestCheckFlushed_PG_NoFlushReportedYet: a standby that was sent the WAL but has not
+// reported a flush does not count. A real one is in this state just after it connects.
+func TestCheckFlushed_PG_NoFlushReportedYet(t *testing.T) {
+	skipIfNoPG(t)
+	_, ssm := newTestRuleStoreWithRealSSM(t, testPoolerID(t, "zone1", "leader"))
+	launchWALReceiver(t, "zone1_standby-1")
+
+	lsn := writeWAL(t)
+	require.Eventually(t, func() bool {
+		return queryText(t, "SELECT count(*)::text FROM pg_stat_replication WHERE state = 'streaming' AND flush_lsn IS NULL AND sent_lsn >= '"+lsn.String()+"'") == "1"
+	}, 10*time.Second, 20*time.Millisecond, "the receiver was never sent the WAL")
+
+	err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), lsn)
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+}
+
+// TestCheckFlushed_PG_DivergedStandby: a standby whose own WAL goes past the point where
+// this primary's timeline began reports all of it as flushed when it connects, including
+// positions where this primary wrote something else. It does not count.
+func TestCheckFlushed_PG_DivergedStandby(t *testing.T) {
+	skipIfNoPG(t)
+	newServer := func() *pgPostgresFixture {
+		dir, err := os.MkdirTemp("/tmp", "diverged_pg_test-*") // short enough for a socket path
+		require.NoError(t, err)
+		f := &pgPostgresFixture{dataDir: dir, pgDataDir: filepath.Join(dir, "pg_data"), socketDir: filepath.Join(dir, "pg_sockets")}
+		require.NoError(t, os.Mkdir(f.socketDir, 0o700))
+		t.Cleanup(func() {
+			stopSharedPostgres(f)
+			os.RemoveAll(dir)
+		})
+		return f
+	}
+	run := func(name string, args ...string) {
+		t.Helper()
+		out, err := executil.Command(t.Context(), name, args...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	startAsStandby := func(f *pgPostgresFixture) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(f.pgDataDir, "standby.signal"), nil, 0o600))
+		require.NoError(t, startPostgres(f))
+	}
+
+	// The new primary is a copy of the old one, promoted.
+	oldPrimary, newPrimary := newServer(), newServer()
+	run("initdb", "-D", oldPrimary.pgDataDir, "-U", "postgres", "--no-locale", "-A", "trust")
+	require.NoError(t, startPostgres(oldPrimary))
+	stopSharedPostgres(oldPrimary)
+	run("cp", "-Rp", oldPrimary.pgDataDir, newPrimary.pgDataDir)
+	startAsStandby(newPrimary)
+	require.Equal(t, "true", newPrimary.queryText(t, "SELECT pg_promote()::text"))
+
+	// The old one writes more WAL that the new one never has, then follows it.
+	require.NoError(t, startPostgres(oldPrimary))
+	oldPrimary.queryText(t, "SELECT pg_logical_emit_message(false, 'test', repeat('x', 1000000), true)::text")
+	stopSharedPostgres(oldPrimary)
+	conf, err := os.OpenFile(filepath.Join(oldPrimary.pgDataDir, "postgresql.auto.conf"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = conf.WriteString("primary_conninfo = 'host=" + newPrimary.socketDir + " user=postgres application_name=zone1_standby-1'\n" +
+		"wal_retrieve_retry_interval = '100ms'\n") // it reconnects over and over
+	require.NoError(t, err)
+	require.NoError(t, conf.Close())
+	newPrimary.queryText(t, "SELECT pg_logical_emit_message(false, 'test', 'x', true)::text")
+	lsn, err := pgutil.ParseLSN(newPrimary.queryText(t, "SELECT pg_current_wal_flush_lsn()::text"))
+	require.NoError(t, err)
+	startAsStandby(oldPrimary)
+
+	conn, err := newPrimary.newClientConn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), &connQueryService{conn: conn}, testPoolerID(t, "zone1", "leader"))
+	pair := flushTestPolicy(t, 2, "leader", "standby-1")
+	seen := 0
+	require.Eventually(t, func() bool {
+		err := ssm.CheckFlushed(t.Context(), pair, lsn)
+		require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
+		if strings.Contains(err.Error(), "was not sent that WAL") {
+			seen++
+		}
+		return seen >= 3
+	}, 20*time.Second, time.Millisecond, "the standby was never seen reporting its own WAL")
+}
+
 // TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided: PostgreSQL reports success for a
 // commit whose wait for the standbys was cancelled. A rule written by one must stay a
 // proposal, and is decided without being written again once the standby holds it.
@@ -195,17 +297,145 @@ func TestRuleStorePG_CancelledWaitLeavesTheRuleUndecided(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), pos.GetPosition().GetProposal().GetRuleNumber().GetLeaderSubterm(), "the proposal is visible")
 	assert.Equal(t, int64(1), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
-	assert.False(t, rs.StuckProposalHasQuorum(ctx))
+	require.ErrorContains(t, rs.CheckProposalDurable(ctx), "zone1_standby-1 has flushed only up to")
 	require.ErrorContains(t, rs.DecideStuckProposal(ctx), "stays undecided")
 
 	standby.resume()
-	require.Eventually(t, func() bool { return rs.StuckProposalHasQuorum(ctx) }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, rs.DecideStuckProposal(ctx))
 	pos, err = rs.ObservePosition(ctx)
 	require.NoError(t, err)
 	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
 	assert.Equal(t, int64(2), pos.GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
-	assert.False(t, rs.StuckProposalHasQuorum(ctx), "a decided rule is not stuck")
+	require.NoError(t, rs.CheckProposalDurable(ctx), "nothing is outstanding")
 	require.NoError(t, rs.DecideStuckProposal(ctx), "deciding a decided rule does nothing")
 	require.NoError(t, update(), "the leader can change the rule again")
+}
+
+// TestRuleStorePG_LaggingStandbyStillDecidesTheRule: a standby that holds a stuck proposal
+// but always trails the primary's newest WAL is enough to decide the rule.
+func TestRuleStorePG_LaggingStandbyStillDecidesTheRule(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	leader := testPoolerID(t, "zone1", "leader")
+	cohort := []*clustermetadatapb.ID{leader, testPoolerID(t, "zone1", "standby-1")}
+	coordinator := testPoolerID(t, "zone1", "coordinator-1")
+
+	noStandbys, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	_, err := noStandbys.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "promotion", "bootstrap", time.Now()).
+		WithLeader(leader).WithCohort(cohort).WithSkipOutgoingQuorum())
+	require.NoError(t, err)
+
+	standby := startWALReceiver(t, "zone1_standby-1")
+	t.Cleanup(func() { resetGUCSettings(t) }) // before the receiver stops
+	rs, _ := newTestRuleStoreWithRealSSM(t, leader)
+	rs.proposalFlushTimeout = 200 * time.Millisecond
+	policy := flushTestPolicy(t, 2, "leader", "standby-1")
+
+	// Leave a proposal undecided: its commit's wait is cancelled while the standby is paused.
+	standby.pause()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinator, "config_change", "test", time.Now()))
+		done <- err
+	}()
+	var updateErr error
+	require.Eventually(t, func() bool {
+		select {
+		case updateErr = <-done:
+			return true
+		default:
+		}
+		queryText(t, "SELECT count(pg_cancel_backend(pid))::text FROM pg_stat_activity WHERE wait_event = 'SyncRep'")
+		return false
+	}, 10*time.Second, 10*time.Millisecond, "the update never returned")
+	require.ErrorContains(t, updateErr, "stays undecided")
+	require.Error(t, rs.CheckProposalDurable(ctx), "the standby does not hold the proposal yet")
+
+	// The standby receives the proposal, then falls behind again.
+	proposalFlushed := writeWAL(t)
+	standby.resume()
+	require.Eventually(t, func() bool { return rs.CheckFlushed(ctx, policy, proposalFlushed) == nil }, 10*time.Second, 10*time.Millisecond)
+	standby.pause()
+	newest := writeWAL(t)
+	require.Error(t, rs.CheckFlushed(ctx, policy, newest), "the standby trails the newest WAL")
+
+	require.NoError(t, rs.CheckProposalDurable(ctx), "the standby holds the proposal")
+	decided := make(chan error, 1)
+	go func() { decided <- rs.DecideStuckProposal(ctx) }()
+	// The decision's own commit still needs the standby.
+	time.Sleep(3 * rs.proposalFlushTimeout)
+	standby.resume()
+	require.NoError(t, <-decided)
+	pos, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+}
+
+// hangUpQueryService runs each query on its own connection and drops that connection if the
+// context ends first, as the admin pool does. Postgres doesn't notice, so a COMMIT that is
+// waiting for standbys keeps waiting, and keeps its row locks.
+type hangUpQueryService struct {
+	*connQueryService
+}
+
+func (s *hangUpQueryService) QueryAdminArgs(ctx context.Context, query string, args ...any) (*sqltypes.Result, error) {
+	conn, err := pgTestFixture.newClientConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.ForceClose() })
+	defer stop()
+	return (&connQueryService{conn: conn}).QueryAdminArgs(ctx, query, args...)
+}
+
+// TestRuleStorePG_LagLongerThanTheProofRefresh: a rule that was stuck for a while has an old
+// quorum proof. If the standbys lag too much to get a newer one, the rule must still be
+// decided, with the old proof.
+func TestRuleStorePG_LagLongerThanTheProofRefresh(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	leader := testPoolerID(t, "zone1", "leader")
+	cohort := []*clustermetadatapb.ID{leader, testPoolerID(t, "zone1", "standby-1")}
+	noStandbys, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	_, err := noStandbys.UpdateRule(ctx, NewRuleUpdate(1, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "bootstrap", time.Now()).
+		WithLeader(leader).WithCohort(cohort).WithSkipOutgoingQuorum())
+	require.NoError(t, err)
+
+	standby := startWALReceiver(t, "zone1_standby-1")
+	t.Cleanup(func() { resetGUCSettings(t) }) // before the receiver stops
+	seedStuckProposal(ctx, t, conn, 4, leader, cohort, testBootstrapPolicy())
+
+	rsConn, err := pgTestFixture.newClientConn(ctx)
+	require.NoError(t, err)
+	defer rsConn.Close()
+	_, ssm := newTestRuleStoreWithRealSSM(t, leader)
+	rs := NewRuleStore(slog.New(slog.DiscardHandler), &hangUpQueryService{&connQueryService{conn: rsConn}}, ssm)
+	rs.proofRefreshAfter = time.Nanosecond
+	rs.proofRefreshTimeout = 200 * time.Millisecond
+	var proofs []pgutil.LSN
+	rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, _ time.Time) { proofs = append(proofs, lsn) }
+
+	// The standby gets the proposal, then falls behind the leader's newer WAL.
+	require.Eventually(t, func() bool { return rs.CheckProposalDurable(ctx) == nil }, 10*time.Second, 10*time.Millisecond)
+	checked := rs.pastProposal.position.lsn
+	standby.pause()
+	writeWAL(t)
+
+	decided := make(chan error, 1)
+	go func() { decided <- rs.DecideStuckProposal(ctx) }()
+	time.Sleep(3 * rs.proofRefreshTimeout) // longer than the refresh waits
+	standby.resume()
+	require.NoError(t, <-decided)
+	assert.Equal(t, []pgutil.LSN{checked}, proofs, "the old proof stands")
+	pos, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
 }

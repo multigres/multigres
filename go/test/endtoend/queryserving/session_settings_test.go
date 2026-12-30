@@ -1316,3 +1316,123 @@ func execAndVerify(t *testing.T, db *sql.DB, ctx context.Context,
 	require.NoError(t, err, "SHOW failed: %s", showCmd)
 	assert.Equal(t, expected, result, "unexpected value for %s", showCmd)
 }
+
+// TestMultigateway_SearchPathKeepsIdentifierQuotes checks that SET search_path
+// through the gateway leaves the session on the schemas PostgreSQL itself
+// would use: quoted names keep their case, and a string literal that holds a
+// comma is one schema. Each statement runs on a gateway session and on a
+// direct PostgreSQL session, and the two must report the same search_path and
+// resolve an unqualified table the same way.
+func TestMultigateway_SearchPathKeepsIdentifierQuotes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping session settings test in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("PostgreSQL binaries not found, skipping session settings tests")
+	}
+	setup := getSharedSetup(t)
+	setup.SetupTest(t)
+	ctx := utils.WithTimeout(t, 120*time.Second)
+
+	open := func(port int) *sql.Conn {
+		db, err := sql.Open("postgres", shardsetup.GetTestUserDSN("localhost", port, "sslmode=disable", "connect_timeout=5"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	gateway, direct := open(setup.ClientPort()), open(setup.PostgresPort(t))
+
+	// Two schemas whose names differ only in case, each with a table of the
+	// same name holding one row that says which schema it is in.
+	for _, stmt := range []string{
+		`DROP SCHEMA IF EXISTS "SpQuoted" CASCADE`,
+		`DROP SCHEMA IF EXISTS spquoted CASCADE`,
+		`CREATE SCHEMA "SpQuoted"`,
+		`CREATE SCHEMA spquoted`,
+		`CREATE TABLE "SpQuoted".sp_probe (found_in text)`,
+		`CREATE TABLE spquoted.sp_probe (found_in text)`,
+		`INSERT INTO "SpQuoted".sp_probe VALUES ('SpQuoted')`,
+		`INSERT INTO spquoted.sp_probe VALUES ('spquoted')`,
+	} {
+		_, err := direct.ExecContext(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		db, err := sql.Open("postgres", shardsetup.GetTestUserDSN("localhost", setup.PostgresPort(t), "sslmode=disable", "connect_timeout=5"))
+		if err != nil {
+			return
+		}
+		defer db.Close()
+		_, _ = db.ExecContext(cleanupCtx, `DROP SCHEMA IF EXISTS "SpQuoted" CASCADE`)
+		_, _ = db.ExecContext(cleanupCtx, `DROP SCHEMA IF EXISTS spquoted CASCADE`)
+	})
+
+	// probe returns the session's search_path, and which sp_probe an
+	// unqualified name finds ("" when it finds none).
+	probe := func(conn *sql.Conn) (path, schemaFound string) {
+		t.Helper()
+		require.NoError(t, conn.QueryRowContext(ctx, "SHOW search_path").Scan(&path))
+		if err := conn.QueryRowContext(ctx, "SELECT found_in FROM sp_probe").Scan(&schemaFound); err != nil {
+			schemaFound = ""
+		}
+		return path, schemaFound
+	}
+
+	tests := []struct {
+		set        string
+		wantPath   string
+		wantSchema string
+	}{
+		{`SET search_path = "SpQuoted", public`, `"SpQuoted", public`, "SpQuoted"},
+		{`SET search_path = SpQuoted, public`, `spquoted, public`, "spquoted"},
+		{`SET search_path TO 'SpQuoted'`, `"SpQuoted"`, "SpQuoted"},
+		// One string literal is one schema name, comma and all; no such schema.
+		{`SET search_path TO 'spquoted, public'`, `"spquoted, public"`, ""},
+		{`SET search_path = "$user", "SpQuoted"`, `"$user", "SpQuoted"`, "SpQuoted"},
+		// set_config takes the flat string, which PostgreSQL splits and folds.
+		{`SELECT set_config('search_path', 'SpQuoted, public', false)`, `SpQuoted, public`, "spquoted"},
+		{`SELECT set_config('search_path', '"SpQuoted", public', false)`, `"SpQuoted", public`, "SpQuoted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.set, func(t *testing.T) {
+			for name, conn := range map[string]*sql.Conn{"postgres": direct, "gateway": gateway} {
+				_, err := conn.ExecContext(ctx, tt.set)
+				require.NoError(t, err, name)
+			}
+			directPath, directSchema := probe(direct)
+			require.Equal(t, tt.wantPath, directPath, "PostgreSQL itself; the expectation is wrong if this fails")
+			require.Equal(t, tt.wantSchema, directSchema, "PostgreSQL itself; the expectation is wrong if this fails")
+
+			// Several statements, so the setting is replayed onto whichever
+			// pooled backends serve them.
+			for i := range 10 {
+				path, schemaFound := probe(gateway)
+				require.Equal(t, directPath, path, "search_path through the gateway, statement %d", i)
+				require.Equal(t, directSchema, schemaFound, "schema found through the gateway, statement %d", i)
+			}
+		})
+	}
+
+	// Set inside a transaction, where the SET runs on the backend as written,
+	// and kept after it commits, when the tracked value is replayed.
+	t.Run("set inside a transaction and kept after it", func(t *testing.T) {
+		tx, err := gateway.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, `SET search_path = "SpQuoted", public`)
+		require.NoError(t, err)
+		var schemaFound string
+		require.NoError(t, tx.QueryRowContext(ctx, "SELECT found_in FROM sp_probe").Scan(&schemaFound))
+		assert.Equal(t, "SpQuoted", schemaFound)
+		require.NoError(t, tx.Commit())
+		for range 10 {
+			path, schemaFound := probe(gateway)
+			require.Equal(t, `"SpQuoted", public`, path)
+			require.Equal(t, "SpQuoted", schemaFound)
+		}
+	})
+}

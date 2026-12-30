@@ -211,7 +211,7 @@ func latestCatalogFormat() int {
 // fillConnInfo and legacyConnInfo, and their order. Bump it on any change to
 // them, or catalogs that recorded the previous hash never run the changed
 // steps.
-const catalogEnsureRevision = 3
+const catalogEnsureRevision = 4
 
 // catalogDefinitionHash identifies everything a full ensure of the catalog
 // shard (ensureCatalogShard) applies: catalogEnsureRevision,

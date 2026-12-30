@@ -64,6 +64,8 @@ func TestConsensusManager_CheckDurable(t *testing.T) {
 	}
 	decided := rule(1, "me", "me", "old")
 	adding := rule(2, "me", "me", "old", "new")
+	laterTerm := rule(0, "me", "me", "old")
+	laterTerm.RuleNumber.CoordinatorTerm = 2
 	noPolicy := rule(1, "me", "me", "old")
 	noPolicy.DurabilityPolicy = nil
 
@@ -74,6 +76,8 @@ func TestConsensusManager_CheckDurable(t *testing.T) {
 		flushed    pgutil.LSN
 		observeErr error
 		static     bool
+		promised   int64                        // a later term this pooler has promised, 0 for none
+		replicates *clustermetadatapb.ShardRule // a rule it was told to follow
 		want       mtrpcpb.Code
 	}{
 		{name: "a quorum holds it", position: &clustermetadatapb.RulePosition{Decision: decided}, holders: []string{"me", "old"}, flushed: lsn},
@@ -97,6 +101,26 @@ func TestConsensusManager_CheckDurable(t *testing.T) {
 			position: &clustermetadatapb.RulePosition{Decision: rule(1, "old", "me", "old")}, holders: []string{"me", "old"}, flushed: lsn,
 			want: mtrpcpb.Code_FAILED_PRECONDITION,
 		},
+		{
+			name:     "its promotion is not decided yet",
+			position: &clustermetadatapb.RulePosition{Decision: rule(1, "old", "me", "old"), Proposal: laterTerm}, holders: []string{"me", "old"}, flushed: lsn,
+			want: mtrpcpb.Code_FAILED_PRECONDITION,
+		},
+		{
+			name:     "it promised a later term",
+			position: &clustermetadatapb.RulePosition{Decision: decided}, holders: []string{"me", "old"}, flushed: lsn, promised: 2,
+			want: mtrpcpb.Code_FAILED_PRECONDITION,
+		},
+		{
+			name:     "it is taking over from itself, and has only proposed the later term's rule",
+			position: &clustermetadatapb.RulePosition{Decision: decided, Proposal: laterTerm}, holders: []string{"me", "old"}, flushed: lsn, promised: 2,
+			want: mtrpcpb.Code_UNAVAILABLE,
+		},
+		{
+			name:     "it was told of a later leader",
+			position: &clustermetadatapb.RulePosition{Decision: decided}, holders: []string{"me", "old"}, flushed: lsn, replicates: rule(2, "old", "me", "old"),
+			want: mtrpcpb.Code_FAILED_PRECONDITION,
+		},
 		{name: "a rule without a policy", position: &clustermetadatapb.RulePosition{Decision: noPolicy}, flushed: lsn, want: mtrpcpb.Code_UNAVAILABLE},
 		{name: "postgres is unreachable", observeErr: errors.New("down"), want: mtrpcpb.Code_UNAVAILABLE},
 		{name: "a static leader has no standbys", observeErr: errors.New("not asked"), static: true},
@@ -107,7 +131,14 @@ func TestConsensusManager_CheckDurable(t *testing.T) {
 			for _, name := range tt.holders {
 				rules.holders = append(rules.holders, idAt(name))
 			}
-			cm := newConsensusManager(idAt("me"), nil, rules, nil)
+			promises := NewConsensusPromises(t.TempDir(), idAt("me"))
+			if tt.promised != 0 {
+				promises.revocation = &clustermetadatapb.TermRevocation{RevokedBelowTerm: tt.promised, OutgoingRule: tt.position.GetDecision().GetRuleNumber()}
+			}
+			cm := newConsensusManager(idAt("me"), promises, rules, nil)
+			if tt.replicates != nil {
+				cm.replicationPrimary = &clustermetadatapb.ReplicationPrimary{Position: &clustermetadatapb.RulePosition{Decision: tt.replicates}}
+			}
 			cm.staticLeader = tt.static
 
 			err := cm.CheckDurable(t.Context(), lsn)

@@ -71,13 +71,16 @@ type RuleStorer interface {
 	// action lock.
 	ReconcileGUC(ctx context.Context, inRecovery bool) error
 
-	// StuckProposalHasQuorum reports whether the current rule is an undecided
-	// proposal whose WAL a quorum already holds. Only meaningful on the primary
-	// that wrote it. Safe to call without the action lock.
-	StuckProposalHasQuorum(ctx context.Context) bool
+	// CheckProposalDurable returns nil if a quorum holds the WAL of the outstanding
+	// proposal, or if the rule is already decided, and otherwise an error saying what is
+	// missing. It looks once and does not wait. The first look can fail only because the
+	// standbys are a moment behind, so ask again. Only meaningful on the primary that wrote
+	// the proposal. Safe to call without the action lock.
+	CheckProposalDurable(ctx context.Context) error
 
 	// DecideStuckProposal decides the current proposal exactly as it stands, if a
-	// quorum holds its WAL. It does nothing if the rule is already decided.
+	// quorum holds its WAL, waiting for one for up to proposalFlushTimeout. It does
+	// nothing if the rule is already decided.
 	// Requires the action lock, and that this primary leads the proposed rule.
 	DecideStuckProposal(ctx context.Context) error
 
@@ -102,9 +105,10 @@ type ruleStore struct {
 	syncStandby  SyncStandbyManager
 
 	// onProposalAcked, if set, is called just before a quorum-acked proposal is finalized
-	// as a decision, with the LSN of the write that was acked and when that write started.
+	// as a decision, with an LSN that a quorum holds and when this server read it as its
+	// flushed position (see quorumProof).
 	// It must be quick and must not fail the write.
-	onProposalAcked func(ctx context.Context, lsn pgutil.LSN, startedAt time.Time)
+	onProposalAcked func(ctx context.Context, lsn pgutil.LSN, readAt time.Time)
 
 	// A proof older than proofRefreshAfter is refreshed, within proofRefreshTimeout,
 	// before the decision. Fields so tests can shrink them.
@@ -115,6 +119,16 @@ type ruleStore struct {
 
 	mu      sync.Mutex
 	lastPos *clustermetadatapb.PoolerPosition // updated on every ObservePosition / UpdateRule
+
+	// The first position seen past an outstanding proposal; nil if none was asked for. See
+	// positionPastProposal.
+	pastProposal *proposalPosition
+}
+
+// proposalPosition is a flushed WAL position past a proposal's own WAL.
+type proposalPosition struct {
+	proposal ruleNumber
+	position quorumProof // not a proof until the standbys are checked
 }
 
 // NewRuleStore creates a ruleStore. ssm must not be nil; tests that do not
@@ -216,27 +230,25 @@ func (rs *ruleStore) ReconcileGUC(ctx context.Context, inRecovery bool) error {
 	return rs.syncStandby.SetPolicy(lockedCtx, policy)
 }
 
-// stuckProposalCheckTimeout bounds StuckProposalHasQuorum. Standbys that are keeping
-// up reach a position within milliseconds; ones that aren't are asked again later.
-const stuckProposalCheckTimeout = 200 * time.Millisecond
-
-// StuckProposalHasQuorum implements RuleStorer.
-func (rs *ruleStore) StuckProposalHasQuorum(ctx context.Context) bool {
-	// The cache is enough to rule out the usual case, a decided rule, without a query.
-	if consensus.IsRuleDecided(rs.CachedPosition().GetPosition()) {
-		return false
-	}
+// CheckProposalDurable implements RuleStorer.
+func (rs *ruleStore) CheckProposalDurable(ctx context.Context) error {
 	pos, err := rs.ObservePosition(ctx)
-	if err != nil || consensus.IsRuleDecided(pos.GetPosition()) {
-		return false
+	if err != nil {
+		return err
+	}
+	if consensus.IsRuleDecided(pos.GetPosition()) {
+		return nil
 	}
 	policy, err := expectedSyncStandbyPolicy(pos.GetPosition())
 	if err != nil {
-		return false
+		return err
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, stuckProposalCheckTimeout)
-	defer cancel()
-	return rs.awaitProposalFlushed(checkCtx, policy) == nil
+	number := pos.GetPosition().GetProposal().GetRuleNumber()
+	past, err := rs.positionPastProposal(ctx, ruleNumber{number.GetCoordinatorTerm(), number.GetLeaderSubterm()})
+	if err != nil {
+		return err
+	}
+	return rs.syncStandby.CheckFlushed(ctx, policy, past.lsn)
 }
 
 // DecideStuckProposal implements RuleStorer. The proposal's WAL is already written, so
@@ -244,12 +256,12 @@ func (rs *ruleStore) StuckProposalHasQuorum(ctx context.Context) bool {
 //
 // The row doesn't say whether the proposal was externally certified, so this asks for the
 // combined policy, which such a proposal may never meet. It then stays undecided until a
-// coordinator resolves it.
+// new externally certified change replaces it. See the TODO in CreateRuleTables.
 func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
-	pos, _, err := rs.readCurrentRuleLocked(ctx, false /* inRecovery */)
+	pos, lockedCtx, err := rs.readCurrentRuleLocked(ctx, false /* inRecovery */)
 	if err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
@@ -260,19 +272,25 @@ func (rs *ruleStore) DecideStuckProposal(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
-	if _, err := rs.decideAsProposed(ctx, pos.GetPosition().GetProposal(), policy, nil); err != nil {
+	// The decision's COMMIT must wait for these standbys.
+	if err := rs.syncStandby.SetPolicy(lockedCtx, policy); err != nil {
+		return fmt.Errorf("DecideStuckProposal: failed to set the standby policy: %w", err)
+	}
+	// This pooler leads the proposed rule, so it records itself as the one finishing it.
+	proposal := pos.GetPosition().GetProposal()
+	if _, err := rs.decideAsProposed(ctx, proposal, proposal.GetLeaderId(), policy); err != nil {
 		return fmt.Errorf("DecideStuckProposal: %w", err)
 	}
 	return nil
 }
 
-// decideAsProposed decides a stuck proposal with every field as the proposal names it:
-// this decides what was already proposed and writes nothing new.
-func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermetadatapb.ShardRule, policy consensus.PolicyWithCohort, proof *quorumProof) (*clustermetadatapb.PoolerPosition, error) {
-	return rs.markProposalAsDecision(ctx,
+// decideAsProposed decides a stuck proposal without changing the rule it proposes. decidedBy
+// is recorded as the decision's coordinator; rule_history still names who proposed it.
+func (rs *ruleStore) decideAsProposed(ctx context.Context, proposal *clustermetadatapb.ShardRule, decidedBy *clustermetadatapb.ID, policy consensus.PolicyWithCohort) (*clustermetadatapb.PoolerPosition, error) {
+	return rs.decideProposalOnceDurable(ctx,
 		proposal.GetRuleNumber().GetCoordinatorTerm(), proposal.GetRuleNumber().GetLeaderSubterm(),
-		topoclient.ClusterIDString(proposal.GetCoordinatorId()), proposal.GetCreationTime().AsTime(),
-		policy, proof)
+		topoclient.ClusterIDString(decidedBy), proposal.GetCreationTime().AsTime(),
+		policy)
 }
 
 // CheckFlushed implements RuleStorer.
@@ -462,6 +480,11 @@ func (rs *ruleStore) CreateRuleTables(ctx context.Context, policy *clustermetada
 	execCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
+	// TODO: consider two more proposal columns, so that a stuck proposal can be finished as it
+	// was meant to be. Existing clusters would need a migration, and NULL must mean "unknown".
+	//   - its coordinator, which only rule_history records today;
+	//   - whether it skips the outgoing quorum (externally certified). Without this, finishing
+	//     it can wait forever for an outgoing cohort that is gone, or empty at bootstrap.
 	if _, err := rs.queryService.QueryAdmin(execCtx, `CREATE TABLE multigres.current_rule (
 		shard_id                           BYTEA PRIMARY KEY,
 		decision_coordinator_term          BIGINT NOT NULL,
@@ -790,7 +813,6 @@ func (rs *ruleStore) maybeFinalizeStuckProposal(
 	ctx, lockedCtx context.Context,
 	current *clustermetadatapb.PoolerPosition,
 	update *RuleUpdateBuilder,
-	isPromotion bool,
 	incomingPWC consensus.PolicyWithCohort,
 ) (*clustermetadatapb.PoolerPosition, bool, error) {
 	if consensus.IsRuleDecided(current.GetPosition()) {
@@ -815,27 +837,24 @@ func (rs *ruleStore) maybeFinalizeStuckProposal(
 	}
 
 	promoted := false
-	if isPromotion {
+	if update.promotionHook != nil {
 		if err := update.promotionHook(lockedCtx); err != nil {
 			return nil, false, fmt.Errorf("propagation: promotion hook: %w", err)
 		}
 		promoted = true
+		// A position kept from before the promotion was read on an earlier timeline.
+		rs.forgetPositionPastProposal()
 	}
 
-	// Confirm the stuck proposal's own quorum before trusting it: a no-op
-	// write under the policy above waits for the required standbys, and
-	// markProposalAsDecision then checks that they hold the WAL. Under skipOutgoingQuorum
-	// this isn't proving anything about the old proposal specifically — the
-	// cert already establishes safety — it's just an ordinary commit needed
-	// to make progress.
-	confirmStartedAt := time.Now()
-	confirmedLSN, err := rs.confirmProposalQuorum(lockedCtx, stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm())
-	if err != nil {
-		return nil, false, fmt.Errorf("propagation: failed to confirm stuck proposal quorum: %w", err)
+	// After a promotion, standbys reconnect only once they get SetPrimary. Writing a proposal
+	// normally waits for them, but this one is already written, so a no-op write waits instead.
+	// decideProposalOnceDurable then checks what they hold. Waiting longer in that check
+	// (awaitFlushed) might do instead, and wouldn't keep the row lock on a timeout.
+	if err := rs.writeAndAwaitQuorum(lockedCtx, stuckRuleNumber.GetCoordinatorTerm(), stuckRuleNumber.GetLeaderSubterm()); err != nil {
+		return nil, false, fmt.Errorf("propagation: failed to wait for the standbys: %w", err)
 	}
 
-	decidedPos, err := rs.decideAsProposed(ctx, stuckProposal, finalizePolicy,
-		&quorumProof{lsn: confirmedLSN, startedAt: confirmStartedAt})
+	decidedPos, err := rs.decideAsProposed(ctx, stuckProposal, update.coordinatorID, finalizePolicy)
 	if err != nil {
 		return nil, false, fmt.Errorf("propagation: failed to finish deciding stuck proposal: %w", err)
 	}
@@ -970,7 +989,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	// The returned position isn't needed here: currentRule/currentTerm/
 	// currentSubterm above already reflect it (finalize never changes a
 	// proposal's own content, only whether it's marked decided).
-	_, promoted, err := rs.maybeFinalizeStuckProposal(ctx, lockedCtx, current, update, isPromotion, incomingPWC)
+	_, promoted, err := rs.maybeFinalizeStuckProposal(ctx, lockedCtx, current, update, incomingPWC)
 	if err != nil {
 		return nil, err
 	}
@@ -1073,8 +1092,7 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		}),
 	}
 	eventlog.Emit(ctx, rs.logger, eventlog.Started, proposeEvent)
-	proposalStartedAt := time.Now()
-	proposalPos, writeErr := rs.writeRuleProposal(ctx, ruleProposalWriteParams{
+	_, writeErr := rs.writeRuleProposal(ctx, ruleProposalWriteParams{
 		casTerm:          currentTerm,
 		casSubterm:       currentSubterm,
 		newTerm:          update.termNumber,
@@ -1104,11 +1122,11 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	// TODO: apply transition.Incoming before this finalize, not after. Once the proposal is
 	// durable under the combined policy, the decision only needs the incoming cohort's acks;
 	// an outgoing member that holds just the proposal makes multiorch push it forward and find
-	// the decided rule on the incoming side. That would also let freshenQuorumProof's no-op
-	// write wait on the incoming cohort alone. Needs a safety review of how recruit and
+	// the decided rule on the incoming side. That would also let freshenQuorumProof wait on
+	// the incoming cohort alone. Needs a safety review of how recruit and
 	// propagation treat an undecided proposal on the outgoing cohort.
-	pos, err := rs.markProposalAsDecision(ctx, update.termNumber, nextSubterm, coordinatorIDStr, update.createdAt,
-		transition.Both, rs.newQuorumProof(ctx, proposalPos.GetLsn(), proposalStartedAt))
+	pos, err := rs.decideProposalOnceDurable(ctx, update.termNumber, nextSubterm, coordinatorIDStr, update.createdAt,
+		transition.Both)
 	if err != nil {
 		return nil, err
 	}
@@ -1121,43 +1139,39 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	return pos, nil
 }
 
-// markProposalAsDecision promotes the current_rule row's proposal_* columns to
-// decision_*, clears proposal_*, and flips the matching rule_history row (keyed
-// by expectedTerm/expectedSubterm) from decided=false to decided=true. It is
+// decideProposalOnceDurable waits until the proposal is durable (awaitProposalFlushed),
+// then promotes the current_rule row's proposal_* columns to decision_*, clears
+// proposal_*, and flips the matching rule_history row (keyed by
+// expectedTerm/expectedSubterm) from decided=false to decided=true. It is
 // the finalize step of every rule write: UpdateRule calls it immediately
 // after writing the matching proposal in the propose step, passing
 // coordinatorIDStr/createdAt as that same propose write's own fields.
-// Propagation's finalize step also calls it, but to decide the stuck
-// proposal exactly as it already stands — there coordinatorIDStr/createdAt
-// (like leader/cohort/policy) come from the
-// proposal itself, not from whoever is now finalizing it.
+// decideAsProposed also calls it, for a stuck proposal: there createdAt is the
+// proposal's own, and coordinatorIDStr names whoever is now finishing it.
 //
 // policy is the one the proposal's WAL must satisfy. The proposal is not decided unless
 // the standbys are seen to hold that WAL (awaitProposalFlushed).
-//
-// proof describes the quorum-acked write that preceded the decision, and is passed to
-// onProposalAcked; nil if the caller has none.
 //
 // The CAS key is the proposal itself (expectedTerm/expectedSubterm), not the
 // prior decision: by the time this is called the proposal is the source of
 // truth for what's being decided, and matching it also guards against a
 // concurrent writer having raced in since the proposal was written.
-func (rs *ruleStore) markProposalAsDecision(
+func (rs *ruleStore) decideProposalOnceDurable(
 	ctx context.Context,
 	expectedTerm, expectedSubterm int64,
 	coordinatorIDStr string,
 	createdAt time.Time,
 	policy consensus.PolicyWithCohort,
-	proof *quorumProof,
 ) (*clustermetadatapb.PoolerPosition, error) {
-	if err := rs.awaitProposalFlushed(ctx, policy); err != nil {
+	proof, err := rs.awaitProposalFlushed(ctx, policy, ruleNumber{expectedTerm, expectedSubterm})
+	if err != nil {
 		return nil, fmt.Errorf("rule %d.%d stays undecided: %w", expectedTerm, expectedSubterm, err)
 	}
 	// By now a quorum holds the proposal, so it can no longer be lost, only decided. Tell
 	// the hook first, so anything that observes the decision also sees this proof.
-	proof = rs.freshenQuorumProof(ctx, proof, expectedTerm, expectedSubterm)
-	if rs.onProposalAcked != nil && proof != nil {
-		rs.onProposalAcked(ctx, proof.lsn, proof.startedAt)
+	proof = rs.freshenQuorumProof(ctx, proof, policy)
+	if rs.onProposalAcked != nil {
+		rs.onProposalAcked(ctx, proof.lsn, proof.readAt)
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
@@ -1300,7 +1314,7 @@ type ruleProposalWriteParams struct {
 // proposal (not the decision) to current_rule and inserts the matching
 // decided=false rule_history row. Writing the proposal first means a crash
 // or a context timeout between this commit and the finalize step
-// (markProposalAsDecision) leaves a durably observable trace
+// (decideProposalOnceDurable) leaves a durably observable trace
 // (Position.Proposal, and a decided=false rule_history row) instead of the
 // change being silently lost or a fresh coordinator having no record of it
 // to discover and recover from.
@@ -1311,6 +1325,8 @@ type ruleProposalWriteParams struct {
 // pg_rewind). For primary-side cohort changes standbys are already streaming
 // and the ack is nearly immediate. RuleWriteTimeout covers both cases.
 func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteParams) (*clustermetadatapb.PoolerPosition, error) {
+	rs.forgetPositionPastProposal()
+
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
@@ -1386,7 +1402,7 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 		  ),
 		  inserted AS (
 		    -- decided starts false: this proposal isn't the decision yet. The
-		    -- finalize step (markProposalAsDecision) UPDATEs this exact row to decided=true rather
+		    -- finalize step (decideProposalOnceDurable) UPDATEs this exact row to decided=true rather
 		    -- than inserting a second one — one row per rule number, always.
 		    INSERT INTO multigres.rule_history
 		      (coordinator_term, leader_subterm, event_type, leader_id, coordinator_id,
@@ -1484,50 +1500,104 @@ func (rs *ruleStore) writeRuleProposal(ctx context.Context, p ruleProposalWriteP
 	return pos, nil
 }
 
-// awaitProposalFlushed returns nil once enough standbys to satisfy policy have flushed
-// the proposal this primary has committed. The caller has seen that commit return or read
-// the proposal back, so the primary's flushed position, read here, is past it.
+// awaitProposalFlushed returns once enough standbys to satisfy policy have flushed the
+// proposal this primary has committed. What it saw is also a quorum proof.
 //
-// It waits because that position can also be past other sessions' newer WAL. The position
-// is read once, so a busy primary doesn't move the target. When the commit really was
-// acknowledged, the wait lasts about as long as one more acknowledgement.
-func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.PolicyWithCohort) error {
+// It waits because the position it asks for can also be past other sessions' newer WAL.
+// When the commit really was acknowledged, the wait lasts about as long as one more
+// acknowledgement.
+//
+// TODO: also notice the warning PostgreSQL sends when a COMMIT's wait for the standbys was
+// cancelled. It arrives after the command tag, and the client's QueryArgs drops it there.
+func (rs *ruleStore) awaitProposalFlushed(ctx context.Context, policy consensus.PolicyWithCohort, proposal ruleNumber) (quorumProof, error) {
 	ctx, cancel := context.WithTimeout(ctx, rs.proposalFlushTimeout)
 	defer cancel()
-	result, err := rs.queryService.QueryAdmin(ctx, "SELECT pg_current_wal_flush_lsn()::text")
+	past, err := rs.positionPastProposal(ctx, proposal)
 	if err != nil {
-		return mterrors.Wrap(err, "failed to read the flushed WAL position")
+		return quorumProof{}, err
 	}
-	var raw string
-	if err := executor.ScanSingleRow(result, &raw); err != nil {
-		return mterrors.Wrap(err, "failed to read the flushed WAL position")
-	}
-	lsn, err := pgutil.ParseLSN(raw)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to parse the flushed WAL position")
-	}
+	return past, rs.awaitFlushed(ctx, policy, past.lsn)
+}
+
+// awaitFlushed returns nil once enough standbys to satisfy policy have flushed lsn, or, when
+// ctx ends, what they still lacked.
+func (rs *ruleStore) awaitFlushed(ctx context.Context, policy consensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	var shortfall error // what the standbys last lacked
 	for {
 		err := rs.syncStandby.CheckFlushed(ctx, policy, lsn)
-		if err == nil || mterrors.Code(err) != mtrpcpb.Code_FAILED_PRECONDITION {
+		switch {
+		case err == nil:
+			return nil
+		case mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION:
+			shortfall = err
+		case shortfall != nil && ctx.Err() != nil:
+			return shortfall // time ran out during the query; say why it was waiting
+		default:
+			// Not retried, even if only the query's own limit ran out: a local query that slow
+			// means postgres is in trouble, and the monitor can finish the rule later.
 			return err
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return shortfall
 		case <-time.After(proposalFlushCheckInterval):
 		}
 	}
 }
 
-// confirmProposalQuorum performs a no-op write to the stuck proposal's own
-// row, under whatever synchronous_standby_names policy the caller has
-// already applied. Its purpose is to wait for that policy's standbys, which on a
-// promotion may still be reconnecting. A successful COMMIT is not proof that they
-// acknowledged it, so markProposalAsDecision also checks what they hold.
+// positionPastProposal returns a flushed WAL position past the proposal's own WAL. The
+// caller has seen the proposal's commit return or read the proposal back, so the primary's
+// flushed position is past it.
 //
-// It returns the WAL LSN read just before the write committed, which that quorum-acked
-// commit therefore also covers.
-func (rs *ruleStore) confirmProposalQuorum(ctx context.Context, expectedTerm, expectedSubterm int64) (pgutil.LSN, error) {
+// Later calls for the same proposal return the same position, so that lagging standbys can
+// reach it. If this server was rewound and its WAL now ends earlier, that end replaces it.
+func (rs *ruleStore) positionPastProposal(ctx context.Context, proposal ruleNumber) (quorumProof, error) {
+	flushed, err := rs.flushedPosition(ctx)
+	if err != nil {
+		return quorumProof{}, err
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if past := rs.pastProposal; past == nil || past.proposal != proposal || flushed.lsn < past.position.lsn {
+		rs.pastProposal = &proposalPosition{proposal: proposal, position: flushed}
+	}
+	return rs.pastProposal.position, nil
+}
+
+// flushedPosition reads how far this server has flushed its WAL. It is a quorum proof only
+// once enough standbys are seen to have flushed that far too.
+func (rs *ruleStore) flushedPosition(ctx context.Context) (quorumProof, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeouts.RuleReadTimeout)
+	defer cancel()
+	readAt := time.Now()
+	result, err := rs.queryService.QueryAdmin(ctx, "SELECT pg_current_wal_flush_lsn()::text")
+	if err != nil {
+		return quorumProof{}, mterrors.Wrap(err, "failed to read the flushed WAL position")
+	}
+	var raw string
+	if err := executor.ScanSingleRow(result, &raw); err != nil {
+		return quorumProof{}, mterrors.Wrap(err, "failed to read the flushed WAL position")
+	}
+	lsn, err := pgutil.ParseLSN(raw)
+	if err != nil {
+		return quorumProof{}, mterrors.Wrap(err, "failed to parse the flushed WAL position")
+	}
+	return quorumProof{lsn: lsn, readAt: readAt}, nil
+}
+
+// forgetPositionPastProposal drops the remembered position. A position from before a proposal
+// is written can't be past it, even if its rule number was used before.
+func (rs *ruleStore) forgetPositionPastProposal() {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.pastProposal = nil
+}
+
+// writeAndAwaitQuorum performs a no-op write to the stuck proposal's own row, under whatever
+// synchronous_standby_names policy the caller has already applied. Its purpose is to wait for
+// that policy's standbys, which on a promotion may still be reconnecting. A successful COMMIT
+// is not proof that they acknowledged it, so decideProposalOnceDurable checks what they hold.
+func (rs *ruleStore) writeAndAwaitQuorum(ctx context.Context, expectedTerm, expectedSubterm int64) error {
 	execCtx, cancel := context.WithTimeout(ctx, timeouts.RuleWriteTimeout)
 	defer cancel()
 
@@ -1552,68 +1622,52 @@ func (rs *ruleStore) confirmProposalQuorum(ctx context.Context, expectedTerm, ex
 		SET proposal_created_at = proposal_created_at
 		FROM locked
 		WHERE current_rule.shard_id = locked.shard_id
-		RETURNING pg_current_wal_lsn()::text`,
+		RETURNING 1`,
 		[]byte("0"), // shard_id
 		expectedTerm,
 		expectedSubterm)
 	if err != nil {
-		return 0, mterrors.Wrap(err, "failed to confirm stuck proposal quorum")
+		return mterrors.Wrap(err, "the no-op write to the proposal failed")
 	}
 
 	// Zero rows means the expected proposal is no longer there — a concurrent
 	// writer raced in since it was read.
 	if len(result.StructuredRows()) == 0 {
-		return 0, errRuleConflict
+		return errRuleConflict
 	}
-	raw, err := executor.GetString(result.StructuredRows()[0], 0)
-	if err != nil {
-		return 0, mterrors.Wrap(err, "failed to read confirmed proposal LSN")
-	}
-	lsn, err := pgutil.ParseLSN(raw)
-	if err != nil {
-		return 0, mterrors.Wrap(err, "failed to parse confirmed proposal LSN")
-	}
-	return lsn, nil
+	return nil
 }
 
 // freshenQuorumProof returns proof, or, if it is old enough that the decided rule would
-// start out looking stalled, a newer one from a no-op write on the proposal that waits
-// for the same acks. A proposal or propagation can be slow because the new leader is on a
-// much more advanced timeline and replicas must catch up, or because a replica had to be
-// pg_rewound before the acks could arrive. Best effort: if that write fails or times out,
-// the older proof stands.
-func (rs *ruleStore) freshenQuorumProof(ctx context.Context, proof *quorumProof, term, subterm int64) *quorumProof {
-	if proof == nil || time.Since(proof.startedAt) < rs.proofRefreshAfter {
+// start out looking stalled, a newer one. A proof is old if the proposal was stuck for a
+// while, because its position is read once and kept (positionPastProposal). Best effort: if
+// the standbys lag too much to reach a newer position in time, the older proof stands.
+//
+// It reads rather than writes. A write that times out waiting for standbys would keep the
+// row lock that the decision needs.
+func (rs *ruleStore) freshenQuorumProof(ctx context.Context, proof quorumProof, policy consensus.PolicyWithCohort) quorumProof {
+	if time.Since(proof.readAt) < rs.proofRefreshAfter {
 		return proof
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, rs.proofRefreshTimeout)
 	defer cancel()
-	startedAt := time.Now()
-	lsn, err := rs.confirmProposalQuorum(refreshCtx, term, subterm)
+	newer, err := rs.flushedPosition(refreshCtx)
+	if err == nil {
+		err = rs.awaitFlushed(refreshCtx, policy, newer.lsn)
+	}
 	if err != nil {
 		rs.logger.WarnContext(ctx, "could not refresh the quorum proof before deciding the rule; using the older one", "error", err)
 		return proof
 	}
-	return &quorumProof{lsn: lsn, startedAt: startedAt}
+	return newer
 }
 
-// quorumProof is a write known to be quorum-acked: its LSN, and when it started. The
-// start time is taken before the write, as the heartbeat writer does for its own
-// proofs, so a proof can only look older than the ack, never newer.
+// quorumProof says that a quorum holds all WAL up to lsn, which covers everything this
+// server had flushed by readAt. The quorum may have flushed it earlier and stalled since,
+// but then the decision's own commit won't return.
 type quorumProof struct {
-	lsn       pgutil.LSN
-	startedAt time.Time
-}
-
-// newQuorumProof builds the proof for a write whose LSN the database reported as text.
-// It returns nil, and the decision proceeds without a proof, if the LSN can't be parsed.
-func (rs *ruleStore) newQuorumProof(ctx context.Context, rawLSN string, startedAt time.Time) *quorumProof {
-	lsn, err := pgutil.ParseLSN(rawLSN)
-	if err != nil {
-		rs.logger.WarnContext(ctx, "not recording a quorum proof for the proposal: unparseable LSN", "lsn", rawLSN, "error", err)
-		return nil
-	}
-	return &quorumProof{lsn: lsn, startedAt: startedAt}
+	lsn    pgutil.LSN
+	readAt time.Time // just before lsn was read
 }
 
 // queryRuleHistory returns the most recent rule history records in descending

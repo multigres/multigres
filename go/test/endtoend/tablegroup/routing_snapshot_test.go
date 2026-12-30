@@ -17,12 +17,13 @@ package tablegroup
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -218,6 +219,21 @@ func TestRoutingSnapshot(t *testing.T) {
 			require.FailNow(t, "CREATE FOREIGN TABLEGROUP returned before its creation ended", "%v", err)
 		case <-time.After(2 * time.Second):
 		}
+
+		// While an import from the foreign tablegroup is unfinished, CREATE
+		// TABLEGROUP is refused with a hint. The connection is ext-gw's.
+		_, err = catalog.ExecContext(t.Context(), `INSERT INTO multigres.migration (migration_id, migration_name, migration_phase, migration_target, connection_id)
+			SELECT 9101, 'gw import', 'EXPORTING', ROW('postgres', 'default', '0-inf')::multigres.shard_ref, connection_id
+			FROM multigres.connections WHERE name = 'ext-gw'`)
+		require.NoError(t, err)
+		_, err = gatewayConn(t, setup).ExecContext(t.Context(), `CREATE TABLEGROUP imported`)
+		var pqErr *pq.Error
+		require.True(t, errors.As(err, &pqErr), "%v", err)
+		assert.Equal(t, "55000", string(pqErr.Code), "object_not_in_prerequisite_state")
+		assert.Equal(t, `cannot create tablegroup "imported" while import "gw import" is unfinished`, pqErr.Message)
+		assert.Equal(t, `Finish the import with DROP MIGRATION "gw import", or cancel it with DROP MIGRATION "gw import" FORCE, then create the tablegroup.`, pqErr.Hint)
+		_, err = catalog.ExecContext(t.Context(), `DELETE FROM multigres.migration WHERE migration_id = 9101`)
+		require.NoError(t, err)
 
 		// The drop cancels the creation, which ends the wait with the
 		// creation's failure, and the drop succeeds once the name is free.

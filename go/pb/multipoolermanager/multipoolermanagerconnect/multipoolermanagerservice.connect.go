@@ -327,7 +327,10 @@ type MultipoolerManagerClient interface {
 	// the tablegroup up through ListTableGroups, and the completion loop on the
 	// catalog primary marks everything active once every shard has a serving
 	// primary registered in topology. Idempotent on the name: a repeat while the
-	// tablegroup is still creating returns the existing operation.
+	// tablegroup is still creating returns the existing operation. A new
+	// tablegroup is refused with FAILED_PRECONDITION while an import (a
+	// migration from a foreign tablegroup) is unfinished, since an import copies
+	// the source's schemas into the default tablegroup only.
 	CreateTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateTableGroupResponse], error)
 	// CreateForeignTableGroup records the intent to create a foreign
 	// tablegroup, served by the external PostgreSQL a connection names: the
@@ -943,7 +946,10 @@ type MultipoolerManagerHandler interface {
 	// the tablegroup up through ListTableGroups, and the completion loop on the
 	// catalog primary marks everything active once every shard has a serving
 	// primary registered in topology. Idempotent on the name: a repeat while the
-	// tablegroup is still creating returns the existing operation.
+	// tablegroup is still creating returns the existing operation. A new
+	// tablegroup is refused with FAILED_PRECONDITION while an import (a
+	// migration from a foreign tablegroup) is unfinished, since an import copies
+	// the source's schemas into the default tablegroup only.
 	CreateTableGroup(context.Context, *connect.Request[multipoolermanagerdata.CreateTableGroupRequest]) (*connect.Response[multipoolermanagerdata.CreateTableGroupResponse], error)
 	// CreateForeignTableGroup records the intent to create a foreign
 	// tablegroup, served by the external PostgreSQL a connection names: the

@@ -211,19 +211,26 @@ failover buffer. Lifting a fence can change the statement's plan, not only
 its targets. So the executor retries a fenced statement in every mode:
 
 1. Wait until the sharding catalog cache's snapshot no longer has an admission
-   fence on the target that refused it, on its shard or its whole tablegroup
-   (`shardingcatalogcache.Cache.WaitForUnfenced`). It always triggers a
-   fetch but doesn't wait for it: a gateway whose snapshot predates the fence
-   retries against the refusing pooler, with the backoff, until the fetch
-   installs a snapshot that shows the fence, and then waits.
-2. Plan the statement again.
+   fence on the target that refused it, on its shard or its whole tablegroup,
+   or until its `plan_epoch` is past the one the refused call claimed
+   (`shardingcatalogcache.Cache.WaitForUnfenced`). The newer `plan_epoch`
+   ends the wait while the target stays fenced, because the statement planned
+   again may go to another target: where an operation moved rows from stays
+   fenced until its cleanup. A call that claimed no `plan_epoch` waits for
+   the fence to lift only. The wait always triggers a fetch but doesn't wait
+   for it: a gateway whose snapshot predates the fence retries against the
+   refusing pooler, with the backoff, until the fetch installs a snapshot
+   that shows the fence, and then waits.
+2. Plan the statement again, on the newest snapshot.
 3. Run it again: the first retry at once, each later one after a backoff that
    starts at 10ms and doubles up to 250ms.
 
 The snapshot can show a fence lifted while the pooler still refuses: the
 pooler has not read its fences since it started, or has not been refreshed
 since the unfence. The backoff waits for it to catch up rather than for a
-catalog change, which may never come.
+catalog change, which may never come. The plan of a newer `plan_epoch` can
+also send the statement to the fenced target again; that retry is refused,
+and its wait is for the fence to lift or for a `plan_epoch` past that one.
 
 Inside an explicit transaction, the gateway sends a Parse to the backend at
 once, as PostgreSQL does. A Parse refused as fenced is retried under the same

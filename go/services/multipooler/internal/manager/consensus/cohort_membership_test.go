@@ -52,7 +52,7 @@ func (f *fakeCohortRuleStore) HasInconsistentGUC(context.Context) bool { return 
 
 func (f *fakeCohortRuleStore) ReconcileGUC(context.Context, bool) error { return nil }
 
-func (f *fakeCohortRuleStore) StuckProposalHasQuorum(context.Context) bool { return false }
+func (f *fakeCohortRuleStore) CheckProposalDurable(context.Context) error { return nil }
 
 func (f *fakeCohortRuleStore) CheckFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
 	return nil

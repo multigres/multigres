@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/timeouts"
+	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
@@ -62,12 +64,15 @@ type SyncStandbyManager interface {
 	NeedsApply(ctx context.Context, pc commonconsensus.PolicyWithCohort) (bool, error)
 
 	// CheckFlushed returns nil if enough of pc's cohort to satisfy its policy has
-	// flushed this primary's WAL up to lsn, and a FAILED_PRECONDITION error if not.
+	// flushed this primary's WAL up to lsn, and a FAILED_PRECONDITION error saying what
+	// each other member lacks if not. It fails with UNAVAILABLE in recovery.
 	// It asks which standbys hold the WAL, not whether a COMMIT returned: COMMIT also
 	// succeeds when its wait was cancelled, or ran under an older standby list.
 	//
 	// It trusts what synchronous replication trusts: that application_name identifies
 	// a standby, and that a standby stops replicating before it promises a new term.
+	// A standby whose WAL diverged before lsn doesn't count, unless it did so on a timeline
+	// with the same number as this primary's.
 	CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error
 }
 
@@ -238,39 +243,106 @@ func (s *postgresqlSyncStandbyManager) NeedsApply(ctx context.Context, pc common
 	return true, nil
 }
 
-// flushedStandbysSQL lists the standbys that have flushed WAL up to $1. The states
-// are the ones whose acknowledgements synchronous replication itself accepts.
+// standbyWALSQL compares what each connected standby was sent and has flushed with $1.
+// The two are compared separately because flush_lsn is NULL until the standby first
+// reports, and LEAST would ignore the NULL.
 //
-// A standby whose WAL diverged before this primary's timeline began can still connect,
-// and reports the end of its own WAL as flushed. What it was sent stops at the fork.
-const flushedStandbysSQL = `SELECT application_name FROM pg_stat_replication
-WHERE LEAST(sent_lsn, flush_lsn) >= $1::pg_lsn AND state IN ('streaming', 'stopping')`
+// The join gives a row even when no standby is connected, to say whether this postgres is
+// in recovery.
+const standbyWALSQL = `SELECT pg_is_in_recovery(), application_name, state, flush_lsn::text,
+       COALESCE(sent_lsn >= $1::pg_lsn, false), COALESCE(flush_lsn >= $1::pg_lsn, false)
+FROM (SELECT 1) AS one LEFT JOIN pg_stat_replication ON true`
+
+// standbyWAL is a row of standbyWALSQL.
+type standbyWAL struct {
+	inRecovery bool   // this postgres, not the standby
+	appName    string // empty if no standby is connected
+	state      string
+	flushLSN   *string // nil until the standby first reports
+	sent       bool
+	flushed    bool
+}
+
+// shortfall says why the standby does not hold the WAL asked about, or returns "" if it does.
+func (w standbyWAL) shortfall() string {
+	switch {
+	// The states whose acknowledgements synchronous replication itself accepts.
+	case w.state != "streaming" && w.state != "stopping":
+		return "is connected but in state " + w.state
+	case w.flushLSN == nil:
+		return "has not reported a flush yet"
+	case !w.flushed:
+		return "has flushed only up to " + *w.flushLSN
+	// flush_lsn is only a position: a standby whose WAL diverged before this primary's
+	// timeline began reports the end of its own WAL. What it was sent stops at the fork,
+	// unless both servers' promotions picked the same timeline number: PostgreSQL then sees
+	// no fork, and this doesn't either.
+	// TODO: tell those apart, for example by making timeline numbers unique.
+	case !w.sent:
+		return "has flushed up to " + *w.flushLSN + " but was not sent that WAL, so its own may have diverged"
+	}
+	return ""
+}
 
 // CheckFlushed implements SyncStandbyManager.
 func (s *postgresqlSyncStandbyManager) CheckFlushed(ctx context.Context, pc commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+	// The usual limit here for a quick query to the local postgres.
 	queryCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	result, err := s.qs.QueryAdminArgs(queryCtx, flushedStandbysSQL, lsn.String())
+	result, err := s.qs.QueryAdminArgs(queryCtx, standbyWALSQL, lsn.String())
 	if err != nil {
 		return mterrors.Wrap(err, "failed to query which standbys flushed the WAL")
 	}
 
-	// The primary holds its own WAL.
+	// The primary holds its own WAL. PostgreSQL sends WAL to a standby only after flushing it
+	// here, so a standby that was sent lsn shows that this primary has flushed it too.
 	holders := []*clustermetadatapb.ID{s.localID}
+	// Why each connected standby does not hold it, by application_name; "" if it does.
+	shortfalls := map[string]string{topoclient.ClusterIDString(s.localID): ""}
 	for _, row := range result.StructuredRows() {
-		appName, err := executor.GetString(row, 0)
-		if err != nil {
-			return mterrors.Wrap(err, "failed to read a standby's application_name")
+		var w standbyWAL
+		if err := executor.ScanRow(row, &w.inRecovery, &w.appName, &w.state, &w.flushLSN, &w.sent, &w.flushed); err != nil {
+			return mterrors.Wrap(err, "failed to read a standby's replication state")
+		}
+		// Its standbys, if any, replicate another primary's WAL through it.
+		if w.inRecovery {
+			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "this pooler's postgres is in recovery, not a primary")
 		}
 		// Other replication clients, such as backups, have names that don't parse.
-		if standby, err := ParseApplicationName(appName); err == nil {
+		standby, err := ParseApplicationName(w.appName)
+		if err != nil {
+			continue
+		}
+		shortfall := w.shortfall()
+		if shortfall == "" {
 			holders = append(holders, standby)
+		}
+		// A standby that reconnected can have a stale row too: one that holds the WAL wins.
+		if previous, seen := shortfalls[w.appName]; !seen || previous != "" {
+			shortfalls[w.appName] = shortfall
 		}
 	}
 	if err := pc.SatisfiedBy(holders); err != nil {
-		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "WAL up to %s has not reached a quorum: %v", lsn, err)
+		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "WAL up to %s has not reached a quorum: %v%s",
+			lsn, err, describeShortfalls(pc.Cohort, shortfalls))
 	}
 	return nil
+}
+
+// describeShortfalls lists why each cohort member that does not hold the WAL doesn't.
+func describeShortfalls(cohort []*clustermetadatapb.ID, shortfalls map[string]string) string {
+	var out strings.Builder
+	for _, member := range cohort {
+		name := topoclient.ClusterIDString(member)
+		shortfall, connected := shortfalls[name]
+		if !connected {
+			shortfall = "is not connected"
+		}
+		if shortfall != "" {
+			out.WriteString("; " + name + " " + shortfall)
+		}
+	}
+	return out.String()
 }
 
 // SetPolicy computes the Postgres GUC configuration for the given durability policy and applies it.

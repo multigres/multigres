@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/heartbeat"
@@ -115,6 +116,8 @@ func TestRuleStorePG_PropagationReportsConfirmedLSNToHook(t *testing.T) {
 	require.NoError(t, err)
 	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
 	*lsns = nil // only the propagation below matters
+	// Left from when this server led before, on an earlier timeline.
+	rs.pastProposal = &proposalPosition{proposal: ruleNumber{4, 0}, position: quorumProof{lsn: 1, readAt: time.Now()}}
 
 	_, err = rs.UpdateRule(ctx, NewRuleUpdate(5, coordinatorID, "promotion", "auto-recover stuck proposal", time.Now()).
 		WithLeader(testPoolerID(t, "zone1", "leader-3")).WithCohort(cohort).
@@ -124,11 +127,43 @@ func TestRuleStorePG_PropagationReportsConfirmedLSNToHook(t *testing.T) {
 	require.Len(t, *lsns, 2, "one report for the finished stuck proposal, one for the new promotion")
 	for _, lsn := range *lsns {
 		assert.NotEmpty(t, lsn)
+		assert.NotEqual(t, "0/1", lsn, "a position from before the promotion is not a proof")
 	}
 }
 
+// TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat: a leader that decides its own
+// stuck proposal records a new quorum write in the heartbeat row, as a promotion does.
+func TestRuleStorePG_DecideStuckProposalWritesProofToHeartbeat(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	rs, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	writer, query := newHeartbeatWriterForTest(ctx, t)
+	var lsns *[]string
+	rs.onProposalAcked, lsns = newProofRecorder(t, writer)
+
+	leaderID := testPoolerID(t, "zone1", "leader-1")
+	cohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "member-1"), testPoolerID(t, "zone1", "member-2")}
+	_, err := rs.UpdateRule(ctx, NewRuleUpdate(3, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "bootstrap", time.Now()).
+		WithLeader(leaderID).WithCohort(cohort))
+	require.NoError(t, err)
+	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
+	*lsns = nil // only the decision below matters
+
+	require.NoError(t, rs.DecideStuckProposal(ctx))
+	require.Len(t, *lsns, 1)
+	assert.Equal(t, (*lsns)[0], query(`SELECT quorum_commit_lsn::text FROM multigres.heartbeat`))
+	pos, err := rs.ObservePosition(ctx)
+	require.NoError(t, err)
+	assert.True(t, commonconsensus.IsRuleDecided(pos.GetPosition()))
+	assert.Equal(t, int64(4), pos.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
+	assert.Equal(t, "leader-1", pos.GetPosition().GetDecision().GetCoordinatorId().GetName(), "the leader decided it, not a coordinator")
+}
+
 // confirmWriteCounter counts, and can fail, the no-op writes that confirm a proposal's
-// quorum (propagation's own, and the proof refresh).
+// quorum.
 type confirmWriteCounter struct {
 	*connQueryService
 	confirms int
@@ -173,20 +208,16 @@ func propagate(ctx context.Context, t *testing.T, proofRefreshAfter time.Duratio
 	return counter.confirms, err
 }
 
-// TestRuleStorePG_PropagationRefreshesAnOldProofBeforeEachDecision: propagation always
-// confirms the stuck proposal once; when proofs count as old, each of the two decisions
-// (the stuck proposal's and the new rule's) is also preceded by a refresh write.
-func TestRuleStorePG_PropagationRefreshesAnOldProofBeforeEachDecision(t *testing.T) {
+// TestRuleStorePG_PropagationWritesOnceToAwaitTheStandbys: refreshing an old proof reads a
+// newer position, so it adds no write.
+func TestRuleStorePG_PropagationWritesOnceToAwaitTheStandbys(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
-
-	confirms, err := propagate(ctx, t, time.Hour, nil)
-	require.NoError(t, err)
-	assert.Equal(t, 1, confirms, "recent proofs are not refreshed")
-
-	confirms, err = propagate(ctx, t, time.Nanosecond, nil)
-	require.NoError(t, err)
-	assert.Equal(t, 3, confirms, "the confirm, then one refresh before each decision")
+	for _, refreshAfter := range []time.Duration{time.Hour, time.Nanosecond} {
+		writes, err := propagate(ctx, t, refreshAfter, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, writes)
+	}
 }
 
 // TestRuleStorePG_PropagationStopsWhenTheConfirmWriteFails: a stuck proposal whose quorum
@@ -196,7 +227,7 @@ func TestRuleStorePG_PropagationStopsWhenTheConfirmWriteFails(t *testing.T) {
 	ctx := withTestActionLock(t)
 
 	confirms, err := propagate(ctx, t, time.Hour, errors.New("standby gone"))
-	require.ErrorContains(t, err, "failed to confirm stuck proposal quorum")
+	require.ErrorContains(t, err, "the no-op write to the proposal failed")
 	require.ErrorContains(t, err, "standby gone")
 	assert.Equal(t, 1, confirms)
 }
