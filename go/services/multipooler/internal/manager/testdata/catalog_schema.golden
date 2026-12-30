@@ -2,7 +2,7 @@
 # TestCatalogSchema_Golden. Appending entries is fine; editing or removing one
 # needs a new numbered migration in catalogMigrations. Rewrite with
 # CATALOG_SCHEMA_REWRITE=1.
-format 3
+format 4
 == seed
 INSERT INTO multigres.catalog_state (format_version) VALUES (0) ON CONFLICT (singleton) DO NOTHING
 == seed

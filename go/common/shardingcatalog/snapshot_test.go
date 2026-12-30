@@ -294,6 +294,15 @@ func TestNew_Rejects(t *testing.T) {
 		{"default without active shards", func(t *testing.T, p *pb.Snapshot) {
 			p.Shards[0].State = shardRetired
 		}, `active tablegroup "default" has no active shards`},
+		{"home that does not exist", func(t *testing.T, p *pb.Snapshot) {
+			p.HomeTablegroupId = 99
+		}, "the home tablegroup 99 does not exist"},
+		{"home that is not active", func(t *testing.T, p *pb.Snapshot) {
+			p.HomeTablegroupId = 3
+		}, `the home tablegroup "analytics" is TABLE_GROUP_STATE_CREATING, not active`},
+		{"sharded home", func(t *testing.T, p *pb.Snapshot) {
+			p.HomeTablegroupId = 2
+		}, `the home tablegroup "commerce" has 2 active shards, not exactly one`},
 		{"table with a dangling tablegroup", func(t *testing.T, p *pb.Snapshot) {
 			p.Tables[0].TablegroupId = 99
 		}, "table 10 refers to tablegroup 99"},
@@ -397,4 +406,44 @@ func TestSnapshot_TablesByNameAndSchema(t *testing.T) {
 	s, err = New(pbSnap)
 	require.NoError(t, err)
 	assert.True(t, s.SingleDestination())
+}
+
+func TestSnapshot_Home(t *testing.T) {
+	// An unset home is the default tablegroup, and so is the default
+	// tablegroup's own id.
+	p := validSnapshot(t)
+	s, err := New(p)
+	require.NoError(t, err)
+	assert.Equal(t, "default", s.Home().Name())
+	p.HomeTablegroupId = 1
+	s, err = New(p)
+	require.NoError(t, err)
+	assert.Equal(t, "default", s.Home().Name())
+
+	// A set home is its tablegroup: v2, active with one active shard.
+	p = validSnapshot(t)
+	p.Tablegroups = append(p.Tablegroups, &pb.TableGroup{TablegroupId: 4, Name: "v2", State: tgActive})
+	p.Shards = append(p.Shards, shard(t, 7, 4, "0-inf", shardActive))
+	p.Tables = append(p.Tables, &pb.Table{TableId: 12, SchemaName: "public", TableName: "in_default", TablegroupId: 1})
+	p.HomeTablegroupId = 4
+	s, err = New(p)
+	require.NoError(t, err)
+	assert.Equal(t, "v2", s.Home().Name())
+	assert.Equal(t, "v2", s.TableGroupOf("public", "unplaced").Name(), "an unplaced table is in the home tablegroup")
+	assert.Equal(t, "commerce", s.TableGroupOf("public", "orders").Name(), "a placed table stays where it is placed")
+	assert.Equal(t, "default", s.TableGroupOf("public", "in_default").Name(), "also one placed in the default tablegroup")
+	assert.Equal(t, "default", s.TableGroupOf("multigres", "tablegroup").Name(), "the catalog stays on the default tablegroup")
+
+	// A home other than the default tablegroup is never a single
+	// destination, even with every placed table in it: the catalog's own
+	// tables are served by the default tablegroup.
+	p.Tables = []*pb.Table{{TableId: 13, SchemaName: "public", TableName: "in_home", TablegroupId: 4}}
+	p.ShardKeys = nil
+	s, err = New(p)
+	require.NoError(t, err)
+	assert.False(t, s.SingleDestination())
+	p.Tables = nil
+	s, err = New(p)
+	require.NoError(t, err)
+	assert.False(t, s.SingleDestination())
 }

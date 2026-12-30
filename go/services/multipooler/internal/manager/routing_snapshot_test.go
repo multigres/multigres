@@ -563,8 +563,7 @@ func TestWriteCatalog(t *testing.T) {
 		env.expectLock()
 		env.expect("INSERT INTO multigres.tablegroup_table", nil, nil)
 		env.expectCatalogRows()
-		env.expect("SET routing_version = routing_version \\+ 1, plan_epoch = plan_epoch \\+ 1",
-			[]string{"routing_version", "plan_epoch"}, [][]any{{int64(5), int64(3)}})
+		env.expectAdvanceBoth()
 		env.expectCommit()
 
 		v, err := env.pm.writeCatalog(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {

@@ -184,4 +184,10 @@ message Snapshot {
   reserved 8;
   reserved "routing_rules";
   repeated Fence fences = 9;
+  // home_tablegroup_id is the database's home tablegroup: the one that serves
+  // a statement that names no table, and every table the catalog does not
+  // place. 0 means the default tablegroup. It is an active tablegroup with
+  // exactly one active shard. The catalog itself stays on the default
+  // tablegroup whatever the home is.
+  int64 home_tablegroup_id = 10;
 }

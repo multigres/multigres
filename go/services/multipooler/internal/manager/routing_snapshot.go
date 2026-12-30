@@ -228,8 +228,8 @@ func (pm *MultipoolerManager) writeCatalog(ctx context.Context, write catalogWri
 // validateCatalogWrite reads the snapshot the writer's transaction would
 // commit, its own writes included, and checks it the way gateways do
 // (shardingcatalog.New). The catalog tables enforce none of the cross-row
-// rules (shard layouts, the default tablegroup, one active primary shard key
-// per table), so this is where a writer that breaks one fails, before its
+// rules (shard layouts, the default tablegroup, the home tablegroup, one
+// active primary shard key per table), so this is where a writer that breaks one fails, before its
 // change commits, rather than every gateway rejecting the snapshot after it.
 // Writes outside the snapshot skip it, so a catalog that is already invalid
 // never blocks bookkeeping.
@@ -397,7 +397,8 @@ func (pm *MultipoolerManager) catalogBehind(ctx context.Context, err error) erro
 
 // The statements loadRoutingSnapshot reads the catalog with, one per table.
 // NULL range bounds (the ends of the keyspace) read as empty text. Admission
-// fences are read with readFences, as fence writes read them.
+// fences are read with readFences, as fence writes read them, and the home
+// tablegroup with snapshotHomeQuery (home_tablegroup.go).
 const (
 	snapshotTableGroupsQuery     = "SELECT tablegroup_id, name, state FROM multigres.tablegroup ORDER BY tablegroup_id"
 	snapshotShardsQuery          = "SELECT shard_id, tablegroup_id, shard_name, coalesce(encode(range_start, 'hex'), ''), coalesce(encode(range_end, 'hex'), ''), state FROM multigres.shard ORDER BY shard_id"
@@ -407,8 +408,8 @@ const (
 	snapshotShardKeyColumnsQuery = "SELECT shard_key_id, column_name FROM multigres.shard_key_column ORDER BY shard_key_id, position"
 )
 
-// loadRoutingSnapshot reads every catalog entity, admission fences included,
-// in the caller's transaction.
+// loadRoutingSnapshot reads every catalog entity, admission fences and the
+// home tablegroup included, in the caller's transaction.
 // It leaves the versions for the caller to fill in.
 func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*shardingcatalogpb.Snapshot, error) {
 	s := &shardingcatalogpb.Snapshot{}
@@ -521,6 +522,14 @@ func loadRoutingSnapshot(ctx context.Context, tx executor.InternalTx) (*sharding
 			State:        snapshotFenceStates[f.state],
 			Version:      f.version,
 		})
+	}
+
+	res, err = tx.Query(ctx, snapshotHomeQuery)
+	if err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
+	}
+	if err := executor.ScanSingleRow(res, &s.HomeTablegroupId); err != nil {
+		return nil, mterrors.Wrap(err, "failed to read the home tablegroup")
 	}
 	return s, nil
 }

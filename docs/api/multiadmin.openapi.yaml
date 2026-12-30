@@ -4752,6 +4752,16 @@ components:
             $ref: '#/components/schemas/shardingcatalog.Fence'
           title: fences
           type: array
+        homeTablegroupId:
+          description: |-
+            home_tablegroup_id is the database's home tablegroup: the one that serves
+             a statement that names no table, and every table the catalog does not
+             place. 0 means the default tablegroup. It is an active tablegroup with
+             exactly one active shard. The catalog itself stays on the default
+             tablegroup whatever the home is.
+          pattern: ^-?[0-9]+$
+          title: home_tablegroup_id
+          type: string
         planEpoch:
           description: |-
             plan_epoch advances with every catalog change that can change how an
