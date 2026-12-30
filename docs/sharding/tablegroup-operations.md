@@ -294,6 +294,13 @@ makes the default tablegroup the home in the write that marks it `dropping`. The
 drop is refused while the import is unfinished, and while the tablegroup has
 tables.
 
+The cutover (`PHASE EXPORT`) moves the tables to the default tablegroup in one
+catalog write that also makes the default tablegroup the home and lifts its
+fence; the foreign tablegroup stays fenced. The gateway routes a table by its
+placement first, so the tables move with the home. A switch back moves them
+to the foreign tablegroup again. The foreign tablegroup keeps its selectors.
+Once the import is done, it has no members and can be dropped.
+
 The routing snapshot lists each unfinished import (`Snapshot.operations`).
 Only `DROP MIGRATION` finishes an import's operation; switching does not.
 Creating an import and ending it both advance `routing_version`, so the list
