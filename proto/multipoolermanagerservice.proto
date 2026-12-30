@@ -314,8 +314,11 @@ service MultipoolerManager {
   // its id and no claim for it remain in topology. A tablegroup still
   // being created has that creation cancelled instead. The default
   // tablegroup, tablegroups that contain tables, and tablegroups a routing
-  // rule names as source or target cannot be dropped. Idempotent: a repeat
-  // while dropping returns the existing operation.
+  // rule names as source or target cannot be dropped. An active tablegroup
+  // in which a transaction is creating or dropping a table (it has a sharded
+  // table intent, see BeginShardedTableChange) is refused with
+  // FAILED_PRECONDITION (object_in_use). Idempotent: a repeat while dropping
+  // returns the existing operation.
   rpc DropTableGroup(multipoolermanagerdata.DropTableGroupRequest)
       returns (multipoolermanagerdata.DropTableGroupResponse);
 
@@ -325,6 +328,68 @@ service MultipoolerManager {
   // wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
   rpc DropForeignTableGroup(multipoolermanagerdata.DropForeignTableGroupRequest)
       returns (multipoolermanagerdata.DropForeignTableGroupResponse);
+
+  // BeginShardedTableChange records the intent of one statement to create or
+  // drop a sharded table: the catalog side of CREATE TABLE ... PRIMARY SHARD
+  // KEY ... TABLEGROUP and of DROP TABLE on a sharded table
+  // (docs/sharding/tablegroup-operations.md). The gateway calls it while the
+  // statement runs in the client's transaction, once that transaction has an
+  // id on a shard of the tablegroup.
+  //
+  // The statement runs in a transaction the client may still roll back, so
+  // the catalog's tables do not change here. The call makes every check the
+  // catalog can make and writes an intent, a row outside the routing
+  // snapshot, which reserves the table's name and keeps its tablegroup from
+  // being dropped. CommitShardedTableChanges turns intents into the
+  // catalog's tables when the client commits, and AbortShardedTableChanges
+  // deletes them when it rolls back. An intent neither call has removed
+  // stays recorded: nothing removes it yet.
+  //
+  // A registration is refused for the default tablegroup (INVALID_ARGUMENT),
+  // for a tablegroup or shard index that does not exist (NOT_FOUND), for a
+  // tablegroup that is not active or is foreign and a shard index the key
+  // cannot use (FAILED_PRECONDITION), and for a name that is already
+  // registered (ALREADY_EXISTS, unless if_not_exists and the name is
+  // registered in the same tablegroup, or replaces_intent_id names the
+  // intent that removes it). A removal is refused with ABORTED when the name
+  // is not registered under table_id. Either is refused with ABORTED when
+  // the shards the gateway runs the statement on are not the tablegroup's
+  // active shards: both mean it planned the statement on a stale snapshot.
+  // A change of a table that another transaction's intent is creating or
+  // dropping is refused at once with FAILED_PRECONDITION (object_in_use); it
+  // does not wait for that transaction. An intent of the same transaction
+  // for the same change is the caller's own, from a call whose answer was
+  // lost or a statement it rolled back to a savepoint: the call takes its
+  // place, so it can be repeated. Only the catalog shard's elected primary
+  // accepts the call.
+  rpc BeginShardedTableChange(multipoolermanagerdata.BeginShardedTableChangeRequest)
+      returns (multipoolermanagerdata.BeginShardedTableChangeResponse);
+
+  // CommitShardedTableChanges turns the intents of a client transaction into
+  // the catalog's tables, as the gateway commits that transaction: a
+  // registration inserts the table and its primary shard key, a removal
+  // deletes them. The intents are applied in the order given and deleted, in
+  // one catalog write: all of them commit, at one routing_version, or none
+  // does. An intent that is not recorded fails the whole call with
+  // NOT_FOUND: the intent was committed, aborted or replaced before.
+  //
+  // The commit is not atomic with the shards. The gateway commits the shards
+  // and then calls, so a call that fails leaves tables on the shards that
+  // the catalog does not have, with their intents still recorded. The write
+  // does not stop when its caller stops waiting. Closing the window is left
+  // to two-phase commit. Only the catalog shard's elected primary accepts
+  // the call.
+  rpc CommitShardedTableChanges(multipoolermanagerdata.CommitShardedTableChangesRequest)
+      returns (multipoolermanagerdata.CommitShardedTableChangesResponse);
+
+  // AbortShardedTableChanges deletes intents: the ones a statement recorded
+  // before the client rolled back to a savepoint, by id, and every intent of
+  // a transaction that rolled back, by transaction. An intent that is not
+  // recorded is skipped, so the call can be repeated. Nothing a routing
+  // snapshot holds changes. Only the catalog shard's elected primary accepts
+  // the call.
+  rpc AbortShardedTableChanges(multipoolermanagerdata.AbortShardedTableChangesRequest)
+      returns (multipoolermanagerdata.AbortShardedTableChangesResponse);
 
   // ListTableGroups returns every non-default tablegroup with its shard
   // layout: creating and active ones for the provisioner to provision,

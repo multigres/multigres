@@ -1,6 +1,7 @@
--- The sharding catalog (tablegroups, shards, tables, shard indexes and keys,
--- operations, named connections, admission fences and their acks), declared
--- as plain DDL. It lives in the multigres schema on the catalog shard only.
+-- The sharding catalog (tablegroups, shards, tables and the intents to change
+-- them, shard indexes and keys, operations, named connections, admission
+-- fences and their acks), declared as plain DDL. It lives in the multigres
+-- schema on the catalog shard only.
 -- Every full ensure (ensureCatalogSchema in pg_catalog_schema.go) converges
 -- that schema to this script with schemadiff.Converge: it runs the script,
 -- requalified, into a scratch schema, diffs the live catalog against what it
@@ -244,6 +245,70 @@ CREATE TABLE multigres.shard_primary (
 	pooler_id        text   NOT NULL,
 	registered_at    timestamptz NOT NULL DEFAULT now()
 );
+
+-- A sharded table intent: a table that a client transaction is creating or
+-- dropping with a primary shard key, recorded when the statement runs and
+-- removed when the transaction ends (sharded_table_ops.go,
+-- docs/sharding/tablegroup-operations.md). The statement runs in a
+-- transaction the client may still roll back, so the catalog's tables do not
+-- change until it commits; until then the intent reserves the table's name
+-- and keeps its tablegroup from being dropped. Committing turns a create
+-- intent into the table's tablegroup_table and shard_key rows and a drop
+-- intent into their deletion, and deletes the intent. Not in the routing
+-- snapshot.
+--
+-- A create intent holds what the table's rows will hold: its shard index,
+-- the name of its primary shard key and the key's columns, in key order, as
+-- a JSON array of names. A drop intent names the table it drops.
+-- replaces_intent_id is set on the create intent of a transaction that drops
+-- a table and creates one of the same name: the drop intent that frees the
+-- name. Deleting that one deletes this one, which could not commit without
+-- it.
+--
+-- The rest names the client's transaction, by the transaction it runs on one
+-- shard of the tablegroup: the shard, the transaction's 64-bit id there
+-- (pg_current_xact_id), and when it began there (transaction_timestamp, in
+-- microseconds since the Unix epoch), since a PostgreSQL that restarts can
+-- give the id out again. It is what that shard's primary can be asked about,
+-- to find the intent of a transaction that ended without removing it;
+-- nothing asks yet.
+-- coordinator_term and leader_subterm are the consensus rule the shard's
+-- primary served under when the transaction began: the answer of a pooler
+-- that is primary under an older rule is not the shard's.
+CREATE TABLE multigres.table_intent (
+	intent_id           bigint GENERATED ALWAYS AS IDENTITY CONSTRAINT table_intent_pkey PRIMARY KEY,
+	kind                text   NOT NULL CONSTRAINT table_intent_kind_check CHECK (kind IN ('create', 'drop')),
+	schema_name         text   NOT NULL,
+	table_name          text   NOT NULL,
+	tablegroup_id       bigint NOT NULL CONSTRAINT table_intent_tablegroup_id_fkey REFERENCES multigres.tablegroup (tablegroup_id),
+	table_id            bigint CONSTRAINT table_intent_table_id_fkey REFERENCES multigres.tablegroup_table (table_id),
+	shard_index_id      bigint CONSTRAINT table_intent_shard_index_id_fkey REFERENCES multigres.shard_index (shard_index_id),
+	shard_key_name      text,
+	shard_key_columns   jsonb,
+	replaces_intent_id  bigint CONSTRAINT table_intent_replaces_intent_id_fkey REFERENCES multigres.table_intent (intent_id) ON DELETE CASCADE,
+	shard_id            bigint NOT NULL CONSTRAINT table_intent_shard_id_fkey REFERENCES multigres.shard (shard_id),
+	xact_id             bigint NOT NULL,
+	xact_start_usec     bigint NOT NULL,
+	coordinator_term    bigint NOT NULL,
+	leader_subterm      bigint NOT NULL,
+	created_at          timestamptz NOT NULL DEFAULT now(),
+	CONSTRAINT table_intent_kind_columns_check CHECK (
+		CASE kind
+			WHEN 'create' THEN table_id IS NULL AND shard_index_id IS NOT NULL
+				AND shard_key_name IS NOT NULL AND shard_key_columns IS NOT NULL
+			ELSE table_id IS NOT NULL AND shard_index_id IS NULL
+				AND shard_key_name IS NULL AND shard_key_columns IS NULL AND replaces_intent_id IS NULL
+		END
+	)
+);
+
+-- At most one transaction creates a table of a name at a time, and at most
+-- one drops a table.
+CREATE UNIQUE INDEX table_intent_one_create_per_name
+	ON multigres.table_intent (schema_name, table_name) WHERE kind = 'create';
+
+CREATE UNIQUE INDEX table_intent_one_drop_per_table
+	ON multigres.table_intent (table_id) WHERE kind = 'drop';
 
 -- How a user follows a catalog operation from SQL; the gateway's CREATE and
 -- DROP TABLEGROUP notices point at it. The request JSON is unpacked so the

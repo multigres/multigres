@@ -142,7 +142,10 @@ func TestCatalogMigrations_OrderedAndContiguous(t *testing.T) {
 	require.NotEmpty(t, catalogMigrations)
 	for i, m := range catalogMigrations {
 		assert.Equal(t, i+1, m.version, "catalogMigrations[%d] must upgrade to format %d", i, i+1)
-		assert.NotEmpty(t, slices.Concat(m.statements, m.postStatements), "format %d migration has no statements", m.version)
+		// A format with no statements declares a change the seed makes.
+		if m.change == catalogNoSnapshotChange {
+			assert.NotEmpty(t, slices.Concat(m.statements, m.postStatements), "format %d migration has no statements and declares no change", m.version)
+		}
 	}
 	assert.Equal(t, len(catalogMigrations), latestCatalogFormat())
 }
