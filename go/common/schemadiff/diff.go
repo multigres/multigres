@@ -99,7 +99,9 @@ const (
 // composite types of from into those of to, in an order in which they can run
 // one after another: the phases above, in order. Within a phase, tables come
 // in name order, and the members of a table in name order, except columns,
-// which come in to's column order.
+// which come in to's column order. The generated columns Diff adds to a table
+// come after its other column changes, since a generated column may read a
+// column declared after it, which ADD COLUMN refuses until that column exists.
 //
 // A changed constraint or index is dropped and created again. A foreign key
 // depends on the unique index of the table it references, and on the types of
@@ -238,11 +240,19 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", quote(name), quote(col.Name)), true)
 			}
 		}
+		// addedGenerated are the generated columns to add, which wait for
+		// every column they may read: PostgreSQL lets a generated column read
+		// any column of its table but another generated one.
+		var addedGenerated []*Column
 		for _, col := range want.Columns {
 			old := have.column(col.Name)
 			if old == nil {
 				if err := checkSerialCreatable(name, col); err != nil {
 					return nil, err
+				}
+				if col.Generated != 0 {
+					addedGenerated = append(addedGenerated, col)
+					continue
 				}
 				add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", quote(name), columnSQL(col)), false)
 				continue
@@ -252,6 +262,9 @@ func Diff(from, to *Schema, opts Options) ([]Change, error) {
 				return nil, err
 			}
 			phases[phaseColumns] = append(phases[phaseColumns], changes...)
+		}
+		for _, col := range addedGenerated {
+			add(phaseColumns, name, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", quote(name), columnSQL(col)), false)
 		}
 		if revoked := without(have.PublicPrivileges, want.PublicPrivileges); len(revoked) > 0 {
 			add(phaseColumns, name, publicPrivilegesSQL(name, revoked, false), false)

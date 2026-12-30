@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,9 @@ func TestDiffConverges(t *testing.T) {
 		want string
 		// changes is the diff of have to want, as SQL.
 		changes []string
+		// minVersion is the lowest server_version_num the case runs on; 0 for
+		// any.
+		minVersion int
 	}{
 		{
 			name: "equivalent spellings",
@@ -451,12 +455,160 @@ func TestDiffConverges(t *testing.T) {
 				"ALTER TABLE tuned SET (autovacuum_vacuum_scale_factor = '0', autovacuum_vacuum_threshold = '100')",
 			},
 		},
+		{
+			name: "exclusion constraints created and added",
+			have: `CREATE TABLE booked (room integer, during int4range);
+				INSERT INTO booked VALUES (1, '[1,5)'), (1, '[5,9)')`,
+			want: `CREATE TABLE booked (room integer, during int4range, EXCLUDE USING gist (during WITH &&));
+				CREATE TABLE fresh (
+					during tsrange,
+					live   boolean,
+					CONSTRAINT fresh_live_excl EXCLUDE USING gist (during WITH &&) WHERE (live)
+				)`,
+			// The rows of booked do not overlap, so the constraint is added
+			// over them.
+			changes: []string{
+				"CREATE TABLE fresh (\n\tduring tsrange,\n\tlive boolean\n)",
+				"ALTER TABLE booked ADD CONSTRAINT booked_during_excl EXCLUDE USING gist (during WITH &&)",
+				"ALTER TABLE fresh ADD CONSTRAINT fresh_live_excl EXCLUDE USING gist (during WITH &&) WHERE (live)",
+			},
+		},
+		{
+			name: "stored generated columns created and added",
+			have: `CREATE TABLE t (a integer);
+				INSERT INTO t VALUES (1), (2)`,
+			want: `CREATE TABLE t (a integer, doubled integer GENERATED ALWAYS AS (a * 2) STORED);
+				CREATE TABLE fresh (
+					total numeric GENERATED ALWAYS AS (price * quantity) STORED NOT NULL,
+					price numeric,
+					quantity integer
+				)`,
+			changes: []string{
+				"CREATE TABLE fresh (\n\ttotal numeric GENERATED ALWAYS AS (price * quantity::numeric) STORED NOT NULL,\n\tprice numeric,\n\tquantity integer\n)",
+				"ALTER TABLE t ADD COLUMN doubled integer GENERATED ALWAYS AS (a * 2) STORED",
+			},
+		},
+		{
+			name: "a stored generated column added before a column it reads",
+			have: `CREATE TABLE t (a integer);
+				INSERT INTO t VALUES (1), (2)`,
+			want: `CREATE TABLE t (a integer, total integer GENERATED ALWAYS AS (a + b) STORED, b integer DEFAULT 1)`,
+			// ADD COLUMN refuses a generation expression that reads a column
+			// the table does not have yet.
+			changes: []string{
+				"ALTER TABLE t ADD COLUMN b integer DEFAULT 1",
+				"ALTER TABLE t ADD COLUMN total integer GENERATED ALWAYS AS (a + b) STORED",
+			},
+		},
+		{
+			name: "virtual generated columns created and added",
+			have: `CREATE TABLE t (a integer);
+				INSERT INTO t VALUES (1), (2)`,
+			want: `CREATE TABLE t (a integer, doubled integer GENERATED ALWAYS AS (a * 2) VIRTUAL);
+				CREATE TABLE fresh (a integer, next integer GENERATED ALWAYS AS (a + 1))`,
+			// PostgreSQL 18 added virtual generated columns, and made them the
+			// kind a generated column is by default.
+			changes: []string{
+				"CREATE TABLE fresh (\n\ta integer,\n\tnext integer GENERATED ALWAYS AS (a + 1) VIRTUAL\n)",
+				"ALTER TABLE t ADD COLUMN doubled integer GENERATED ALWAYS AS (a * 2) VIRTUAL",
+			},
+			minVersion: 180000,
+		},
+		{
+			name: "column collation changed",
+			have: `CREATE TABLE t (
+					to_c       text DEFAULT 'x',
+					to_default text COLLATE "C" NOT NULL,
+					swapped    varchar(10) COLLATE "C",
+					same       text COLLATE "C"
+				);
+				CREATE INDEX t_to_c ON t (to_c);
+				INSERT INTO t VALUES ('b', 'a', 'c', 'd')`,
+			want: `CREATE TABLE t (
+					to_c       text COLLATE "C" DEFAULT 'x',
+					to_default text NOT NULL,
+					swapped    varchar(10) COLLATE "POSIX",
+					same       text COLLATE "C"
+				);
+				CREATE INDEX t_to_c ON t (to_c)`,
+			// A TYPE without COLLATE gives the column its type's default
+			// collation.
+			changes: []string{
+				"ALTER TABLE t ALTER COLUMN to_c TYPE text COLLATE \"C\"",
+				"ALTER TABLE t ALTER COLUMN to_default TYPE text",
+				"ALTER TABLE t ALTER COLUMN swapped TYPE character varying(10) COLLATE \"POSIX\"",
+			},
+		},
+		{
+			name: "rebuilt unique index rebuilds the foreign keys referencing it",
+			have: `CREATE TABLE p (code integer NOT NULL, note text);
+				CREATE UNIQUE INDEX p_code ON p (code);
+				CREATE TABLE c (code integer REFERENCES p (code));
+				INSERT INTO p VALUES (1, 'x'); INSERT INTO c VALUES (1)`,
+			want: `CREATE TABLE p (code integer NOT NULL, note text);
+				CREATE UNIQUE INDEX p_code ON p (code) INCLUDE (note);
+				CREATE TABLE c (code integer REFERENCES p (code))`,
+			// p has no key constraint: the foreign key depends on the index
+			// alone, and PostgreSQL refuses to drop the index under it.
+			changes: []string{
+				"ALTER TABLE c DROP CONSTRAINT c_code_fkey",
+				"DROP INDEX p_code",
+				"CREATE UNIQUE INDEX p_code ON p USING btree (code) INCLUDE (note)",
+				"ALTER TABLE c ADD CONSTRAINT c_code_fkey FOREIGN KEY (code) REFERENCES p(code)",
+			},
+		},
+		{
+			name: "column type change re-renders an existing default",
+			have: `CREATE TABLE t (
+					widened  integer DEFAULT 0,
+					narrowed text DEFAULT 'x',
+					kept     integer DEFAULT 0,
+					cast_in  integer DEFAULT 0,
+					relabel  varchar(5) DEFAULT 'x',
+					scaled   numeric(10,2) DEFAULT 1,
+					called   integer DEFAULT length('abc'),
+					stamped  timestamp DEFAULT now()
+				);
+				INSERT INTO t DEFAULT VALUES`,
+			want: `CREATE TABLE t (
+					widened  bigint DEFAULT 0,
+					narrowed varchar(10) DEFAULT 'x',
+					kept     bigint DEFAULT 0::integer,
+					cast_in  bigint DEFAULT '0'::integer,
+					relabel  text DEFAULT 'x'::varchar,
+					scaled   numeric(12,4) DEFAULT 1,
+					called   bigint DEFAULT length('abc'),
+					stamped  timestamptz DEFAULT now()
+				)`,
+			// ALTER COLUMN ... TYPE converts the default with the column's
+			// assignment cast, which pg_get_expr does not print: only narrowed,
+			// whose two defaults are constants of two types, needs a SET
+			// DEFAULT, and one pass converges every column.
+			changes: []string{
+				"ALTER TABLE t ALTER COLUMN widened TYPE bigint",
+				"ALTER TABLE t ALTER COLUMN narrowed TYPE character varying(10)",
+				"ALTER TABLE t ALTER COLUMN narrowed SET DEFAULT 'x'::character varying",
+				"ALTER TABLE t ALTER COLUMN kept TYPE bigint",
+				"ALTER TABLE t ALTER COLUMN cast_in TYPE bigint",
+				"ALTER TABLE t ALTER COLUMN relabel TYPE text",
+				"ALTER TABLE t ALTER COLUMN scaled TYPE numeric(12,4)",
+				"ALTER TABLE t ALTER COLUMN called TYPE bigint",
+				"ALTER TABLE t ALTER COLUMN stamped TYPE timestamp with time zone",
+			},
+		},
 	}
 
 	ctx := t.Context()
 	c := conn{dial(t, ctx, startPostgres(t), "postgres")}
+	res, err := c.QueryArgs(ctx, "SELECT current_setting('server_version_num')")
+	require.NoError(t, err)
+	version, err := strconv.Atoi(string(res.Rows[0].Values[0]))
+	require.NoError(t, err)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if version < tt.minVersion {
+				t.Skipf("needs server_version_num %d, the server has %d", tt.minVersion, version)
+			}
 			// Everything runs in one transaction that is rolled back, so
 			// cases start from an empty database.
 			run(t, ctx, c, "BEGIN")

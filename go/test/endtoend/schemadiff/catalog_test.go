@@ -43,8 +43,9 @@ import (
 // current is the declaration itself, with today's catalogSeed, so a catalog
 // change is diffed against every earlier shape the moment it is made. Only
 // the frozen snapshots have their diffs pinned (EachReleaseDiff), so a
-// catalog change fails these tests only when it stops converging. The
-// snapshots are a frozen record of the catalogTables era
+// catalog change fails these tests only when it stops converging, or when
+// converging to it applies a breaking statement catalogBreakingChanges does
+// not list. The snapshots are a frozen record of the catalogTables era
 // and take no new entries: current covers every later change.
 var catalogSnapshots = []struct {
 	name string
@@ -100,6 +101,32 @@ const catalogFormat3SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ALTER C
 // changes nothing on a catalog that already has the column, or has no
 // catalog_state (legacy).
 const catalogFormat4SQL = "ALTER TABLE IF EXISTS multigres.catalog_state ADD COLUMN IF NOT EXISTS home_tablegroup_id bigint"
+
+// catalogEverDeclaredPath is a script, in the declaration's format, of
+// everything the declaration has declared since pr1807: see the top of the
+// file, and TestCatalogDeclaration_BreakingChangesAreListed.
+const catalogEverDeclaredPath = "testdata/catalog/ever_declared.sql"
+
+// catalogBreakingChanges lists the breaking statements (schemadiff.Change.Breaking:
+// one that drops or retypes a column, drops a view or function the
+// declaration defines otherwise, or changes whether a table is UNLOGGED) that
+// converging an earlier catalog to the declaration applies, by the catalog it
+// is applied to: a frozen snapshot, or "ever_declared"
+// (catalogEverDeclaredPath). TestCatalogDeclaration_BreakingChangesAreListed
+// requires each catalog to apply exactly the statements listed for it, in the
+// order Diff returns them, so an edit of pg_catalog_declared.sql that drops or
+// retypes what a deployed catalog has fails until its statement is listed
+// here.
+//
+// To make an intended breaking change, add the statement the test reports to
+// the list of every catalog the test reports it for, with a comment saying
+// why losing what it drops is safe; ever_declared.sql itself stays as it is.
+// That edit is the review point: nothing else in CI stops a deployed catalog
+// from losing the column, and the binary that applies the statement only logs
+// it (reportBreakingCatalogChanges). A statement PostgreSQL would refuse over
+// the rows a catalog holds, or a rename, needs a numbered migration instead
+// (see the top of pg_catalog_declared.sql).
+var catalogBreakingChanges = map[string][]string{}
 
 // catalogSnapshot is one parsed snapshot.
 type catalogSnapshot struct {
@@ -702,4 +729,135 @@ func TestCatalogDeclaration_ScratchDependsOnNothingLive(t *testing.T) {
 
 	run(t, ctx, c, "CREATE VIEW "+catalogScratch+".leak AS SELECT name FROM multigres.tablegroup")
 	assert.Contains(t, dependencies(), `"_RETURN" on `+catalogScratch+`.leak -> multigres.tablegroup.name`)
+}
+
+// TestCatalogDeclaration_BreakingChangesAreListed converges a catalog of every
+// frozen, versioned snapshot, and one of everything the declaration has
+// declared since (catalogEverDeclaredPath), to the declaration, keeping what
+// the declaration does not have, as the ensure does. The breaking statements
+// each convergence applies must be the ones catalogBreakingChanges lists for
+// that catalog, which is none unless a breaking change was made on purpose.
+// legacy is left out: format 1 drops its tables before any convergence
+// (TestCatalogHistory_LegacyNeedsAMigration).
+//
+// A frozen snapshot is seeded and has run formats 3 and 4, as in
+// TestCatalogDeclaration_ConvergesEveryCatalog, so its convergence must also
+// apply over the seed rows. The ever_declared catalog is empty, since
+// today's seed need not fit the columns it keeps. It closes the gap the
+// frozen snapshots leave: they end at pr1807, so a column the declaration
+// added later and then dropped is in none of them. For that it must hold
+// everything the declaration declares, which the test requires by name:
+// every table, column, view, function, composite type and attribute. A
+// column it holds at another type than the declaration shows as the breaking
+// ALTER COLUMN ... TYPE.
+//
+// What the test does not see: a table, view or function removed from the
+// declaration, which the convergence keeps and so applies no statement for;
+// and a statement a numbered migration runs, which is not part of the
+// convergence.
+func TestCatalogDeclaration_BreakingChangesAreListed(t *testing.T) {
+	ctx := t.Context()
+	all := readCatalogSnapshots(t)
+	current := all[len(all)-1]
+	require.Equal(t, "current", current.name)
+	everScript, err := os.ReadFile(filepath.FromSlash(catalogEverDeclaredPath))
+	require.NoError(t, err)
+	ever, err := schemadiff.Requalify(string(everScript), "multigres", "multigres")
+	require.NoError(t, err)
+
+	type catalog struct {
+		name  string
+		stmts []string
+	}
+	var catalogs []catalog
+	for _, snap := range all[1 : len(all)-1] { // without legacy and current
+		catalogs = append(catalogs, catalog{snap.name, slices.Concat(snap.tables, snap.seed, []string{catalogFormat3SQL, catalogFormat4SQL})})
+	}
+	catalogs = append(catalogs, catalog{"ever_declared", ever})
+	for name := range catalogBreakingChanges {
+		require.True(t, slices.ContainsFunc(catalogs, func(c catalog) bool { return c.name == name }),
+			"catalogBreakingChanges lists %q, which is no catalog this test converges", name)
+	}
+
+	s := startCatalogServer(t, ctx, []catalogSnapshot{current})
+	declared := s.want[current.name]
+	opts := schemadiff.Options{KeepExtra: true}
+	for _, from := range catalogs {
+		t.Run(from.name, func(t *testing.T) {
+			c := s.createDB(t, ctx, "have", from.stmts...)
+			have := introspectCatalog(t, ctx, c)
+			if from.name == "ever_declared" {
+				assert.Empty(t, missingFrom(have, declared),
+					"pg_catalog_declared.sql declares what %s does not have; add each to that file, as the declaration writes it", catalogEverDeclaredPath)
+			}
+
+			changes, err := schemadiff.Diff(have, declared, opts)
+			require.NoError(t, err)
+			var breaking []string
+			for _, ch := range changes {
+				if ch.Breaking {
+					breaking = append(breaking, ch.SQL)
+				}
+			}
+			listed := catalogBreakingChanges[from.name]
+			for _, sql := range breaking {
+				assert.Contains(t, listed, sql,
+					"converging the %s catalog to pg_catalog_declared.sql applies the breaking statement %q, which drops or retypes what that catalog has. "+
+						"If the declaration is meant to do that, list the statement in catalogBreakingChanges[%q] (see its comment); otherwise undo the change to the declaration",
+					from.name, sql, from.name)
+			}
+			for _, sql := range listed {
+				assert.Contains(t, breaking, sql,
+					"catalogBreakingChanges[%q] lists %q, which converging that catalog to pg_catalog_declared.sql does not apply; remove it from the list", from.name, sql)
+			}
+			if !t.Failed() {
+				assert.Equal(t, listed, breaking, "catalogBreakingChanges[%q] must list the breaking statements once each, in the order Diff returns them", from.name)
+			}
+
+			requireConverges(t, ctx, c, declared, opts)
+		})
+	}
+}
+
+// missingFrom returns what want has that have lacks, by name: tables, columns,
+// views, functions, composite types and attributes, sorted. It does not
+// compare what both have.
+func missingFrom(have, want *schemadiff.Schema) []string {
+	var missing []string
+	for name, table := range want.Tables {
+		h, ok := have.Tables[name]
+		if !ok {
+			missing = append(missing, "table "+name)
+			continue
+		}
+		for _, col := range table.Columns {
+			if !slices.ContainsFunc(h.Columns, func(c *schemadiff.Column) bool { return c.Name == col.Name }) {
+				missing = append(missing, "column "+name+"."+col.Name)
+			}
+		}
+	}
+	for name := range want.Views {
+		if _, ok := have.Views[name]; !ok {
+			missing = append(missing, "view "+name)
+		}
+	}
+	for key := range want.Functions {
+		if _, ok := have.Functions[key]; !ok {
+			missing = append(missing, "function "+key)
+		}
+	}
+	for name, typ := range want.Types {
+		h, ok := have.Types[name]
+		if !ok {
+			missing = append(missing, "type "+name)
+			continue
+		}
+		for _, attr := range typ.Attributes {
+			if !slices.ContainsFunc(h.Attributes, func(a *schemadiff.Attribute) bool { return a.Name == attr.Name }) {
+				missing = append(missing, "attribute "+name+"."+attr.Name)
+			}
+		}
+	}
+	slices.Sort(missing)
+	return missing
 }

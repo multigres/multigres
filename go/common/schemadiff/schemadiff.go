@@ -12,53 +12,89 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package schemadiff computes the DDL that turns the tables, views and
-// functions of one PostgreSQL schema into those of another.
+// Package schemadiff computes the DDL that turns the tables, views, functions
+// and composite types of one PostgreSQL schema into those of another.
 //
 // Both sides are read from the catalog (Introspect), not parsed from DDL text,
 // so PostgreSQL does all normalization: a type is what format_type prints, an
 // expression what pg_get_expr prints, a constraint what pg_get_constraintdef
-// prints, an unnamed constraint carries the name PostgreSQL chose for it. Two
-// tables created from equivalent DDL therefore compare equal field by field.
-// To diff a live schema against declared DDL, run the DDL into a scratch
-// schema and introspect that (IntrospectDeclared). Converge does that, diffs,
-// and applies the diff, keeping what only the live schema has.
+// prints, and an unnamed constraint carries the name PostgreSQL chose for it.
+// Two tables created from equivalent DDL therefore compare equal field by
+// field. To diff a live schema against declared DDL, run the DDL into a
+// scratch schema and introspect that (IntrospectDeclared). Converge does that,
+// diffs the live schema against the declaration with Options.KeepExtra, which
+// keeps the tables, views, functions and composite types only the live schema
+// has, applies the diff, and fails unless the live schema then diffs to
+// nothing against the declaration.
 //
-// Every rendered expression, constraint and index leaves names unqualified
-// when the search_path makes them visible, and Introspect reads each schema
-// with the search_path set to that schema alone. The statements Diff returns
-// are therefore unqualified too, and must run with the search_path set to the
-// schema being changed.
+// PostgreSQL renders a type, expression, constraint, index or view query with
+// each name unqualified when the search_path makes it visible, and Introspect
+// reads each schema with the search_path set to that schema alone. It also
+// removes the schema from a function's name, which pg_get_functiondef always
+// qualifies. The statements Diff returns are therefore unqualified too, and
+// must run with the search_path set to the schema being changed.
 //
-// The model covers ordinary tables: whether they are UNLOGGED, the privileges
-// PUBLIC holds on them, their storage options, columns (type, collation,
-// default, NOT NULL, identity, stored or virtual generation, serial),
-// constraints (primary key, unique, check, foreign key, exclusion) and the
-// indexes that back no constraint. It
-// covers views (their query, and whether PUBLIC may SELECT them), functions
-// and procedures (their definition, and whether PUBLIC may execute them), and
-// composite types (their attributes), with what each uses in the schema, and
-// the functions a table's defaults, constraints, indexes and triggers call and
-// the composite types its columns have. It does not cover sequences (beyond
-// the one a serial column's default calls), other types, the storage options
-// of a table's TOAST table or of a view, ownership, other privileges,
-// comments, row security, triggers, or partitioning. Introspect fails on what
-// it cannot model faithfully: a
-// partitioned table, a typed table, a materialized view, a view with options,
-// a view or function that depends on a constraint, an aggregate or window
-// function. What a view or function has that dropping it would lose (grants
-// other than PUBLIC's, column grants, rules, triggers, comments) Introspect
-// records as Unmodeled.
+// The model covers:
 //
-// Diff fails when it would drop an object with something Unmodeled to create
-// it again, and on an object of the target schema with something Unmodeled,
-// which it could not give it. It also fails on a serial column it would have
-// to create other than as PostgreSQL's serial types create one, on a serial
-// column that changes its type or whose sequence has another name, on a
-// function it would have to drop or create while a table calls it, on a
-// composite type with an attribute of a table's or view's row type, and on any
-// change to a composite type other than creating it or adding attributes after
-// its last one.
+//   - ordinary tables: whether they are UNLOGGED, the privileges PUBLIC holds
+//     on them, their storage options, their columns (type, collation, default,
+//     NOT NULL, identity, stored or virtual generation, serial), their
+//     constraints (primary key, unique, check, foreign key, exclusion) and
+//     their indexes that back no constraint;
+//   - views: their query, and whether PUBLIC may SELECT from them;
+//   - functions and procedures: their definition, and whether PUBLIC may
+//     execute them;
+//   - composite types: their attributes (name, type, collation);
+//   - uses within the schema: the tables, table columns, views, functions and
+//     composite types a view's query or a function's signature or BEGIN ATOMIC
+//     body depends on; the functions a table's defaults, constraints, indexes
+//     and triggers call; the composite types a table's columns or a composite
+//     type's attributes have; and the tables and views whose row type a
+//     composite type's attribute has.
+//
+// It does not cover sequences (beyond the nextval call in a serial column's
+// default), types other than composite types, the storage options of a
+// table's TOAST table, ownership, privileges other than those above, comments,
+// row security, triggers (beyond the functions a table's triggers call), or
+// that a table is a partition.
+//
+// Introspect fails on what it cannot model faithfully: a partitioned table, a
+// typed table, a materialized view, a view with options, a view or function
+// that depends on a constraint, and an aggregate or window function. It
+// records as Unmodeled what a view or function has that the model does not
+// hold and dropping it would lose. For a view that is a privilege other than
+// PUBLIC's SELECT held by a role other than its owner, a column privilege, a
+// rule, a trigger, and a comment. For a function it is a privilege held by a
+// role other than its owner and PUBLIC, and a comment.
+//
+// Diff fails on:
+//
+//   - a view or function of the target schema with something Unmodeled, which
+//     Diff cannot create, whether it would create that view or function or
+//     leave it in place;
+//   - a view or function with something Unmodeled that Diff would drop and
+//     create again, which would lose it;
+//   - a function a table calls in a default, constraint, index or trigger that
+//     Diff would drop or create;
+//   - a column that becomes or stops being an identity, generated or serial
+//     column, changes its identity kind, or changes its generation expression;
+//   - a serial column that changes its type or whose sequence has another
+//     name, and a serial column to create whose type is not smallint, integer
+//     or bigint or whose default does not call nextval on the sequence
+//     <table>_<column>_seq, the one PostgreSQL's serial types create;
+//   - a composite type of the target schema with an attribute of a table's or
+//     view's row type;
+//   - any change to a composite type other than creating it or adding
+//     attributes after its last one: dropping the type, and dropping,
+//     retyping, renaming or reordering an attribute.
+//
+// With Options.KeepExtra, Diff leaves in place the tables, views, functions
+// and composite types only the source schema has, so a composite type only
+// the source schema has does not fail it. It then fails when one of them
+// would have to change: a table with a foreign key that references a table
+// whose primary key, unique or exclusion constraints, indexes, column types or
+// persistence change, and a view or function that uses a table column Diff
+// drops or retypes, or a view or function Diff drops.
 package schemadiff
 
 import "github.com/multigres/multigres/go/common/parser/ast"

@@ -81,8 +81,16 @@ recorded the old hash never run the new code.
 
 1. **A change of shape** (add or change a table, view or function; add, drop
    or change a column, constraint or index) is an edit of
-   `pg_catalog_declared.sql`, and nothing else. Every catalog gets it at its
-   next full ensure.
+   `pg_catalog_declared.sql`. Every catalog gets it at its next full ensure.
+   - A new table, column, view or function is also added to
+     `go/test/endtoend/schemadiff/testdata/catalog/ever_declared.sql`, which
+     only grows: it records everything the declaration has declared, so that
+     a later drop or retype of it fails
+     `TestCatalogDeclaration_BreakingChangesAreListed`.
+   - A change that drops or retypes a column, or redefines a view or
+     function, fails that test until its statement is listed in
+     `catalogBreakingChanges` (`catalog_test.go`). That edit is where the
+     change is reviewed.
    - A new column on a table that can hold rows must be nullable or have a
      default.
    - A new key must be an identity column, never `serial`: schemadiff does not
@@ -167,13 +175,14 @@ binaries from before its removal read it to load the catalog.
 
 ## The tests that guard the catalog
 
-| Test                                                                                            | Where                                             | Guards                                                                                                                                                                                  |
-| ----------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TestCatalogSchema_Golden`                                                                      | manager unit tests                                | No `catalogSeed` entry is edited or removed without a new migration                                                                                                                     |
-| `TestEnsureCatalogSchema_*`                                                                     | manager unit tests                                | The ensure's order, locking and error handling; the real-PostgreSQL ones also check an up-to-date ensure writes nothing                                                                 |
-| `TestCatalogHistory_*`                                                                          | `go/test/endtoend/schemadiff`                     | Every frozen past shape of the catalog diffs to every other                                                                                                                             |
-| `TestCatalogDeclaration_*`                                                                      | `go/test/endtoend/schemadiff`                     | Every past shape, an empty schema and catalogs a newer binary extended converge to the declaration; the migrator's schema is kept; the scratch schema depends on nothing in `multigres` |
-| `TestCatalogShard_SwitchoverToAnOlderBinaryAndBack`, `TestCatalogShard_FailoverToAnOlderBinary` | `go/test/endtoend/multipooler`, upgrade mode only | A change is upgrade and downgrade safe, as defined above                                                                                                                                |
+| Test                                                                                            | Where                                             | Guards                                                                                                                                                                                        |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TestCatalogSchema_Golden`                                                                      | manager unit tests                                | No `catalogSeed` entry is edited or removed without a new migration                                                                                                                           |
+| `TestEnsureCatalogSchema_*`                                                                     | manager unit tests                                | The ensure's order, locking and error handling; the real-PostgreSQL ones also check an up-to-date ensure writes nothing                                                                       |
+| `TestCatalogHistory_*`                                                                          | `go/test/endtoend/schemadiff`                     | Every frozen past shape of the catalog diffs to every other                                                                                                                                   |
+| `TestCatalogDeclaration_*`                                                                      | `go/test/endtoend/schemadiff`                     | Every past shape, an empty schema and catalogs a newer binary extended converge to the declaration; the migrator's schema is kept; the scratch schema depends on nothing in `multigres`       |
+| `TestCatalogDeclaration_BreakingChangesAreListed`                                               | `go/test/endtoend/schemadiff`                     | Converging a frozen past shape, or anything the declaration has declared since (`ever_declared.sql`), to the declaration drops or retypes nothing that `catalogBreakingChanges` does not list |
+| `TestCatalogShard_SwitchoverToAnOlderBinaryAndBack`, `TestCatalogShard_FailoverToAnOlderBinary` | `go/test/endtoend/multipooler`, upgrade mode only | A change is upgrade and downgrade safe, as defined above                                                                                                                                      |
 
 The frozen snapshots in `go/test/endtoend/schemadiff/testdata/catalog` record
 the catalog's shapes up to pr1807, the last before the declaration. They take
@@ -223,6 +232,9 @@ The directory must be an absolute path.
 
 - The shape is edited in `pg_catalog_declared.sql`; new columns are nullable or
   defaulted, new keys are identity columns, new constraints are named.
+- What the declaration gains is added to `ever_declared.sql`, and nothing
+  there is removed or changed; a drop or retype is listed in
+  `catalogBreakingChanges`.
 - Renames and row changes come with a migration in the same pull request, and
   the migration's statements are no-ops on a fresh shard.
 - Seed rows are only appended.
