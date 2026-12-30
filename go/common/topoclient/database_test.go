@@ -333,6 +333,32 @@ func TestDatabaseCRUDOperations(t *testing.T) {
 			},
 		},
 		{
+			name: "A deleted database with a shard init claim is not listed",
+			test: func(t *testing.T, ts topoclient.Store) {
+				id := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIORCH, Cell: cell, Name: "orch"}
+				for _, name := range []string{"db1", "db2"} {
+					require.NoError(t, ts.CreateDatabase(ctx, name, &clustermetadatapb.Database{Name: name, Cells: []string{cell}}))
+					ref := &clustermetadatapb.ShardRef{Database: name, TableGroup: "default", Shard: "0-inf"}
+					_, _, err := ts.ClaimShardInitialization(ctx, ref, id, nil)
+					require.NoError(t, err)
+				}
+				require.NoError(t, ts.DeleteDatabase(ctx, "db1", false))
+
+				names, err := ts.GetDatabaseNames(ctx)
+				require.NoError(t, err)
+				require.Equal(t, []string{"db2"}, names)
+
+				// DeleteCell reads every listed database, so the leftover
+				// directory must not stop it.
+				require.NoError(t, ts.DeleteCell(ctx, "zone-2", false))
+
+				require.NoError(t, ts.DeleteDatabase(ctx, "db2", false))
+				names, err = ts.GetDatabaseNames(ctx)
+				require.NoError(t, err)
+				require.Empty(t, names)
+			},
+		},
+		{
 			name: "Update Database Fields with failing update function",
 			test: func(t *testing.T, ts topoclient.Store) {
 				db := &clustermetadatapb.Database{
