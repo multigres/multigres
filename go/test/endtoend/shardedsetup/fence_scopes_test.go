@@ -386,9 +386,17 @@ func TestFenceScopes_UnreachablePrimaryFailsAtDeadline(t *testing.T) {
 	// Heal in a defer, not a cleanup: WaitForServing needs the test's
 	// context, which is cancelled before cleanups run. The other tests that
 	// heal a shard unfence it first; this one's fence is already lifted.
+	//
+	// Multiorch starts only once the shard reports a quorum commit made after
+	// the pooler restarted. The pooler was down for longer than multiorch's
+	// quorum-commit staleness threshold, so a multiorch started earlier
+	// replaces the leader, and WaitForServing can return before that failover
+	// begins, leaving it to run into the next test.
 	defer func() {
+		restarted := time.Now()
 		require.NoError(t, primary.Multipooler.Start(setup.Context(), t))
 		shardsetup.WaitForManagerReady(t, primary.Multipooler)
+		down.WaitForQuorumCommitAfter(t, restarted, 30*time.Second)
 		require.NoError(t, down.Multiorch.Start(setup.Context(), t))
 		down.WaitForServing(t, utils.ScaleTimeout(2*time.Minute))
 	}()
