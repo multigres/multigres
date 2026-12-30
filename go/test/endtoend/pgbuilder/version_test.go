@@ -74,6 +74,12 @@ func TestPostgresVersionPinsAgree(t *testing.T) {
 		aptKey := "POSTGRES_" + major + "_APT_VERSION"
 		assert.True(t, strings.HasPrefix(vars[aptKey], version+"-"),
 			"%s %q must be a package of PostgreSQL %s", aptKey, vars[aptKey], version)
+		// A major's Docker image is optional, but must be its pinned minor.
+		imageKey := "POSTGRES_" + major + "_IMAGE"
+		if image, ok := vars[imageKey]; ok {
+			assert.Regexp(t, `^postgres:`+regexp.QuoteMeta(version)+`@sha256:[0-9a-f]{64}$`, image,
+				"%s must be postgres:%s pinned by digest", imageKey, version)
+		}
 	}
 
 	// The default major also feeds the images and the source build, which
