@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/multigres/multigres/go/test/endtoend/pgbuilder"
 )
 
 // ExtKind is where an extension's code lives.
@@ -254,8 +256,8 @@ type ExternalExtension struct {
 	// file keeps exercising the rejections. See runExternalPgTAP.
 	UnsafeConnectionGlobs []string
 
-	// PreseedFile, when non-empty, names a SQL file (its key in externalPreseeds,
-	// backed by an embed under testdata/pg<major>/external/) run directly on the
+	// PreseedFile, when non-empty, names a SQL file (under
+	// testdata/pg<major>/external/, see readTestdata) run directly on the
 	// primary — bypassing multigateway — after the public-schema reset and before
 	// this extension's suite. Use it for a test helper whose body the gateway
 	// rejects by design (a dynamic EXECUTE) but which the suite then calls: seeding
@@ -444,6 +446,38 @@ type ExternalExtension struct {
 	// case, same inputs and expectations) and runs it through multigateway like
 	// any other suite.
 	LocalTestDir string
+
+	// ByMajor changes this spec for specific PostgreSQL majors, keyed by the
+	// major ("18"), for extensions whose pinned tag doesn't build there or whose
+	// test list depends on the major. The other fields hold the PostgreSQL 17
+	// values, and are used for every major without an entry. externalSpec
+	// applies it.
+	ByMajor map[string]MajorOverride
+}
+
+// MajorOverride is what differs about an external extension on one PostgreSQL
+// major. Zero fields keep the ExternalExtension value.
+type MajorOverride struct {
+	// Tag replaces the pinned source, whether that is a Tag or a Commit.
+	Tag string
+	// RegressTests replaces ExternalExtension.RegressTests.
+	RegressTests []string
+}
+
+// externalSpec returns the named extension's spec with its ByMajor entry for
+// the PostgreSQL major under test applied. Use it instead of reading
+// externalSpecs directly.
+func externalSpec(name string) (ExternalExtension, bool) {
+	spec, ok := externalSpecs[name]
+	if o, found := spec.ByMajor[pgbuilder.PgMajorVersion()]; found {
+		if o.Tag != "" {
+			spec.Tag, spec.Commit = o.Tag, ""
+		}
+		if o.RegressTests != nil {
+			spec.RegressTests = o.RegressTests
+		}
+	}
+	return spec, ok
 }
 
 // externalSpecs holds the build coordinates (git repo + pinned tag) and the
@@ -496,6 +530,8 @@ var externalSpecs = map[string]ExternalExtension{
 	},
 	"pg_cron": {
 		Name: "pg_cron", Repo: "https://github.com/citusdata/pg_cron", Tag: "v1.6.4",
+		// v1.6.4 calls a function whose signature changed in PG18.
+		ByMajor: map[string]MajorOverride{"18": {Tag: "v1.6.6"}},
 		// pg_cron's fixtures manage the extension themselves (CREATE EXTENSION pg_cron
 		// VERSION '1.0' is the first statement, then they DROP and recreate it at a
 		// newer version), so PreCreateExtensions is left empty to avoid colliding.
@@ -658,6 +694,7 @@ var externalSpecs = map[string]ExternalExtension{
 		Name: "pgaudit", Repo: "https://github.com/pgaudit/pgaudit",
 		// pgaudit versions track PostgreSQL majors: 17.x is the PG17 line.
 		Tag:                 "17.1",
+		ByMajor:             map[string]MajorOverride{"18": {Tag: "18.1"}},
 		Harness:             HarnessSmoke,
 		PreloadLibraries:    []string{"pgaudit"},
 		PreCreateExtensions: []ExtensionInstall{{Name: "pgaudit"}},
@@ -685,6 +722,8 @@ var externalSpecs = map[string]ExternalExtension{
 	// the real libcurl worker against the existing httpbin-compatible server.
 	"pg_net": {
 		Name: "pg_net", Repo: "https://github.com/supabase/pg_net", Tag: "v0.9.3",
+		// v0.9.3 uses pg_attribute_noreturn, which PG18 removed.
+		ByMajor:          map[string]MajorOverride{"18": {Tag: "v0.20.3"}},
 		PreloadLibraries: []string{"pg_net"},
 		PkgConfigDeps:    []string{"libcurl"},
 		NeedsHTTPBin:     true,
@@ -715,6 +754,13 @@ var externalSpecs = map[string]ExternalExtension{
 			"plpgsql_check_passive-17",
 			"plpgsql_check_profiler",
 		},
+		ByMajor: map[string]MajorOverride{"18": {RegressTests: []string{
+			"plpgsql_check_passive",
+			"plpgsql_check_active",
+			"plpgsql_check_active-18",
+			"plpgsql_check_passive-18",
+			"plpgsql_check_profiler",
+		}}},
 		// The passive tests configure checking via the plpgsql_check.mode GUC and
 		// the profiler test reads execution counters back — both need the library
 		// active on EVERY pooled backend, and the profiler's counters must be in
@@ -848,7 +894,7 @@ func CoveredExternalExtensions() []ExternalExtension {
 	var exts []ExternalExtension
 	for _, e := range ExtensionCatalog {
 		if e.Kind == KindExternal && e.Status == StatusCovered {
-			if spec, ok := externalSpecs[e.Name]; ok {
+			if spec, ok := externalSpec(e.Name); ok {
 				if spec.TestRunner == "postgis-alias" {
 					continue
 				}
@@ -870,7 +916,7 @@ func RunnableExternalExtensions() []ExternalExtension {
 	var exts []ExternalExtension
 	for _, e := range ExtensionCatalog {
 		if e.Kind == KindExternal && isRunnableExternalStatus(e.Status) {
-			if spec, ok := externalSpecs[e.Name]; ok {
+			if spec, ok := externalSpec(e.Name); ok {
 				exts = append(exts, spec)
 			}
 		}
@@ -900,7 +946,7 @@ func ExternalBuildList() []ExternalExtension {
 	}
 	for _, e := range ExternalModules() {
 		for _, dep := range e.DependsOn {
-			if spec, ok := externalSpecs[dep]; ok {
+			if spec, ok := externalSpec(dep); ok {
 				add(spec)
 			}
 		}
@@ -963,7 +1009,7 @@ func CheckExternalSpecs() []string {
 	var missing []string
 	for _, e := range ExtensionCatalog {
 		if e.Kind == KindExternal && isRunnableExternalStatus(e.Status) {
-			if _, ok := externalSpecs[e.Name]; !ok {
+			if _, ok := externalSpec(e.Name); !ok {
 				missing = append(missing, e.Name)
 			}
 		}

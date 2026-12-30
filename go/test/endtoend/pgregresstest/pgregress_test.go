@@ -94,6 +94,10 @@ func TestPostgreSQLRegression(t *testing.T) {
 		}
 	}
 
+	if err := checkPatchModeAllowed(GetPatchMode(), pgbuilder.PgMajorVersion(), pgMajorDir()); err != nil {
+		t.Fatal(err)
+	}
+
 	// Check build dependencies first (before doing anything expensive)
 	if err := CheckBuildDependencies(t); err != nil {
 		t.Skipf("Build dependencies not available: %v", err)

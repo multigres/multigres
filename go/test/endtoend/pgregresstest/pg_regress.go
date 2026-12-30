@@ -305,7 +305,7 @@ func (pb *PostgresBuilder) runExternalRegress(t *testing.T, ctx context.Context,
 	// fixtures entirely; the checkout is still what got built and installed.
 	usingLocalTestDir := ext.LocalTestDir != ""
 	if usingLocalTestDir {
-		testDir = filepath.Join(filepath.Dir(PatchesDir()), "external", ext.LocalTestDir)
+		testDir = testdataPath("external", ext.LocalTestDir)
 	}
 
 	if !suiteutil.FileExists(filepath.Join(testDir, "sql")) {

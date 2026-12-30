@@ -64,6 +64,9 @@ var libpqPipelineKnownGaps = map[string]string{
 	"prepared": "a protocol-level Describe or Close of a portal created by SQL DECLARE CURSOR " +
 		"is answered from the gateway's own portal table, which never holds it " +
 		"(34000 portal does not exist)",
+	// New in PostgreSQL 18.
+	"protocol_version": "the gateway only speaks protocol 3.0, and refuses a 3.2 startup packet " +
+		"instead of negotiating down",
 }
 
 func libpqPipelineModuleDir(root string) string {
