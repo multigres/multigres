@@ -15,8 +15,10 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +29,7 @@ import (
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolerservicepb "github.com/multigres/multigres/go/pb/multipoolerservice"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
 func requireMetadataCode(t *testing.T, want mtrpcpb.Code, err error) {
@@ -59,7 +62,10 @@ func newMetadataManager(t *testing.T, poolerType clustermetadatapb.PoolerType, t
 func TestTableGroupConnectionIsAnsweredFromTheCatalog(t *testing.T) {
 	const conninfo = `{"host":["h"],"port":[5432],"dbname":"db","user":"u","password":"pw","sslmode":"prefer"}`
 	answer := func(t *testing.T, row *sqltypes.Result, readErr error) (*multipoolerservicepb.GetBackingConnectionResponse, error) {
-		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
+		// The answer is given only by the catalog primary, once it is durable.
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		pm, qs := env.pm, env.qs
 		if readErr != nil {
 			qs.AddQueryPatternWithError(tableGroupConnectionQuery, readErr)
 		} else {
@@ -92,6 +98,19 @@ func TestTableGroupConnectionIsAnsweredFromTheCatalog(t *testing.T) {
 	t.Run("an unusable stored connection keeps its code", func(t *testing.T) {
 		_, err := answer(t, tableGroupRow(tableGroupStateActive, "src", `{"host":["h"],"password":"pw","future":true}`), nil)
 		requireMetadataCode(t, mtrpcpb.Code_FAILED_PRECONDITION, err)
+	})
+	t.Run("a tablegroup whose catalog write is not durable is not answered", func(t *testing.T) {
+		env := newCatalogTestEnv(t)
+		env.expectPrimary()
+		pm, qs := env.pm, env.qs
+		qs.AddQueryPattern(tableGroupConnectionQuery, tableGroupRow(tableGroupStateActive, "src", conninfo))
+		pm.catalog.checkDurable = func(context.Context, pgutil.LSN) error {
+			return mterrors.New(mtrpcpb.Code_UNAVAILABLE, "no standby holds it")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_, err := pm.tableGroupConnection(ctx, 7)
+		requireMetadataCode(t, mtrpcpb.Code_UNAVAILABLE, err)
 	})
 	t.Run("a request without a tablegroup id is refused before any query", func(t *testing.T) {
 		pm, qs := newTestManagerWithMock(t, constants.DefaultTableGroup, "0-inf")
