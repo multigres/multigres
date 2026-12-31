@@ -201,8 +201,15 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 	}
 	stuck := !consensus.IsRuleDecided(current.GetPosition())
 
-	// A quorum may already hold the stuck proposal, so overwriting it could lose a rule that
-	// took effect. Only a promotion may finish it here, even if the change is certified.
+	// A quorum may already hold a rule that is in our WAL, so we move forward from it and
+	// never discard it.
+	//
+	// A change by the current leader can only follow a decided rule. If the leader's proposal is
+	// stuck, the postgres monitor retries that same proposal (DecideOwnStuckProposal).
+	//
+	// Only a promotion can follow a stuck rule: it decides that rule, then proposes its own. By
+	// convention, multiorch's normal failover keeps the stuck rule's cohort and policy and only
+	// picks the leader. A certified change may set new ones, and skips the old cohort's quorum.
 	if stuck && !isPromotion {
 		return nil, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 			"current rule has an undecided proposal (rule %s), which must be decided before another change",
