@@ -61,6 +61,7 @@ func newTestService(t *testing.T) (*migrationService, *mock.QueryService) {
 	coord := migration.NewCoordinator(qs, slog.New(slog.DiscardHandler),
 		func(context.Context, string) ([]string, error) { return []string{constants.DefaultShard}, nil },
 		func(string) (string, error) { return "host=target dbname=app", nil },
+		nil,
 		func(context.Context) error { return nil },
 		func(context.Context) error { return nil })
 	return &migrationService{manager: &fakeCoordinatorProvider{coord: coord}}, qs

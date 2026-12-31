@@ -36,8 +36,9 @@ func TestNewCoordinator(t *testing.T) {
 	targetConnInfo := func(string) (string, error) { return "host=target", nil }
 	drainForImport := func(context.Context) error { return nil }
 	releaseForExport := func(context.Context) error { return nil }
+	awaitDurable := func(_ context.Context, read func() error) error { return read() }
 
-	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), tableGroupShards, targetConnInfo, drainForImport, releaseForExport)
+	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), tableGroupShards, targetConnInfo, awaitDurable, drainForImport, releaseForExport)
 
 	require.NotNil(t, c.store)
 	require.NotNil(t, c.target)
@@ -45,6 +46,7 @@ func TestNewCoordinator(t *testing.T) {
 	require.NotNil(t, c.now)
 	require.NotNil(t, c.tableGroupShards)
 	require.NotNil(t, c.targetConnInfo)
+	require.NotNil(t, c.awaitDurable)
 	require.NotNil(t, c.drainForImport)
 	require.NotNil(t, c.releaseForExport)
 

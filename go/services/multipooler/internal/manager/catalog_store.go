@@ -553,6 +553,56 @@ func (c *catalogStore) awaitDurable(ctx context.Context, generation catalogGener
 	}
 }
 
+// awaitPositionDurable returns once the standbys hold this pooler's WAL up to
+// where it ends now, which is at or after every commit a read made before the
+// call could have seen, catalog or not. It is for a read of a table whose
+// writes do not run in transact, such as the migration tables. It is called
+// after the read has returned, with what beginRead returned before it began,
+// and fails as awaitDurable does: UNAVAILABLE when ctx ends first or this
+// pooler is no longer the primary, ABORTED when the read began in an earlier
+// generation.
+//
+// It asks about its own position and stores nothing: written stays the last
+// catalog write, so the catalog reads wait for nothing more than they did. A
+// primary that lost its quorum keeps answering them.
+func (c *catalogStore) awaitPositionDurable(ctx context.Context, generation catalogGeneration) error {
+	if c.tracksDurability() {
+		lsn, err := c.position(ctx)
+		if err != nil {
+			return mterrors.WithCode(mterrors.Wrap(err, "the read is not known to be durable"), mtrpcpb.Code_UNAVAILABLE)
+		}
+		backoff := retry.NewExponentialBackoff(catalogDurableRetryBase, catalogDurableRetryMax)
+		for {
+			err := c.checkDurable(ctx, lsn)
+			if err == nil {
+				break
+			}
+			// A pooler that no longer leads cannot show anything durable.
+			if mterrors.Code(err) == mtrpcpb.Code_FAILED_PRECONDITION {
+				return mterrors.WithCode(mterrors.Wrap(err, "the read is not known to be durable"), mtrpcpb.Code_UNAVAILABLE)
+			}
+			select {
+			case <-ctx.Done():
+				return mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE,
+					"the read is not known to be durable: the standbys are not yet seen to hold %s: %v", lsn, context.Cause(ctx))
+			case <-time.After(backoff.NextDelay()):
+			}
+		}
+	}
+	if _, err := c.stillPrimary(ctx); err != nil {
+		return err
+	}
+	// The answer is about this tenure's WAL; a read of an earlier one may have
+	// seen what a rewind took away.
+	c.mu.Lock()
+	same := c.generation == generation
+	c.mu.Unlock()
+	if !same {
+		return errCatalogReadSpansGenerations
+	}
+	return nil
+}
+
 // stillPrimary returns the rule this pooler is the catalog primary under now,
 // or UNAVAILABLE when it is not the primary.
 func (c *catalogStore) stillPrimary(ctx context.Context) (*clustermetadatapb.RuleNumber, error) {

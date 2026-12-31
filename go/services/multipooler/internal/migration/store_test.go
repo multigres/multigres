@@ -139,6 +139,8 @@ type fakeTx struct {
 	rolledBack bool
 	// scriptedErrs maps an exact SQL string to the error QueryArgs returns for it.
 	scriptedErrs map[string]error
+	// commitErr, when set, is what Commit returns.
+	commitErr error
 }
 
 func (t *fakeTx) QueryArgs(_ context.Context, query string, args ...any) (*sqltypes.Result, error) {
@@ -156,7 +158,7 @@ func (t *fakeTx) Query(_ context.Context, query string) (*sqltypes.Result, error
 	}
 	return emptyResult(), nil
 }
-func (t *fakeTx) Commit(context.Context) error   { t.committed = true; return nil }
+func (t *fakeTx) Commit(context.Context) error   { t.committed = true; return t.commitErr }
 func (t *fakeTx) Rollback(context.Context) error { t.rolledBack = true; return nil }
 func (t *fakeTx) StatelessQuery(context.Context, string) ([]*sqltypes.Result, error) {
 	return nil, nil
@@ -218,6 +220,67 @@ func TestStoreUpdateAndDelete(t *testing.T) {
 
 	require.NoError(t, s.Delete(context.Background(), 1))
 	require.Contains(t, qs.adminArgs[len(qs.adminArgs)-1].sql, "DELETE FROM multigres.migration")
+}
+
+// countQueries counts the QueryAdmin calls that ran query.
+func countQueries(qs *fakeQS, query string) int {
+	n := 0
+	for _, q := range qs.adminQueries {
+		if q == query {
+			n++
+		}
+	}
+	return n
+}
+
+// A caller changes the cached entry before it writes it, as the coordinator
+// does. When the write fails, the next read must come from the database, not
+// from the changed entry.
+func TestStoreFailedUpdateDropsTheCache(t *testing.T) {
+	qs := &fakeQS{
+		selectResult: &sqltypes.Result{Rows: []*sqltypes.Row{selectRow(1, "m", "2026-01-01T00:00:00Z")}},
+		tx:           &fakeTx{commitErr: errors.New("commit failed")},
+	}
+	s := NewStore(qs)
+	ctx := context.Background()
+
+	m, err := s.GetByRef(ctx, Ref{ID: 1})
+	require.NoError(t, err)
+	require.Equal(t, PhaseImporting, m.Phase)
+	m.Phase = PhaseCompleting
+	require.ErrorContains(t, s.Update(ctx, m), "commit failed")
+
+	again, err := s.GetByRef(ctx, Ref{ID: 1})
+	require.NoError(t, err)
+	require.Equal(t, PhaseImporting, again.Phase, "the phase whose write failed must not be served")
+	require.Equal(t, 2, countQueries(qs, selectMigrationSQL), "the read after the failed write reloads")
+
+	// A write that succeeds keeps the cache warm.
+	qs.tx.commitErr = nil
+	again.Phase = PhaseCompleting
+	require.NoError(t, s.Update(ctx, again))
+	_, err = s.GetByRef(ctx, Ref{ID: 1})
+	require.NoError(t, err)
+	require.Equal(t, 2, countQueries(qs, selectMigrationSQL))
+}
+
+func TestStoreFailedDeleteDropsTheCache(t *testing.T) {
+	qs := &fakeQS{
+		selectResult: &sqltypes.Result{Rows: []*sqltypes.Row{selectRow(1, "m", "2026-01-01T00:00:00Z")}},
+		scriptedErrs: map[string]error{deleteMigrationSQL: errors.New("connection lost")},
+	}
+	s := NewStore(qs)
+	ctx := context.Background()
+
+	m, err := s.GetByRef(ctx, Ref{ID: 1})
+	require.NoError(t, err)
+	m.Phase = PhaseCompleting
+	require.ErrorContains(t, s.Delete(ctx, 1), "connection lost")
+
+	again, err := s.GetByRef(ctx, Ref{ID: 1})
+	require.NoError(t, err)
+	require.Equal(t, PhaseImporting, again.Phase)
+	require.Equal(t, 2, countQueries(qs, selectMigrationSQL))
 }
 
 // selectRow builds one migration row in selectMigrationSQL column order.
@@ -1110,9 +1173,18 @@ func TestStoreCopyRecoveryCacheIsIndependent(t *testing.T) {
 	require.NotSame(t, m.CopyRecovery, loaded.CopyRecovery)
 }
 
-func TestStoreCopyRecoveryUpdateFailureKeepsCache(t *testing.T) {
+// A failed write of the next stage is never served: the next read comes from
+// the database, which holds the stage before it.
+func TestStoreCopyRecoveryUpdateFailureReloads(t *testing.T) {
 	failure := errors.New("write failed")
-	qs := &fakeQS{tx: &fakeTx{scriptedErrs: map[string]error{updateMigrationSQL: failure}}}
+	stored, err := json.Marshal(validCopyRecovery(CopyRecoveryDetach))
+	require.NoError(t, err)
+	row := selectRow(1, "", "2026-03-04T05:06:07Z")
+	row.Values[len(row.Values)-1] = sqltypes.Value(stored)
+	qs := &fakeQS{
+		selectResult: &sqltypes.Result{Rows: []*sqltypes.Row{row}},
+		tx:           &fakeTx{scriptedErrs: map[string]error{updateMigrationSQL: failure}},
+	}
 	s := NewStore(qs)
 	s.cache = map[int64]*Migration{1: {ID: 1, CopyRecovery: validCopyRecovery(CopyRecoveryDetach)}}
 	m := &Migration{ID: 1, Phase: PhaseCopying, ConnectionID: 42, CopyRecovery: validCopyRecovery(CopyRecoveryAttach)}
@@ -1122,6 +1194,7 @@ func TestStoreCopyRecoveryUpdateFailureKeepsCache(t *testing.T) {
 	loaded, err := s.Get(t.Context(), 1)
 	require.NoError(t, err)
 	require.Equal(t, CopyRecoveryDetach, loaded.CopyRecovery.Stage)
+	require.Equal(t, 1, countQueries(qs, selectMigrationSQL), "the read after the failed write reloads")
 }
 
 func TestStoreCopyRecoveryRejectsInvalidUpdate(t *testing.T) {

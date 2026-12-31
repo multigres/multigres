@@ -40,6 +40,10 @@ import (
 // a newly promoted primary within one interval.
 const migrationReconcileInterval = 10 * time.Second
 
+// migrationDurableTimeout bounds the wait of awaitMigrationReadDurable. The
+// reconcile tick that waits has no deadline of its own.
+const migrationDurableTimeout = 10 * time.Second
+
 // StartMigrationCoordinator opts this manager into the Multigres Migrator migration
 // coordinator: openLocked will launch the reconcile poller, and the migration
 // gRPC service can drive migrations via MigrationCoordinatorIfPrimary. Called by
@@ -161,9 +165,30 @@ func (pm *MultipoolerManager) migrationCoordinator() *migration.Coordinator {
 		if qs == nil {
 			return nil
 		}
-		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm.tableGroupShards, pm.targetConnInfo, pm.drainForMigrationImport, pm.releaseForMigrationExport)
+		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm.tableGroupShards, pm.targetConnInfo, pm.awaitMigrationReadDurable, pm.drainForMigrationImport, pm.releaseForMigrationExport)
 	}
 	return pm.migrationCoord
+}
+
+// awaitMigrationReadDurable runs read, a read of the migration tables, and
+// returns once the standbys hold every commit it could have seen. The
+// coordinator acts on the source only on what it read here: a commit can be
+// visible on this primary and still be lost to a failover (see catalogStore),
+// and a source changed on it is not changed back by the next leader. It waits
+// at most migrationDurableTimeout, and fails with UNAVAILABLE when the read is
+// not shown durable by then. A static leader has no standbys and does not
+// wait, nor does a pooler without consensus state.
+func (pm *MultipoolerManager) awaitMigrationReadDurable(ctx context.Context, read func() error) error {
+	if pm.consensusMgr == nil {
+		return read()
+	}
+	generation := pm.catalog.beginRead()
+	if err := read(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, migrationDurableTimeout)
+	defer cancel()
+	return pm.catalog.awaitPositionDurable(ctx, generation)
 }
 
 // MigrationCoordinatorIfPrimary returns the migration coordinator only when

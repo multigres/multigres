@@ -57,6 +57,13 @@ type Coordinator struct {
 	// May be nil, in which case EXPORT is unavailable.
 	targetConnInfo func(database string) (string, error)
 
+	// awaitDurable runs read, a read of the migration tables, and returns once
+	// the standbys hold every commit it could have seen, or fails with
+	// UNAVAILABLE when that cannot be shown. A read that fails is returned as
+	// is, without the wait. May be nil, in which case read runs alone. See
+	// readDurable.
+	awaitDurable func(ctx context.Context, read func() error) error
+
 	// drainForImport forces this pooler to non-serving and blocks until the
 	// graceful drain completes, so the IMPORT setup never drops target tables or
 	// starts streaming while clients can still write to the target. It is the
@@ -88,11 +95,13 @@ type Coordinator struct {
 // the tableGroupShards field).
 // targetConnInfo builds the target-reachable conninfo used for the EXPORT-side
 // reverse subscription; pass nil if EXPORT is not supported in this deployment.
+// awaitDurable is the wait readDurable runs (see the awaitDurable field); pass
+// nil to skip it.
 // drainForImport is the synchronous serving barrier run before IMPORT setup
 // touches the target (see the drainForImport field); pass nil to skip it.
 // releaseForExport is the synchronous serving flip run when the EXPORT cutover
 // commits (see the releaseForExport field); pass nil to leave it to the monitor.
-func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error), drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
+func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error), awaitDurable func(ctx context.Context, read func() error) error, drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
 	return &Coordinator{
 		store:            NewStore(qs),
 		target:           newTarget(qs),
@@ -100,6 +109,7 @@ func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, table
 		logger:           logger,
 		tableGroupShards: tableGroupShards,
 		targetConnInfo:   targetConnInfo,
+		awaitDurable:     awaitDurable,
 		drainForImport:   drainForImport,
 		releaseForExport: releaseForExport,
 		now:              time.Now,
@@ -115,6 +125,33 @@ func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, table
 // promotion never waits behind a migration operation or a slow load.
 func (c *Coordinator) ForgetCachedMigrations() {
 	c.store.Forget()
+}
+
+// readDurable runs read, a read of the migrations that the caller acts on, from
+// postgres rather than the cache, and returns once the standbys hold what it
+// read. Every call that may change the source, or anything else outside this
+// primary's WAL, reads through it before its first step: a commit can be
+// visible here and still be lost to a failover, and a source changed on it is
+// not changed back by the next leader. The wait comes after the read, so it
+// covers everything the read saw. The cache is dropped first so that a write
+// whose commit landed after it failed (a timed-out Update) is seen. Reads for
+// display do not wait.
+func (c *Coordinator) readDurable(ctx context.Context, read func() error) error {
+	c.store.Forget()
+	if c.awaitDurable == nil {
+		return read()
+	}
+	return c.awaitDurable(ctx, read)
+}
+
+// getDurable is GetByRef through readDurable.
+func (c *Coordinator) getDurable(ctx context.Context, ref Ref) (*Migration, error) {
+	var m *Migration
+	err := c.readDurable(ctx, func() (err error) {
+		m, err = c.store.GetByRef(ctx, ref)
+		return err
+	})
+	return m, err
 }
 
 // EnsureSchema creates the migration table if absent (covers shards bootstrapped
@@ -816,7 +853,7 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	m, err := c.store.GetByRef(ctx, ref)
+	m, err := c.getDurable(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1456,7 +1493,7 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 	}
 
 	c.mu.Lock()
-	m, err := c.store.GetByRef(ctx, ref)
+	m, err := c.getDurable(ctx, ref)
 	if err != nil {
 		c.mu.Unlock()
 		return nil, err
@@ -1536,7 +1573,7 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	m, err = c.store.GetByRef(ctx, ref)
+	m, err = c.getDurable(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1951,7 +1988,7 @@ func (c *Coordinator) markReverseLinkDegraded(ctx context.Context, m *Migration,
 func (c *Coordinator) ReseedReverseLink(ctx context.Context, ref Ref) (*Projection, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	m, err := c.store.GetByRef(ctx, ref)
+	m, err := c.getDurable(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -2351,7 +2388,18 @@ func (c *Coordinator) Reconcile(ctx context.Context) (map[int64]ReconcileResult,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	ms, err := c.store.List(ctx)
+	var ms []*Migration
+	err := c.readDurable(ctx, func() (err error) {
+		ms, err = c.store.List(ctx)
+		if err == nil && len(ms) == 0 {
+			// Nothing to act on, so nothing to wait for.
+			return errNoMigrations
+		}
+		return err
+	})
+	if errors.Is(err, errNoMigrations) {
+		return map[int64]ReconcileResult{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2364,6 +2412,9 @@ func (c *Coordinator) Reconcile(ctx context.Context) (map[int64]ReconcileResult,
 	}
 	return results, nil
 }
+
+// errNoMigrations ends Reconcile's read when there is no migration.
+var errNoMigrations = errors.New("no migrations")
 
 // reconcileLocked advances a single migration. Caller holds c.mu. It moves
 // COPYING to IMPORTING once the initial copy is caught up, and rolls a switch

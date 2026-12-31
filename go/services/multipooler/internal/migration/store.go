@@ -57,6 +57,10 @@ type Store struct {
 	// mutated in place by a caller that keeps working with its object. Get/List
 	// return the cached *Migration directly (no copy), so callers MUST treat the
 	// result as read-only — see the doc on Migration.
+	//
+	// A failed Update or Delete drops the cache. The coordinator changes a
+	// cached entry before it writes it, and after a failed write the database
+	// holds either the old row or the new one: only a reload says which.
 	cache map[int64]*Migration
 	// forgotten marks the cache for dropping by the next Get/List (see Forget).
 	// It is atomic rather than guarded by mu because mu is held across the load
@@ -250,7 +254,13 @@ const (
 
 // Update writes back the mutable fields of a migration and replaces its table
 // list, atomically. The id and migration_target are immutable and not updated.
-func (s *Store) Update(ctx context.Context, m *Migration) error {
+// When it fails, it drops the cache (see Store.cache).
+func (s *Store) Update(ctx context.Context, m *Migration) (err error) {
+	defer func() {
+		if err != nil {
+			s.invalidateCache()
+		}
+	}()
 	var copyRecoveryJSON any
 	if m.CopyRecovery != nil {
 		if err := validateCopyRecovery(m.CopyRecovery); err != nil {
@@ -301,8 +311,10 @@ func (s *Store) Update(ctx context.Context, m *Migration) error {
 const deleteMigrationSQL = `DELETE FROM multigres.migration WHERE migration_id=$1`
 
 // Delete removes a migration row; migration_tables rows cascade. Idempotent.
+// When it fails, it drops the cache (see Store.cache).
 func (s *Store) Delete(ctx context.Context, id int64) error {
 	if _, err := s.qs.QueryAdminArgs(ctx, deleteMigrationSQL, id); err != nil {
+		s.invalidateCache()
 		return fmt.Errorf("delete migration: %w", err)
 	}
 	s.cacheDelete(id)
@@ -421,7 +433,8 @@ func (s *Store) loadCacheLocked(ctx context.Context) error {
 }
 
 // invalidateCache drops the cache so the next Get/List reloads from the database.
-// Used by Insert, where created_at is DB-generated and not yet known in memory.
+// Used by Insert, where created_at is DB-generated and not yet known in memory,
+// and by a failed Update or Delete.
 func (s *Store) invalidateCache() {
 	s.mu.Lock()
 	s.cache = nil
