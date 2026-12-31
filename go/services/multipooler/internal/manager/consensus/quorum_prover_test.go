@@ -55,9 +55,9 @@ func TestPositionPastProposal(t *testing.T) {
 	}
 }
 
-// TestProve_SaysWhatWasMissing: time can run out during a query, whose own
+// TestAwaitProof_SaysWhatWasMissing: time can run out during a query, whose own
 // error would hide why the proposal was still waiting.
-func TestProve_SaysWhatWasMissing(t *testing.T) {
+func TestAwaitProof_SaysWhatWasMissing(t *testing.T) {
 	behind := mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
 	for _, tt := range []struct {
 		name    string
@@ -95,9 +95,9 @@ func TestProve_SaysWhatWasMissing(t *testing.T) {
 	}
 }
 
-// TestProve_KeepsTheOlderProofIfTheRefreshFails: a quorum still holds the proposal, so failing to
+// TestAwaitProof_KeepsTheOlderProofIfTheRefreshFails: a quorum still holds the proposal, so failing to
 // read a newer position must not stop the decision.
-func TestProve_KeepsTheOlderProofIfTheRefreshFails(t *testing.T) {
+func TestAwaitProof_KeepsTheOlderProofIfTheRefreshFails(t *testing.T) {
 	m := mock.NewQueryService()
 	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
 	m.AddQueryPatternOnceWithError(flushedPattern, errors.New("connection reset"))

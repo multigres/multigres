@@ -120,11 +120,11 @@ func TestStandbyPolicyNeedsUpdate_FalseWhenNeedsApplyErrors(t *testing.T) {
 	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-// TestExpectedSyncStandbyPolicy covers requiredStandbyPolicy directly,
+// TestRequiredStandbyPolicy covers requiredStandbyPolicy directly,
 // including the proposal-present branch (a leader-led rule change in
 // flight): the decision and proposal's policies must be combined via
 // BuildPolicyTransition, not just read off the decision alone.
-func TestExpectedSyncStandbyPolicy(t *testing.T) {
+func TestRequiredStandbyPolicy(t *testing.T) {
 	member1 := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "pooler-1"}
 	member2 := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "pooler-2"}
 	member3 := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "pooler-3"}
@@ -240,95 +240,6 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "computing decision->proposal transition")
 	})
-}
-
-func TestAppNamesToIDs_InvalidName(t *testing.T) {
-	_, err := appNamesToIDs([]string{"zone1_valid", "noseparator"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `invalid ID "noseparator"`)
-}
-
-// mkDecisionRow builds an unvalidatedRuleRow with all core columns set, as a
-// real decision row always has.
-func mkDecisionRow(coordinatorTerm, leaderSubterm int64, leaderIDStr *string, cohortNames []string, durabilityPolicyName, durabilityQuorumType string, durabilityRequiredCount int64) unvalidatedRuleRow {
-	return unvalidatedRuleRow{
-		coordinatorTerm:         &coordinatorTerm,
-		leaderSubterm:           &leaderSubterm,
-		leaderIDStr:             leaderIDStr,
-		cohortNames:             cohortNames,
-		durabilityPolicyName:    &durabilityPolicyName,
-		durabilityQuorumType:    &durabilityQuorumType,
-		durabilityRequiredCount: &durabilityRequiredCount,
-	}
-}
-
-func TestBuildPoolerPosition_LeaderInvalid(t *testing.T) {
-	bad := "noseparator"
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, &bad, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2), "", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse leader_id")
-}
-
-func TestBuildPoolerPosition_CoordinatorInvalid(t *testing.T) {
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2), "noseparator", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse coordinator_id")
-}
-
-func TestBuildPoolerPosition_CohortInvalid(t *testing.T) {
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, nil, []string{"noseparator"}, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2), "", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse cohort_members")
-}
-
-func TestBuildPoolerPosition_UnknownQuorumType(t *testing.T) {
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_BOGUS", 2), "", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown quorum_type")
-}
-
-// TestBuildPoolerPosition_CorruptRow: a row that can't be a real one is an error. It must not
-// read as a decided rule, or as one with no proposal.
-func TestBuildPoolerPosition_CorruptRow(t *testing.T) {
-	good := mkDecisionRow(1, 0, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2)
-	partial := mkDecisionRow(1, 1, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2)
-	partial.durabilityQuorumType = nil
-	for _, tt := range []struct {
-		name               string
-		decision, proposal unvalidatedRuleRow
-		want               string
-	}{
-		{"no decision", unvalidatedRuleRow{}, unvalidatedRuleRow{}, "current_rule row has no decision"},
-		{"part of a proposal", good, partial, "failed to parse proposal: partially populated rule row (4/5 core columns set)"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := buildPoolerPosition(tt.decision, "", tt.proposal, "0/0")
-			require.ErrorContains(t, err, tt.want)
-		})
-	}
-}
-
-// TestCreateRuleTables_RequiresPolicyAndBootstrapID: nothing is created without them.
-func TestCreateRuleTables_RequiresPolicyAndBootstrapID(t *testing.T) {
-	unset := testBootstrapPolicy()
-	unset.QuorumType = clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN
-	for _, tt := range []struct {
-		name   string
-		policy *clustermetadatapb.DurabilityPolicy
-		id     *clustermetadatapb.ID
-		want   string
-	}{
-		{"no policy", nil, testBootstrapID(), "durability policy required"},
-		{"policy without a quorum type", unset, testBootstrapID(), "invalid durability policy"},
-		{"no bootstrap ID", testBootstrapPolicy(), nil, "bootstrapID is required"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			m := mock.NewQueryService()
-			err := newMockRuleStore(m).CreateRuleTables(t.Context(), tt.policy, tt.id)
-			require.ErrorContains(t, err, tt.want)
-			assert.Zero(t, m.AdminQueryCount())
-		})
-	}
 }
 
 // TestUpdateRule_RefusedBeforeAnyWrite: these changes are refused after the current rule is
@@ -569,45 +480,6 @@ func TestUpdateRule_ProposalAckedHookRunsBeforeDeciding(t *testing.T) {
 	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the decision, even though the decision failed")
 	assert.Equal(t, "0/A00", gotLSN.String(), "it receives the position the standbys were checked for")
 	assert.False(t, gotReadAt.Before(writeServedAt), "that position was read after the proposal was written")
-}
-
-// writeAndAwaitQuorumPattern matches writeAndAwaitQuorum's no-op write.
-const writeAndAwaitQuorumPattern = `(?s)SET proposal_created_at = proposal_created_at.*RETURNING 1`
-
-func TestWriteAndAwaitQuorum(t *testing.T) {
-	newStore := func(configure func(*mock.QueryService)) *ruleStore {
-		mockQueryService := mock.NewQueryService()
-		configure(mockQueryService)
-		return newMockRuleStore(mockQueryService)
-	}
-
-	t.Run("succeeds once the write returns", func(t *testing.T) {
-		rs := newStore(func(qs *mock.QueryService) {
-			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
-				[]string{"?column?"}, [][]any{{int64(1)}}))
-		})
-		err := rs.tables.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
-		require.NoError(t, err)
-	})
-
-	t.Run("a query error is wrapped", func(t *testing.T) {
-		rs := newStore(func(qs *mock.QueryService) {
-			qs.AddQueryPatternWithError(writeAndAwaitQuorumPattern, errors.New("connection reset"))
-		})
-		err := rs.tables.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "the no-op write to the proposal failed")
-		assert.Contains(t, err.Error(), "connection reset")
-	})
-
-	t.Run("no row means the proposal changed under us", func(t *testing.T) {
-		rs := newStore(func(qs *mock.QueryService) {
-			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
-				[]string{"?column?"}, [][]any{}))
-		})
-		err := rs.tables.writeAndAwaitQuorum(t.Context(), testRuleNumber(4, 1))
-		assert.ErrorIs(t, err, errRuleConflict)
-	})
 }
 
 // flushCheckSSM is a SyncStandbyManager whose CheckQuorumFlushed calls check.

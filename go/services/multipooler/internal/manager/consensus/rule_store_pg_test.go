@@ -636,13 +636,10 @@ func TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck(t *testing.T) {
 	assert.Equal(t, int64(4), pos.GetPosition().GetProposal().GetRuleNumber().GetCoordinatorTerm())
 }
 
-// TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal
-// verifies that skipOutgoingQuorum — the caller having already established
-// safety via an externally-certified cert — lets a write proceed even though
-// the current row carries a stuck proposal, CASing against that proposal
-// (not the stale decision) since that's the position actually being
-// superseded.
-func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *testing.T) {
+// TestRuleStorePG_UpdateRule_CertifiedPromotionFollowsStuckProposal: an externally certified
+// promotion may follow a stuck proposal. The previous rule it names is that proposal, not the
+// older decision.
+func TestRuleStorePG_UpdateRule_CertifiedPromotionFollowsStuckProposal(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -674,7 +671,7 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 			WithSkipOutgoingQuorum().
 			WithPromotionHook(func(context.Context) error { return nil }),
 	)
-	require.NoError(t, err, "skipOutgoingQuorum should supersede the stuck proposal")
+	require.NoError(t, err, "a certified promotion can follow the stuck proposal")
 	assert.Equal(t, int64(5), pos.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
 	assert.Equal(t, "leader-2", pos.GetPosition().GetDecision().GetLeaderId().GetName())
 	assert.Nil(t, pos.GetPosition().GetProposal(), "the fresh write is fully decided, not stuck")

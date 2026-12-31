@@ -446,9 +446,9 @@ func TestSyncCommitString(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown synchronous_commit level")
 }
 
-// TestCheckFlushed_SaysWhatEachMemberLacks: every way of not holding the WAL has its own
+// TestCheckQuorumFlushed_SaysWhatEachMemberLacks: every way of not holding the WAL has its own
 // explanation, and none of them counts toward the quorum.
-func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
+func TestCheckQuorumFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 	const name = "zone1_standby-1"
 	columns := []string{"in_recovery", "application_name", "state", "flush_lsn", "sent", "flushed"}
 	holds := []any{false, name, "streaming", "0/200", true, true}
@@ -486,7 +486,7 @@ func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 	}
 }
 
-func TestCheckFlushed_QueryAndScanFailures(t *testing.T) {
+func TestCheckQuorumFlushed_QueryAndScanFailures(t *testing.T) {
 	pc := flushTestPolicy(t, 2, "leader", "standby-1")
 	mockQS := mock.NewQueryService()
 	mockQS.AddQueryPatternOnceWithError("FROM .* pg_stat_replication", errors.New("postgres is down"))
@@ -497,9 +497,9 @@ func TestCheckFlushed_QueryAndScanFailures(t *testing.T) {
 	require.ErrorContains(t, ssm.CheckQuorumFlushed(t.Context(), pc, 0x200), "not enough columns")
 }
 
-// TestCheckFlushed_InRecovery: a standby cannot vouch for WAL, even under a policy that a
+// TestCheckQuorumFlushed_InRecovery: a standby cannot vouch for WAL, even under a policy that a
 // primary alone would satisfy.
-func TestCheckFlushed_InRecovery(t *testing.T) {
+func TestCheckQuorumFlushed_InRecovery(t *testing.T) {
 	mockQS := mock.NewQueryService()
 	mockQS.AddQueryPattern("FROM .* pg_stat_replication", mock.MakeQueryResult(
 		[]string{"in_recovery", "application_name", "state", "flush_lsn", "sent", "flushed"},

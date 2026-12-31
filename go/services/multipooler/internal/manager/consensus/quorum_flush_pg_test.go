@@ -180,9 +180,9 @@ func cancelStandbyWaits(t *testing.T, update func() error) error {
 	}
 }
 
-// TestCheckFlushed_PG: only cohort members that have flushed the WAL count, however
+// TestCheckQuorumFlushed_PG: only cohort members that have flushed the WAL count, however
 // many standbys are connected.
-func TestCheckFlushed_PG(t *testing.T) {
+func TestCheckQuorumFlushed_PG(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := t.Context()
 	_, ssm := newTestRuleStoreWithRealSSM(t, testPoolerID(t, "zone1", "leader"))
@@ -219,9 +219,9 @@ func TestCheckFlushed_PG(t *testing.T) {
 	eventually(pair, missing)
 }
 
-// TestCheckFlushed_PG_NoFlushReportedYet: a standby that was sent the WAL but has not
+// TestCheckQuorumFlushed_PG_NoFlushReportedYet: a standby that was sent the WAL but has not
 // reported a flush does not count. A real one is in this state just after it connects.
-func TestCheckFlushed_PG_NoFlushReportedYet(t *testing.T) {
+func TestCheckQuorumFlushed_PG_NoFlushReportedYet(t *testing.T) {
 	skipIfNoPG(t)
 	_, ssm := newTestRuleStoreWithRealSSM(t, testPoolerID(t, "zone1", "leader"))
 	launchWALReceiver(t, "zone1_standby-1")
@@ -234,10 +234,10 @@ func TestCheckFlushed_PG_NoFlushReportedYet(t *testing.T) {
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 }
 
-// TestCheckFlushed_PG_DivergedStandby: a standby whose own WAL goes past the point where
+// TestCheckQuorumFlushed_PG_DivergedStandby: a standby whose own WAL goes past the point where
 // this primary's timeline began reports all of it as flushed when it connects, including
 // positions where this primary wrote something else. It does not count.
-func TestCheckFlushed_PG_DivergedStandby(t *testing.T) {
+func TestCheckQuorumFlushed_PG_DivergedStandby(t *testing.T) {
 	skipIfNoPG(t)
 	newServer := func() *pgPostgresFixture {
 		f, err := newPostgresFixture("diverged_pg_test-*")
