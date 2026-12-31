@@ -447,9 +447,17 @@ rollback: one that failed on a deferred constraint, or that a cancel request
 stopped (for example while PostgreSQL was storing the rows of an unread
 `WITH HOLD` cursor, which it does at `COMMIT`). A `COMMIT` that succeeds
 keeps every `WITH HOLD` cursor and ignores the list. `release_all_portals`
-applies to `ROLLBACK` only. A `DISCARD TEMP` that ran in the transaction is
-settled the same way on both paths: the multipooler asks the backend whether
-temporary objects remain.
+applies to `ROLLBACK` only.
+
+A `DISCARD TEMP` that ran in the transaction is settled after a `COMMIT` or
+`ROLLBACK` that succeeds: the multipooler asks the backend whether temporary
+objects remain. After a `COMMIT` that ended as a rollback it is not settled,
+and the reservation keeps its temp table reason until the session's next
+transaction ends. This is a known gap: if the transaction also created those
+tables, the session holds a backend for temporary tables that no longer
+exist, and is ended if that backend is reaped for inactivity. Closing it
+needs the multipooler to tell the gateway that it released the backend on
+purpose.
 
 When a failed `COMMIT` returns no `reserved_state`, the gateway does not
 count the cursors declared in that transaction as lost session state (see

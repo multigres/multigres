@@ -2087,10 +2087,12 @@ func TestConcludeTransaction_SuccessfulCommitKeepsItsCursorPins(t *testing.T) {
 }
 
 // A DISCARD TEMP in a transaction leaves the temp table reason to be settled
-// when the outcome is known. A COMMIT that ends as a rollback is an outcome
-// too: the backend is asked, as after a ROLLBACK, whether it still has
-// temporary objects.
-func TestConcludeTransaction_CommitEndedAsRollbackSettlesDiscardTemp(t *testing.T) {
+// when the outcome is known. A COMMIT that ends as a rollback does not settle
+// it: releasing the backend there would look to the gateway like losing a
+// reservation that held temporary tables, and it would end the session. The
+// reservation is kept and returned, and the reason is settled when the
+// session's next transaction ends.
+func TestConcludeTransaction_CommitEndedAsRollbackKeepsDiscardTempUnsettled(t *testing.T) {
 	server, e, rconn := newFailedConcludeFixture(t, "COMMIT", mterrors.NewQueryCanceled(), protocol.TxnStatusIdle)
 	rconn.AddReservationReason(protoutil.ReasonTempTable)
 	rconn.MarkTempDiscardedInTransaction()
@@ -2104,9 +2106,12 @@ func TestConcludeTransaction_CommitEndedAsRollbackSettlesDiscardTemp(t *testing.
 	)
 
 	require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
-	assert.Equal(t, 1, server.GetQueryCalledNum(constants.TempObjectsProbeSQL))
-	assert.Nil(t, state, "no temporary objects are left, so nothing holds the backend")
-	assert.True(t, rconn.IsReleased())
+	assert.Equal(t, 0, server.GetQueryCalledNum(constants.TempObjectsProbeSQL))
+	require.NotNil(t, state, "the session keeps its backend")
+	assert.Equal(t, uint64(rconn.ConnID()), state.GetReservedConnectionId())
+	assert.Equal(t, protoutil.ReasonTempTable, state.GetReservationReasons())
+	assert.False(t, rconn.IsReleased())
+	assert.True(t, rconn.TakeTempDiscardedInTransaction(), "the next conclusion still has the DISCARD TEMP to settle")
 }
 
 // When the ROLLBACK itself is what the cancel reaches, the pooler's own

@@ -267,6 +267,41 @@ func TestReservationLoss_HoldCursorClosedByFailedCommit(t *testing.T) {
 	}
 }
 
+// A COMMIT that fails rolls back everything the transaction did, including a
+// temporary table it created and a DISCARD TEMP that dropped it. No temporary
+// table is left, so nothing the session relies on is gone: the client gets the
+// COMMIT's own error and goes on using the session, as it would against
+// PostgreSQL.
+func TestReservationLoss_TempTableDiscardedInFailedCommit(t *testing.T) {
+	skipIfNoRealPostgres(t)
+	setup := getSharedSetup(t)
+	ctx := utils.WithTimeout(t, 2*time.Minute)
+
+	a := openReservationLossConn(t, ctx, setup, pgx.QueryExecModeSimpleProtocol)
+	utils.RequirePgxExec(t, ctx, a, "DROP TABLE IF EXISTS rl_deferred_temp")
+	utils.RequirePgxExec(t, ctx, a, "CREATE TABLE rl_deferred_temp (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)")
+	// Opened now: the test's context has ended by the time cleanups run.
+	dropper := openReservationLossConn(t, ctx, setup, pgx.QueryExecModeSimpleProtocol)
+	t.Cleanup(func() {
+		_, _ = dropper.Exec(context.Background(), "DROP TABLE IF EXISTS rl_deferred_temp")
+	})
+
+	utils.RequirePgxExec(t, ctx, a, "BEGIN")
+	utils.RequirePgxExec(t, ctx, a, "CREATE TEMP TABLE rl_staging (id int)")
+	utils.RequirePgxExec(t, ctx, a, "INSERT INTO rl_deferred_temp VALUES (1), (1)")
+	utils.RequirePgxExec(t, ctx, a, "DISCARD TEMP")
+	_ = utils.RequirePgError(t, utils.PgxExec(ctx, a, "COMMIT"), "23505")
+
+	require.False(t, a.IsClosed(), "the session must stay open after the failed COMMIT")
+	utils.RequirePgxExec(t, ctx, a, "SELECT 1")
+	_ = utils.RequirePgError(t, utils.PgxExec(ctx, a, "SELECT * FROM rl_staging"), "42P01")
+
+	// The session's next transaction works too.
+	utils.RequirePgxExec(t, ctx, a, "BEGIN")
+	utils.RequirePgxExec(t, ctx, a, "INSERT INTO rl_deferred_temp VALUES (1)")
+	utils.RequirePgxExec(t, ctx, a, "COMMIT")
+}
+
 // requireSuspendedPortal binds sql, which must return more than one row, to
 // portal and executes it for one row, so the portal suspends and stays open for
 // the rest of the transaction.

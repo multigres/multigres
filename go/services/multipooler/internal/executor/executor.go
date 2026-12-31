@@ -1409,12 +1409,17 @@ func (e *Executor) reservedConnError(rc reservedConnAPI, wrap string, err error)
 // must not reach another session inside a transaction.
 //
 // Whichever way the transaction came to be rolled back, the rollback closed
-// the WITH HOLD cursors declared in it and undid a DISCARD TEMP that ran in
-// it, exactly as a ROLLBACK that succeeded would have. Their bookkeeping is
-// done here for the same reason it is done there: a pin left on a closed
-// cursor keeps the backend reserved for nothing, and when that reservation
-// times out the gateway ends the client's session for losing a cursor that no
-// longer exists.
+// the WITH HOLD cursors declared in it, exactly as a ROLLBACK that succeeded
+// would have. Their pins are dropped here for the same reason they are
+// dropped there: a pin left on a closed cursor keeps the backend reserved for
+// nothing, and when that reservation times out the gateway ends the client's
+// session for losing a cursor that no longer exists.
+//
+// A DISCARD TEMP that ran in the transaction is not settled here, unlike
+// after a ROLLBACK that succeeded. The gateway cannot yet tell a backend the
+// pooler gave up on purpose from one that was lost, so releasing a backend
+// whose reservation held the temp table reason would end the client's
+// session. The reason stays until the session's next transaction ends.
 func (e *Executor) concludeTransactionError(ctx context.Context, reservedConn *reserved.Conn, releaseReason reserved.ReleaseReason, options *query.ExecuteOptions, rollbackSessionSettings map[string]string, releasePortalNames []string, releaseAllPortals bool, err error) (*query.ReservedState, error) {
 	if !reserved.IsRecoverableSQLError(err) {
 		reservedConn.Release(reserved.ReleaseError, nil)
@@ -1430,9 +1435,6 @@ func (e *Executor) concludeTransactionError(ctx context.Context, reservedConn *r
 		}
 	}
 	releaseRolledBackPortals(reservedConn, releasePortalNames, releaseAllPortals)
-	if reservedConn.TakeTempDiscardedInTransaction() {
-		e.settleTempTableReason(ctx, reservedConn)
-	}
 	if reservedConn.RemainingReasons() == 0 {
 		// A recoverable conclusion failure means PostgreSQL resolved the
 		// transaction as a rollback (a COMMIT that fails cleanly — e.g. a
