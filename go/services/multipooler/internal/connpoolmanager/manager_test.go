@@ -778,6 +778,18 @@ func TestManager_GetReservedConn_UserNotFound(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// A manager that has not been opened has no pools to look in. It still returns
+// a done function, so a caller can defer it before looking at ok.
+func TestManager_GetReservedConn_NotOpened(t *testing.T) {
+	manager := &Manager{}
+
+	conn, done, ok := manager.GetReservedConn(1, "testuser")
+	assert.False(t, ok)
+	assert.Nil(t, conn)
+	require.NotNil(t, done)
+	done()
+}
+
 func TestManager_Stats(t *testing.T) {
 	server := fakepgserver.New(t)
 	defer server.Close()
