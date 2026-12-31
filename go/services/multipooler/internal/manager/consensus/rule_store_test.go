@@ -42,7 +42,7 @@ func newMockRuleStore(qs *mock.QueryService) *ruleStore {
 }
 
 // errSyncStandbyManager is a SyncStandbyManager test double whose NeedsApply
-// always returns the configured error. Used to exercise HasInconsistentGUC's
+// always returns the configured error. Used to exercise StandbyPolicyNeedsUpdate's
 // NeedsApply error path.
 type errSyncStandbyManager struct {
 	noopSyncStandbyManager
@@ -65,111 +65,6 @@ func makePoolerPosition(coordinatorTerm, leaderSubterm int64) *clustermetadatapb
 	}
 }
 
-func TestQueryRuleHistory(t *testing.T) {
-	t.Run("returns records ordered newest first", func(t *testing.T) {
-		mockQueryService := mock.NewQueryService()
-		rs := NewRuleStore(slog.New(slog.DiscardHandler), mockQueryService, noopSyncStandbyManager{})
-
-		leaderAppName := "zone1_leader-1"
-		coordID := "zone1_coordinator-1"
-		walPos := "0/1234567"
-		operation := "promotion"
-		createdAt := "2026-03-24 09:00:17.000000+00"
-
-		mockQueryService.AddQueryPatternOnce(
-			"SELECT coordinator_term, leader_subterm, event_type",
-			mock.MakeQueryResult(
-				[]string{
-					"coordinator_term", "leader_subterm", "event_type", "leader_id", "coordinator_id",
-					"wal_position", "operation", "reason", "cohort_members", "accepted_members",
-					"durability_policy_name", "durability_quorum_type", "durability_required_count",
-					"decided", "created_at",
-				},
-				[][]any{
-					{
-						int64(2), int64(1), "promotion", leaderAppName, coordID, walPos, operation,
-						"manual failover", "{zone1_pooler-2,zone1_pooler-3}", "{zone1_pooler-2}",
-						nil, nil, nil, true, createdAt,
-					},
-					{
-						int64(1), int64(0), "replication_config", leaderAppName, coordID, nil, nil,
-						"initial bootstrap", "{zone1_pooler-1,zone1_pooler-2}", nil,
-						nil, nil, nil, true, createdAt,
-					},
-				},
-			),
-		)
-
-		records, err := rs.queryRuleHistory(t.Context(), 10)
-		require.NoError(t, err)
-		require.Len(t, records, 2)
-
-		// First record: term 2, subterm 1 (newest)
-		assert.Equal(t, int64(2), records[0].CoordinatorTerm)
-		assert.Equal(t, int64(1), records[0].LeaderSubterm)
-		assert.Equal(t, "promotion", records[0].EventType)
-		require.NotNil(t, records[0].LeaderID)
-		assert.Equal(t, leaderAppName, records[0].LeaderID.appName)
-		require.NotNil(t, records[0].WALPosition)
-		assert.Equal(t, walPos, *records[0].WALPosition)
-		require.NotNil(t, records[0].Operation)
-		assert.Equal(t, operation, *records[0].Operation)
-		assert.Equal(t, "manual failover", records[0].Reason)
-		require.Len(t, records[0].CohortMembers, 2)
-		assert.Equal(t, "zone1_pooler-2", records[0].CohortMembers[0].appName)
-		assert.Equal(t, "zone1_pooler-3", records[0].CohortMembers[1].appName)
-		require.Len(t, records[0].AcceptedMembers, 1)
-		assert.Equal(t, "zone1_pooler-2", records[0].AcceptedMembers[0].appName)
-		assert.False(t, records[0].CreatedAt.IsZero())
-
-		// Second record: term 1, subterm 0; nullable fields are nil/empty
-		assert.Equal(t, int64(1), records[1].CoordinatorTerm)
-		assert.Nil(t, records[1].WALPosition)
-		assert.Nil(t, records[1].Operation)
-		assert.Empty(t, records[1].AcceptedMembers)
-		assert.NoError(t, mockQueryService.ExpectationsWereMet())
-	})
-
-	t.Run("returns empty slice when no records exist", func(t *testing.T) {
-		mockQueryService := mock.NewQueryService()
-		rs := NewRuleStore(slog.New(slog.DiscardHandler), mockQueryService, noopSyncStandbyManager{})
-
-		mockQueryService.AddQueryPatternOnce(
-			"SELECT coordinator_term, leader_subterm, event_type",
-			mock.MakeQueryResult(
-				[]string{
-					"coordinator_term", "leader_subterm", "event_type", "leader_id", "coordinator_id",
-					"wal_position", "operation", "reason", "cohort_members", "accepted_members",
-					"durability_policy_name", "durability_quorum_type", "durability_required_count",
-					"decided", "created_at",
-				},
-				[][]any{},
-			),
-		)
-
-		records, err := rs.queryRuleHistory(t.Context(), 10)
-		require.NoError(t, err)
-		assert.Empty(t, records)
-		assert.NoError(t, mockQueryService.ExpectationsWereMet())
-	})
-
-	t.Run("propagates query error", func(t *testing.T) {
-		mockQueryService := mock.NewQueryService()
-		rs := NewRuleStore(slog.New(slog.DiscardHandler), mockQueryService, noopSyncStandbyManager{})
-
-		mockQueryService.AddQueryPatternOnceWithError(
-			"SELECT coordinator_term, leader_subterm, event_type",
-			errors.New("connection refused"),
-		)
-
-		_, err := rs.queryRuleHistory(t.Context(), 10)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to query rule_history")
-		assert.Contains(t, err.Error(), "connection refused")
-		assert.NoError(t, mockQueryService.ExpectationsWereMet())
-	})
-}
-
 func TestCacheRuleObservation_StaleRuleIgnored(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 
@@ -186,16 +81,16 @@ func TestCacheRuleObservation_StaleRuleIgnored(t *testing.T) {
 	assert.Equal(t, int64(1), rs.CachedPosition().GetPosition().GetDecision().GetRuleNumber().GetLeaderSubterm())
 }
 
-func TestHasInconsistentGUC_FalseWhenCacheCold(t *testing.T) {
+func TestStandbyPolicyNeedsUpdate_FalseWhenCacheCold(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 	// No position observed yet — CachedPosition returns nil, no policy to check.
-	assert.False(t, rs.HasInconsistentGUC(t.Context()))
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-func TestHasInconsistentGUC_FalseWhenPolicyInvalid(t *testing.T) {
+func TestStandbyPolicyNeedsUpdate_FalseWhenPolicyInvalid(t *testing.T) {
 	rs := newMockRuleStore(mock.NewQueryService())
 	// Pre-seed a position whose durability policy fails NewPolicyFromProto
-	// (UNKNOWN quorum type). HasInconsistentGUC must swallow the error and
+	// (UNKNOWN quorum type). StandbyPolicyNeedsUpdate must swallow the error and
 	// return false rather than crash or report drift.
 	rs.lastPos = &clustermetadatapb.PoolerPosition{
 		Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
@@ -206,10 +101,10 @@ func TestHasInconsistentGUC_FalseWhenPolicyInvalid(t *testing.T) {
 			},
 		}},
 	}
-	assert.False(t, rs.HasInconsistentGUC(t.Context()))
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-func TestHasInconsistentGUC_FalseWhenNeedsApplyErrors(t *testing.T) {
+func TestStandbyPolicyNeedsUpdate_FalseWhenNeedsApplyErrors(t *testing.T) {
 	rs := NewRuleStore(
 		slog.New(slog.DiscardHandler),
 		mock.NewQueryService(),
@@ -222,14 +117,14 @@ func TestHasInconsistentGUC_FalseWhenNeedsApplyErrors(t *testing.T) {
 		}},
 	}
 	// NeedsApply errors → treat as "no known inconsistency" rather than reporting drift.
-	assert.False(t, rs.HasInconsistentGUC(t.Context()))
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()))
 }
 
-// TestExpectedSyncStandbyPolicy covers expectedSyncStandbyPolicy directly,
+// TestRequiredStandbyPolicy covers requiredStandbyPolicy directly,
 // including the proposal-present branch (a leader-led rule change in
 // flight): the decision and proposal's policies must be combined via
 // BuildPolicyTransition, not just read off the decision alone.
-func TestExpectedSyncStandbyPolicy(t *testing.T) {
+func TestRequiredStandbyPolicy(t *testing.T) {
 	member1 := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "pooler-1"}
 	member2 := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "pooler-2"}
 	member3 := &clustermetadatapb.ID{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "pooler-3"}
@@ -244,21 +139,21 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	invalidPolicy := &clustermetadatapb.DurabilityPolicy{QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN}
 
 	t.Run("no decision durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{},
 		})
 		require.ErrorContains(t, err, "no decision durability policy")
 	})
 
 	t.Run("invalid decision durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{DurabilityPolicy: invalidPolicy},
 		})
 		require.ErrorContains(t, err, "invalid decision durability policy")
 	})
 
 	t.Run("no proposal returns decision policy directly", func(t *testing.T) {
-		got, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		got, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -269,7 +164,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("proposal present with no durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -282,7 +177,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("invalid proposal durability policy errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -296,7 +191,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("proposal present with same cohort and N returns that policy", func(t *testing.T) {
-		got, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		got, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -316,7 +211,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 		// proposal already AT_LEAST_3): the effective sync_standby_names GUC
 		// must satisfy both until the proposal is decided, so Both uses the
 		// larger N.
-		got, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		got, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2, member3},
 				DurabilityPolicy: atLeastN(2),
@@ -332,7 +227,7 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 
 	t.Run("unsupported transition (both N and cohort change) errors", func(t *testing.T) {
-		_, err := expectedSyncStandbyPolicy(&clustermetadatapb.RulePosition{
+		_, err := requiredStandbyPolicy(&clustermetadatapb.RulePosition{
 			Decision: &clustermetadatapb.ShardRule{
 				CohortMembers:    []*clustermetadatapb.ID{member1, member2},
 				DurabilityPolicy: atLeastN(2),
@@ -347,97 +242,73 @@ func TestExpectedSyncStandbyPolicy(t *testing.T) {
 	})
 }
 
-func TestAppNamesToIDs_InvalidName(t *testing.T) {
-	_, err := appNamesToIDs([]string{"zone1_valid", "noseparator"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `invalid ID "noseparator"`)
-}
-
-func TestParsePoolerIDStrings(t *testing.T) {
-	t.Run("nil input returns nil", func(t *testing.T) {
-		ids, err := ParseReplicaIDStrings(nil)
-		require.NoError(t, err)
-		assert.Nil(t, ids)
-	})
-
-	t.Run("invalid name surfaces parse error", func(t *testing.T) {
-		_, err := ParseReplicaIDStrings([]string{"noseparator"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid cell_name format")
-	})
-}
-
-func TestScanRuleHistoryRow_LeaderIDInvalid(t *testing.T) {
-	bad := "noseparator"
-	rec := &ruleHistoryRecord{}
-	err := scanRuleHistoryRow(rec, &bad, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse leader_id")
-}
-
-func TestScanRuleHistoryRow_CohortInvalid(t *testing.T) {
-	rec := &ruleHistoryRecord{}
-	err := scanRuleHistoryRow(rec, nil, []string{"noseparator"}, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse cohort_members")
-}
-
-func TestScanRuleHistoryRow_AcceptedInvalid(t *testing.T) {
-	rec := &ruleHistoryRecord{}
-	err := scanRuleHistoryRow(rec, nil, []string{"zone1_valid"}, []string{"noseparator"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse accepted_members")
-}
-
-// mkDecisionRow builds an unvalidatedRuleRow with all core columns set, as a
-// real decision row always has.
-func mkDecisionRow(coordinatorTerm, leaderSubterm int64, leaderIDStr *string, cohortNames []string, durabilityPolicyName, durabilityQuorumType string, durabilityRequiredCount int64) unvalidatedRuleRow {
-	return unvalidatedRuleRow{
-		coordinatorTerm:         &coordinatorTerm,
-		leaderSubterm:           &leaderSubterm,
-		leaderIDStr:             leaderIDStr,
-		cohortNames:             cohortNames,
-		durabilityPolicyName:    &durabilityPolicyName,
-		durabilityQuorumType:    &durabilityQuorumType,
-		durabilityRequiredCount: &durabilityRequiredCount,
+// TestUpdateRule_RefusedBeforeAnyWrite: these changes are refused after the current rule is
+// read, before the standby policy or the rule is touched.
+func TestUpdateRule_RefusedBeforeAnyWrite(t *testing.T) {
+	policy := func(quorumType clustermetadatapb.QuorumType, count int32) *clustermetadatapb.DurabilityPolicy {
+		return &clustermetadatapb.DurabilityPolicy{PolicyName: "test", QuorumType: quorumType, RequiredCount: count}
+	}
+	const atLeastN = clustermetadatapb.QuorumType_QUORUM_TYPE_AT_LEAST_N
+	const multiCell = clustermetadatapb.QuorumType_QUORUM_TYPE_MULTI_CELL_AT_LEAST_N
+	twoCells := []*clustermetadatapb.ID{{Cell: "zone1", Name: "member-1"}, {Cell: "zone2", Name: "member-2"}}
+	invalidCurrent := mockDecidedReadResult()
+	invalidCurrent.Rows[0].Values[6] = []byte("QUORUM_TYPE_UNKNOWN")
+	for _, tt := range []struct {
+		name    string
+		current *sqltypes.Result
+		change  func(*RuleUpdateBuilder)
+		want    string
+	}{
+		{"new policy requires nobody", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(atLeastN, 0))
+		}, "durability policy has missing or invalid fields"},
+		{"new policy is not supported", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(multiCell, 3))
+		}, "invalid durability policy: MULTI_CELL_AT_LEAST_N requires RequiredCount == 2"},
+		{"no standby policy covers both rules", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(multiCell, 2)).WithCohort(twoCells)
+		}, "computing the standby policies for the change"},
+		{"current policy is invalid", invalidCurrent, func(u *RuleUpdateBuilder) {
+			u.WithDurabilityPolicy(policy(atLeastN, 2))
+		}, "invalid durability policy"},
+		{"accepted member has no valid name", mockDecidedReadResult(), func(u *RuleUpdateBuilder) {
+			u.WithAcceptedMembers([]*clustermetadatapb.ID{{Cell: "zone1", Name: "bad_name"}})
+		}, "invalid accepted member ID"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := mock.NewQueryService() // a write would fail as an unexpected query
+			rs := newMockRuleStore(m)
+			ssm := &failingSyncStandbyManager{}
+			rs.syncStandby = ssm
+			m.AddQueryPatternOnce(readPattern, tt.current)
+			update := NewRuleUpdate(1, &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}, "config_change", "test", time.Now())
+			tt.change(update)
+			_, err := rs.UpdateRule(withTestActionLock(t), update)
+			require.ErrorContains(t, err, tt.want)
+			assert.Zero(t, ssm.setPolicyCalls)
+		})
 	}
 }
 
-func TestBuildPoolerPosition_LeaderInvalid(t *testing.T) {
-	bad := "noseparator"
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, &bad, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2), "", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse leader_id")
+// TestUpdateRule_CannotLockTheRule: without a transaction to check the row lock in, an earlier
+// write may still be running, so the change must not start.
+func TestUpdateRule_CannotLockTheRule(t *testing.T) {
+	m := mock.NewQueryService()
+	m.SetBeginError(errors.New("connection reset"))
+	_, err := newMockRuleStore(m).UpdateRule(withTestActionLock(t),
+		NewRuleUpdate(1, &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}, "config_change", "test", time.Now()))
+	require.ErrorContains(t, err, "failed to read current_rule: connection reset")
 }
 
-func TestBuildPoolerPosition_CoordinatorInvalid(t *testing.T) {
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2), "noseparator", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse coordinator_id")
-}
-
-func TestBuildPoolerPosition_CohortInvalid(t *testing.T) {
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, nil, []string{"noseparator"}, "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", 2), "", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse cohort_members")
-}
-
-func TestBuildPoolerPosition_UnknownQuorumType(t *testing.T) {
-	_, err := buildPoolerPosition(mkDecisionRow(1, 0, nil, nil, "AT_LEAST_2", "QUORUM_TYPE_BOGUS", 2), "", unvalidatedRuleRow{}, "0/0")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown quorum_type")
-}
-
-func TestUpdateRule_ForceModeSkipsWrite(t *testing.T) {
-	// Force-mode short-circuits before any postgres interaction, so this test
-	// can use the mock QueryService — no real UpdateRule SQL would fire.
-	rs := newMockRuleStore(mock.NewQueryService())
+// TestUpdateRule_UnknownPreviousRuleConflicts: a caller that says it knows the current rule but
+// has no number for it must not skip the check.
+func TestUpdateRule_UnknownPreviousRuleConflicts(t *testing.T) {
+	m := mock.NewQueryService() // any write would fail as an unexpected query
+	m.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
-	update := NewRuleUpdate(1, coordinatorID, "force_event", "test", time.Now()).WithForce()
-
-	pos, err := rs.UpdateRule(withTestActionLock(t), update)
-	require.NoError(t, err)
-	assert.Nil(t, pos, "force-mode UpdateRule returns nil position to signal no write happened")
+	_, err := newMockRuleStore(m).UpdateRule(withTestActionLock(t),
+		NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()).WithPreviousRule(nil))
+	require.ErrorIs(t, err, errRuleConflict)
 }
 
 func TestUpdateRule_RequiresCoordinatorID(t *testing.T) {
@@ -465,31 +336,24 @@ func TestUpdateRule_RequiresCreatedAt(t *testing.T) {
 // Used to get UpdateRule past its initial read so tests can target a
 // specific failure in the write path that follows.
 func mockDecidedReadResult() *sqltypes.Result {
-	return mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id", "cohort_members",
-			"durability_policy_name", "durability_quorum_type", "durability_required_count", "created_at",
-			"proposal_coordinator_term", "proposal_leader_subterm", "proposal_leader_id", "proposal_cohort_members",
-			"proposal_durability_policy_name", "proposal_durability_quorum_type", "proposal_durability_required_count",
-			"proposal_created_at", "current_lsn",
-		},
-		[][]any{
-			{
-				int64(1), int64(0), "zone1_leader-1", "zone1_coordinator-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", int64(2), "2026-01-01 00:00:00+00",
-				nil, nil, nil, nil, nil, nil, nil, nil,
-				"0/100",
-			},
-		},
-	)
+	result := mockProposeWriteResult("0/100")
+	clearProposal(result)
+	return result
+}
+
+// clearProposal sets the proposal columns of a mocked current_rule row to NULL.
+func clearProposal(result *sqltypes.Result) {
+	for i := 9; i <= 16; i++ {
+		result.Rows[0].Values[i] = nil
+	}
 }
 
 // readPattern matches readCurrentRule's SELECT; proposeWritePattern and
-// expectedTermPattern match the propose and finalize queries respectively —
+// expectedTermPattern match the propose and decide queries respectively —
 // each names a params column unique to that query, so tests can target one
 // write phase without accidentally matching another.
 const (
-	readPattern         = "SELECT decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members"
+	readPattern         = "^SELECT decision_coordinator_term, decision_leader_subterm, leader_id, coordinator_id, cohort_members"
 	proposeWritePattern = "AS new_subterm"
 	expectedTermPattern = "AS expected_term"
 )
@@ -522,7 +386,7 @@ func TestUpdateRule_ProposeScanErrorPropagated(t *testing.T) {
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to scan written rule proposal")
+	assert.Contains(t, err.Error(), "failed to read the written rule proposal: failed to scan")
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
 }
 
@@ -534,54 +398,23 @@ func TestUpdateRule_ProposeParseErrorPropagated(t *testing.T) {
 	// The propose query succeeds and scans cleanly, but the decision it
 	// returns carries a durability_quorum_type buildShardRule can't parse —
 	// malformed content, not a malformed row shape.
-	mockQueryService.AddQueryPatternOnce(proposeWritePattern, mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id", "cohort_members",
-			"durability_policy_name", "durability_quorum_type", "durability_required_count", "created_at",
-			"proposal_coordinator_term", "proposal_leader_subterm", "proposal_leader_id", "proposal_cohort_members",
-			"proposal_durability_policy_name", "proposal_durability_quorum_type", "proposal_durability_required_count",
-			"proposal_created_at", "current_lsn",
-		},
-		[][]any{
-			{
-				int64(1), int64(1), "zone1_leader-1", "zone1_coordinator-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_BOGUS", int64(2), "2026-01-01 00:00:00+00",
-				nil, nil, nil, nil, nil, nil, nil, nil,
-				"0/100",
-			},
-		},
-	))
+	malformed := mockDecidedReadResult()
+	malformed.Rows[0].Values[6] = []byte("QUORUM_TYPE_BOGUS")
+	mockQueryService.AddQueryPatternOnce(proposeWritePattern, malformed)
 
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse proposal row into memory")
+	assert.Contains(t, err.Error(), "failed to read the written rule proposal: failed to parse")
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
 }
 
-func TestUpdateRule_FinalizeErrorPropagated(t *testing.T) {
+func TestUpdateRule_DecideErrorPropagated(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	rs := newMockRuleStore(mockQueryService)
 
 	mockQueryService.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
-	mockQueryService.AddQueryPatternOnce(proposeWritePattern, mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id", "cohort_members",
-			"durability_policy_name", "durability_quorum_type", "durability_required_count", "created_at",
-			"proposal_coordinator_term", "proposal_leader_subterm", "proposal_leader_id", "proposal_cohort_members",
-			"proposal_durability_policy_name", "proposal_durability_quorum_type", "proposal_durability_required_count",
-			"proposal_created_at", "current_lsn",
-		},
-		[][]any{
-			{
-				int64(1), int64(0), "zone1_leader-1", "zone1_coordinator-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", int64(2), "2026-01-01 00:00:00+00",
-				int64(1), int64(1), "zone1_leader-1", "{zone1_member-1,zone1_member-2}",
-				"AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N", int64(2), "2026-01-01 00:01:00+00",
-				"0/100",
-			},
-		},
-	))
+	mockQueryService.AddQueryPatternOnce(proposeWritePattern, mockProposeWriteResult("0/100"))
 	mockQueryService.AddQueryPatternOnceWithError(expectedTermPattern, errors.New("connection reset"))
 
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
@@ -590,6 +423,10 @@ func TestUpdateRule_FinalizeErrorPropagated(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to promote rule proposal to decision")
 	assert.Contains(t, err.Error(), "connection reset")
 	assert.NoError(t, mockQueryService.ExpectationsWereMet())
+
+	cached := rs.CachedPosition()
+	require.NotNil(t, cached)
+	assert.NotNil(t, cached.GetPosition().GetProposal(), "readers must see that the rule is stuck")
 }
 
 // mockProposeWriteResult is the result of the proposal write, reporting currentLSN.
@@ -614,10 +451,10 @@ func mockProposeWriteResult(currentLSN string) *sqltypes.Result {
 	)
 }
 
-// TestUpdateRule_ProposalAckedHookRunsBeforeFinalize: once the standbys are seen to hold
+// TestUpdateRule_ProposalAckedHookRunsBeforeDeciding: once the standbys are seen to hold
 // the proposal, and before the decision is written, the hook receives the position they
 // were checked for and when it was read. A failure to decide must not undo it.
-func TestUpdateRule_ProposalAckedHookRunsBeforeFinalize(t *testing.T) {
+func TestUpdateRule_ProposalAckedHookRunsBeforeDeciding(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	mockQueryService.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/A00"}}))
 	rs := newMockRuleStore(mockQueryService)
@@ -639,58 +476,19 @@ func TestUpdateRule_ProposalAckedHookRunsBeforeFinalize(t *testing.T) {
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 
-	require.Error(t, err, "the finalize failed")
-	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the finalize, even though the finalize failed")
+	require.Error(t, err, "the decision failed")
+	require.Equal(t, []string{"hook"}, events, "the hook ran once, before the decision, even though the decision failed")
 	assert.Equal(t, "0/A00", gotLSN.String(), "it receives the position the standbys were checked for")
 	assert.False(t, gotReadAt.Before(writeServedAt), "that position was read after the proposal was written")
 }
 
-// writeAndAwaitQuorumPattern matches writeAndAwaitQuorum's no-op write.
-const writeAndAwaitQuorumPattern = `(?s)SET proposal_created_at = proposal_created_at.*RETURNING 1`
-
-func TestWriteAndAwaitQuorum(t *testing.T) {
-	newStore := func(configure func(*mock.QueryService)) *ruleStore {
-		mockQueryService := mock.NewQueryService()
-		configure(mockQueryService)
-		return newMockRuleStore(mockQueryService)
-	}
-
-	t.Run("succeeds once the write returns", func(t *testing.T) {
-		rs := newStore(func(qs *mock.QueryService) {
-			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
-				[]string{"?column?"}, [][]any{{int64(1)}}))
-		})
-		err := rs.writeAndAwaitQuorum(t.Context(), 4, 1)
-		require.NoError(t, err)
-	})
-
-	t.Run("a query error is wrapped", func(t *testing.T) {
-		rs := newStore(func(qs *mock.QueryService) {
-			qs.AddQueryPatternWithError(writeAndAwaitQuorumPattern, errors.New("connection reset"))
-		})
-		err := rs.writeAndAwaitQuorum(t.Context(), 4, 1)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "the no-op write to the proposal failed")
-		assert.Contains(t, err.Error(), "connection reset")
-	})
-
-	t.Run("no row means the proposal changed under us", func(t *testing.T) {
-		rs := newStore(func(qs *mock.QueryService) {
-			qs.AddQueryPattern(writeAndAwaitQuorumPattern, mock.MakeQueryResult(
-				[]string{"?column?"}, [][]any{}))
-		})
-		err := rs.writeAndAwaitQuorum(t.Context(), 4, 1)
-		assert.ErrorIs(t, err, errRuleConflict)
-	})
-}
-
-// flushCheckSSM is a SyncStandbyManager whose CheckFlushed calls check.
+// flushCheckSSM is a SyncStandbyManager whose CheckQuorumFlushed calls check.
 type flushCheckSSM struct {
 	noopSyncStandbyManager
 	check func(ctx context.Context, lsn pgutil.LSN) error
 }
 
-func (s flushCheckSSM) CheckFlushed(ctx context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+func (s flushCheckSSM) CheckQuorumFlushed(ctx context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 	return s.check(ctx, lsn)
 }
 
@@ -733,19 +531,19 @@ func TestStuckProposal_ReportsWhatItCannotRead(t *testing.T) {
 			m := mock.NewQueryService()
 			tt.prepare(m)
 			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
-			require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), tt.want)
-			require.ErrorContains(t, rs.DecideStuckProposal(withTestActionLock(t)), tt.want)
+			require.ErrorContains(t, rs.CheckProposalHeldByQuorum(t.Context()), tt.want)
+			require.ErrorContains(t, rs.DecideOwnStuckProposal(withTestActionLock(t)), tt.want)
 		})
 	}
 }
 
 func TestDecideStuckProposal_RequiresActionLock(t *testing.T) {
 	rs := NewRuleStore(slog.New(slog.DiscardHandler), mock.NewQueryService(), noopSyncStandbyManager{})
-	require.ErrorContains(t, rs.DecideStuckProposal(t.Context()), "DecideStuckProposal")
+	require.EqualError(t, rs.DecideOwnStuckProposal(t.Context()), "DecideOwnStuckProposal: context does not hold an action lock")
 }
 
-// TestCheckProposalDurable_LooksOnce: the monitor calls it on every tick, so it must not wait.
-func TestCheckProposalDurable_LooksOnce(t *testing.T) {
+// TestCheckProposalHeldByQuorum_LooksOnce: the monitor calls it on every tick, so it must not wait.
+func TestCheckProposalHeldByQuorum_LooksOnce(t *testing.T) {
 	m := mock.NewQueryService()
 	m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
 	m.AddQueryPattern(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
@@ -754,70 +552,8 @@ func TestCheckProposalDurable_LooksOnce(t *testing.T) {
 		looks++
 		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
 	}})
-	require.ErrorContains(t, rs.CheckProposalDurable(t.Context()), "standby is behind")
+	require.ErrorContains(t, rs.CheckProposalHeldByQuorum(t.Context()), "standby is behind")
 	assert.Equal(t, 1, looks)
-}
-
-// TestPositionPastProposal: a proposal keeps the first position, unless the server's WAL now
-// ends before it. Another proposal gets its own.
-func TestPositionPastProposal(t *testing.T) {
-	m := mock.NewQueryService()
-	rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
-	for _, step := range []struct {
-		proposal      ruleNumber
-		flushed, want string
-	}{
-		{ruleNumber{5, 1}, "0/200", "0/200"},
-		{ruleNumber{5, 1}, "0/300", "0/200"},
-		{ruleNumber{5, 1}, "0/150", "0/150"}, // rewound
-		{ruleNumber{5, 1}, "0/300", "0/150"},
-		{ruleNumber{5, 2}, "0/400", "0/400"}, // same term, next rule
-		{ruleNumber{6, 2}, "0/500", "0/500"}, // next term, same subterm
-	} {
-		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{step.flushed}}))
-		got, err := rs.positionPastProposal(t.Context(), step.proposal)
-		require.NoError(t, err)
-		assert.Equal(t, step.want, got.lsn.String())
-	}
-}
-
-// TestAwaitProposalFlushed_SaysWhatWasMissing: time can run out during a query, whose own
-// error would hide why the proposal was still waiting.
-func TestAwaitProposalFlushed_SaysWhatWasMissing(t *testing.T) {
-	behind := mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "standby is behind")
-	for _, tt := range []struct {
-		name    string
-		timeout time.Duration
-		check   func(ctx context.Context, look int) error
-		want    string
-	}{
-		{"time runs out between looks", 50 * time.Millisecond, func(context.Context, int) error { return behind }, "standby is behind"},
-		{"time runs out during a look", 50 * time.Millisecond, func(ctx context.Context, look int) error {
-			if look == 1 {
-				return behind
-			}
-			<-ctx.Done()
-			return ctx.Err()
-		}, "standby is behind"},
-		{"a look fails", time.Minute, func(_ context.Context, look int) error {
-			if look == 1 {
-				return behind
-			}
-			return errors.New("connection reset")
-		}, "connection reset"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			looks := 0
-			rs := newMockRuleStore(mock.NewQueryService())
-			rs.proposalFlushTimeout = tt.timeout
-			rs.syncStandby = flushCheckSSM{check: func(ctx context.Context, _ pgutil.LSN) error {
-				looks++
-				return tt.check(ctx, looks)
-			}}
-			_, err := rs.awaitProposalFlushed(t.Context(), commonconsensus.PolicyWithCohort{}, ruleNumber{5, 1})
-			require.ErrorContains(t, err, tt.want)
-		})
-	}
 }
 
 // TestStuckProposal_EveryTryAsksForTheSamePosition: the leader's WAL grows between the tries,
@@ -825,7 +561,7 @@ func TestAwaitProposalFlushed_SaysWhatWasMissing(t *testing.T) {
 func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 	m := mock.NewQueryService()
 	m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
-	m.AddQueryPatternOnce(expectedTermPattern, mockFinalizeResult())
+	m.AddQueryPatternOnce(expectedTermPattern, mockDecisionResult())
 	for _, flushed := range []string{"0/200", "0/300", "0/400"} {
 		m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{flushed}}))
 	}
@@ -838,24 +574,11 @@ func TestStuckProposal_EveryTryAsksForTheSamePosition(t *testing.T) {
 		}
 		return nil
 	}})
-	require.Error(t, rs.CheckProposalDurable(t.Context()))
+	require.Error(t, rs.CheckProposalHeldByQuorum(t.Context()))
 	standbyHolds = true
-	require.NoError(t, rs.CheckProposalDurable(t.Context()))
-	require.NoError(t, rs.DecideStuckProposal(withTestActionLock(t)))
+	require.NoError(t, rs.CheckProposalHeldByQuorum(t.Context()))
+	require.NoError(t, rs.DecideOwnStuckProposal(withTestActionLock(t)))
 	assert.Equal(t, []string{"0/200", "0/200", "0/200"}, asked)
-}
-
-// TestPositionPastProposal_FailedReadKeepsNothing: a failed read must not be remembered.
-func TestPositionPastProposal_FailedReadKeepsNothing(t *testing.T) {
-	m := mock.NewQueryService()
-	rs := NewRuleStore(slog.New(slog.DiscardHandler), m, noopSyncStandbyManager{})
-	m.AddQueryPatternOnceWithError(flushedPattern, errors.New("connection reset"))
-	_, err := rs.positionPastProposal(t.Context(), ruleNumber{5, 1})
-	require.Error(t, err)
-	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/300"}}))
-	got, err := rs.positionPastProposal(t.Context(), ruleNumber{5, 1})
-	require.NoError(t, err)
-	assert.Equal(t, "0/300", got.lsn.String())
 }
 
 // TestUpdateRule_ForgetsTheOldPosition: a position noted before a proposal was written can't
@@ -867,11 +590,11 @@ func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
 		asked = append(asked, lsn.String())
 		return nil
 	}})
-	rs.pastProposal = &proposalPosition{proposal: ruleNumber{1, 1}, position: quorumProof{lsn: 0x100}}
+	rs.quorum.remembered = &proposalPosition{proposal: testRuleNumber(1, 1), position: flushedPosition{lsn: 0x100}}
 	m.AddQueryPatternOnce(readPattern, mockDecidedReadResult())
 	m.AddQueryPatternOnce(proposeWritePattern, mockProposeWriteResult("0/900")) // writes rule 1.1
 	m.AddQueryPatternOnce(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/A00"}}))
-	m.AddQueryPatternOnce(expectedTermPattern, mockFinalizeResult())
+	m.AddQueryPatternOnce(expectedTermPattern, mockDecisionResult())
 
 	coordinatorID := &clustermetadatapb.ID{Cell: "zone1", Name: "coordinator-1"}
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
@@ -882,11 +605,11 @@ func TestUpdateRule_ForgetsTheOldPosition(t *testing.T) {
 // TestDecideStuckProposal_WriteFailures: the decision is refused if the row no longer holds
 // the proposal that was checked, and an unreadable answer is an error.
 func TestDecideStuckProposal_WriteFailures(t *testing.T) {
-	short := mockFinalizeResult()
+	short := mockDecisionResult()
 	short.Rows[0].Values = short.Rows[0].Values[:3]
-	badCohort := mockFinalizeResult()
+	badCohort := mockDecisionResult()
 	badCohort.Rows[0].Values[4] = []byte("{not-an-id}")
-	none := mockFinalizeResult()
+	none := mockDecisionResult()
 	none.Rows = nil
 	for _, tt := range []struct {
 		name   string
@@ -894,21 +617,21 @@ func TestDecideStuckProposal_WriteFailures(t *testing.T) {
 		want   string
 	}{
 		{"another write replaced the proposal", none, errRuleConflict.Error()},
-		{"the answer lacks columns", short, "failed to scan written rule position"},
-		{"the answer names no valid cohort", badCohort, "failed to parse written rule position"},
+		{"the answer lacks columns", short, "failed to read the written rule decision: failed to scan"},
+		{"the answer names no valid cohort", badCohort, "failed to read the written rule decision: failed to parse"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m := mock.NewQueryService()
 			rs := newMockRuleStore(m)
 			m.AddQueryPatternOnce(readPattern, mockProposeWriteResult("0/100"))
 			m.AddQueryPatternOnce(expectedTermPattern, tt.result)
-			require.ErrorContains(t, rs.DecideStuckProposal(withTestActionLock(t)), tt.want)
+			require.ErrorContains(t, rs.DecideOwnStuckProposal(withTestActionLock(t)), tt.want)
 			assert.NoError(t, m.ExpectationsWereMet())
 		})
 	}
 }
 
-// orderedSSM is a SyncStandbyManager with its own SetPolicy and CheckFlushed.
+// orderedSSM is a SyncStandbyManager with its own SetPolicy and CheckQuorumFlushed.
 type orderedSSM struct {
 	noopSyncStandbyManager
 	setPolicy func() error
@@ -919,7 +642,7 @@ func (s orderedSSM) SetPolicy(context.Context, commonconsensus.PolicyWithCohort)
 	return s.setPolicy()
 }
 
-func (s orderedSSM) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
+func (s orderedSSM) CheckQuorumFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, lsn pgutil.LSN) error {
 	return s.check(lsn)
 }
 
@@ -940,15 +663,14 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 		{name: "a recent check is the proof", wantSteps: []string{"set policy", "heartbeat 0/90", "decide"}},
 		{name: "an old one is refreshed", age: old, wantSteps: []string{"set policy", "heartbeat 0/100", "decide"}},
 		{name: "if the standbys lag too much for that, the old one stands", age: old, lag: true, wantSteps: []string{"set policy", "heartbeat 0/90", "decide"}},
-		{name: "the standby policy can't be set", policyErr: boom, wantErr: "failed to set the standby policy", wantSteps: []string{"set policy"}},
+		{name: "the standby policy can't be set", policyErr: boom, wantErr: "setting the standby policy before the write", wantSteps: []string{"set policy"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var steps []string
 			step := func(name string) { steps = append(steps, name) }
 			m := mock.NewQueryService()
-			rs := newMockRuleStore(m)
-			rs.proofRefreshTimeout = 20 * time.Millisecond
-			rs.syncStandby = orderedSSM{
+			m.AddQueryPattern(flushedPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
+			ssm := orderedSSM{
 				setPolicy: func() error { step("set policy"); return tt.policyErr },
 				check: func(lsn pgutil.LSN) error {
 					if tt.lag && lsn > 0x90 {
@@ -957,8 +679,10 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 					return nil
 				},
 			}
+			rs := NewRuleStore(slog.New(slog.DiscardHandler), m, ssm)
+			rs.quorum.refreshTimeout = 20 * time.Millisecond
 			firstRead := time.Now().Add(-tt.age)
-			rs.pastProposal = &proposalPosition{proposal: ruleNumber{1, 1}, position: quorumProof{lsn: 0x90, readAt: firstRead}}
+			rs.quorum.remembered = &proposalPosition{proposal: testRuleNumber(1, 1), position: flushedPosition{lsn: 0x90, readAt: firstRead}}
 			rs.onProposalAcked = func(_ context.Context, lsn pgutil.LSN, startedAt time.Time) {
 				step("heartbeat " + lsn.String())
 				if lsn == 0x90 {
@@ -968,9 +692,9 @@ func TestDecideStuckProposal_ProvesTheQuorumFirst(t *testing.T) {
 				}
 			}
 			m.AddQueryPattern(readPattern, mockProposeWriteResult("0/100"))
-			m.AddQueryPatternWithCallback(expectedTermPattern, mockFinalizeResult(), func(string) { step("decide") })
+			m.AddQueryPatternWithCallback(expectedTermPattern, mockDecisionResult(), func(string) { step("decide") })
 
-			err := rs.DecideStuckProposal(withTestActionLock(t))
+			err := rs.DecideOwnStuckProposal(withTestActionLock(t))
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -1008,12 +732,12 @@ func TestUpdateRule_FinishingAnEarlierProposalFails(t *testing.T) {
 		prepare func(m *mock.QueryService)
 		want    string
 	}{
-		{name: "the standby policy can't be set", policy: boom, want: "propagation: pre-promote GUC"},
-		{name: "the promotion fails", hook: boom, want: "propagation: promotion hook"},
-		{name: "the standbys never acknowledge", want: "propagation: failed to wait for the standbys", prepare: func(m *mock.QueryService) {
+		{name: "the standby policy can't be set", policy: boom, want: "deciding the stuck rule 1.1: setting the standby policy before the promotion"},
+		{name: "the promotion fails", hook: boom, want: "deciding the stuck rule 1.1: promotion hook"},
+		{name: "the standbys never acknowledge", want: "deciding the stuck rule 1.1: failed to wait for the standbys", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnceWithError(confirmPattern, boom)
 		}},
-		{name: "the decision fails", want: "propagation: failed to finish deciding", prepare: func(m *mock.QueryService) {
+		{name: "the decision fails", want: "deciding the stuck rule 1.1: failed to promote rule proposal to decision", prepare: func(m *mock.QueryService) {
 			m.AddQueryPatternOnce(confirmPattern, mock.MakeQueryResult([]string{"lsn"}, [][]any{{"0/100"}}))
 			m.AddQueryPatternOnceWithError("AS new_coordinator_id", boom)
 		}},
@@ -1049,22 +773,16 @@ func TestUpdateRule_EarlierProposalHasNoUsablePolicy(t *testing.T) {
 	_, err := rs.UpdateRule(withTestActionLock(t), NewRuleUpdate(2, leader, "promotion", "test", time.Now()).
 		WithLeader(leader).WithDurabilityPolicy(testBootstrapPolicy()).
 		WithPromotionHook(func(context.Context) error { promoted = true; return nil }))
-	require.ErrorContains(t, err, "propagation: computing decision->proposal transition")
+	require.ErrorContains(t, err, "deciding the stuck rule 1.1: computing decision->proposal transition")
 	assert.False(t, promoted)
 }
 
-// mockFinalizeResult is the row a decision write returns.
-func mockFinalizeResult() *sqltypes.Result {
-	return mock.MakeQueryResult(
-		[]string{
-			"decision_coordinator_term", "decision_leader_subterm", "leader_id", "coordinator_id",
-			"cohort_members", "durability_policy_name", "durability_quorum_type",
-			"durability_required_count", "created_at", "current_lsn",
-		},
-		[][]any{{
-			int64(1), int64(1), "zone1_leader-1", "zone1_coordinator-1",
-			"{zone1_member-1,zone1_member-2}", "AT_LEAST_2", "QUORUM_TYPE_AT_LEAST_N",
-			int64(2), "2026-01-01 00:01:00+00", "0/100",
-		}},
-	)
+// mockDecisionResult is the row a decision write returns: the proposal has become the
+// decision, and its columns are NULL.
+func mockDecisionResult() *sqltypes.Result {
+	result := mockProposeWriteResult("0/100")
+	row := result.Rows[0].Values
+	row[0], row[1], row[8] = row[9], row[10], row[16]
+	clearProposal(result)
+	return result
 }

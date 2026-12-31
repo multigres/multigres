@@ -77,7 +77,7 @@ func TestObservedOutgoingRule_Revoke_UndecidedProposal(t *testing.T) {
 
 // Promote must decide an undecided outgoing proposal first, so the recruits have
 // to be able to finish it. That is liveness, separate from revoking the rule.
-func TestRevokedOutgoingRule_CheckRecruitsCanFinalizeProposal(t *testing.T) {
+func TestRevokedOutgoingRule_CheckRecruitsCanDecideProposal(t *testing.T) {
 	zone1 := poolerIDs.zone1
 	rev := revocation(5, ruleNum(3, 1))
 	check := func(position *clustermetadatapb.RulePosition, basis revocationBasis, ids ...*clustermetadatapb.ID) error {
@@ -91,18 +91,18 @@ func TestRevokedOutgoingRule_CheckRecruitsCanFinalizeProposal(t *testing.T) {
 		}
 		observed, err := discoverOutgoingRule(recruited, expected, basis)
 		require.NoError(t, err)
-		_, err = revokedOutgoingRule{observed}.checkRecruitsCanFinalizeProposal()
+		_, err = revokedOutgoingRule{observed}.checkRecruitsCanDecideProposal()
 		return err
 	}
 	decision := makeRule(ruleNum(3, 0), atLeast(2), zone1.a, zone1.b, zone1.c)
 	invalid := &clustermetadatapb.DurabilityPolicy{QuorumType: clustermetadatapb.QuorumType_QUORUM_TYPE_UNKNOWN}
 
-	t.Run("a removal the recruits can finalize", func(t *testing.T) {
+	t.Run("a removal the recruits can decide", func(t *testing.T) {
 		shrink := &clustermetadatapb.RulePosition{Decision: decision, Proposal: makeRule(ruleNum(3, 1), atLeast(2), zone1.b, zone1.c)}
 		require.NoError(t, check(shrink, revocationBasis{}, zone1.b, zone1.c))
 	})
 
-	t.Run("an addition the recruits can finalize", func(t *testing.T) {
+	t.Run("an addition the recruits can decide", func(t *testing.T) {
 		grow := &clustermetadatapb.RulePosition{Decision: decision, Proposal: makeRule(ruleNum(3, 1), atLeast(2), zone1.a, zone1.b, zone1.c, zone1.d)}
 		require.NoError(t, check(grow, revocationBasis{}, zone1.a, zone1.b))
 	})
@@ -115,7 +115,7 @@ func TestRevokedOutgoingRule_CheckRecruitsCanFinalizeProposal(t *testing.T) {
 
 		err := check(position, revocationBasis{}, zone1.a, zone1.b)
 
-		require.EqualError(t, err, "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
+		require.EqualError(t, err, "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
 	})
 
 	t.Run("recruits outside the Both cohort do not count", func(t *testing.T) {
@@ -125,7 +125,7 @@ func TestRevokedOutgoingRule_CheckRecruitsCanFinalizeProposal(t *testing.T) {
 		// d records the proposal but is not in either cohort.
 		err := check(position, revocationBasis{}, zone1.a, zone1.b, zone1.d)
 
-		require.EqualError(t, err, "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
+		require.EqualError(t, err, "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
 	})
 
 	t.Run("a lowered policy is judged by the stricter Both policy", func(t *testing.T) {
@@ -134,15 +134,15 @@ func TestRevokedOutgoingRule_CheckRecruitsCanFinalizeProposal(t *testing.T) {
 
 		err := check(position, revocationBasis{}, zone1.a, zone1.b)
 
-		require.EqualError(t, err, "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
+		require.EqualError(t, err, "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
 	})
 
-	t.Run("a transition the pooler cannot finalize is rejected", func(t *testing.T) {
+	t.Run("a transition the pooler cannot decide is rejected", func(t *testing.T) {
 		disjoint := &clustermetadatapb.RulePosition{Decision: decision, Proposal: makeRule(ruleNum(3, 1), atLeast(2), zone1.c, zone1.d, zone1.e)}
 
 		err := check(disjoint, revocationBasis{}, zone1.a, zone1.b, zone1.c)
 
-		require.EqualError(t, err, "outgoing proposal cannot be finalized: unsupported leader-led rule change: neither cohort is a subset of the other")
+		require.EqualError(t, err, "outgoing proposal cannot be decided: unsupported leader-led rule change: neither cohort is a subset of the other")
 	})
 
 	t.Run("a malformed proposal fails closed", func(t *testing.T) {
@@ -396,7 +396,7 @@ func TestRevokedOutgoingRule_EligibleLeadersExcludeLeadersThatCannotDecide(t *te
 	knowsDecided := &clustermetadatapb.RulePosition{Decision: latest}
 	holdsUndecided := &clustermetadatapb.RulePosition{Decision: prior, Proposal: latest}
 	cohort := []*clustermetadatapb.ID{zone1.a, zone1.b, zone1.c}
-	const cannotDecide = "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3"
+	const cannotDecide = "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3"
 
 	tests := []struct {
 		name         string
@@ -825,7 +825,7 @@ func TestBuildSafeProposal_ProposedRuleMissingAttestation(t *testing.T) {
 
 // A failover through an undecided proposal that the recruits cannot decide is
 // rejected before any proposal is built, from both the real and the pre-vote path.
-func TestBuildSafeProposal_UndecidedProposalNotFinalizable(t *testing.T) {
+func TestBuildSafeProposal_UndecidedProposalNotDecidable(t *testing.T) {
 	zone1 := poolerIDs.zone1
 	cohort := []*clustermetadatapb.ID{zone1.a, zone1.b, zone1.c}
 	// AT_LEAST_3 over three members: two recruited satisfy the safety checks, but
@@ -843,7 +843,7 @@ func TestBuildSafeProposal_UndecidedProposalNotFinalizable(t *testing.T) {
 		t.Fatal("no proposal should be built")
 		return nil, nil
 	}
-	const wantErr = "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3"
+	const wantErr = "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3"
 
 	_, err := BuildSafeProposal(rev, statuses, build)
 	require.EqualError(t, err, wantErr)
@@ -875,7 +875,7 @@ func TestRevokedOutgoingRule_CheckLeaderCanDecideProposal(t *testing.T) {
 
 	t.Run("a leader holding the rule undecided needs the recruits to satisfy Both", func(t *testing.T) {
 		err := check(revocationBasis{}, holds)
-		require.EqualError(t, err, "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
+		require.EqualError(t, err, "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
 	})
 
 	t.Run("a certified revocation decides the proposal under the incoming policy", func(t *testing.T) {
@@ -916,7 +916,7 @@ func TestRevokedOutgoingRule_CheckLeaderCanDecideProposal_MultiCell(t *testing.T
 	})
 
 	t.Run("recruits in one cell cannot", func(t *testing.T) {
-		require.ErrorContains(t, check(zone2.a, zone2.b), "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy")
+		require.ErrorContains(t, check(zone2.a, zone2.b), "outgoing proposal cannot be decided: recruited members cannot satisfy its policy")
 	})
 }
 

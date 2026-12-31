@@ -40,6 +40,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
 	testutils "github.com/multigres/multigres/go/test/utils"
 	"github.com/multigres/multigres/go/tools/pathutil"
+	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
 // pgTestFixture is the lazily-started postgres instance shared by all PG tests.
@@ -223,41 +224,13 @@ func TestMain(m *testing.M) {
 // It sets up the multigres schema via CreateRuleTables so tests do not need to.
 func startSharedPostgres(t *testing.T) (*pgPostgresFixture, error) {
 	t.Helper()
-	// Use /tmp explicitly so the unix socket path stays under the 104-byte macOS limit.
-	dataDir, err := os.MkdirTemp("/tmp", "rule_store_pg_test-*")
+	f, err := newPostgresFixture("rule_store_pg_test-*")
 	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
+		return nil, err
 	}
-
-	pgDataDir := filepath.Join(dataDir, "pg_data")
-	socketDir := filepath.Join(dataDir, "pg_sockets")
-
-	if err := os.MkdirAll(socketDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create socket dir: %w", err)
+	if err := initPostgres(f); err != nil {
+		return nil, err
 	}
-
-	// LC_ALL=C avoids locale-library issues on macOS with Homebrew postgres.
-	pgEnv := append(os.Environ(), "LC_ALL=C")
-
-	// Initialise the data directory.
-	initdb := exec.Command(
-		"initdb",
-		"-D", pgDataDir,
-		"-U", "postgres",
-		"--no-instructions",
-		"-A", "trust",
-	)
-	initdb.Env = pgEnv
-	if out, err := initdb.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("initdb failed: %w\nOutput: %s", err, out)
-	}
-
-	f := &pgPostgresFixture{
-		dataDir:   dataDir,
-		pgDataDir: pgDataDir,
-		socketDir: socketDir,
-	}
-
 	if err := startPostgres(f); err != nil {
 		return nil, err
 	}
@@ -269,25 +242,61 @@ func startSharedPostgres(t *testing.T) (*pgPostgresFixture, error) {
 
 	conn, err := f.newClientConn(ctx)
 	if err != nil {
-		_ = exec.Command("pg_ctl", "stop", "-D", pgDataDir, "-m", "fast").Run()
+		stopSharedPostgres(f)
 		return nil, fmt.Errorf("connect to postgres: %w", err)
 	}
 	defer conn.Close()
 
 	qs := &connQueryService{conn: conn}
 	if _, err := qs.conn.Query(ctx, "CREATE SCHEMA multigres"); err != nil {
-		_ = exec.Command("pg_ctl", "stop", "-D", pgDataDir, "-m", "fast").Run()
+		stopSharedPostgres(f)
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 
 	logger := slog.New(slog.DiscardHandler)
 	rs := NewRuleStore(logger, qs, noopSyncStandbyManager{})
 	if err := rs.CreateRuleTables(ctx, testBootstrapPolicy(), testBootstrapID()); err != nil {
-		_ = exec.Command("pg_ctl", "stop", "-D", pgDataDir, "-m", "fast").Run()
+		stopSharedPostgres(f)
 		return nil, fmt.Errorf("create rule tables: %w", err)
 	}
 
 	return f, nil
+}
+
+// newPostgresFixture makes the directories for a postgres server. dirPattern is as for
+// os.MkdirTemp.
+func newPostgresFixture(dirPattern string) (*pgPostgresFixture, error) {
+	// Use /tmp explicitly so the unix socket path stays under the 104-byte macOS limit.
+	dataDir, err := os.MkdirTemp("/tmp", dirPattern)
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	f := &pgPostgresFixture{
+		dataDir:   dataDir,
+		pgDataDir: filepath.Join(dataDir, "pg_data"),
+		socketDir: filepath.Join(dataDir, "pg_sockets"),
+	}
+	if err := os.MkdirAll(f.socketDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	return f, nil
+}
+
+// initPostgres initialises f's data directory.
+func initPostgres(f *pgPostgresFixture) error {
+	initdb := exec.Command(
+		"initdb",
+		"-D", f.pgDataDir,
+		"-U", "postgres",
+		"--no-instructions",
+		"-A", "trust",
+	)
+	// LC_ALL=C avoids locale-library issues on macOS with Homebrew postgres.
+	initdb.Env = append(os.Environ(), "LC_ALL=C")
+	if out, err := initdb.CombinedOutput(); err != nil {
+		return fmt.Errorf("initdb failed: %w\nOutput: %s", err, out)
+	}
+	return nil
 }
 
 // startPostgres starts f's postgres, waits until it is ready, and stops it if this process
@@ -315,20 +324,21 @@ func startPostgres(f *pgPostgresFixture) error {
 		return fmt.Errorf("pg_ctl start failed: %w\nOutput: %s\nPostgres log:\n%s", err, out, pgLog)
 	}
 
-	// Spawn an orphan-detection watchdog so postgres is stopped even if the test
-	// process is killed unexpectedly.  The watchdog runs in its own process group
-	// so signals delivered to the test process group do not terminate it early.
-	watchdog := exec.Command(
-		"run_command_if_parent_dies.sh",
-		"pg_ctl", "stop", "-D", f.pgDataDir, "-m", "fast",
-	)
+	runIfTestProcessDies(f.dataDir, "pg_ctl", "stop", "-D", f.pgDataDir, "-m", "fast")
+	return nil
+}
+
+// runIfTestProcessDies runs command if this process dies without cleaning up, as when a test
+// run times out, or once dir is deleted.
+func runIfTestProcessDies(dir string, command ...string) {
+	watchdog := exec.Command("run_command_if_parent_dies.sh", command...)
+	// Its own process group, so that signals to the test's group do not end it early.
 	watchdog.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	watchdog.Env = append(os.Environ(), "MULTIGRES_TESTDATA_DIR="+f.dataDir)
+	watchdog.Env = append(os.Environ(), "MULTIGRES_TESTDATA_DIR="+dir)
 	if err := watchdog.Start(); err != nil {
-		// Non-fatal: stopSharedPostgres handles normal teardown.
+		// Non-fatal: tests clean up after themselves unless they are killed.
 		fmt.Fprintf(os.Stderr, "Warning: failed to start watchdog: %v\n", err)
 	}
-	return nil
 }
 
 // stopSharedPostgres stops the shared postgres instance.
@@ -453,7 +463,7 @@ func TestRuleStorePG_ObservePosition_InitialPolicyCarriedThroughUpdate(t *testin
 // TestRuleStorePG_ObservePosition_SurfacesStuckProposal seeds a proposal
 // directly via raw SQL against current_rule, bypassing UpdateRule entirely —
 // UpdateRule's propose step can leave one behind (a crash or timeout before
-// the finalize step runs), but not deterministically on demand, which is why
+// the decide step runs), but not deterministically on demand, which is why
 // this test seeds one directly instead. This is the concrete verification
 // that the schema migration actually closes the observability gap: once a
 // proposal exists in the DB, however it got there, ObservePosition must
@@ -559,9 +569,9 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 		policy.GetRequiredCount()))
 	require.NoError(t, err)
 
-	// decideProposalOnceDurable's CAS cross-joins with a matching rule_history row
+	// decideProposalOnceQuorumHolds's CAS cross-joins with a matching rule_history row
 	// (decided=false), mirroring what the propose step of an ordinary write inserts. A
-	// real stuck proposal always has this row; seed it here too so the finalize
+	// real stuck proposal always has this row; seed it here too so the decide
 	// step in propagation can find it.
 	_, err = conn.Query(ctx, fmt.Sprintf(`
 		INSERT INTO multigres.rule_history
@@ -583,10 +593,9 @@ func seedStuckProposal(ctx context.Context, t *testing.T, conn *client.Conn, ter
 	return &clustermetadatapb.RuleNumber{CoordinatorTerm: term, LeaderSubterm: 0}
 }
 
-// TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck verifies that an
-// ordinary (non-skipOutgoingQuorum) write refuses to proceed while a stuck
-// proposal is present: it has no independent safety backing (no cert, no
-// verified quorum) to know whether overwriting it would discard durable work.
+// TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck verifies that only a promotion may
+// replace a stuck proposal. Overwriting it could discard a rule that a quorum already holds.
+// An externally certified change is no exception: it always comes with a promotion.
 func TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
@@ -610,12 +619,15 @@ func TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck(t *testing.T) {
 
 	seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
 
-	_, err = rs.UpdateRule(ctx, NewRuleUpdate(3, coordinatorID, "config_change", "test", time.Now()))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "undecided proposal")
-	assert.Contains(t, err.Error(), "propagation is not yet supported")
+	for name, update := range map[string]*RuleUpdateBuilder{
+		"ordinary":             NewRuleUpdate(4, coordinatorID, "config_change", "test", time.Now()),
+		"externally certified": NewRuleUpdate(4, coordinatorID, "config_change", "test", time.Now()).WithSkipOutgoingQuorum(),
+	} {
+		_, err = rs.UpdateRule(ctx, update)
+		require.ErrorContains(t, err, "undecided proposal (rule 4.0), which must be decided before another change", name)
+	}
 
-	// The rejected write must not have partially applied — decision and
+	// The rejected writes must not have partially applied — decision and
 	// proposal are exactly as seeded.
 	pos, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
@@ -624,13 +636,10 @@ func TestRuleStorePG_UpdateRule_RejectsWhenProposalStuck(t *testing.T) {
 	assert.Equal(t, int64(4), pos.GetPosition().GetProposal().GetRuleNumber().GetCoordinatorTerm())
 }
 
-// TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal
-// verifies that skipOutgoingQuorum — the caller having already established
-// safety via an externally-certified cert — lets a write proceed even though
-// the current row carries a stuck proposal, CASing against that proposal
-// (not the stale decision) since that's the position actually being
-// superseded.
-func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *testing.T) {
+// TestRuleStorePG_UpdateRule_CertifiedPromotionFollowsStuckProposal: an externally certified
+// promotion may follow a stuck proposal. The previous rule it names is that proposal, not the
+// older decision.
+func TestRuleStorePG_UpdateRule_CertifiedPromotionFollowsStuckProposal(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -658,17 +667,135 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 		NewRuleUpdate(5, coordinatorID, "promotion", "recover stuck proposal", time.Now()).
 			WithLeader(newLeaderID).
 			WithCohort(cohort).
-			WithPreviousRule(stuckRuleNumber.CoordinatorTerm, stuckRuleNumber.LeaderSubterm).
+			WithPreviousRule(stuckRuleNumber).
 			WithSkipOutgoingQuorum().
 			WithPromotionHook(func(context.Context) error { return nil }),
 	)
-	require.NoError(t, err, "skipOutgoingQuorum should supersede the stuck proposal")
+	require.NoError(t, err, "a certified promotion can follow the stuck proposal")
 	assert.Equal(t, int64(5), pos.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
 	assert.Equal(t, "leader-2", pos.GetPosition().GetDecision().GetLeaderId().GetName())
 	assert.Nil(t, pos.GetPosition().GetProposal(), "the fresh write is fully decided, not stuck")
 }
 
-// TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote verifies the
+// recordingSSM is a SyncStandbyManager that remembers the policies it was given.
+type recordingSSM struct {
+	noopSyncStandbyManager
+	set, checked []commonconsensus.PolicyWithCohort
+}
+
+func (s *recordingSSM) SetPolicy(_ context.Context, policy commonconsensus.PolicyWithCohort) error {
+	s.set = append(s.set, policy)
+	return nil
+}
+
+func (s *recordingSSM) CheckQuorumFlushed(_ context.Context, policy commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+	s.checked = append(s.checked, policy)
+	return nil
+}
+
+// TestRuleStorePG_UpdateRule_CertifiedTakeoverWaitsOnlyForTheNewCohort: the old cohort may be
+// gone, so neither the stuck rule nor the new one may wait for any of it.
+func TestRuleStorePG_UpdateRule_CertifiedTakeoverWaitsOnlyForTheNewCohort(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := withTestActionLock(t)
+	resetRuleStoreTables(ctx, t)
+
+	rs, conn := newTestRuleStore(ctx, t)
+	defer conn.Close()
+	oldCohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "old-1"), testPoolerID(t, "zone1", "old-2")}
+	newCohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "new-1"), testPoolerID(t, "zone1", "new-2")}
+	bootstrapRuleState(ctx, t, rs, testBootstrapPolicy(), oldCohort)
+	seedStuckProposal(ctx, t, conn, 4, oldCohort[0], oldCohort, testBootstrapPolicy())
+
+	ssm := &recordingSSM{}
+	rs = NewRuleStore(slog.New(slog.DiscardHandler), &connQueryService{conn: conn}, ssm)
+	_, err := rs.UpdateRule(ctx,
+		NewRuleUpdate(5, testPoolerID(t, "zone1", "coordinator-1"), "promotion", "test", time.Now()).
+			WithLeader(newCohort[0]).
+			WithCohort(newCohort).
+			WithSkipOutgoingQuorum().
+			WithPromotionHook(func(context.Context) error { return nil }),
+	)
+	require.NoError(t, err)
+
+	want, err := commonconsensus.NewPolicyWithCohort(newCohort, testBootstrapPolicy())
+	require.NoError(t, err)
+	require.Len(t, ssm.set, 3, "for the stuck rule, for the new rule, and after the change")
+	require.Len(t, ssm.checked, 2, "one proof for each rule")
+	for _, policy := range append(ssm.set, ssm.checked...) {
+		assert.Equal(t, want, policy)
+	}
+}
+
+// TestRuleStorePG_WritesRequireTheExpectedRow: each write must leave the row alone if another
+// writer changed it after it was read. The mocked tests can't check the SQL's own conditions.
+func TestRuleStorePG_WritesRequireTheExpectedRow(t *testing.T) {
+	skipIfNoPG(t)
+	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
+	cohort := []*clustermetadatapb.ID{testPoolerID(t, "zone1", "member-1"), testPoolerID(t, "zone1", "member-2")}
+
+	for _, tt := range []struct{ name, change string }{
+		{"another term", "decision_coordinator_term = 9"},
+		{"another subterm", "decision_leader_subterm = 9"},
+	} {
+		t.Run("propose over "+tt.name, func(t *testing.T) {
+			ctx := withTestActionLock(t)
+			resetRuleStoreTables(ctx, t)
+			rs, conn := newTestRuleStore(ctx, t)
+			defer conn.Close()
+			bootstrapRuleState(ctx, t, rs, testBootstrapPolicy(), cohort)
+
+			// The promotion runs between the read and the write.
+			_, err := rs.UpdateRule(ctx,
+				NewRuleUpdate(5, coordinatorID, "promotion", "test", time.Now()).
+					WithLeader(cohort[0]).
+					WithPromotionHook(func(ctx context.Context) error {
+						_, err := conn.Query(ctx, "UPDATE multigres.current_rule SET "+tt.change)
+						return err
+					}),
+			)
+			require.ErrorIs(t, err, errRuleConflict)
+			pos, err := rs.ObservePosition(ctx)
+			require.NoError(t, err)
+			assert.Nil(t, pos.GetPosition().GetProposal(), "nothing was proposed")
+		})
+	}
+
+	for _, tt := range []struct {
+		name   string
+		number *clustermetadatapb.RuleNumber
+	}{
+		{"another term", testRuleNumber(3, 0)},
+		{"another subterm", testRuleNumber(4, 1)},
+	} {
+		t.Run("decide over "+tt.name, func(t *testing.T) {
+			ctx := withTestActionLock(t)
+			resetRuleStoreTables(ctx, t)
+			rs, conn := newTestRuleStore(ctx, t)
+			defer conn.Close()
+			bootstrapRuleState(ctx, t, rs, testBootstrapPolicy(), cohort)
+			seedStuckProposal(ctx, t, conn, 4, cohort[0], cohort, testBootstrapPolicy())
+			// Give the expected rule a history row, so that only current_rule can refuse it.
+			_, err := conn.Query(ctx, fmt.Sprintf(
+				"UPDATE multigres.rule_history SET coordinator_term = %d, leader_subterm = %d WHERE coordinator_term = 4",
+				tt.number.GetCoordinatorTerm(), tt.number.GetLeaderSubterm()))
+			require.NoError(t, err)
+
+			_, err = rs.tables.writeDecision(ctx, tt.number, coordinatorID, time.Now())
+			require.ErrorIs(t, err, errRuleConflict)
+			pos, err := rs.ObservePosition(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, int64(4), pos.GetPosition().GetProposal().GetRuleNumber().GetCoordinatorTerm(), "still undecided")
+			history, err := rs.queryRuleHistory(ctx, 1)
+			require.NoError(t, err)
+			require.Len(t, history, 1)
+			require.Equal(t, tt.number.GetCoordinatorTerm(), history[0].CoordinatorTerm)
+			assert.False(t, history[0].Decided, "the history must not say that it was decided")
+		})
+	}
+}
+
+// TestRuleStorePG_UpdateRule_DecidesStuckProposalThenPromotes verifies the
 // two-phase propagation design: an ordinary (non-certified) promotion that
 // finds an undecided proposal first finishes deciding it exactly as it
 // already stands — same leader, cohort, policy — before doing an entirely
@@ -676,7 +803,7 @@ func TestRuleStorePG_UpdateRule_SkipOutgoingQuorumSupersedesStuckProposal(t *tes
 // both decided rows to confirm the stuck proposal's own leader identity
 // (leader-1) is preserved honestly, rather than being overwritten with the
 // new leader's identity (leader-3) — the exact bug this design avoids.
-func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
+func TestRuleStorePG_UpdateRule_DecidesStuckProposalThenPromotes(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -699,10 +826,20 @@ func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
 
 	stuckRuleNumber := seedStuckProposal(ctx, t, conn, 4, leaderID, cohort, testBootstrapPolicy())
 
+	// The hook runs before each decision, so its second call sees the stuck rule just decided.
+	decidedBefore := []*clustermetadatapb.ShardRule{}
+	rs.onProposalAcked = func(ctx context.Context, _ pgutil.LSN, _ time.Time) {
+		seen, err := rs.ObservePosition(ctx)
+		if assert.NoError(t, err) {
+			decidedBefore = append(decidedBefore, seen.GetPosition().GetDecision())
+		}
+	}
+
 	newLeaderID := testPoolerID(t, "zone1", "leader-3")
+	newCoordinatorID := testPoolerID(t, "zone1", "coordinator-2")
 	promotionHookCalls := 0
 	pos, err := rs.UpdateRule(ctx,
-		NewRuleUpdate(5, coordinatorID, "promotion", "auto-recover stuck proposal", time.Now()).
+		NewRuleUpdate(5, newCoordinatorID, "promotion", "auto-recover stuck proposal", time.Now()).
 			WithLeader(newLeaderID).
 			WithCohort(cohort).
 			WithPromotionHook(func(context.Context) error {
@@ -716,6 +853,11 @@ func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
 	assert.Equal(t, "leader-3", pos.GetPosition().GetDecision().GetLeaderId().GetName())
 	assert.Nil(t, pos.GetPosition().GetProposal(), "the fresh write is fully decided, not stuck")
 
+	require.Len(t, decidedBefore, 2)
+	assert.Equal(t, int64(4), decidedBefore[1].GetRuleNumber().GetCoordinatorTerm())
+	assert.Equal(t, "leader-1", decidedBefore[1].GetLeaderId().GetName())
+	assert.Equal(t, "coordinator-2", decidedBefore[1].GetCoordinatorId().GetName(), "the takeover's coordinator decided it")
+
 	records, err := rs.queryRuleHistory(ctx, 10)
 	require.NoError(t, err)
 	byTerm := make(map[int64]ruleHistoryRecord)
@@ -725,10 +867,10 @@ func TestRuleStorePG_UpdateRule_PropagatesViaFinalizeThenPromote(t *testing.T) {
 
 	stuckRec, ok := byTerm[stuckRuleNumber.CoordinatorTerm]
 	require.True(t, ok, "the stuck proposal's own term must have a rule_history row")
-	assert.True(t, stuckRec.Decided, "the stuck proposal must be finalized as decided")
+	assert.True(t, stuckRec.Decided, "the stuck proposal must be marked decided")
 	require.NotNil(t, stuckRec.LeaderID)
 	assert.Equal(t, "leader-1", stuckRec.LeaderID.appName[len("zone1_"):],
-		"the finalized stuck rule must keep its own original leader identity, not the new leader's")
+		"the decided stuck rule must keep its own original leader identity, not the new leader's")
 
 	newRec, ok := byTerm[5]
 	require.True(t, ok, "the new leader's promotion must have its own rule_history row")
@@ -950,7 +1092,7 @@ func TestRuleStorePG_UpdateRule_CASSuccess(t *testing.T) {
 	// CAS: only proceed if current rule is still (term=1, subterm=0).
 	pos2, err := rs.UpdateRule(ctx,
 		NewRuleUpdate(1, coordinatorID, "config_change", "cas write", now).
-			WithPreviousRule(term, subterm),
+			WithPreviousRule(testRuleNumber(term, subterm)),
 	)
 	require.NoError(t, err, "CAS should succeed when term/subterm match")
 	assert.Equal(t, int64(1), pos2.Position.Decision.RuleNumber.LeaderSubterm, "subterm should advance to 1")
@@ -974,7 +1116,7 @@ func TestRuleStorePG_UpdateRule_CASConflict(t *testing.T) {
 	// CAS with stale coordinates should fail with errRuleConflict.
 	_, err = rs.UpdateRule(ctx,
 		NewRuleUpdate(1, coordinatorID, "config_change", "stale cas", now).
-			WithPreviousRule(0, 0), // initial-row coordinates no longer current
+			WithPreviousRule(testRuleNumber(0, 0)), // initial-row coordinates no longer current
 	)
 	require.ErrorIs(t, err, errRuleConflict, "CAS with wrong term/subterm must return errRuleConflict")
 }
@@ -1254,7 +1396,7 @@ func newTestRuleStoreWithRealSSM(t *testing.T, localID *clustermetadatapb.ID) (*
 	t.Cleanup(func() { ssmConn.Close() })
 
 	logger := slog.New(slog.DiscardHandler)
-	ssm := NewSyncStandbyManager(logger, &connQueryService{conn: ssmConn}, localID)
+	ssm := newSyncStandbyManager(logger, &connQueryService{conn: ssmConn}, localID)
 	rs := NewRuleStore(logger, &connQueryService{conn: rsConn}, ssm)
 	return rs, ssm
 }
@@ -1275,18 +1417,18 @@ func resetGUCSettings(t *testing.T) {
 	qs.Query(ctx, "SELECT pg_reload_conf()")                      //nolint:errcheck
 }
 
-// TestRuleStorePG_HasInconsistentGUC_FalseBeforeAnyObservation verifies that
-// HasInconsistentGUC returns false when no position has been observed yet.
+// TestRuleStorePG_StandbyPolicyNeedsUpdate_FalseBeforeAnyObservation verifies that
+// StandbyPolicyNeedsUpdate returns false when no position has been observed yet.
 // A nil cache means we cannot compute the desired GUC, so we should not
 // report inconsistency — the monitor will call ObservePosition first.
-func TestRuleStorePG_HasInconsistentGUC_FalseBeforeAnyObservation(t *testing.T) {
+func TestRuleStorePG_StandbyPolicyNeedsUpdate_FalseBeforeAnyObservation(t *testing.T) {
 	skipIfNoPG(t)
 	resetRuleStoreTables(t.Context(), t)
 
 	localID := testPoolerID(t, "zone1", "primary-1")
 	rs, _ := newTestRuleStoreWithRealSSM(t, localID)
 
-	assert.False(t, rs.HasInconsistentGUC(t.Context()), "nil cache should not report inconsistency before any ObservePosition call")
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(t.Context()), "nil cache should not report inconsistency before any ObservePosition call")
 }
 
 // TestRuleStorePG_GUCReconciliation verifies the full detect-and-fix cycle:
@@ -1295,9 +1437,9 @@ func TestRuleStorePG_HasInconsistentGUC_FalseBeforeAnyObservation(t *testing.T) 
 //     (simulating a prior process that committed a rule without updating GUC cache).
 //  2. Create a fresh ruleStore with a real postgresqlSyncStandbyManager (cold cache).
 //  3. After ObservePosition() the cache has the rule but SSM has no cached GUC,
-//     so HasInconsistentGUC() should return true.
-//  4. ReconcileGUC() should succeed and apply the GUC.
-//  5. HasInconsistentGUC() should return false afterwards.
+//     so StandbyPolicyNeedsUpdate() should return true.
+//  4. ReapplyStandbyPolicy() should succeed and apply the GUC.
+//  5. StandbyPolicyNeedsUpdate() should return false afterwards.
 func TestRuleStorePG_GUCReconciliation(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
@@ -1330,31 +1472,31 @@ func TestRuleStorePG_GUCReconciliation(t *testing.T) {
 
 	// Cold SSM cache: postgres has the correct values but cache is empty, so
 	// NeedsApply queries postgres and returns true (cache != desired).
-	assert.True(t, rs.HasInconsistentGUC(ctx), "cold SSM cache with a committed rule should be inconsistent")
+	assert.True(t, rs.StandbyPolicyNeedsUpdate(ctx), "cold SSM cache with a committed rule should be inconsistent")
 
-	// ReconcileGUC should apply the GUC and populate the SSM cache.
-	require.NoError(t, rs.ReconcileGUC(ctx, false /* inRecovery */))
+	// ReapplyStandbyPolicy should apply the GUC and populate the SSM cache.
+	require.NoError(t, rs.ReapplyStandbyPolicy(ctx, false /* inRecovery */))
 
-	// After ReconcileGUC, NeedsApply queries postgres and finds it already matches.
+	// After ReapplyStandbyPolicy, NeedsApply queries postgres and finds it already matches.
 	needs, err := ssm.NeedsApply(ctx, commonconsensus.PolicyWithCohort{
 		Policy: mustNewPolicyFromProto(t, policy),
 		Cohort: cohort,
 	})
 	require.NoError(t, err)
-	assert.False(t, needs, "postgres should already have desired GUC after ReconcileGUC")
+	assert.False(t, needs, "postgres should already have desired GUC after ReapplyStandbyPolicy")
 
-	// HasInconsistentGUC should now return false — no spurious re-applies.
-	assert.False(t, rs.HasInconsistentGUC(ctx), "HasInconsistentGUC should be false after ReconcileGUC")
+	// StandbyPolicyNeedsUpdate should now return false — no spurious re-applies.
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(ctx), "StandbyPolicyNeedsUpdate should be false after ReapplyStandbyPolicy")
 }
 
 // TestRuleStorePG_GUCDriftDetectedAndHealed verifies the full detect-and-fix cycle
 // when the GUC is changed outside the manager (e.g. manual ALTER SYSTEM + reload):
 //
-//  1. Establish a known-good GUC state via ReconcileGUC.
+//  1. Establish a known-good GUC state via ReapplyStandbyPolicy.
 //  2. Corrupt the live GUC via a separate connection.
-//  3. HasInconsistentGUC detects the drift by querying postgres.
-//  4. ReconcileGUC restores the correct values.
-//  5. HasInconsistentGUC returns false.
+//  3. StandbyPolicyNeedsUpdate detects the drift by querying postgres.
+//  4. ReapplyStandbyPolicy restores the correct values.
+//  5. StandbyPolicyNeedsUpdate returns false.
 func TestRuleStorePG_GUCDriftDetectedAndHealed(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
@@ -1379,11 +1521,11 @@ func TestRuleStorePG_GUCDriftDetectedAndHealed(t *testing.T) {
 	rs, _ := newTestRuleStoreWithRealSSM(t, localID)
 	_, err := rs.ObservePosition(ctx)
 	require.NoError(t, err)
-	require.NoError(t, rs.ReconcileGUC(ctx, false))
-	require.False(t, rs.HasInconsistentGUC(ctx), "precondition: GUC should be consistent after initial reconcile")
+	require.NoError(t, rs.ReapplyStandbyPolicy(ctx, false))
+	require.False(t, rs.StandbyPolicyNeedsUpdate(ctx), "precondition: GUC should be consistent after initial reconcile")
 
 	// Corrupt the live GUC behind the manager's back.
-	// Also reset synchronous_commit to 'local' so the ReconcileGUC healing step can
+	// Also reset synchronous_commit to 'local' so the ReapplyStandbyPolicy healing step can
 	// commit without blocking — in production actual standbys are present, but in
 	// tests we have none.
 	corruptConn, err := pgTestFixture.newClientConn(t.Context())
@@ -1397,19 +1539,19 @@ func TestRuleStorePG_GUCDriftDetectedAndHealed(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	require.NoError(t, ReloadPostgresConfig(t.Context(), logger, corruptQS))
 
-	// HasInconsistentGUC queries postgres and detects the drift.
-	assert.True(t, rs.HasInconsistentGUC(ctx), "drift should be detected after external GUC change")
+	// StandbyPolicyNeedsUpdate queries postgres and detects the drift.
+	assert.True(t, rs.StandbyPolicyNeedsUpdate(ctx), "drift should be detected after external GUC change")
 
-	// ReconcileGUC restores the correct value.
-	require.NoError(t, rs.ReconcileGUC(ctx, false))
+	// ReapplyStandbyPolicy restores the correct value.
+	require.NoError(t, rs.ReapplyStandbyPolicy(ctx, false))
 
-	assert.False(t, rs.HasInconsistentGUC(ctx), "GUC should be consistent after ReconcileGUC heals the drift")
+	assert.False(t, rs.StandbyPolicyNeedsUpdate(ctx), "GUC should be consistent after ReapplyStandbyPolicy heals the drift")
 }
 
-// TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked verifies that ReconcileGUC
+// TestRuleStorePG_ReapplyStandbyPolicy_FailsWhenRuleIsLocked verifies that ReapplyStandbyPolicy
 // fails immediately (FOR UPDATE NOWAIT) when another transaction holds the
 // current_rule row lock, leaving the SSM cache unchanged.
-func TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked(t *testing.T) {
+func TestRuleStorePG_ReapplyStandbyPolicy_FailsWhenRuleIsLocked(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -1445,10 +1587,10 @@ func TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked(t *testing.T) {
 
 	// FOR UPDATE NOWAIT should fail immediately rather than blocking.
 	start := time.Now()
-	err = rs.ReconcileGUC(ctx, false /* inRecovery */)
+	err = rs.ReapplyStandbyPolicy(ctx, false /* inRecovery */)
 	elapsed := time.Since(start)
 
-	require.Error(t, err, "ReconcileGUC should fail when current_rule is locked")
+	require.Error(t, err, "ReapplyStandbyPolicy should fail when current_rule is locked")
 	assert.Less(t, elapsed, 500*time.Millisecond, "NOWAIT should fail fast, not block (got %v)", elapsed)
 
 	// SSM cache must be unchanged: no GUC should have been applied.
@@ -1457,7 +1599,7 @@ func TestRuleStorePG_ReconcileGUC_FailsWhenRuleIsLocked(t *testing.T) {
 		Cohort: cohort,
 	})
 	require.NoError(t, err2)
-	assert.True(t, needs, "SSM cache must remain cold after a failed ReconcileGUC")
+	assert.True(t, needs, "SSM cache must remain cold after a failed ReapplyStandbyPolicy")
 }
 
 // TestRuleStorePG_UpdateRule_FailsWhenRuleIsLocked verifies that UpdateRule
@@ -1488,18 +1630,18 @@ func TestRuleStorePG_UpdateRule_FailsWhenRuleIsLocked(t *testing.T) {
 	assert.EqualError(t, err, "failed to read current_rule: ERROR: could not obtain lock on row in relation \"current_rule\"")
 }
 
-// TestRuleStorePG_ReconcileGUC_RequiresActionLock verifies that ReconcileGUC
+// TestRuleStorePG_ReapplyStandbyPolicy_RequiresActionLock verifies that ReapplyStandbyPolicy
 // returns an error when called without the action lock.
-func TestRuleStorePG_ReconcileGUC_RequiresActionLock(t *testing.T) {
+func TestRuleStorePG_ReapplyStandbyPolicy_RequiresActionLock(t *testing.T) {
 	skipIfNoPG(t)
 	resetRuleStoreTables(t.Context(), t)
 
 	localID := testPoolerID(t, "zone1", "primary-1")
 	rs, _ := newTestRuleStoreWithRealSSM(t, localID)
 
-	err := rs.ReconcileGUC(t.Context(), false)
+	err := rs.ReapplyStandbyPolicy(t.Context(), false)
 	require.Error(t, err)
-	assert.EqualError(t, err, "ReconcileGUC: context does not hold an action lock")
+	assert.EqualError(t, err, "ReapplyStandbyPolicy: context does not hold an action lock")
 }
 
 // TestRuleStorePG_UpdateRule_RequiresActionLock verifies that UpdateRule returns
@@ -1541,7 +1683,7 @@ func TestRuleStorePG_UpdateRule_PreWriteGUCFails(t *testing.T) {
 	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
 	_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pre-write GUC")
+	assert.Contains(t, err.Error(), "setting the standby policy before the write")
 	assert.Contains(t, err.Error(), "alter system failed")
 }
 
@@ -1561,7 +1703,7 @@ func TestRuleStorePG_UpdateRule_PrePromoteGUCFails(t *testing.T) {
 			}),
 	)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "pre-promote GUC")
+	assert.Contains(t, err.Error(), "setting the standby policy before the promotion")
 	assert.Contains(t, err.Error(), "alter system failed")
 	assert.False(t, hookCalled, "promotion hook must not run after pre-promote GUC fails")
 }
@@ -1594,16 +1736,16 @@ func TestRuleStorePG_UpdateRule_PostWriteGUCFails(t *testing.T) {
 	coordinatorID := testPoolerID(t, "zone1", "coordinator-1")
 	_, err := rs.UpdateRule(ctx, NewRuleUpdate(1, coordinatorID, "config_change", "test", time.Now()))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "post-write GUC")
+	assert.Contains(t, err.Error(), "setting the standby policy after the change")
 	assert.Contains(t, err.Error(), "post-write alter failed")
 
-	// Both writes (the propose step's proposal, the finalize step's decision) already committed to
+	// Both writes (the propose step's proposal, the decide step's decision) already committed to
 	// postgres before the post-write GUC apply ran — the cache must reflect that
 	// even though UpdateRule itself returns an error.
 	cached := rs.CachedPosition()
 	require.NotNil(t, cached, "the decided write must be cached despite the later GUC failure")
 	assert.Equal(t, int64(1), cached.GetPosition().GetDecision().GetRuleNumber().GetCoordinatorTerm())
-	assert.Nil(t, cached.GetPosition().GetProposal(), "the finalize step clears the proposal it decided")
+	assert.Nil(t, cached.GetPosition().GetProposal(), "the decide step clears the proposal it decided")
 }
 
 // TestRuleStorePG_UpdateRule_RejectsLeaderChangeOutsidePromotion verifies
@@ -1680,7 +1822,7 @@ func TestRuleStorePG_UpdateRule_InvalidCohortID(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid cohort member ID")
 }
 
-func TestRuleStorePG_ReconcileGUC_InvalidPolicy(t *testing.T) {
+func TestRuleStorePG_ReapplyStandbyPolicy_InvalidPolicy(t *testing.T) {
 	skipIfNoPG(t)
 	ctx := withTestActionLock(t)
 	resetRuleStoreTables(ctx, t)
@@ -1690,16 +1832,16 @@ func TestRuleStorePG_ReconcileGUC_InvalidPolicy(t *testing.T) {
 
 	// Bypass UpdateRule (which validates) and write QUORUM_TYPE_UNKNOWN
 	// directly. The string is a valid enum entry so buildPoolerPosition
-	// accepts it, but NewPolicyFromProto rejects it inside ReconcileGUC.
+	// accepts it, but NewPolicyFromProto rejects it inside ReapplyStandbyPolicy.
 	qs := &connQueryService{conn: conn}
 	_, err := qs.QueryArgs(ctx,
 		"UPDATE multigres.current_rule SET durability_quorum_type = 'QUORUM_TYPE_UNKNOWN' WHERE shard_id = $1",
 		[]byte("0"))
 	require.NoError(t, err)
 
-	err = rs.ReconcileGUC(ctx, false /* inRecovery */)
+	err = rs.ReapplyStandbyPolicy(ctx, false /* inRecovery */)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "ReconcileGUC: invalid decision durability policy")
+	assert.Contains(t, err.Error(), "ReapplyStandbyPolicy: invalid decision durability policy")
 }
 
 func TestRuleStorePG_ReadCurrentRule_ParseFailureFromBogusQuorumType(t *testing.T) {

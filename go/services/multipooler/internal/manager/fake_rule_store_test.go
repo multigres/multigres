@@ -54,7 +54,7 @@ func (noopSyncStandbyManager) NeedsApply(_ context.Context, _ commonconsensus.Po
 	return false, nil
 }
 
-func (noopSyncStandbyManager) CheckFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
+func (noopSyncStandbyManager) CheckQuorumFlushed(_ context.Context, _ commonconsensus.PolicyWithCohort, _ pgutil.LSN) error {
 	return nil
 }
 
@@ -77,14 +77,14 @@ type fakeRuleStore struct {
 	updates            []*consensus.RuleUpdateBuilder
 	inconsistentGUC    bool
 
-	stuckProposalHasQuorum    bool
-	checkProposalDurableCalls int
-	decideStuckProposalCalled bool
-	decideStuckProposalErr    error
-	reconcileGUCCalled        bool
-	reconcileGUCErr           error
-	clearSyncCalled           bool
-	clearSyncErr              error
+	stuckProposalHasQuorum         bool
+	checkProposalHeldByQuorumCalls int
+	decideStuckProposalCalled      bool
+	decideStuckProposalErr         error
+	reconcileGUCCalled             bool
+	reconcileGUCErr                error
+	clearSyncCalled                bool
+	clearSyncErr                   error
 }
 
 func (f *fakeRuleStore) observePositionCallCount() int {
@@ -171,34 +171,34 @@ func (f *fakeRuleStore) UpdateRule(ctx context.Context, update *consensus.RuleUp
 	return newPos, nil
 }
 
-func (f *fakeRuleStore) HasInconsistentGUC(_ context.Context) bool {
+func (f *fakeRuleStore) StandbyPolicyNeedsUpdate(_ context.Context) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.inconsistentGUC
 }
 
-func (f *fakeRuleStore) ReconcileGUC(_ context.Context, _ bool) error {
+func (f *fakeRuleStore) ReapplyStandbyPolicy(_ context.Context, _ bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reconcileGUCCalled = true
 	return f.reconcileGUCErr
 }
 
-func (f *fakeRuleStore) CheckProposalDurable(_ context.Context) error {
+func (f *fakeRuleStore) CheckProposalHeldByQuorum(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.checkProposalDurableCalls++
+	f.checkProposalHeldByQuorumCalls++
 	if !f.stuckProposalHasQuorum {
 		return errors.New("no quorum holds the proposal")
 	}
 	return nil
 }
 
-func (f *fakeRuleStore) CheckFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
+func (f *fakeRuleStore) CheckQuorumFlushed(context.Context, commonconsensus.PolicyWithCohort, pgutil.LSN) error {
 	return nil
 }
 
-func (f *fakeRuleStore) DecideStuckProposal(_ context.Context) error {
+func (f *fakeRuleStore) DecideOwnStuckProposal(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.decideStuckProposalCalled = true

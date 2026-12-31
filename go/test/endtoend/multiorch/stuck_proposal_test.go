@@ -110,8 +110,8 @@ func TestCohortChangeRejectedWithStuckProposal(t *testing.T) {
 	// Seed a stuck proposal directly via raw SQL, bypassing UpdateRule entirely —
 	// there is no write path that leaves one behind on demand, so this simulates
 	// the crash-between-phases scenario the two-phase write is meant to survive.
-	// Reuses the current decision's own leader/cohort/policy content; only the
-	// rule number needs to be new to make it a distinct, observable proposal.
+	// It needs one more pooler than its cohort has. Otherwise the leader's monitor would see a
+	// quorum holding it, and could decide it before the cohort change below.
 	proposedTerm := currentRule.GetCoordinatorTerm() + 1
 	cohortNames := make([]string, len(decision.GetCohortMembers()))
 	for i, m := range decision.GetCohortMembers() {
@@ -134,7 +134,7 @@ func TestCohortChangeRejectedWithStuckProposal(t *testing.T) {
 		cohortLiteral,
 		decision.GetDurabilityPolicy().GetPolicyName(),
 		decision.GetDurabilityPolicy().GetQuorumType().String(),
-		decision.GetDurabilityPolicy().GetRequiredCount(),
+		len(decision.GetCohortMembers())+1,
 	), 0)
 	require.NoError(t, err, "seeding the stuck proposal should succeed")
 
@@ -681,7 +681,7 @@ func TestTimedOutCohortRemovalUpdatesSlots(t *testing.T) {
 // seedStuckProposal writes a stuck proposal at stuckTerm with raw SQL, as a
 // coordinator that crashed between UpdateRule's two write phases would leave it:
 // the proposal on current_rule and its undecided rule_history row, which
-// finishing the proposal (decideProposalOnceDurable) requires. It reuses the
+// finishing the proposal (decideProposalOnceQuorumHolds) requires. It reuses the
 // decision's leader, cohort and policy; only the rule number is new.
 func seedStuckProposal(ctx context.Context, t *testing.T, client *shardsetup.MultipoolerClient, stuckTerm int64) {
 	t.Helper()

@@ -629,10 +629,7 @@ func (pm *MultipoolerManager) promoteLocked(ctx context.Context, req *consensusd
 		WithWALPosition(beforeStatus.GetCurrentPosition().GetLsn()).
 		WithPromotionHook(promotionHook).
 		// CAS catches drift across the whole Recruit-to-Promote window.
-		WithPreviousRule(
-			revocation.GetOutgoingRule().GetCoordinatorTerm(),
-			revocation.GetOutgoingRule().GetLeaderSubterm(),
-		)
+		WithPreviousRule(revocation.GetOutgoingRule())
 	if req.GetProposal().GetSkipOutgoingQuorum() {
 		ruleUpdate.WithSkipOutgoingQuorum()
 	}

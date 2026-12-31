@@ -105,7 +105,7 @@ func TestShouldDecideStuckProposal_DecidedRuleCostsNothing(t *testing.T) {
 	}}
 	pm := newStuckProposalTestManager(t, self, frs, 0)
 	assert.False(t, pm.shouldDecideStuckProposal(t.Context(), postgresState{pgMode: pgmode.Primary}, commonconsensus.ConsensusRoleLeader))
-	assert.Zero(t, frs.checkProposalDurableCalls)
+	assert.Zero(t, frs.checkProposalHeldByQuorumCalls)
 }
 
 // TestTakeRemedialAction_DecideStuckProposal: orchestrators hear about a decided rule at once,
@@ -192,7 +192,7 @@ func TestShouldDecideStuckProposal_LaterTermPromised(t *testing.T) {
 	}}
 	pm := newStuckProposalTestManager(t, self, frs, 6)
 	assert.False(t, pm.shouldDecideStuckProposal(t.Context(), postgresState{pgMode: pgmode.Primary}, commonconsensus.ConsensusRoleLeader))
-	assert.Zero(t, frs.checkProposalDurableCalls)
+	assert.Zero(t, frs.checkProposalHeldByQuorumCalls)
 }
 
 // TestTakeRemedialAction_SlotFailuresDoNotStopTheDecision: slot updates are best-effort, and

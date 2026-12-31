@@ -22,7 +22,7 @@ import "time"
 const RemoteOperationTimeout = 15 * time.Second
 
 // RuleWriteTimeout is the deadline for rule-store write operations (SQL
-// execution plus sync-standby WAL ack). Used in rule_store.go and shard
+// execution plus sync-standby WAL ack). Used in rule_sql.go and shard
 // init; the AppointLeader path (Recruit, Promote, SetPrimary) uses the
 // AppointLeaderAction outer timeout instead (see appoint_leader.go).
 const RuleWriteTimeout = 30 * time.Second

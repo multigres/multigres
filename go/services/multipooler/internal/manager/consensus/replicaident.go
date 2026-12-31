@@ -159,20 +159,3 @@ func ParseApplicationName(appName string) (*clustermetadatapb.ID, error) {
 		Name:      name,
 	}, nil
 }
-
-// ParseReplicaIDStrings converts a slice of "cell_name" app name strings into ReplicaIDs.
-// Returns nil for nil input, preserving the distinction between "not set" and "empty".
-func ParseReplicaIDStrings(names []string) ([]ReplicaID, error) {
-	if names == nil {
-		return nil, nil
-	}
-	result := make([]ReplicaID, 0, len(names))
-	for _, s := range names {
-		id, err := ParseApplicationName(s)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, ReplicaID{id: id, appName: s})
-	}
-	return result, nil
-}

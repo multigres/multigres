@@ -1898,7 +1898,7 @@ func TestRecruitmentThroughUndecidedProposal(t *testing.T) {
 			return proposeFirstEligible(makeRule(ruleNum(5, 0), r.OutgoingRule.GetDurabilityPolicy(), cohort...))(r)
 		}
 	}
-	const cannotFinalize = "outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3"
+	const cannotDecide = "outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3"
 
 	tests := []struct {
 		name     string
@@ -1974,7 +1974,7 @@ func TestRecruitmentThroughUndecidedProposal(t *testing.T) {
 			proposal: makeRule(ruleNum(3, 1), atLeast(2), zone1.a, zone1.b, zone1.c),
 			recruits: id(zone1.a, zone1.b),
 			build:    keepOutgoing,
-			wantErr:  cannotFinalize,
+			wantErr:  cannotDecide,
 		},
 		{
 			// The recruited new member d is in the proposal's cohort, but deciding
@@ -1985,17 +1985,17 @@ func TestRecruitmentThroughUndecidedProposal(t *testing.T) {
 			proposal: makeRule(ruleNum(3, 1), atLeast(3), zone1.a, zone1.b, zone1.c, zone1.d),
 			recruits: id(zone1.a, zone1.b, zone1.d),
 			build:    keepOutgoing,
-			wantErr:  cannotFinalize,
+			wantErr:  cannotDecide,
 		},
 		{
 			// The pooler cannot compute a "Both" policy for a cohort replacement,
 			// so the proposal could never be decided.
-			name:     "a proposal that replaces the cohort cannot be finalized",
+			name:     "a proposal that replaces the cohort cannot be decided",
 			decision: makeRule(ruleNum(3, 0), atLeast(2), zone1.a, zone1.b, zone1.c),
 			proposal: makeRule(ruleNum(3, 1), atLeast(2), zone1.c, zone1.d, zone1.e),
 			recruits: id(zone1.a, zone1.b, zone1.c, zone1.d),
 			build:    keepOutgoing,
-			wantErr:  "outgoing proposal cannot be finalized: unsupported leader-led rule change: neither cohort is a subset of the other",
+			wantErr:  "outgoing proposal cannot be decided: unsupported leader-led rule change: neither cohort is a subset of the other",
 		},
 		{
 			// Cohort and policy changes wait for a decided rule, so a proposal
@@ -2665,7 +2665,7 @@ func TestBuildSafeProposal_LeaderMustBeAbleToDecideWhatItHoldsUndecided(t *testi
 	t.Run("the leader that holds the rule undecided cannot decide it", func(t *testing.T) {
 		_, err := BuildSafeProposal(rev, statuses("0/1000000", "0/2000000"), keepOutgoing)
 
-		require.EqualError(t, err, "no recruited node at or above the required position can lead: outgoing proposal cannot be finalized: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
+		require.EqualError(t, err, "no recruited node at or above the required position can lead: outgoing proposal cannot be decided: recruited members cannot satisfy its policy: durability not satisfied: 2 poolers, required 3")
 	})
 
 	t.Run("among leaders holding the same WAL, only the one that can lead is eligible", func(t *testing.T) {

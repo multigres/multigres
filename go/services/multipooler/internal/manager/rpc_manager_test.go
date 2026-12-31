@@ -981,21 +981,22 @@ func TestUpdateConsensusRule_HistoryFailurePreventsGUCUpdate(t *testing.T) {
 	mockQueryService := mock.NewQueryService()
 	// ObservePosition must succeed so UpdateCohortMembers reaches UpdateRule.
 	// updateErr simulates the history write timing out (the failure we're testing).
+	rules := &fakeRuleStore{
+		pos: &clustermetadatapb.PoolerPosition{
+			Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
+				RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5},
+				CohortMembers: []*clustermetadatapb.ID{
+					{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-1"},
+					{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-2"},
+				},
+				DurabilityPolicy: testBootstrapPolicy(),
+			}},
+		},
+		updateErr: mterrors.New(mtrpcpb.Code_DEADLINE_EXCEEDED, "timeout waiting for sync replication"),
+	}
 	manager, err := NewMultipoolerManagerForTesting(t, logger, multipooler, config,
 		withMockController(&mockPoolerController{queryService: mockQueryService}),
-		withFakeRules(&fakeRuleStore{
-			pos: &clustermetadatapb.PoolerPosition{
-				Position: &clustermetadatapb.RulePosition{Decision: &clustermetadatapb.ShardRule{
-					RuleNumber: &clustermetadatapb.RuleNumber{CoordinatorTerm: 5},
-					CohortMembers: []*clustermetadatapb.ID{
-						{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-1"},
-						{Component: clustermetadatapb.ID_MULTIPOOLER, Cell: "zone1", Name: "replica-2"},
-					},
-					DurabilityPolicy: testBootstrapPolicy(),
-				}},
-			},
-			updateErr: mterrors.New(mtrpcpb.Code_DEADLINE_EXCEEDED, "timeout waiting for sync replication"),
-		}))
+		withFakeRules(rules))
 	require.NoError(t, err)
 	defer manager.ShutdownForTest(t.Context())
 
@@ -1040,6 +1041,10 @@ func TestUpdateConsensusRule_HistoryFailurePreventsGUCUpdate(t *testing.T) {
 	// Verify it failed
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to record replication config history")
+
+	// The caller's expected rule must reach the rule store, which refuses a stale one.
+	require.Len(t, rules.updates, 1)
+	assert.Equal(t, int64(5), rules.updates[0].GetPreviousRule().GetCoordinatorTerm())
 
 	// CRITICAL: Verify that NO ALTER SYSTEM queries were executed
 	assert.NoError(t, mockQueryService.ExpectationsWereMet(),

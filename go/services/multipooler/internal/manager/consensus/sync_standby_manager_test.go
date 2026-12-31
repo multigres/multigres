@@ -37,7 +37,7 @@ var ssmTestPrimary = &clustermetadatapb.ID{Cell: "zone1", Name: "primary"}
 
 // newTestSSM creates a postgresqlSyncStandbyManager backed by the given mock query service.
 func newTestSSM(mockQS *mock.QueryService) *postgresqlSyncStandbyManager {
-	return NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, ssmTestPrimary)
+	return newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, ssmTestPrimary)
 }
 
 // withTestActionLock returns a context that satisfies actionlock.AssertActionLockHeld.
@@ -84,7 +84,7 @@ func TestSetPolicy_SkipsQueriesWhenCached(t *testing.T) {
 	ssm.lastSyncCommit = "on"
 	ssm.lastStandbyNames = ssmTestStandbyNames
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	err := ssm.SetPolicy(ctx, ssmTestPolicyWithCohort())
 	require.NoError(t, err)
 	// No queries should have been issued — cache already held the correct values.
@@ -96,7 +96,7 @@ func TestSetPolicy_AppliesWhenCacheMisses(t *testing.T) {
 	ssm := newTestSSM(mockQS)
 	addSetPolicyExpectations(mockQS)
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	require.NoError(t, ssm.SetPolicy(ctx, ssmTestPolicyWithCohort()))
 	require.NoError(t, mockQS.ExpectationsWereMet())
 
@@ -110,7 +110,7 @@ func TestSetPolicy_SecondCallHitsCache(t *testing.T) {
 
 	// First call writes; second call hits cache and issues no queries.
 	addSetPolicyExpectations(mockQS)
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	require.NoError(t, ssm.SetPolicy(ctx, ssmTestPolicyWithCohort()))
 	require.NoError(t, mockQS.ExpectationsWereMet())
 
@@ -124,7 +124,7 @@ func TestSetPolicy_ErrorLeavesCache(t *testing.T) {
 	ssm := newTestSSM(mockQS)
 	mockQS.AddQueryPatternOnceWithError("ALTER SYSTEM SET synchronous_commit", errors.New("postgres is down"))
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	err := ssm.SetPolicy(ctx, ssmTestPolicyWithCohort())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "postgres is down")
@@ -199,7 +199,7 @@ func TestSetPolicy_NoEligibleStandbys(t *testing.T) {
 		Cohort: ssmTestCohort(),
 	}
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	err := ssm.SetPolicy(ctx, pc)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no eligible standbys")
@@ -217,7 +217,7 @@ func TestSetPolicy_ComputeGUCFails(t *testing.T) {
 		Cohort: ssmTestCohort(),
 	}
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	err := ssm.SetPolicy(ctx, pc)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "insufficient cohort members")
@@ -229,7 +229,7 @@ func TestSetPolicy_SetStandbyNamesFails(t *testing.T) {
 	mockQS.AddQueryPatternOnce("ALTER SYSTEM SET synchronous_commit", mock.MakeQueryResult(nil, nil))
 	mockQS.AddQueryPatternOnceWithError("ALTER SYSTEM SET synchronous_standby_names", errors.New("standby names rejected"))
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	err := ssm.SetPolicy(ctx, ssmTestPolicyWithCohort())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "standby names rejected")
@@ -247,7 +247,7 @@ func TestSetPolicy_ReloadFails(t *testing.T) {
 	mockQS.AddQueryPatternOnce("ALTER SYSTEM SET synchronous_standby_names", mock.MakeQueryResult(nil, nil))
 	expectReloadConfigFailure(mockQS, errors.New("reload exploded"))
 
-	ctx := WithPriorRuleWritesDrained(withTestActionLock(t))
+	ctx := withPriorRuleWritesDrained(withTestActionLock(t))
 	err := ssm.SetPolicy(ctx, ssmTestPolicyWithCohort())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reload exploded")
@@ -292,7 +292,7 @@ func TestClear_RecoveryCheckFails(t *testing.T) {
 
 func TestSetPolicy_RequiresActionLock(t *testing.T) {
 	ssm := newTestSSM(mock.NewQueryService())
-	ctx := WithPriorRuleWritesDrained(t.Context())
+	ctx := withPriorRuleWritesDrained(t.Context())
 	err := ssm.SetPolicy(ctx, ssmTestPolicyWithCohort())
 	assert.EqualError(t, err, "SetPolicy: context does not hold an action lock")
 }
@@ -446,9 +446,9 @@ func TestSyncCommitString(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown synchronous_commit level")
 }
 
-// TestCheckFlushed_SaysWhatEachMemberLacks: every way of not holding the WAL has its own
+// TestCheckQuorumFlushed_SaysWhatEachMemberLacks: every way of not holding the WAL has its own
 // explanation, and none of them counts toward the quorum.
-func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
+func TestCheckQuorumFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 	const name = "zone1_standby-1"
 	columns := []string{"in_recovery", "application_name", "state", "flush_lsn", "sent", "flushed"}
 	holds := []any{false, name, "streaming", "0/200", true, true}
@@ -472,9 +472,9 @@ func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 		t.Run(tt.title, func(t *testing.T) {
 			mockQS := mock.NewQueryService()
 			mockQS.AddQueryPattern("FROM .* pg_stat_replication", mock.MakeQueryResult(columns, tt.rows))
-			ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
+			ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
-			err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), 0x200)
+			err := ssm.CheckQuorumFlushed(t.Context(), flushTestPolicy(t, 2, "leader", "standby-1"), 0x200)
 			if tt.want == "" {
 				require.NoError(t, err)
 				return
@@ -486,28 +486,28 @@ func TestCheckFlushed_SaysWhatEachMemberLacks(t *testing.T) {
 	}
 }
 
-func TestCheckFlushed_QueryAndScanFailures(t *testing.T) {
+func TestCheckQuorumFlushed_QueryAndScanFailures(t *testing.T) {
 	pc := flushTestPolicy(t, 2, "leader", "standby-1")
 	mockQS := mock.NewQueryService()
 	mockQS.AddQueryPatternOnceWithError("FROM .* pg_stat_replication", errors.New("postgres is down"))
 	mockQS.AddQueryPatternOnce("FROM .* pg_stat_replication", mock.MakeQueryResult([]string{"in_recovery"}, [][]any{{false}}))
-	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
+	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
-	require.ErrorContains(t, ssm.CheckFlushed(t.Context(), pc, 0x200), "postgres is down")
-	require.ErrorContains(t, ssm.CheckFlushed(t.Context(), pc, 0x200), "not enough columns")
+	require.ErrorContains(t, ssm.CheckQuorumFlushed(t.Context(), pc, 0x200), "postgres is down")
+	require.ErrorContains(t, ssm.CheckQuorumFlushed(t.Context(), pc, 0x200), "not enough columns")
 }
 
-// TestCheckFlushed_InRecovery: a standby cannot vouch for WAL, even under a policy that a
+// TestCheckQuorumFlushed_InRecovery: a standby cannot vouch for WAL, even under a policy that a
 // primary alone would satisfy.
-func TestCheckFlushed_InRecovery(t *testing.T) {
+func TestCheckQuorumFlushed_InRecovery(t *testing.T) {
 	mockQS := mock.NewQueryService()
 	mockQS.AddQueryPattern("FROM .* pg_stat_replication", mock.MakeQueryResult(
 		[]string{"in_recovery", "application_name", "state", "flush_lsn", "sent", "flushed"},
 		[][]any{{true, "zone1_standby-1", "streaming", "0/200", true, true}}))
-	ssm := NewSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
+	ssm := newSyncStandbyManager(slog.New(slog.DiscardHandler), mockQS, testPoolerID(t, "zone1", "leader"))
 
 	for _, required := range []int32{1, 2} {
-		err := ssm.CheckFlushed(t.Context(), flushTestPolicy(t, required, "leader", "standby-1"), 0x200)
+		err := ssm.CheckQuorumFlushed(t.Context(), flushTestPolicy(t, required, "leader", "standby-1"), 0x200)
 		assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err))
 	}
 }

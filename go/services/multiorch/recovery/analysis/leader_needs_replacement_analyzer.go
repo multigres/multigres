@@ -685,7 +685,7 @@ func (a *LeaderNeedsReplacementAnalyzer) quorumCommitStuckCause(sa *snapshot.Sha
 		return "", "", false
 	}
 	// A DECIDED rule already proves a quorum-acked commit succeeded under this
-	// leadership (the finalize commit is itself quorum-gated), so the
+	// leadership (the commit that decides it is itself quorum-gated), so the
 	// backlog-draining excuse only applies while still undecided.
 	// TODO: known bug (leader_decisions.golden): should replace the leader once
 	// its own rule change has stayed undecided too long; today that excuses
