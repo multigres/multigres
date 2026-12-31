@@ -60,7 +60,7 @@ func TestUnmanagedConstructorOmitsManagementComponents(t *testing.T) {
 	require.Nil(t, pm.pgctldClient)
 	require.Nil(t, pm.consensusMgr)
 	require.Nil(t, pm.backup)
-	require.NotNil(t, pm.QueryServiceControl())
+	require.NotNil(t, pm.qsc)
 	require.Zero(t, pm.BackupStatusSnapshot().CompleteCount)
 
 	pm.StartBackupHealth()

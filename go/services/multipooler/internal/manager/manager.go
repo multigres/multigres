@@ -936,12 +936,6 @@ func (pm *MultipoolerManager) startPubSubListener(ctx context.Context) error {
 	return pm.stateManager.RegisterAndSync(ctx, pm.pubsubListener)
 }
 
-// QueryServiceControl returns the query service controller.
-// This follows the TabletManager pattern of exposing the controller.
-func (pm *MultipoolerManager) QueryServiceControl() poolerserver.PoolerController {
-	return pm.qsc
-}
-
 // openConnectionsLocked opens database connections and initializes connection-related components.
 // This operation is infallible - connection pool failures are handled gracefully at query time.
 // Caller must hold pm.mu.

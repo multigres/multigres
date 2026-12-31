@@ -87,7 +87,7 @@ func ValidateSyncReplicationParams(numSync int32, standbyIDs []*clustermetadatap
 	// If standbyIDs are provided, validate them
 	if len(standbyIDs) > 0 {
 		// Validate that numSync doesn't exceed the number of standbys (PostgreSQL requirement)
-		// Note: numSync=0 is allowed and will be defaulted to 1 in setSynchronousStandbyNames
+		// Note: numSync=0 is allowed here, though no durability policy produces it
 		if numSync > int32(len(standbyIDs)) {
 			return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT,
 				fmt.Sprintf("num_sync (%d) cannot exceed number of standby_ids (%d)", numSync, len(standbyIDs)))

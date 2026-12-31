@@ -697,21 +697,6 @@ func (pm *MultipoolerManager) PrimaryStatus(ctx context.Context) (*multipoolerma
 	return status, nil
 }
 
-// PrimaryPosition gets the current LSN position of the leader
-func (pm *MultipoolerManager) PrimaryPosition(ctx context.Context) (string, error) {
-	if err := pm.checkReady(); err != nil {
-		return "", err
-	}
-
-	// Check PRIMARY guardrails (non-recovery mode)
-	if err := pm.checkPrimaryGuardrails(ctx); err != nil {
-		return "", err
-	}
-
-	// Get current primary LSN position
-	return pm.getPrimaryLSN(ctx)
-}
-
 // StopReplicationAndGetStatus stops PostgreSQL replication (replay and/or receiver based on mode) and returns the status
 func (pm *MultipoolerManager) StopReplicationAndGetStatus(ctx context.Context, mode multipoolermanagerdatapb.ReplicationPauseMode, wait bool) (*multipoolermanagerdatapb.StandbyReplicationStatus, error) {
 	if err := pm.checkReady(); err != nil {
