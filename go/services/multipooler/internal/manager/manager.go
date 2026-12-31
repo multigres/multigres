@@ -222,6 +222,9 @@ type MultipoolerManager struct {
 	// unrecoverableFirstFailureAt anchors the timeout: elapsed since the first
 	// failure in the current streak is compared against unrecoverableTimeout.
 	unrecoverableFirstFailureAt time.Time
+	// restartedAsStandby is set when restartAsStandbyLocked succeeds, also from
+	// an RPC, and consumed by the monitor to end the failure streak.
+	restartedAsStandby atomic.Bool
 	// nowFn returns the current time; overridable in tests so the timeout gate is
 	// deterministic. nil means time.Now (see now()).
 	nowFn func() time.Time
