@@ -92,6 +92,9 @@ under the action lock:
    - a **standby** pauses its WAL receiver and waits for replay to stabilize
      (`waitForReplayStabilize`; see the decision log
      [Wait for WAL Replay to Stabilize During Standby Revoke](decision-log/2026-02-12-wait-for-replay-stabilize-during-revoke.md)).
+     The receiver is stopped by clearing `primary_conninfo` and waiting until
+     it has disconnected, so the pledge is true by the time the pooler replies.
+     This stop is atomic. `SetPrimary`'s redirect below is not.
 3. **Re-read** the now-stable position and re-validate (catches a WAL rule entry
    that raced in during the stop).
 4. **Persist** the `TermRevocation` to local disk (`AcceptRevocation`) — the
@@ -180,11 +183,20 @@ rule is below this pooler's pledged term, it's ignored.
 
 When it does apply:
 
-- a **standby** swaps `primary_conninfo` to the new leader and resumes streaming;
+- a **standby** swaps `primary_conninfo` to the new leader (see below);
 - a node still acting as **primary** is a _stale_ primary — the coordinator knows
   a newer rule with a different leader exists — so it is demoted and restarted as
   a standby, using **pg_rewind** to reconcile any divergence
   (`restartAsStandbyLocked`).
+
+The `primary_conninfo` swap is **not atomic and its effect is delayed**. After
+the reload, PostgreSQL restarts the WAL receiver asynchronously, so `SetPrimary`
+can return while the old receiver is still streaming from the old primary, and
+the change can also fail partway. That is acceptable: the protocol only needs a
+standby to follow the new leader eventually, and the revocation check above
+keeps a node that has pledged a higher term from following a lower one.
+Anything that needs replication to have _stopped_ before it replies, as `Recruit`
+does, must not use this path.
 
 ## Committing the change: the durability checkpoint
 
