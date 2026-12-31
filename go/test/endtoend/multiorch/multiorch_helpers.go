@@ -42,23 +42,6 @@ func connectToPostgres(t *testing.T, socketDir string, port int) *sql.DB {
 	return db
 }
 
-// waitForReplicationBroken polls until the instance's primary_conninfo host is empty,
-// indicating replication is no longer configured or streaming.
-func waitForReplicationBroken(t *testing.T, inst *shardsetup.MultipoolerInstance, timeout time.Duration) {
-	t.Helper()
-	shardsetup.EventuallyPoolerCondition(t,
-		[]*shardsetup.MultipoolerInstance{inst},
-		timeout, 500*time.Millisecond,
-		func(r shardsetup.PoolerStatusResult) (bool, string) {
-			if r.Status.GetReplicationStatus().GetPrimaryConnInfo().GetHost() != "" {
-				return false, "primary_conninfo host still set: " + r.Status.GetReplicationStatus().GetPrimaryConnInfo().GetHost()
-			}
-			return true, ""
-		},
-		"replication should be broken (primary_conninfo cleared) within %v", timeout,
-	)
-}
-
 // waitForShardReady polls until one node is an initialized primary, expectedStandbyCount nodes
 // are initialized replicating standbys, and sync replication is configured on the primary.
 // Returns the name of the elected primary.

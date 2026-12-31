@@ -1968,6 +1968,11 @@ func (s *ShardSetup) GetMultipoolerID(name string) *clustermetadatapb.ID {
 // KillPostgres kills postgres using SIGKILL on a node (simulates hard database crash).
 // This sends SIGKILL directly to the postgres process without clean shutdown.
 // The multipooler stays running to report the unhealthy status to multiorch.
+//
+// Only the postmaster is killed. Its children exit once they notice, and until
+// then a commit waiting for synchronous replication can return as if a standby
+// had it. A test that must not lose such a commit needs StopPostgres with mode
+// "immediate", where the postmaster outlives its children.
 func (s *ShardSetup) KillPostgres(t *testing.T, name string) {
 	t.Helper()
 

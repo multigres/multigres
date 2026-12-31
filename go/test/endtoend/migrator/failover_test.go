@@ -24,26 +24,25 @@ import (
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
-	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
 )
 
-// crashTargetPrimary keeps the failed postgres down until cluster cleanup. A
-// bare SIGKILL lets the monitor restart it before recruitment; it can then be
-// elected again (especially mid-copy, when it holds the most WAL), so waiting
-// for a different primary would test a scenario we never actually arranged.
+// crashTargetPrimary stops the target primary's postgres without a clean
+// shutdown and keeps it down until cluster cleanup. If the monitor could restart
+// it before recruitment, it could be elected again (especially mid-copy, when it
+// holds the most WAL), so waiting for a different primary would test a scenario
+// we never actually arranged.
+//
+// It uses an immediate shutdown, not SIGKILL of the postmaster. Postgres children
+// outlive a killed postmaster, each in its own process group. In that window the
+// apply worker stops waiting for synchronous replication and confirms to the
+// source a commit that no standby has, and the source never sends it to the new
+// primary. In an immediate shutdown the postmaster exits last, so no such window
+// exists.
 func crashTargetPrimary(t *testing.T, setup *shardsetup.ShardSetup, name string) {
 	t.Helper()
-	inst := setup.GetMultipoolerInstance(name)
-	require.NotNil(t, inst)
-	mp, err := shardsetup.NewMultipoolerClient(inst.Multipooler.GrpcPort)
-	require.NoError(t, err)
-	defer mp.Close()
-	_, err = mp.Manager.SetPostgresRestartsEnabled(utils.WithShortDeadline(t),
-		&multipoolermanagerdatapb.SetPostgresRestartsEnabledRequest{Enabled: false})
-	require.NoError(t, err)
-	setup.KillPostgres(t, name)
+	_ = setup.StopPostgres(t, name, "immediate")
 }
 
 // TestTargetFailoverDuringMigration proves the core failover requirement: with a
