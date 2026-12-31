@@ -26,12 +26,16 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   docker-pgctld:
     name: Build and Push pgctld Docker Image
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -71,6 +75,7 @@ jobs:
         run: echo "date=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Build and push pgctld Docker image
+        id: build
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: .
@@ -85,3 +90,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
+
+  # Copies the image to Amazon ECR when the repository variable
+  # IMAGE_MIRROR_TARGETS is set. It is not set by default.
+  mirror:
+    name: Mirror to ECR
+    needs: docker-pgctld
+    if: vars.IMAGE_MIRROR_TARGETS != '' && github.ref == 'refs/heads/main'
+    permissions:
+      packages: read
+      id-token: write
+    uses: ./.github/workflows/mirror-image-to-ecr.yml
+    with:
+      image: pgctld
+      digest: ${{ needs.docker-pgctld.outputs.digest }}

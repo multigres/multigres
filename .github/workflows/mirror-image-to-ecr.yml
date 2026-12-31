@@ -1,0 +1,197 @@
+# Copyright 2026 Supabase, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Copies an image that a build workflow has pushed to ghcr.io to Amazon ECR.
+#
+# This is off unless the repository variable IMAGE_MIRROR_TARGETS is set, so
+# this repository and its forks do nothing by default. The variable is a JSON
+# list. Each item has:
+#
+#   source       the name of the image under ghcr.io/<owner>, for example
+#                multigres
+#   image        <account>.dkr.ecr.<region>.amazonaws.com/<repository>
+#   role         the ARN of the IAM role to assume with GitHub OIDC
+#   name         optional: a label for the job
+#   environment  optional: a repository environment for the job
+#
+# An item is used for the image that its source names. The region comes from
+# the image host. The image is copied by digest to <image>:<full commit SHA>.
+name: Mirror image to ECR
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Name of the image under ghcr.io/<owner>, for example multigres
+        required: true
+        type: string
+      digest:
+        description: Digest of the pushed image, sha256:<64 hex digits>
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan
+    if: vars.IMAGE_MIRROR_TARGETS != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      has-targets: ${{ steps.plan.outputs.has-targets }}
+    steps:
+      - name: Validate the targets
+        id: plan
+        env:
+          TARGETS: ${{ vars.IMAGE_MIRROR_TARGETS }}
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "::error::The image name is not valid: $IMAGE"
+            exit 1
+          fi
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The digest is not valid: $DIGEST"
+            exit 1
+          fi
+          targets=$(jq -ce --arg image "$IMAGE" '
+            def check(cond; msg): if cond then . else error(msg) end;
+            check(type == "array" and length > 0; "IMAGE_MIRROR_TARGETS must be a non-empty JSON list")
+            | map(
+                check(type == "object"; "every target must be an object")
+                | check((.source | type) == "string"; "every target needs a source")
+                | check((.image | type) == "string"; "every target needs an image")
+                | check((.role | type) == "string"; "every target needs a role")
+                | [.image | capture("^(?<account>[0-9]{12})\\.dkr\\.ecr\\.(?<region>[a-z0-9-]+)\\.amazonaws\\.com/(?<repository>[a-z0-9][a-z0-9._/-]*)$")] as $found
+                | check(($found | length) == 1; "image must be <account>.dkr.ecr.<region>.amazonaws.com/<repository>")
+                | $found[0] as $parts
+                | check(.role | test("^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$"); "role must be an IAM role ARN")
+                | check(.source | test("^[a-z0-9][a-z0-9._-]*$"); "source has unsupported characters")
+                | (.name // ($parts.repository + " in " + $parts.account)) as $name
+                | check(($name | type) == "string" and ($name | test("^[A-Za-z0-9 ._()/-]{1,80}$")); "name has unsupported characters")
+                | (.environment // "") as $environment
+                | check(($environment | type) == "string" and ($environment | test("^[A-Za-z0-9._-]{0,64}$")); "environment has unsupported characters")
+                | {source: .source, name: $name, image: .image, role: .role, region: $parts.region, environment: $environment}
+              )
+            | check((map([.source, .image]) | unique | length) == length; "every source and image pair can be listed once")
+            | map(select(.source == $image))
+          ' <<< "$TARGETS")
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          if [[ "$targets" == "[]" ]]; then
+            echo "has-targets=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-targets=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  mirror:
+    name: Mirror ${{ inputs.image }} (${{ matrix.target.name }})
+    needs: plan
+    if: needs.plan.outputs.has-targets == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # No checkout and no repository scripts: this job holds an AWS role.
+    environment: ${{ matrix.target.environment }}
+    permissions:
+      packages: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@254c19bd240aabef8777f48595e9d2d7b972184b # v6.2.1
+        with:
+          role-to-assume: ${{ matrix.target.role }}
+          aws-region: ${{ matrix.target.region }}
+
+      - name: Log into ECR
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2.1.6
+
+      # crane runs with AWS credentials, so install a pinned release and verify
+      # its checksum.
+      - name: Install crane
+        env:
+          CRANE_VERSION: v0.22.1
+          # sha256 of go-containerregistry_Linux_x86_64.tar.gz from the release's checksums.txt.
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          set -euo pipefail
+          TARBALL=go-containerregistry_Linux_x86_64.tar.gz
+          DIR="$RUNNER_TEMP/crane"
+          mkdir -p "$DIR"
+          curl -fsSL --retry 5 -o "$DIR/$TARBALL" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/$TARBALL"
+          echo "$CRANE_SHA256  $DIR/$TARBALL" | sha256sum --check --strict
+          tar -xzf "$DIR/$TARBALL" -C "$DIR" crane
+          echo "$DIR" >> "$GITHUB_PATH"
+
+      - name: Mirror the image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ inputs.image }}
+          SRC_DIGEST: ${{ inputs.digest }}
+          SHA: ${{ github.sha }}
+          IMAGE: ${{ matrix.target.image }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SOURCE="ghcr.io/${OWNER,,}/$NAME"
+          printf '%s' "$GH_TOKEN" | crane auth login ghcr.io -u "$GH_ACTOR" --password-stdin
+
+          # The digest comes from the build. Check that the registry has it.
+          if ! FOUND=$(crane digest "$SOURCE@$SRC_DIGEST") || [[ "$FOUND" != "$SRC_DIGEST" ]]; then
+            echo "::error::$SOURCE@$SRC_DIGEST was not found. The image of this build may not be published."
+            exit 1
+          fi
+
+          # Skip only when the existing tag has the same digest, so a different
+          # image under this tag is an error.
+          if ECR_DIGEST=$(aws ecr describe-images --repository-name "${IMAGE#*/}" --image-ids "imageTag=$SHA" \
+              --query 'imageDetails[0].imageDigest' --output text 2>"$RUNNER_TEMP/describe.err"); then
+            if [[ "$ECR_DIGEST" != "$SRC_DIGEST" ]]; then
+              echo "::error::$IMAGE:$SHA exists with digest $ECR_DIGEST, but this build is $SRC_DIGEST. Delete the tag to let this job copy the image."
+              exit 1
+            fi
+            echo "::notice::$IMAGE:$SHA already exists with the digest of this build; skipping the copy"
+            exit 0
+          elif ! grep -q ImageNotFoundException "$RUNNER_TEMP/describe.err"; then
+            cat "$RUNNER_TEMP/describe.err" >&2
+            exit 1
+          fi
+
+          # Copy by digest, so the image checked above is the one that is copied,
+          # even if the ghcr tags move in between.
+          DST="$IMAGE:$SHA"
+          crane copy "$SOURCE@$SRC_DIGEST" "$DST"
+          DST_DIGEST=$(crane digest "$DST")
+          if [[ "$SRC_DIGEST" != "$DST_DIGEST" ]]; then
+            echo "::error::Digest mismatch after the copy: $SOURCE@$SRC_DIGEST, but $DST is $DST_DIGEST"
+            exit 1
+          fi
+          {
+            echo "## Image"
+            echo
+            echo "Copied \`$SOURCE@$SRC_DIGEST\` to"
+            echo
+            echo '```'
+            echo "$DST@$DST_DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
