@@ -248,6 +248,17 @@ func (a *admittedQueryService) ReleaseReservedConnection(ctx context.Context, ta
 	return exec.ReleaseReservedConnection(ctx, target, options, keepStickyReservations)
 }
 
+// CancelReservedConnection acts on an existing reserved connection, so it is
+// admitted like the operation it interrupts, a draining pooler included.
+func (a *admittedQueryService) CancelReservedConnection(ctx context.Context, target *query.Target, options *query.ExecuteOptions) (bool, error) {
+	exec, adm, err := a.admit(target, RequestExistingReserved)
+	if err != nil {
+		return false, err
+	}
+	defer adm.Done()
+	return exec.CancelReservedConnection(ctx, target, options)
+}
+
 // StreamReplication is not served by the executor: the gRPC handler opens the
 // replication tunnel itself.
 func (a *admittedQueryService) StreamReplication(ctx context.Context, init *multipoolerpb.StreamReplicationInit) (queryservice.ReplicationStream, error) {

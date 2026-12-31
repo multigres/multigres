@@ -435,6 +435,17 @@ func (c *Conn) Kill(ctx context.Context) error {
 	return err
 }
 
+// CancelBackend asks PostgreSQL to cancel whatever this connection's backend
+// is running, using pg_cancel_backend(). The connection stays open and usable.
+// It reports whether PostgreSQL accepted the signal; a backend that is running
+// nothing ignores it. Requires adminPool to be set.
+func (c *Conn) CancelBackend(ctx context.Context) (bool, error) {
+	if c.adminPool == nil {
+		return false, errors.New("cannot cancel backend: admin pool not configured")
+	}
+	return c.adminPool.CancelBackend(ctx, c.ProcessID())
+}
+
 // KillAndWait terminates this connection's backend process and waits up to
 // timeout for it to exit. It returns nil only once the backend is gone; an
 // error means it may still be running.

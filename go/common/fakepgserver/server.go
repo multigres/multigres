@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/pb/query"
@@ -62,6 +63,9 @@ type Server struct {
 
 	// rejectedData maps tolower(query) to an error.
 	rejectedData map[string]error
+	// txnStatusAfter maps tolower(query) to the transaction status the
+	// server reports from that query on (see SetTxnStatusAfterQuery).
+	txnStatusAfter map[string]protocol.TransactionStatus
 
 	// parseErr, when set, rejects extended-protocol Parse messages.
 	parseErr error
@@ -264,6 +268,7 @@ func New(t testing.TB) *Server {
 		name:                     "fakepgserver",
 		data:                     make(map[string]*sqltypes.Result),
 		rejectedData:             make(map[string]error),
+		txnStatusAfter:           make(map[string]protocol.TransactionStatus),
 		queryCalled:              make(map[string]int),
 		patternCalled:            make(map[string]int),
 		queryPatternUserCallback: make(map[*regexp.Regexp]func(string)),
@@ -456,6 +461,26 @@ func (s *Server) AddRejectedQuery(query string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rejectedData[strings.ToLower(query)] = err
+}
+
+// SetTxnStatusAfterQuery makes the server report status in the ReadyForQuery
+// that ends each simple query equal to query, whether it succeeds or is
+// rejected, and in every ReadyForQuery after it until another such query
+// changes it. Without it the server always reports idle. A test uses it for
+// what PostgreSQL does around a transaction: BEGIN leaves the backend in a
+// transaction block, and an error inside one leaves the block failed.
+func (s *Server) SetTxnStatusAfterQuery(query string, status protocol.TransactionStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.txnStatusAfter[strings.ToLower(query)] = status
+}
+
+// txnStatusAfterQuery returns the status SetTxnStatusAfterQuery set for query.
+func (s *Server) txnStatusAfterQuery(query string) (protocol.TransactionStatus, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	status, ok := s.txnStatusAfter[strings.ToLower(query)]
+	return status, ok
 }
 
 // SetParseError makes extended-protocol Parse messages return err.

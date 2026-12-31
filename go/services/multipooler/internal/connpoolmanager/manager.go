@@ -999,6 +999,24 @@ func (m *Manager) GetReservedConn(connID int64, user string) (conn *reserved.Con
 	return pool.GetReservedConn(connID)
 }
 
+// CancelReservedConn asks PostgreSQL to cancel whatever is running on the
+// user's reserved connection connID, and leaves the connection reserved. It
+// reports whether the connection was found and PostgreSQL accepted the signal:
+// false, with no error, when the user has no such reserved connection.
+func (m *Manager) CancelReservedConn(ctx context.Context, connID int64, user string) (bool, error) {
+	pools := m.userPoolsSnapshot.Load()
+	if pools == nil {
+		return false, nil
+	}
+
+	pool, ok := (*pools)[user]
+	if !ok {
+		return false, nil
+	}
+
+	return pool.CancelReservedConn(ctx, connID)
+}
+
 // --- Stats ---
 
 // Stats returns statistics for all pools.

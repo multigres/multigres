@@ -191,15 +191,18 @@ func (t *TransactionPrimitive) executeCommit(
 	// LOCAL overrides — current values of non-LOCAL SETs become persistent
 	// session state.
 	implicitRollback := conn.TxnStatus() == protocol.TxnStatusFailed
-	var rollbackPortalReleases []string
-	if implicitRollback {
-		rollbackPortalReleases = state.HoldCursorsDeclaredInTxn()
-	}
+	// The WITH HOLD cursors declared in this transaction, which a rollback
+	// closes. Every COMMIT names them, not only one that is already known to
+	// be a rollback: a healthy COMMIT can still end as one (a deferred
+	// constraint, a cancel request while PostgreSQL stores a cursor's rows),
+	// and the multipooler then drops their pins as it does after a ROLLBACK.
+	// A COMMIT that succeeds keeps them and ignores the names. Read before
+	// anything below reverts the cursor tracking.
+	rollbackPortalReleases := state.HoldCursorsDeclaredInTxn()
 
 	// Choose the conclusion + synthetic command tag based on whether PG will
 	// honour or rewrite this COMMIT. Implicit ROLLBACK uses the multipooler's
-	// ROLLBACK path so ReleaseAllPortals fires and any pinned HOLD cursors are
-	// unpinned alongside the txn reason.
+	// ROLLBACK path, which unpins those cursors alongside the txn reason.
 	conclusion := multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT
 	commandTag := "COMMIT"
 	if implicitRollback {

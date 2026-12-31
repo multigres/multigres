@@ -364,6 +364,13 @@ func (p *UserPool) GetReservedConn(connID int64) (conn *reserved.Conn, done func
 	return p.reservedPool.Get(connID)
 }
 
+// CancelReservedConn asks PostgreSQL to cancel whatever is running on the
+// reserved connection connID (see reserved.Pool.CancelRunning). It does not
+// count as activity on the pool: the operation being cancelled already does.
+func (p *UserPool) CancelReservedConn(ctx context.Context, connID int64) (bool, error) {
+	return p.reservedPool.CancelRunning(ctx, connID)
+}
+
 // Seal stops both pools from lending connections until Unseal (see
 // connpool.Pool.Seal).
 func (p *UserPool) Seal(err error) {

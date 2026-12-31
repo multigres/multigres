@@ -239,6 +239,15 @@ func (s *Server) ReleaseReservedConnection(ctx context.Context, target *query.Ta
 	return qs.ReleaseReservedConnection(ctx, target, options, keepStickyReservations)
 }
 
+func (s *Server) CancelReservedConnection(ctx context.Context, target *query.Target, options *query.ExecuteOptions) (bool, error) {
+	qs, done, err := s.begin()
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	return qs.CancelReservedConnection(ctx, target, options)
+}
+
 // GetAuthCredentials looks up a role's credentials, counted like a query call.
 func (s *Server) GetAuthCredentials(ctx context.Context, req *multipoolerpb.GetAuthCredentialsRequest) (*multipoolerpb.GetAuthCredentialsResponse, error) {
 	_, done, err := s.begin()

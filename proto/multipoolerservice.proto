@@ -90,6 +90,20 @@ service MultipoolerService {
   // If any cleanup step fails, the connection is tainted and closed.
   rpc ReleaseReservedConnection(ReleaseReservedConnectionRequest) returns (ReleaseReservedConnectionResponse);
 
+  // CancelReservedConnection asks PostgreSQL to cancel whatever is running on
+  // one reserved connection (pg_cancel_backend) and leaves the connection
+  // reserved. It does not wait for the statement to end: the operation that
+  // is running the statement gets PostgreSQL's own error (SQLSTATE 57014) and
+  // returns it, with the reservation state, the usual way. As with a cancel
+  // request sent to PostgreSQL, a backend that is running nothing ignores it.
+  //
+  // The gateway sends this for a client's cancel request when the statement
+  // runs on a reserved connection, so that the cancel does not cost the
+  // session its transaction or its temporary tables. It is a plain unary RPC
+  // and is never carried by ExecuteStream: the stream is busy with the
+  // statement being cancelled.
+  rpc CancelReservedConnection(CancelReservedConnectionRequest) returns (CancelReservedConnectionResponse);
+
   // StreamPoolerHealth streams health updates from the multipooler.
   //
   // The server sends an initial health response immediately upon connection,
@@ -565,14 +579,16 @@ message ConcludeTransactionRequest {
   TransactionConclusion conclusion = 4;
 
   // release_portal_names lists `DECLARE … WITH HOLD` cursor names that
-  // PostgreSQL would close as part of this ROLLBACK — typically the
-  // cursors declared inside the explicit transaction block. Used so the
+  // PostgreSQL closes when this transaction is rolled back — the cursors
+  // declared inside the explicit transaction block. Used so the
   // multipooler unpins exactly those portals (matching PG's behavior)
   // instead of dropping every pin via ReleaseAllPortals.
   //
-  // Honored only when conclusion == ROLLBACK and release_all_portals is
-  // false. Ignored on COMMIT (PG keeps every WITH HOLD cursor across
-  // COMMIT, so no pin should be released).
+  // On ROLLBACK, honored when release_all_portals is false. On COMMIT,
+  // honored only when the COMMIT ends as a rollback (it fails on a
+  // deferred constraint, or a cancel request stops it): PG then closes
+  // these cursors as a ROLLBACK would. A COMMIT that succeeds ignores the
+  // list, because PG keeps every WITH HOLD cursor across it.
   repeated string release_portal_names = 5;
 
   // release_all_portals, when true on a ROLLBACK conclusion, asks the
@@ -674,6 +690,30 @@ message ReleaseReservedConnectionResponse {
   // connection reserved rather than releasing it; the gateway should keep
   // tracking this reservation instead of clearing its local shard state.
   query.ReservedState reserved_state = 1;
+}
+
+// CancelReservedConnectionRequest asks the multipooler to cancel whatever is
+// running on a reserved connection.
+message CancelReservedConnectionRequest {
+  // target specifies the routing destination (tablegroup, shard, pooler type)
+  query.Target target = 1;
+
+  // caller_id identifies the caller
+  mtrpc.CallerID caller_id = 2;
+
+  // options must include reserved_connection_id to identify the connection,
+  // and the user that owns it
+  query.ExecuteOptions options = 3;
+}
+
+// CancelReservedConnectionResponse reports whether the cancel was sent.
+message CancelReservedConnectionResponse {
+  // signaled is true when the multipooler holds the reserved connection and
+  // PostgreSQL accepted the cancel for its backend. It is false when the
+  // reservation is gone (released, killed or timed out) or PostgreSQL no
+  // longer has its backend, in which case there is nothing on it left to
+  // cancel.
+  bool signaled = 1;
 }
 
 // StreamPoolerHealthRequest initiates a health stream from the multipooler.

@@ -16,6 +16,7 @@ package scatterconn
 
 import (
 	"context"
+	"errors"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/pgprotocol/server"
@@ -61,6 +62,31 @@ func lostSessionState(reasons uint32, state *handler.MultigatewayConnectionState
 		lost |= protoutil.ReasonPortal
 	}
 	return lost
+}
+
+// lostWithRolledBackTransaction narrows lost, the session state a COMMIT or
+// ROLLBACK stood to lose with its reservation (see lostSessionState), once the
+// conclusion has failed with err and the pooler no longer holds the
+// reservation.
+//
+// An error PostgreSQL itself answered the command with means the transaction
+// was rolled back: a COMMIT that hit a deferred constraint, or one a cancel
+// request stopped. The WITH HOLD cursors declared in that transaction were
+// closed with it, so the pooler dropped their pins, and it gave the backend up
+// on purpose if nothing else held it. That loses nothing. Only a cursor from
+// before the transaction, which a rollback keeps, is lost with the backend.
+//
+// Any other error (the backend or the pooler gone, the reservation terminated)
+// leaves lost as it is: the session ends if it held state.
+func lostWithRolledBackTransaction(lost uint32, err error, state *handler.MultigatewayConnectionState) uint32 {
+	if !protoutil.HasReason(lost, protoutil.ReasonPortal) || state.HasOpenHoldCursorFromBeforeTxn() {
+		return lost
+	}
+	var diag *mterrors.PgDiagnostic
+	if !errors.As(err, &diag) || mterrors.IsConnectionDead(err) || mterrors.IsReservedConnectionTerminated(err) {
+		return lost
+	}
+	return lost &^ protoutil.ReasonPortal
 }
 
 // sessionStateLostError logs a lost reservation that held session state and

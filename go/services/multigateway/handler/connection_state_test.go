@@ -468,6 +468,31 @@ func TestHoldCursorsDeclaredInTxn(t *testing.T) {
 	require.ElementsMatch(t, []string{"c_in", "c_in2"}, got)
 }
 
+func TestHasOpenHoldCursorFromBeforeTxn(t *testing.T) {
+	state := NewMultigatewayConnectionState()
+	require.False(t, state.HasOpenHoldCursorFromBeforeTxn())
+
+	// Outside a transaction every open HOLD cursor counts.
+	state.AddOpenHoldCursor("c_pre")
+	require.True(t, state.HasOpenHoldCursorFromBeforeTxn())
+	require.True(t, state.RemoveOpenHoldCursor("c_pre"))
+
+	// A cursor declared in the transaction would not survive its rollback.
+	state.BeginTransaction()
+	state.AddOpenHoldCursor("c_in")
+	require.False(t, state.HasOpenHoldCursorFromBeforeTxn())
+	state.RollbackTransaction()
+	state.ClearOpenHoldCursors()
+
+	// One from before the transaction would, until it is closed.
+	state.AddOpenHoldCursor("c_pre")
+	state.BeginTransaction()
+	state.AddOpenHoldCursor("c_in")
+	require.True(t, state.HasOpenHoldCursorFromBeforeTxn())
+	require.True(t, state.RemoveOpenHoldCursor("c_pre"))
+	require.False(t, state.HasOpenHoldCursorFromBeforeTxn())
+}
+
 func TestRestoreOpenHoldCursorsToBeginSnapshot(t *testing.T) {
 	t.Run("no BEGIN frame → wipes the set", func(t *testing.T) {
 		state := NewMultigatewayConnectionState()

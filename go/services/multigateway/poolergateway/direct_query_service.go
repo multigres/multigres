@@ -126,6 +126,12 @@ func (d *directQueryService) ReleaseReservedConnection(ctx context.Context, targ
 	return state, mterrors.FromContext(ctx, err)
 }
 
+func (d *directQueryService) CancelReservedConnection(ctx context.Context, target *querypb.Target, options *querypb.ExecuteOptions) (bool, error) {
+	callerid.AnnotateSpan(ctx, callerid.FromContext(ctx))
+	signaled, err := d.local.CancelReservedConnection(ctx, target, options)
+	return signaled, mterrors.FromContext(ctx, err)
+}
+
 func (d *directQueryService) StreamReplication(ctx context.Context, init *multipoolerservice.StreamReplicationInit) (queryservice.ReplicationStream, error) {
 	init.CallerId = callerid.FromContext(ctx)
 	stream, err := d.local.StreamReplication(ctx, init)

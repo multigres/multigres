@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,8 @@ type fencedExec struct {
 	streamFirst bool
 	// onCall, when set, runs at the start of the i-th execution.
 	onCall func(i int)
+	// onReturn, when set, runs when an execution returns.
+	onReturn func()
 	// planEpochs records, per execution, the plan_epoch its PlanExecInfo
 	// carried for the pooler's target (0 for none).
 	planEpochs []int64
@@ -72,8 +75,11 @@ func (f *fencedExec) run(ctx context.Context, planEpoch int64, callback func(con
 	if i < len(f.errs) {
 		err = f.errs[i]
 	}
-	onCall, streamFirst := f.onCall, f.streamFirst
+	onCall, onReturn, streamFirst := f.onCall, f.onReturn, f.streamFirst
 	f.mu.Unlock()
+	if onReturn != nil {
+		defer onReturn()
+	}
 	if onCall != nil {
 		onCall(i)
 	}
@@ -629,6 +635,43 @@ func TestFence_HonoursTheStatementContext(t *testing.T) {
 	cancel()
 	err := <-done
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+	assert.Equal(t, 1, exec.calls())
+}
+
+// A cancel request ends the wait even when the refused attempt routed cancels
+// to a reserved connection, as an attempt of a session holding one outside a
+// transaction does. The execution layer routes a cancel for the length of its
+// request only (ScatterConn.routeCancel): nothing of the statement runs on
+// that backend during the wait, so a cancel forwarded to it would be lost.
+func TestFence_ACancelRequestEndsTheWait(t *testing.T) {
+	exec := newFencedExec(mterrors.MTF02.New())
+	snapshots := newFakeCatalog(true)
+	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
+
+	conn := testConn()
+	ctx := conn.BeginQueryCancel()
+	defer conn.EndQueryCancel()
+	var forwarded atomic.Int32
+	exec.onCall = func(int) {
+		conn.ForwardQueryCancel(func() bool {
+			forwarded.Add(1)
+			return true
+		})
+	}
+	exec.onReturn = func() { conn.ForwardQueryCancel(nil) }
+
+	done := make(chan error, 1)
+	go func() { done <- runSelect(ctx, t, e, conn, noopCallback) }()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	require.True(t, conn.CancelQuery())
+
+	select {
+	case err := <-done:
+		assert.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancel request did not end the wait for the fence")
+	}
+	assert.Zero(t, forwarded.Load(), "the cancel must not go to a backend the statement is not running on")
 	assert.Equal(t, 1, exec.calls())
 }
 

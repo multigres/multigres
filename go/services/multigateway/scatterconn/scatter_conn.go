@@ -94,6 +94,111 @@ func userAuthFrom(conn *server.Conn) *querypb.UserAuth {
 	}
 }
 
+// cancelForwardTimeout bounds the request that takes a client's cancel to the
+// pooler holding the statement's reserved connection. When it runs out, the
+// cancel falls back to cancelling the statement's context.
+const cancelForwardTimeout = 5 * time.Second
+
+// routeCancel sets how a client's cancel request reaches the statement being
+// executed, for the request about to be made on the session's connection for
+// ss. Every request that reaches a pooler calls it once its target is known,
+// and calls the function it returns when the request is over, so the route
+// follows the statement from request to request and never outlives one: a
+// statement that goes on to wait in the gateway (for a fence to lift, for a
+// tablegroup's schema to arrive) is cancelled through its context, as is one
+// that has not reached a pooler yet.
+//
+// With a reserved connection, the cancel is forwarded to the pooler holding
+// it, which has PostgreSQL cancel whatever that backend is running. The
+// statement's context is left alone, so the statement ends with PostgreSQL's
+// own error (SQLSTATE 57014) and the reservation state the pooler returns
+// with it: the transaction, or the temporary tables, survive the cancel as
+// they do in PostgreSQL. Cancelling the context instead abandons the request,
+// and with it the reserved connection.
+//
+// Without one (ss is nil or holds no reservation), or when the cancel cannot
+// be forwarded (an older pooler without the RPC, a pooler that does not
+// answer in time, a reservation the pooler no longer holds), the context is
+// cancelled, which is all a cancel request did before.
+//
+// The request names the reserved connection, which belongs to this session
+// for as long as it is reserved. A cancel that arrives late therefore finds
+// either this session's backend, running a later statement or nothing, or no
+// reservation at all; it cannot reach another session. One that arrives early,
+// before the backend has read the statement, finds the backend idle and is
+// dropped by PostgreSQL, as a cancel sent to PostgreSQL just before a
+// statement is.
+//
+// A COPY is the one statement made of several requests with the backend busy
+// in between (COPY FROM STDIN waits for the client's data): the request that
+// starts it does not end its route when it succeeds, and the one that ends
+// the COPY does.
+func (sc *ScatterConn) routeCancel(ctx context.Context, conn *server.Conn, ss *handler.ShardState) (end func()) {
+	if conn == nil {
+		return func() {}
+	}
+	end = func() { conn.ForwardQueryCancel(nil) }
+	var connID uint64
+	if ss != nil {
+		connID = ss.ReservedState.GetReservedConnectionId()
+	}
+	if connID == 0 {
+		conn.ForwardQueryCancel(nil)
+		return end
+	}
+	poolerID := ss.ReservedState.GetPoolerId()
+	target := ss.Target
+
+	conn.ForwardQueryCancel(func() bool {
+		// The cancel can arrive after the request that set this route has
+		// returned and ended ctx (COPY FROM STDIN waits for the client's data
+		// between requests), so it keeps ctx's values, for tracing and the
+		// caller's identity, and takes its own deadline.
+		ctx, done := context.WithTimeout(context.WithoutCancel(ctx), cancelForwardTimeout)
+		defer done()
+
+		signaled, err := sc.cancelReservedConnection(ctx, poolerID, target, &querypb.ExecuteOptions{
+			User:                 conn.User(),
+			ReservedConnectionId: connID,
+		})
+		if err != nil {
+			sc.logger.WarnContext(ctx, "cancel request not forwarded to the reserved connection, cancelling the statement's context",
+				"reserved_conn_id", connID, "error", err)
+			return false
+		}
+		sc.logger.DebugContext(ctx, "cancel request forwarded to the reserved connection",
+			"reserved_conn_id", connID, "signaled", signaled)
+		return signaled
+	})
+	return end
+}
+
+// canceledBeforeSending returns the reason ctx has ended when the request
+// about to be made on the session's reserved connection for ss has not been
+// sent yet, and nil otherwise. A cancel request that arrives while no request
+// is on its way to a pooler cancels the statement's context (see routeCancel).
+// Sending the request with that context would fail it before the pooler
+// answers, and a request on a reserved connection that fails without an
+// answer costs the session the reservation. Nothing has run, so the caller
+// returns the error and leaves the reservation as it is. Call it after
+// routeCancel: a cancel request that arrives later is forwarded.
+func canceledBeforeSending(ctx context.Context, ss *handler.ShardState) error {
+	if ss == nil || ss.ReservedState.GetReservedConnectionId() == 0 || ctx.Err() == nil {
+		return nil
+	}
+	return context.Cause(ctx)
+}
+
+// cancelReservedConnection asks the pooler poolerID, which holds the reserved
+// connection options names, to cancel whatever that connection is running.
+func (sc *ScatterConn) cancelReservedConnection(ctx context.Context, poolerID *clustermetadatapb.ID, target *querypb.Target, options *querypb.ExecuteOptions) (bool, error) {
+	qs, err := sc.gateway.QueryServiceByID(ctx, poolerID, target)
+	if err != nil {
+		return false, err
+	}
+	return qs.CancelReservedConnection(ctx, target, options)
+}
+
 // buildTarget constructs a routing target for the given (database,
 // tableGroup, shard). The database comes from the connection's bound
 // database (conn.Database()) so the gateway routes within the database
@@ -332,6 +437,10 @@ func (sc *ScatterConn) StreamExecute(
 	}
 
 	ss := state.GetMatchingShardState(target)
+	defer sc.routeCancel(ctx, conn, ss)()
+	if err := canceledBeforeSending(ctx, ss); err != nil {
+		return err
+	}
 
 	// This statement may touch a session-level advisory lock (acquire or
 	// release). When it does, ask the multipooler to re-probe pg_locks afterward
@@ -614,6 +723,10 @@ func (sc *ScatterConn) PortalStreamExecute(
 	recheckAdvisory := info.RecheckAdvisoryLocks
 
 	ss := state.GetMatchingShardState(target)
+	defer sc.routeCancel(ctx, conn, ss)()
+	if err := canceledBeforeSending(ctx, ss); err != nil {
+		return err
+	}
 	// If we have a reserved connection, we have to ensure
 	// we are routing the query to the pooler where we got the reserved
 	// connection from. If a reparent happened, then we will get an error
@@ -796,6 +909,7 @@ func (sc *ScatterConn) Describe(
 	var err error
 
 	ss := state.GetMatchingShardState(target)
+	defer sc.routeCancel(ctx, conn, ss)()
 	// If we have a reserved connection, use it
 	if ss != nil && ss.ReservedState.GetReservedConnectionId() != 0 {
 		eo.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
@@ -940,7 +1054,9 @@ func (sc *ScatterConn) ConcludeTransaction(
 			continue
 		}
 
+		endCancelRoute := sc.routeCancel(ctx, conn, ss)
 		result, reservedState, err := qs.ConcludeTransaction(ctx, ss.Target, eo, conclusion, releasePortalNames, releaseAllPortals, chain, rollbackSessionSettings)
+		endCancelRoute()
 		if err != nil {
 			if reservedState.GetReservedConnectionId() != 0 {
 				// The multipooler reported the backend is still healthy and
@@ -951,8 +1067,8 @@ func (sc *ScatterConn) ConcludeTransaction(
 				updates = append(updates, shardUpdate{target: ss.Target, reservedState: reservedState})
 			} else {
 				updates = append(updates, shardUpdate{target: ss.Target, clear: true})
-				if lostOnError != 0 {
-					lost, lostCause = lost|lostOnError, err
+				if lostNow := lostWithRolledBackTransaction(lostOnError, err, state); lostNow != 0 {
+					lost, lostCause = lost|lostNow, err
 				}
 			}
 			// Plain ROLLBACK on a destroyed connection is graceful recovery — don't
@@ -1076,7 +1192,9 @@ func (sc *ScatterConn) DiscardTempTables(
 			continue
 		}
 
+		endCancelRoute := sc.routeCancel(ctx, conn, ss)
 		result, reservedState, err := qs.DiscardTempTables(ctx, ss.Target, eo)
+		endCancelRoute()
 		if err != nil {
 			updates = append(updates, shardUpdate{target: ss.Target, clear: true})
 			errs = append(errs, fmt.Errorf("discard temp tables failed for %s: %w", ss.Target, err))
@@ -1182,6 +1300,7 @@ func (sc *ScatterConn) CopyOutInitiate(
 	// begin is the deferred BEGIN a new reservation takes (takeDeferredBegin).
 	var begin string
 	ss := state.GetMatchingShardState(target)
+	endCancelRoute := sc.routeCancel(ctx, conn, ss)
 	if ss != nil && ss.ReservedState.GetReservedConnectionId() != 0 {
 		execOptions.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
 		// COPY reaching an already-reserved connection never promotes it (no
@@ -1210,6 +1329,7 @@ func (sc *ScatterConn) CopyOutInitiate(
 
 	format, columnFormats, notices, reservedState, err := sc.gateway.CopyOutReady(ctx, target, queryStr, execOptions, reservationOpts)
 	if err != nil {
+		endCancelRoute()
 		giveBackDeferredBegin(state, begin, reservedState)
 		// Surface the PG error un-wrapped — see the comment on CopyInitiate
 		// below for the rationale.
@@ -1217,6 +1337,10 @@ func (sc *ScatterConn) CopyOutInitiate(
 	}
 
 	sc.applyReservedState(conn, state, target, reservedState)
+	// The COPY is now running on a reserved connection that this request may
+	// just have created, and CopyOutStream is about to read from it: a cancel
+	// that arrives in between goes to that connection.
+	sc.routeCancel(ctx, conn, state.GetMatchingShardState(target))
 	return format, columnFormats, notices, nil
 }
 
@@ -1249,6 +1373,7 @@ func (sc *ScatterConn) CopyOutStream(
 	}
 
 	ss := state.GetMatchingShardState(target)
+	defer sc.routeCancel(ctx, conn, ss)()
 	if ss == nil || ss.ReservedState.GetReservedConnectionId() == 0 {
 		return nil, errors.New("no active COPY connection")
 	}
@@ -1353,6 +1478,7 @@ func (sc *ScatterConn) CopyInitiate(
 	// begin is the deferred BEGIN a new reservation takes (takeDeferredBegin).
 	var begin string
 	ss := state.GetMatchingShardState(target)
+	endCancelRoute := sc.routeCancel(ctx, conn, ss)
 	if ss != nil && ss.ReservedState.GetReservedConnectionId() != 0 {
 		execOptions.ReservedConnectionId = ss.ReservedState.GetReservedConnectionId()
 		// COPY reaching an already-reserved connection never promotes it (no
@@ -1383,6 +1509,7 @@ func (sc *ScatterConn) CopyInitiate(
 	// Call CopyReady on gateway to initiate the COPY and get format info
 	format, columnFormats, reservedState, err := sc.gateway.CopyReady(ctx, target, queryStr, execOptions, reservationOpts)
 	if err != nil {
+		endCancelRoute()
 		giveBackDeferredBegin(state, begin, reservedState)
 		// When init fails, the multipooler may still have a live reserved
 		// connection (e.g., it was already held for a transaction or temp
@@ -1401,6 +1528,12 @@ func (sc *ScatterConn) CopyInitiate(
 
 	// Use authoritative state from multipooler (reasons already include copy + transaction if applicable)
 	sc.applyReservedState(conn, state, target, reservedState)
+	// The COPY now waits for the client's data on a reserved connection that
+	// this request may just have created: a cancel that arrives before the
+	// first CopyData goes to that connection, where PostgreSQL treats it as it
+	// treats a cancel during its own COPY FROM STDIN. The route stays until
+	// CopyFinalize or CopyAbort ends the COPY.
+	sc.routeCancel(ctx, conn, state.GetMatchingShardState(target))
 
 	sc.logger.DebugContext(ctx, "COPY initiated successfully",
 		"reserved_conn_id", reservedState.GetReservedConnectionId(),
@@ -1490,6 +1623,7 @@ func (sc *ScatterConn) CopyFinalize(
 
 	// Get the reserved connection ID from shard state
 	ss := state.GetMatchingShardState(target)
+	defer sc.routeCancel(ctx, conn, ss)()
 	if ss == nil || ss.ReservedState.GetReservedConnectionId() == 0 {
 		return errors.New("no active COPY connection")
 	}
@@ -1563,6 +1697,7 @@ func (sc *ScatterConn) CopyAbort(
 
 	// Get the reserved connection ID from shard state
 	ss := state.GetMatchingShardState(target)
+	defer sc.routeCancel(ctx, conn, ss)()
 	if ss == nil || ss.ReservedState.GetReservedConnectionId() == 0 {
 		// Already cleaned up
 		sc.logger.DebugContext(ctx, "COPY already cleaned up")

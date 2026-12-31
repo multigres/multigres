@@ -790,6 +790,47 @@ func TestManager_GetReservedConn_NotOpened(t *testing.T) {
 	done()
 }
 
+// TestManager_CancelReservedConn: the cancel reaches the reserved connection of
+// the user that owns it, and finds nothing under any other name.
+func TestManager_CancelReservedConn(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+	const cancelPattern = `SELECT pg_cancel_backend\(\d+\)`
+	server.AddQueryPattern(cancelPattern, fakepgserver.MakeResult([]string{"pg_cancel_backend"}, [][]any{{"t"}}))
+
+	ctx := context.Background()
+
+	// A manager that was not opened has no pools to look in.
+	signaled, err := NewConfig(viperutil.NewRegistry()).NewManager(slog.Default()).CancelReservedConn(ctx, 1, "testuser")
+	require.NoError(t, err)
+	assert.False(t, signaled)
+
+	manager := newTestManager(t, server)
+	defer manager.Close()
+
+	conn, _, err := manager.NewReservedConn(ctx, nil, "testuser", nil, nil)
+	require.NoError(t, err)
+	defer conn.Release(reserved.ReleaseCommit, nil)
+
+	// Another user's pool does not hold the connection, and a user without a
+	// pool holds none.
+	_, _, err = manager.NewReservedConn(ctx, nil, "otheruser", nil, nil)
+	require.NoError(t, err)
+	for _, user := range []string{"otheruser", "unknownuser"} {
+		signaled, err = manager.CancelReservedConn(ctx, conn.ConnID(), user)
+		require.NoError(t, err)
+		assert.False(t, signaled, "user %s", user)
+	}
+	assert.Zero(t, server.GetPatternCalledNum(cancelPattern))
+
+	signaled, err = manager.CancelReservedConn(ctx, conn.ConnID(), "testuser")
+	require.NoError(t, err)
+	assert.True(t, signaled)
+	assert.Equal(t, 1, server.GetPatternCalledNum(cancelPattern))
+	assert.False(t, conn.IsReleased(), "the cancel leaves the connection reserved")
+}
+
 func TestManager_Stats(t *testing.T) {
 	server := fakepgserver.New(t)
 	defer server.Close()

@@ -214,6 +214,10 @@ func (m *mockCopyQueryService) ReleaseReservedConnection(context.Context, *query
 	return nil, nil
 }
 
+func (m *mockCopyQueryService) CancelReservedConnection(context.Context, *query.Target, *query.ExecuteOptions) (bool, error) {
+	return false, nil
+}
+
 func (m *mockCopyQueryService) StreamReplication(context.Context, *multipoolerpb.StreamReplicationInit) (queryservice.ReplicationStream, error) {
 	return nil, nil
 }

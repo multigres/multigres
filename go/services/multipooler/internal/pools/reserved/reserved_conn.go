@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,18 +93,25 @@ type Conn struct {
 	// released indicates whether this connection has been released.
 	released atomic.Bool
 
+	// cancels counts the cancels in flight for this connection's backend (see
+	// Pool.CancelRunning). The pool waits for them before it gives the backend
+	// back, so a cancel never reaches a backend that another session has.
+	cancels sync.WaitGroup
+
 	// closeOnRelease marks this backend as no longer safe to hand to another
 	// logical session: at release it is closed rather than recycled into the
 	// pool. It is one-way — nothing clears it — because the conditions that
 	// set it are ones no cleanup statement can reliably undo.
 	//
-	// Temporary-object access is currently the only thing that sets it (via
-	// MarkTempTainted), and it is set only after a temp-reason statement
-	// SUCCEEDS: a rejected statement leaves no temp objects behind (an aborted
-	// creating transaction rolls back even the namespace instantiation), so it
-	// must not cost the backend its life. That case is also why the flag is
-	// one-way — DISCARD TEMP drops the objects but cannot unfreeze
-	// temp_buffers. Other reasons to retire a backend can set it the same way.
+	// Temporary-object access sets it (via MarkTempTainted), and only after a
+	// temp-reason statement SUCCEEDS: a rejected statement leaves no temp
+	// objects behind (an aborted creating transaction rolls back even the
+	// namespace instantiation), so it must not cost the backend its life. That
+	// case is also why the flag is one-way — DISCARD TEMP drops the objects
+	// but cannot unfreeze temp_buffers. An unsafe connection sets it
+	// (AddReservationReason), and so does a cancel whose delivery is not known
+	// (Pool.CancelRunning). Other reasons to retire a backend can set it the
+	// same way.
 	closeOnRelease atomic.Bool
 
 	// txnStartTime is when the current transaction began. Set by the begin
@@ -222,15 +230,30 @@ func IsRecoverableSQLError(err error) bool {
 	return errors.As(err, &diag) && !mterrors.IsConnectionDead(err)
 }
 
+// transactionEndedBy reports whether the COMMIT or ROLLBACK that failed with
+// err ended the transaction anyway. PostgreSQL says so itself, in the
+// transaction status that follows its error: idle when the command ran and
+// failed (a COMMIT that hits a deferred constraint rolls the transaction
+// back), a failed transaction block when the command never ran. The second
+// happens to a COMMIT or ROLLBACK that a cancel request reaches before
+// PostgreSQL starts it: the error is SQLSTATE 57014 and the transaction is
+// still open, waiting for a ROLLBACK. Only the first may drop the transaction
+// reason; the second leaves it for the caller, which must not let the backend
+// reach another session as it is.
+func (c *Conn) transactionEndedBy(err error) bool {
+	return IsRecoverableSQLError(err) && c.pooled.Conn.TxnStatus() == protocol.TxnStatusIdle
+}
+
 // markTransactionRolledBack applies the bookkeeping PostgreSQL's ROLLBACK
 // semantics guarantee: the transaction reservation reason no longer applies.
 // Session-state reversion needs no pooler-side action — the gateway's savepoint
 // frames revert its authoritative map, which is re-stamped onto the connection
 // at release. Used both by RollbackResult's success path and by the
 // confirmed-clean failure paths of CommitResult/CommitAndChainResult/
-// RollbackResult/RollbackAndChainResult, where PostgreSQL treats the failure
-// (e.g. a COMMIT that hits a deferred constraint, or a ROLLBACK that itself
-// errors cleanly) exactly like a successful ROLLBACK.
+// RollbackResult/RollbackAndChainResult (see transactionEndedBy), where
+// PostgreSQL treats the failure (e.g. a COMMIT that hits a deferred
+// constraint, or a ROLLBACK that itself errors cleanly) exactly like a
+// successful ROLLBACK.
 func (c *Conn) markTransactionRolledBack(ctx context.Context) {
 	c.recordTxnOutcome(ctx, txnOutcomeRollback)
 	c.RemoveReservationReason(protoutil.ReasonTransaction)
@@ -254,7 +277,7 @@ func (c *Conn) CommitResult(ctx context.Context) (*sqltypes.Result, error) {
 
 	results, err := c.pooled.Conn.Query(ctx, "COMMIT")
 	if err != nil {
-		if IsRecoverableSQLError(err) {
+		if c.transactionEndedBy(err) {
 			// PostgreSQL treats a COMMIT that fails on a deferred constraint
 			// check exactly like ROLLBACK: the transaction is cleanly rolled
 			// back and the session returns to idle on a still-healthy
@@ -290,7 +313,7 @@ func (c *Conn) CommitAndChainResult(ctx context.Context) (*sqltypes.Result, erro
 
 	results, err := c.pooled.Conn.Query(ctx, "COMMIT AND CHAIN")
 	if err != nil {
-		if IsRecoverableSQLError(err) {
+		if c.transactionEndedBy(err) {
 			// A COMMIT AND CHAIN that fails on a deferred constraint check
 			// behaves like plain ROLLBACK — PostgreSQL does not start the
 			// chained transaction when the commit itself fails. Mirror
@@ -323,7 +346,7 @@ func (c *Conn) RollbackResult(ctx context.Context) (*sqltypes.Result, error) {
 
 	results, err := c.pooled.Conn.Query(ctx, "ROLLBACK")
 	if err != nil {
-		if IsRecoverableSQLError(err) {
+		if c.transactionEndedBy(err) {
 			// A clean SQL-level error on ROLLBACK still leaves PostgreSQL
 			// having processed the command and reached idle — mirror the
 			// same bookkeeping as the success path below so the reservation
@@ -370,7 +393,7 @@ func (c *Conn) RollbackAndChainResult(ctx context.Context) (*sqltypes.Result, er
 
 	results, err := c.pooled.Conn.Query(ctx, "ROLLBACK AND CHAIN")
 	if err != nil {
-		if IsRecoverableSQLError(err) {
+		if c.transactionEndedBy(err) {
 			// A ROLLBACK AND CHAIN that fails cleanly behaves like plain
 			// ROLLBACK — PostgreSQL does not start the chained transaction
 			// when the rollback itself fails. Mirror RollbackResult's

@@ -39,6 +39,9 @@ type pipelineMockExecutor struct {
 	mockExecutor
 	executed []string
 	failSQL  map[string]error
+	// streamCtxErrs is the state of the context each StreamExecute call
+	// arrived with.
+	streamCtxErrs []error
 }
 
 func (m *pipelineMockExecutor) record(conn *server.Conn, sql string) error {
@@ -57,6 +60,7 @@ func (m *pipelineMockExecutor) record(conn *server.Conn, sql string) error {
 }
 
 func (m *pipelineMockExecutor) StreamExecute(ctx context.Context, conn *server.Conn, state *MultigatewayConnectionState, queryStr string, astStmt ast.Stmt, callback func(ctx context.Context, result *sqltypes.Result) error) (*ExecuteResult, error) {
+	m.streamCtxErrs = append(m.streamCtxErrs, ctx.Err())
 	if err := m.record(conn, queryStr); err != nil {
 		return &ExecuteResult{}, err
 	}
@@ -183,6 +187,31 @@ func TestPipelineImplicitTxn_ExecuteErrorRollsBack(t *testing.T) {
 	executed := len(executor.executed)
 	require.NoError(t, h.HandleSync(context.Background(), conn))
 	assert.Len(t, executor.executed, executed, "Sync after the rollback must be a no-op")
+}
+
+// A cancel request between two pipelined statements ends the context of the
+// batch. The statement that finds it ended fails, and the ROLLBACK of the
+// implicit transaction must still reach the pooler, on a context of its own.
+func TestPipelineImplicitTxn_CancelBetweenStatementsStillRollsBack(t *testing.T) {
+	h, executor, conn := newPipelineTest(t)
+	prepare(t, h, conn, "p1", "INSERT INTO t VALUES (1)")
+	prepare(t, h, conn, "p2", "INSERT INTO t VALUES (2)")
+	executor.failSQL[renderedSQL(t, h, conn, "INSERT INTO t VALUES (2)")] = context.Canceled
+
+	_, err := execPortal(t, h, conn, "p1", true)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the cancel request landed after the first statement returned
+	conn.SetPipelineContinuesForTest(true)
+	defer conn.SetPipelineContinuesForTest(false)
+	err = h.HandleExecute(ctx, conn, "p2", 0, false, func(context.Context, *sqltypes.Result) error { return nil })
+	require.ErrorIs(t, err, context.Canceled, "the client gets the cancellation")
+
+	require.Equal(t, "ROLLBACK", executor.executed[len(executor.executed)-1])
+	require.NoError(t, executor.streamCtxErrs[len(executor.streamCtxErrs)-1],
+		"the ROLLBACK must run on a context the cancel did not end")
+	assert.Equal(t, protocol.TxnStatusIdle, conn.TxnStatus())
 }
 
 // TestPipelineImplicitTxn_SyncRollsBackAfterBatchError: Parse/Bind errors

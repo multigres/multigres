@@ -681,9 +681,10 @@ func (s *poolerService) ConcludeTransaction(ctx context.Context, req *multipoole
 	executor := s.pooler.QueryService()
 
 	// Conclude the transaction. Forward the per-txn portal-release diff so the
-	// executor can drop exactly the cursor pins PG closed for this ROLLBACK
-	// (or fall back to ReleaseAllPortals when release_all_portals is true,
-	// e.g. for older gateways that don't compute the diff).
+	// executor can drop exactly the cursor pins PG closed for this ROLLBACK,
+	// or for a COMMIT that ended as one (or fall back to ReleaseAllPortals
+	// when release_all_portals is true on a ROLLBACK, e.g. for older gateways
+	// that don't compute the diff).
 	var rollbackSessionSettings map[string]string
 	if snap := req.GetRollbackSessionSettings(); snap != nil {
 		rollbackSessionSettings = snap.GetVars()
@@ -759,6 +760,19 @@ func (s *poolerService) ReleaseReservedConnection(ctx context.Context, req *mult
 	}
 
 	return &multipoolerpb.ReleaseReservedConnectionResponse{ReservedState: reservedState}, nil
+}
+
+// CancelReservedConnection cancels whatever is running on a reserved connection.
+func (s *poolerService) CancelReservedConnection(ctx context.Context, req *multipoolerpb.CancelReservedConnectionRequest) (*multipoolerpb.CancelReservedConnectionResponse, error) {
+	callerid.AnnotateSpan(ctx, req.GetCallerId())
+
+	// The pooler's query service admits it as an existing reservation.
+	signaled, err := s.pooler.QueryService().CancelReservedConnection(ctx, req.Target, req.Options)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+
+	return &multipoolerpb.CancelReservedConnectionResponse{Signaled: signaled}, nil
 }
 
 // StreamPoolerHealth streams health updates to the client.

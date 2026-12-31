@@ -16,6 +16,7 @@ package handler
 
 import (
 	"context"
+	"time"
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
@@ -49,6 +50,23 @@ func implicitConclusionWarning() *sqltypes.Result {
 	return &sqltypes.Result{Notices: []*mterrors.PgDiagnostic{
 		mterrors.NewPgNotice("WARNING", mterrors.PgSSNoActiveTransaction, "there is no transaction in progress", ""),
 	}}
+}
+
+// implicitRollbackTimeout bounds the ROLLBACK the gateway sends on its own to
+// end an implicit transaction that failed.
+const implicitRollbackTimeout = 5 * time.Second
+
+// implicitRollbackCtx returns the context for the ROLLBACK the gateway sends on
+// its own to end an implicit transaction. It keeps what ctx carries (the caller
+// identity, the logging task, the trace) and not its cancellation: the
+// statement that failed may have failed because a cancel request, or the
+// client going away, ended ctx, and a ROLLBACK sent with an ended context
+// never reaches the multipooler. The gateway would then forget the reserved
+// backend while its transaction is still open, holding its locks until the
+// multipooler reaps it for inactivity. The ROLLBACK is the gateway's own
+// cleanup, not something the client can cancel, so it gets its own bound.
+func implicitRollbackCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), implicitRollbackTimeout)
 }
 
 // executeWithImplicitTransaction handles multi-statement batches by:
@@ -123,7 +141,11 @@ func (h *MultigatewayHandler) executeWithImplicitTransaction(
 	}
 
 	rollbackImplicit := func() {
-		_ = silentExecute(ast.NewRollbackStmt())
+		rollbackStmt := ast.NewRollbackStmt()
+		rollbackCtx, cancel := implicitRollbackCtx(ctx)
+		defer cancel()
+		_, _ = h.executor.StreamExecute(rollbackCtx, conn, state, rollbackStmt.SqlString(), rollbackStmt,
+			func(context.Context, *sqltypes.Result) error { return nil })
 		conn.SetTxnStatus(protocol.TxnStatusIdle)
 		state.PendingBeginQuery = ""
 		state.ActiveTransactionBeginQuery = ""

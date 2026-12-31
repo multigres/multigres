@@ -114,6 +114,16 @@ type mockGateway struct {
 
 	// DiscardTempTables tracking
 	discardTempTablesErr error
+
+	// CancelReservedConnection tracking
+	cancelReservedConnectionCalls    []*querypb.ExecuteOptions
+	cancelReservedConnectionTargets  []*querypb.Target
+	cancelReservedConnectionSignaled bool
+	cancelReservedConnectionErr      error
+
+	// duringConcludeTransaction, when set, runs while ConcludeTransaction is
+	// in flight.
+	duringConcludeTransaction func()
 }
 
 // StreamExecute implements queryservice.QueryService.
@@ -205,9 +215,18 @@ func (m *mockGateway) ReleaseReservedConnection(_ context.Context, _ *querypb.Ta
 	return m.releaseReservedConnectionReturnState, m.releaseReservedConnectionErr
 }
 
+func (m *mockGateway) CancelReservedConnection(_ context.Context, target *querypb.Target, options *querypb.ExecuteOptions) (bool, error) {
+	m.cancelReservedConnectionTargets = append(m.cancelReservedConnectionTargets, target)
+	m.cancelReservedConnectionCalls = append(m.cancelReservedConnectionCalls, options)
+	return m.cancelReservedConnectionSignaled, m.cancelReservedConnectionErr
+}
+
 func (m *mockGateway) ConcludeTransaction(_ context.Context, _ *querypb.Target, _ *querypb.ExecuteOptions, _ multipoolerpb.TransactionConclusion, _ []string, _ bool, _ bool, rollbackSessionSettings map[string]string) (*sqltypes.Result, *querypb.ReservedState, error) {
 	m.concludeRollbackSessionSettings = rollbackSessionSettings
 	m.concludeRollbackSessionSettingsSet = true
+	if m.duringConcludeTransaction != nil {
+		m.duringConcludeTransaction()
+	}
 	return m.concludeTransactionResult, m.concludeTransactionReturnState, m.concludeTransactionErr
 }
 

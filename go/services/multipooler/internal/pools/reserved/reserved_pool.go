@@ -24,8 +24,10 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connstate"
+	"github.com/multigres/multigres/go/services/multipooler/internal/pools/admin"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/connpool"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/regular"
 	"github.com/multigres/multigres/go/tools/telemetry"
@@ -429,6 +431,43 @@ func (p *Pool) endUse(rc *Conn) {
 	}
 }
 
+// CancelRunning asks PostgreSQL to cancel whatever is running on the reserved
+// connection connID, and leaves the connection reserved. It reports whether
+// the pool holds the connection and PostgreSQL accepted the signal.
+//
+// It neither marks the connection in use nor waits for the operation running
+// on it: that operation is what the cancel interrupts, and it ends with
+// PostgreSQL's own error. A backend that is running nothing ignores the
+// signal, as it ignores a cancel request sent to PostgreSQL directly.
+//
+// The signal names a backend process, and a released backend goes to another
+// session. So the cancel is counted on the connection while the connection is
+// still in the active map, and release waits for that count before the backend
+// goes back to the regular pool: once another session can have the backend, no
+// cancel for this reservation is still on its way to it. A cancel that fails
+// may still be on its way (PostgreSQL can run a query whose answer was not
+// waited for), so it marks the backend to be closed at release instead of
+// reused. p.mu is not held across the round trip to PostgreSQL.
+func (p *Pool) CancelRunning(ctx context.Context, connID int64) (bool, error) {
+	p.mu.Lock()
+	rc, ok := p.active[connID]
+	if !ok {
+		p.mu.Unlock()
+		return false, nil
+	}
+	rc.cancels.Add(1)
+	p.mu.Unlock()
+	defer rc.cancels.Done()
+
+	ctx, cancel := context.WithTimeout(ctx, admin.DefaultCancelTimeout)
+	defer cancel()
+	signaled, err := rc.pooled.Conn.CancelBackend(ctx)
+	if err != nil {
+		rc.closeOnRelease.Store(true)
+	}
+	return signaled, err
+}
+
 // KillConnection kills a reserved connection by ID, whether or not an
 // operation is running on it.
 func (p *Pool) KillConnection(ctx context.Context, connID int64) error {
@@ -482,6 +521,11 @@ func (p *Pool) release(rc *Conn, reason ReleaseReason, gatewaySessionSettings ma
 	delete(p.active, rc.ConnID())
 	p.mu.Unlock()
 
+	// No new cancel can find the connection now. Wait for those already on
+	// their way to PostgreSQL (see CancelRunning) before anything else runs on
+	// the backend: the cleanups below, and then another session.
+	rc.cancels.Wait()
+
 	p.releaseCount.Add(1)
 
 	// A connection still flagged in-transaction here was never concluded by a
@@ -516,6 +560,17 @@ func (p *Pool) release(rc *Conn, reason ReleaseReason, gatewaySessionSettings ma
 	if reason.preventsReuse() || rc.closeOnRelease.Load() {
 		rc.pooled.Taint()
 	} else if !p.runReleaseCleanups(rc, reason, cleanups) {
+		rc.pooled.Taint()
+	} else if status := rc.pooled.Conn.TxnStatus(); status != protocol.TxnStatusIdle {
+		// Every clean release follows a transaction that ended, so the backend
+		// reports idle. One that does not is still inside a transaction,
+		// whatever the caller concluded from the reply it got (an error on
+		// COMMIT is not proof that the transaction is over): close it, so the
+		// next session does not start inside that transaction.
+		p.logger.Warn("reserved connection released inside a transaction; closing the backend",
+			"conn_id", rc.ConnID(),
+			"reason", reason.String(),
+			"txn_status", string(status))
 		rc.pooled.Taint()
 	} else if p.config.SettingsCache == nil {
 		// A clean release REQUIRES the relabel below: recycling with the stale

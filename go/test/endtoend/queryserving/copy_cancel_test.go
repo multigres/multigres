@@ -282,10 +282,8 @@ func runCopyFromStdinCancelCases(t *testing.T, ctx context.Context, connStr stri
 		name string
 		run  func(t *testing.T, conn, observer *pgx.Conn)
 	}{
-		// A statement timeout and not a cancel request: the multigateway stops
-		// tracking the backend of a transaction whose statement the client
-		// cancels, whatever the statement, so the ROLLBACK below would not
-		// reach it.
+		// The same wait, ended by the statement timeout. (A cancel request in
+		// a transaction is TestMultigateway_CancelKeepsTransaction's.)
 		{"statement timeout while the COPY waits for a lock, in a transaction", func(t *testing.T, conn, observer *pgx.Conn) {
 			unlock := lockTable(t, lockedInTxTable)
 			defer unlock()

@@ -908,6 +908,40 @@ func (g *grpcQueryService) ReleaseReservedConnection(
 	return resp.GetReservedState(), nil
 }
 
+// CancelReservedConnection asks the pooler to cancel whatever is running on a
+// reserved connection. See queryservice.QueryService.CancelReservedConnection.
+//
+// It always goes out as its own unary RPC and never on a reusable execute
+// stream: the session's stream is busy with the statement being cancelled, and
+// the cancel must not wait for it or share its fate.
+func (g *grpcQueryService) CancelReservedConnection(
+	ctx context.Context,
+	target *querypb.Target,
+	options *querypb.ExecuteOptions,
+) (bool, error) {
+	if options == nil || options.ReservedConnectionId == 0 {
+		return false, nil
+	}
+
+	req := &multipoolerservice.CancelReservedConnectionRequest{
+		Target:   target,
+		Options:  options,
+		CallerId: callerid.FromContext(ctx),
+	}
+
+	resp, err := g.client.CancelReservedConnection(ctx, req)
+	if err != nil {
+		return false, mterrors.Wrapf(mterrors.FromGRPC(err), "cancel reserved connection")
+	}
+
+	g.logger.DebugContext(ctx, "cancel sent to reserved connection",
+		"pooler_id", g.poolerID,
+		"reserved_conn_id", options.ReservedConnectionId,
+		"signaled", resp.GetSignaled())
+
+	return resp.GetSignaled(), nil
+}
+
 // StreamReplication opens a bidi replication tunnel to the multipooler, sends
 // the Init message, and waits for the backend to be opened. On the first
 // server message it either returns the live stream (Ready) for the caller to

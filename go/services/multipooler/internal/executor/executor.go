@@ -1397,11 +1397,44 @@ func (e *Executor) reservedConnError(rc reservedConnAPI, wrap string, err error)
 // still holds the connection — and never taint a connection we've confirmed
 // is fine — otherwise return the authoritative surviving state so the
 // caller can propagate it.
-func (e *Executor) concludeTransactionError(reservedConn *reserved.Conn, releaseReason reserved.ReleaseReason, options *query.ExecuteOptions, rollbackSessionSettings map[string]string, err error) (*query.ReservedState, error) {
+//
+// One clean error leaves the transaction open instead: a cancel request that
+// reaches the backend after it has read the COMMIT or ROLLBACK and before it
+// starts the command makes PostgreSQL answer SQLSTATE 57014 and report a
+// failed transaction block, as it would for any other statement. The gateway
+// reports a failed conclusion to the client as a transaction that is over, so
+// the pooler makes that true with a ROLLBACK of its own, the only thing
+// PostgreSQL accepts in that state, and carries on as for a COMMIT that
+// rolled back. If the backend is still not idle after it, it is closed: it
+// must not reach another session inside a transaction.
+//
+// Whichever way the transaction came to be rolled back, the rollback closed
+// the WITH HOLD cursors declared in it, exactly as a ROLLBACK that succeeded
+// would have. Their pins are dropped here for the same reason they are
+// dropped there: a pin left on a closed cursor keeps the backend reserved for
+// nothing, and when that reservation times out the gateway ends the client's
+// session for losing a cursor that no longer exists.
+//
+// A DISCARD TEMP that ran in the transaction is not settled here, unlike
+// after a ROLLBACK that succeeded. The gateway cannot yet tell a backend the
+// pooler gave up on purpose from one that was lost, so releasing a backend
+// whose reservation held the temp table reason would end the client's
+// session. The reason stays until the session's next transaction ends.
+func (e *Executor) concludeTransactionError(ctx context.Context, reservedConn *reserved.Conn, releaseReason reserved.ReleaseReason, options *query.ExecuteOptions, rollbackSessionSettings map[string]string, releasePortalNames []string, releaseAllPortals bool, err error) (*query.ReservedState, error) {
 	if !reserved.IsRecoverableSQLError(err) {
 		reservedConn.Release(reserved.ReleaseError, nil)
 		return nil, err
 	}
+	if reservedConn.TxnStatus() != protocol.TxnStatusIdle {
+		_, rollbackErr := reservedConn.RollbackResult(ctx)
+		if rollbackErr != nil || reservedConn.TxnStatus() != protocol.TxnStatusIdle {
+			e.logger.WarnContext(ctx, "transaction still open after a failed conclusion and a ROLLBACK; closing the backend",
+				"reserved_conn_id", options.GetReservedConnectionId(), "rollback_error", rollbackErr)
+			reservedConn.Release(reserved.ReleaseError, nil)
+			return nil, err
+		}
+	}
+	releaseRolledBackPortals(reservedConn, releasePortalNames, releaseAllPortals)
 	if reservedConn.RemainingReasons() == 0 {
 		// A recoverable conclusion failure means PostgreSQL resolved the
 		// transaction as a rollback (a COMMIT that fails cleanly — e.g. a
@@ -1411,7 +1444,7 @@ func (e *Executor) concludeTransactionError(reservedConn *reserved.Conn, release
 		// is an invariant violation (the gateway always sends it), so fail
 		// closed and replace the connection.
 		if rollbackSessionSettings == nil {
-			e.logger.Error("conclude missing rollback_session_settings on a rollback outcome; tainting the backend")
+			e.logger.ErrorContext(ctx, "conclude missing rollback_session_settings on a rollback outcome; tainting the backend")
 			reservedConn.Release(reserved.ReleaseError, nil)
 			return nil, err
 		}
@@ -2344,7 +2377,11 @@ func (e *Executor) ConcludeTransaction(
 			result, err = reservedConn.CommitResult(ctx)
 		}
 		if err != nil {
-			state, rerr := e.concludeTransactionError(reservedConn, releaseReason, options, rollbackSessionSettings, err)
+			// A COMMIT that ended as a rollback closed the cursors the gateway
+			// named. "Release every pin" is a ROLLBACK option and is not applied
+			// here: it would also drop the pins of cursors that are older than
+			// the transaction and still open.
+			state, rerr := e.concludeTransactionError(ctx, reservedConn, releaseReason, options, rollbackSessionSettings, releasePortalNames, false, err)
 			return nil, state, rerr
 		}
 	case multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK:
@@ -2357,23 +2394,10 @@ func (e *Executor) ConcludeTransaction(
 			result, err = reservedConn.RollbackResult(ctx)
 		}
 		if err != nil {
-			state, rerr := e.concludeTransactionError(reservedConn, releaseReason, options, rollbackSessionSettings, err)
+			state, rerr := e.concludeTransactionError(ctx, reservedConn, releaseReason, options, rollbackSessionSettings, releasePortalNames, releaseAllPortals, err)
 			return nil, state, rerr
 		}
-		// PostgreSQL closes the cursors created inside this transaction
-		// block at ROLLBACK; cursors declared outside the block (under
-		// autocommit, before BEGIN) survive. Honor the caller's diff so
-		// the multipooler pin set tracks PG exactly. When the diff isn't
-		// supplied (releaseAllPortals==true), fall back to the historical
-		// "drop every pin" behavior — back-compat for callers that
-		// haven't been updated yet.
-		if releaseAllPortals {
-			reservedConn.ReleaseAllPortals()
-		} else {
-			for _, name := range releasePortalNames {
-				reservedConn.ReleasePortal(name)
-			}
-		}
+		releaseRolledBackPortals(reservedConn, releasePortalNames, releaseAllPortals)
 	default:
 		return nil, nil, fmt.Errorf("invalid transaction conclusion: %v", conclusion)
 	}
@@ -2428,6 +2452,22 @@ func (e *Executor) ConcludeTransaction(
 		"remaining_reasons", protoutil.ReasonsString(remainingReasons))
 
 	return result, e.buildReservedState(reservedConn), nil
+}
+
+// releaseRolledBackPortals drops the pins of the cursors a rollback closed.
+// PostgreSQL closes the cursors declared inside the transaction block and
+// keeps those declared before it (under autocommit, WITH HOLD), so the gateway
+// names the ones to drop and the pin set tracks PostgreSQL exactly. all drops
+// every pin instead: the behaviour from before the gateway sent names, kept for
+// a ROLLBACK from a caller that does not.
+func releaseRolledBackPortals(reservedConn *reserved.Conn, names []string, all bool) {
+	if all {
+		reservedConn.ReleaseAllPortals()
+		return
+	}
+	for _, name := range names {
+		reservedConn.ReleasePortal(name)
+	}
 }
 
 // settleTempTableReason checks, after a transaction in which DISCARD TEMP ran
@@ -2528,6 +2568,35 @@ func (e *Executor) DiscardTempTables(
 		"remaining_reasons", protoutil.ReasonsString(remainingReasons))
 
 	return result, e.buildReservedState(reservedConn), nil
+}
+
+// CancelReservedConnection asks PostgreSQL to cancel whatever is running on a
+// reserved connection, and leaves the connection reserved. It does not look
+// the connection up as an operation would: the operation running the
+// statement holds it, and ends with PostgreSQL's own error.
+//
+// It reports whether the cancel was sent. False with no error means the user
+// has no such reserved connection (released, killed or timed out), or
+// PostgreSQL no longer has its backend: there is nothing on it to cancel.
+func (e *Executor) CancelReservedConnection(
+	ctx context.Context,
+	target *query.Target,
+	options *query.ExecuteOptions,
+) (bool, error) {
+	if options == nil || options.ReservedConnectionId == 0 {
+		return false, nil // Names no connection
+	}
+
+	user := e.getUserFromOptions(options)
+	signaled, err := e.poolManager.CancelReservedConn(ctx, int64(options.ReservedConnectionId), user)
+	if err != nil {
+		return false, mterrors.Wrapf(err, "cancelling reserved connection %d", options.ReservedConnectionId)
+	}
+	e.logger.DebugContext(ctx, "cancel sent to reserved connection",
+		"user", user,
+		"reserved_conn_id", options.ReservedConnectionId,
+		"signaled", signaled)
+	return signaled, nil
 }
 
 // ReleaseReservedConnection releases a reserved connection. Handles

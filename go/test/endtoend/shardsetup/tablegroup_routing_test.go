@@ -288,6 +288,63 @@ func TestGatewayRoutesStatementsBetweenTablegroups(t *testing.T) {
 		assert.Equal(t, "default", servedBy(t, conn, "SELECT served_by FROM tgroute_unplaced WHERE id = 1"))
 	})
 
+	// A session can hold a backend on one tablegroup (here for a temporary
+	// table, which lives on default) while it runs a statement on another. A
+	// cancel request is for the statement that is running: it must stop that
+	// statement where it runs, and must not cost the session the backend it
+	// holds elsewhere.
+	t.Run("a cancel on one tablegroup keeps the session's backend on another", func(t *testing.T) {
+		conn := connect(t, pgx.QueryExecModeSimpleProtocol)
+		qctx := utils.WithTimeout(t, 60*time.Second)
+		_, err := conn.Exec(qctx, "CREATE TEMP TABLE tgroute_cancel_temp (id int)")
+		require.NoError(t, err)
+		_, err = conn.Exec(qctx, "INSERT INTO tgroute_cancel_temp VALUES (1)")
+		require.NoError(t, err)
+		var pinnedPid int
+		require.NoError(t, conn.QueryRow(qctx, "SELECT pg_backend_pid() FROM tgroute_cancel_temp").Scan(&pinnedPid))
+
+		// A statement that would run for a minute on the managed tablegroup.
+		const marker = "tgroute_cancel_blocked"
+		done := make(chan error, 1)
+		go func() {
+			_, err := conn.Exec(qctx, "SELECT pg_sleep(60) AS "+marker+" FROM tgroute_in_managed WHERE id = 1")
+			done <- err
+		}()
+		running := func() (n int) {
+			require.NoError(t, managedDB.QueryRowContext(qctx,
+				"SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND wait_event = 'PgSleep' AND position($1 in query) > 0",
+				marker).Scan(&n))
+			return n
+		}
+		if !assert.Eventually(t, func() bool { return running() == 1 }, utils.ScaleTimeout(15*time.Second), 100*time.Millisecond,
+			"the statement never ran on the managed tablegroup's shard") {
+			_ = conn.PgConn().Conn().Close()
+			<-done
+			t.FailNow()
+		}
+
+		require.NoError(t, conn.PgConn().CancelRequest(qctx))
+		select {
+		case err := <-done:
+			pgErr := requireSQLState(t, err, mterrors.PgSSQueryCanceled)
+			assert.Equal(t, "canceling statement due to user request", pgErr.Message)
+		case <-time.After(utils.ScaleTimeout(30 * time.Second)):
+			_ = conn.PgConn().Conn().Close()
+			<-done
+			t.Fatal("the cancelled statement never returned to the client")
+		}
+		assert.Eventually(t, func() bool { return running() == 0 }, utils.ScaleTimeout(15*time.Second), 100*time.Millisecond,
+			"the cancelled statement is still running on the managed tablegroup's shard")
+
+		// The temporary table is still there, on the backend that has it.
+		var rows, pid int
+		require.NoError(t, conn.QueryRow(qctx, "SELECT count(*), pg_backend_pid() FROM tgroute_cancel_temp").Scan(&rows, &pid))
+		assert.Equal(t, 1, rows)
+		assert.Equal(t, pinnedPid, pid, "the session must keep its backend on default")
+		// And the session still reaches the managed tablegroup.
+		assert.Equal(t, "managed", servedBy(t, conn, "SELECT served_by FROM tgroute_in_managed WHERE id = 1"))
+	})
+
 	t.Run("COPY", func(t *testing.T) {
 		conn := connect(t, pgx.QueryExecModeSimpleProtocol)
 		qctx := utils.WithTimeout(t, 30*time.Second)

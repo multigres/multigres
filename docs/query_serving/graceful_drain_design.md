@@ -191,6 +191,7 @@ reservation — mirroring the executor's own reserve decision:
 | `ConcludeTransaction`       | always existing reserved                   |
 | `DiscardTempTables`         | always existing reserved                   |
 | `ReleaseReservedConnection` | always existing reserved                   |
+| `CancelReservedConnection`  | always existing reserved                   |
 | `GetAuthCredentials`        | treated as new reservation (buffered)      |
 | `StreamPoolerHealth`        | no gate (health streaming is independent)  |
 

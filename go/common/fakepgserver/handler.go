@@ -59,6 +59,9 @@ func (h *fakeHandler) IdleSessionTimeout(*server.Conn) time.Duration {
 // HandleQuery handles a simple query protocol message.
 func (h *fakeHandler) HandleQuery(ctx context.Context, conn *server.Conn, queryStr string, callback func(context.Context, *sqltypes.Result) error) error {
 	result, err := h.server.handleQuery(queryStr)
+	if status, ok := h.server.txnStatusAfterQuery(queryStr); ok {
+		conn.SetTxnStatus(status)
+	}
 	if err != nil {
 		if result != nil {
 			// AfterCallbackError: deliver the result first, then return the

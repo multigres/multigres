@@ -31,6 +31,7 @@ import (
 	"github.com/multigres/multigres/go/common/fakepgserver"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -218,6 +219,15 @@ type stubPoolManager struct {
 	settingsCache    *connstate.SettingsCache
 	adminConnFactory func(context.Context) (admin.PooledConn, error)
 	adminErr         error
+	cancelCalls      []cancelCall
+	cancelSignaled   bool
+	cancelErr        error
+}
+
+// cancelCall is one CancelReservedConn call a stubPoolManager received.
+type cancelCall struct {
+	connID int64
+	user   string
 }
 
 func (m *stubPoolManager) Open(context.Context, *connpoolmanager.ConnectionConfig) {}
@@ -280,6 +290,11 @@ func (m *stubPoolManager) NewLogicalReplicationConn(context.Context, string, []b
 // is the stub to use when a test is about in-use tracking.
 func (m *stubPoolManager) GetReservedConn(int64, string) (*reserved.Conn, func(), bool) {
 	return m.reservedConn, func() {}, m.reservedConnOK
+}
+
+func (m *stubPoolManager) CancelReservedConn(_ context.Context, connID int64, user string) (bool, error) {
+	m.cancelCalls = append(m.cancelCalls, cancelCall{connID: connID, user: user})
+	return m.cancelSignaled, m.cancelErr
 }
 
 func (m *stubPoolManager) AddAdmitted(bool)                           {}
@@ -1848,6 +1863,285 @@ func TestConcludeTransaction_CommitConnectionDeathReleases(t *testing.T) {
 	assert.True(t, rconn.IsReleased(), "a genuine connection failure must still destroy the reserved connection")
 }
 
+// newCancelledConcludeFixture returns a reserved connection inside a
+// transaction, on a fake server that answers rejected as PostgreSQL answers a
+// COMMIT or ROLLBACK that a cancel request reaches before the command starts:
+// SQLSTATE 57014, and the transaction block left open and failed. As in
+// PostgreSQL, BEGIN enters the block and a plain ROLLBACK leaves it, unless
+// ROLLBACK is the rejected command.
+func newCancelledConcludeFixture(t *testing.T, rejected string) (*fakepgserver.Server, *Executor, *reserved.Conn) {
+	t.Helper()
+	return newFailedConcludeFixture(t, rejected, mterrors.NewQueryCanceled(), protocol.TxnStatusFailed)
+}
+
+// newFailedConcludeFixture returns a reserved connection inside a transaction,
+// on a fake server that answers rejected with diag and reports after as the
+// transaction status that follows it: idle when PostgreSQL ran the command and
+// rolled the transaction back, failed when the command never ran. With no
+// rejected command every command succeeds.
+func newFailedConcludeFixture(t *testing.T, rejected string, diag *mterrors.PgDiagnostic, after protocol.TransactionStatus) (*fakepgserver.Server, *Executor, *reserved.Conn) {
+	t.Helper()
+	server := fakepgserver.New(t)
+	t.Cleanup(server.Close)
+	server.SetNeverFail(true)
+	server.SetTxnStatusAfterQuery("BEGIN", protocol.TxnStatusInBlock)
+	server.SetTxnStatusAfterQuery("ROLLBACK", protocol.TxnStatusIdle)
+	server.SetTxnStatusAfterQuery("COMMIT", protocol.TxnStatusIdle)
+	if rejected != "" {
+		server.AddRejectedQuery(rejected, diag)
+		server.SetTxnStatusAfterQuery(rejected, after)
+	}
+
+	pool := reserved.NewPool(context.Background(), &reserved.PoolConfig{
+		InactivityTimeout: 5 * time.Second,
+		SettingsCache:     connstate.NewSettingsCache(16),
+		RegularPoolConfig: &regular.PoolConfig{
+			ClientConfig:   server.ClientConfig(),
+			ConnPoolConfig: &connpool.Config{Capacity: 2, MaxIdleCount: 2},
+		},
+	})
+	t.Cleanup(pool.Close)
+
+	rconn, _, err := pool.NewConn(context.Background(), nil)
+	require.NoError(t, err)
+	require.NoError(t, rconn.Begin(context.Background()))
+
+	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true},
+		&clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}, false)
+	return server, e, rconn
+}
+
+// A COMMIT that a cancel request reaches before PostgreSQL starts it fails
+// with SQLSTATE 57014 and leaves the transaction open, failed. The gateway
+// tells the client that a failed COMMIT ended the transaction, so the pooler
+// ends it with a ROLLBACK before the backend goes anywhere: the client gets
+// the error, and the backend is idle when it is recycled, or when the session
+// keeps it for another reason.
+func TestConcludeTransaction_CancelledBeforeItRanIsRolledBack(t *testing.T) {
+	cases := map[string]struct {
+		conclusion multipoolerpb.TransactionConclusion
+		chain      bool
+		rejected   string
+	}{
+		"COMMIT":             {multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT, false, "COMMIT"},
+		"COMMIT AND CHAIN":   {multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT, true, "COMMIT AND CHAIN"},
+		"ROLLBACK AND CHAIN": {multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK, true, "ROLLBACK AND CHAIN"},
+	}
+	for name, tc := range cases {
+		for _, keptFor := range []string{"nothing else", "a temporary table"} {
+			t.Run(name+", reserved for "+keptFor, func(t *testing.T) {
+				server, e, rconn := newCancelledConcludeFixture(t, tc.rejected)
+				if keptFor == "a temporary table" {
+					rconn.AddReservationReason(protoutil.ReasonTempTable)
+				}
+
+				_, state, err := e.ConcludeTransaction(
+					context.Background(),
+					protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+					&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+					tc.conclusion, nil, false, tc.chain, map[string]string{},
+				)
+
+				require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "the client gets PostgreSQL's error, got %v", err)
+				assert.Equal(t, 1, server.GetQueryCalledNum("ROLLBACK"), "the pooler rolls the open transaction back")
+				assert.Equal(t, protocol.TxnStatusIdle, rconn.TxnStatus())
+				assert.False(t, rconn.Conn().IsClosed(), "the backend is healthy and idle again")
+				if keptFor == "nothing else" {
+					assert.Nil(t, state)
+					assert.True(t, rconn.IsReleased())
+					return
+				}
+				require.NotNil(t, state, "the temporary tables keep the reservation")
+				assert.Equal(t, protoutil.ReasonTempTable, state.GetReservationReasons(), "only the transaction reason is gone")
+				assert.False(t, rconn.IsReleased())
+			})
+		}
+	}
+}
+
+// A transaction that ends as a rollback closes the WITH HOLD cursors declared
+// in it, and a COMMIT can end that way: when it fails on a deferred constraint,
+// when a cancel request stops it while it stores a cursor's rows, and when a
+// cancel request reaches it before it starts. The gateway names those cursors
+// on every COMMIT, and the pooler drops their pins when the COMMIT ended as a
+// rollback. A pin left behind would keep the backend reserved for a cursor that
+// no longer exists, and would end the client's session once that reservation
+// timed out. A cursor declared before the transaction is still open and keeps
+// its pin.
+func TestConcludeTransaction_CommitEndedAsRollbackDropsItsCursorPins(t *testing.T) {
+	failures := map[string]func(t *testing.T) (*fakepgserver.Server, *Executor, *reserved.Conn){
+		"COMMIT fails and leaves the backend idle": func(t *testing.T) (*fakepgserver.Server, *Executor, *reserved.Conn) {
+			return newFailedConcludeFixture(t, "COMMIT", mterrors.NewQueryCanceled(), protocol.TxnStatusIdle)
+		},
+		"COMMIT is cancelled before it starts": func(t *testing.T) (*fakepgserver.Server, *Executor, *reserved.Conn) {
+			return newCancelledConcludeFixture(t, "COMMIT")
+		},
+	}
+	for name, fixture := range failures {
+		for _, older := range []bool{false, true} {
+			sub := name + ", no older cursor"
+			if older {
+				sub = name + ", with a cursor from before the transaction"
+			}
+			t.Run(sub, func(t *testing.T) {
+				_, e, rconn := fixture(t)
+				if older {
+					rconn.ReserveForPortal("before_txn")
+				}
+				rconn.ReserveForPortal("in_txn")
+
+				_, state, err := e.ConcludeTransaction(
+					context.Background(),
+					protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+					&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+					multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT,
+					[]string{"in_txn"}, false, false, map[string]string{},
+				)
+
+				require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "the client gets PostgreSQL's error, got %v", err)
+				assert.False(t, rconn.HasPortal("in_txn"), "the rollback closed the cursor, so its pin goes")
+				assert.False(t, rconn.Conn().IsClosed(), "the backend is healthy")
+				if !older {
+					assert.Nil(t, state, "nothing else holds the backend")
+					assert.True(t, rconn.IsReleased())
+					return
+				}
+				require.NotNil(t, state, "the older cursor is still open and keeps the reservation")
+				assert.Equal(t, protoutil.ReasonPortal, state.GetReservationReasons())
+				assert.True(t, rconn.HasPortal("before_txn"))
+				assert.False(t, rconn.IsReleased())
+			})
+		}
+	}
+}
+
+// A failed COMMIT honours only the cursor names. "Release every pin" is a
+// ROLLBACK option from before the gateway sent names; applied to a COMMIT it
+// would drop the pins of cursors that are older than the transaction and still
+// open.
+func TestConcludeTransaction_FailedCommitIgnoresReleaseAllPortals(t *testing.T) {
+	_, e, rconn := newFailedConcludeFixture(t, "COMMIT", mterrors.NewQueryCanceled(), protocol.TxnStatusIdle)
+	rconn.ReserveForPortal("before_txn")
+
+	_, state, err := e.ConcludeTransaction(
+		context.Background(),
+		protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+		&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+		multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT,
+		nil, true, false, map[string]string{},
+	)
+
+	require.Error(t, err)
+	require.NotNil(t, state)
+	assert.True(t, rconn.HasPortal("before_txn"))
+}
+
+// A ROLLBACK that ends the transaction only through the pooler's own ROLLBACK
+// closes the same cursors as one that ran the first time.
+func TestConcludeTransaction_RollbackCancelledBeforeItRanDropsItsCursorPins(t *testing.T) {
+	for name, all := range map[string]bool{"named cursors": false, "every cursor": true} {
+		t.Run(name, func(t *testing.T) {
+			_, e, rconn := newCancelledConcludeFixture(t, "ROLLBACK AND CHAIN")
+			rconn.ReserveForPortal("before_txn")
+			rconn.ReserveForPortal("in_txn")
+
+			_, state, err := e.ConcludeTransaction(
+				context.Background(),
+				protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+				&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+				multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK,
+				[]string{"in_txn"}, all, true, map[string]string{},
+			)
+
+			require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+			assert.False(t, rconn.HasPortal("in_txn"))
+			if all {
+				assert.Nil(t, state)
+				assert.True(t, rconn.IsReleased())
+				return
+			}
+			require.NotNil(t, state)
+			assert.True(t, rconn.HasPortal("before_txn"))
+		})
+	}
+}
+
+// A COMMIT that succeeds keeps every WITH HOLD cursor, so the names it carries
+// are not used.
+func TestConcludeTransaction_SuccessfulCommitKeepsItsCursorPins(t *testing.T) {
+	_, e, rconn := newFailedConcludeFixture(t, "", nil, protocol.TxnStatusIdle)
+	rconn.ReserveForPortal("in_txn")
+
+	_, state, err := e.ConcludeTransaction(
+		context.Background(),
+		protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+		&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+		multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT,
+		[]string{"in_txn"}, false, false, map[string]string{},
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, state, "the cursor outlives the transaction and keeps the backend")
+	assert.Equal(t, protoutil.ReasonPortal, state.GetReservationReasons())
+	assert.True(t, rconn.HasPortal("in_txn"))
+}
+
+// A DISCARD TEMP in a transaction leaves the temp table reason to be settled
+// when the outcome is known. A COMMIT that ends as a rollback does not settle
+// it: releasing the backend there would look to the gateway like losing a
+// reservation that held temporary tables, and it would end the session. The
+// reservation is kept and returned, and the reason is settled when the
+// session's next transaction ends.
+func TestConcludeTransaction_CommitEndedAsRollbackKeepsDiscardTempUnsettled(t *testing.T) {
+	server, e, rconn := newFailedConcludeFixture(t, "COMMIT", mterrors.NewQueryCanceled(), protocol.TxnStatusIdle)
+	rconn.AddReservationReason(protoutil.ReasonTempTable)
+	rconn.MarkTempDiscardedInTransaction()
+
+	_, state, err := e.ConcludeTransaction(
+		context.Background(),
+		protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+		&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+		multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT,
+		nil, false, false, map[string]string{},
+	)
+
+	require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+	assert.Equal(t, 0, server.GetQueryCalledNum(constants.TempObjectsProbeSQL))
+	require.NotNil(t, state, "the session keeps its backend")
+	assert.Equal(t, uint64(rconn.ConnID()), state.GetReservedConnectionId())
+	assert.Equal(t, protoutil.ReasonTempTable, state.GetReservationReasons())
+	assert.False(t, rconn.IsReleased())
+	assert.True(t, rconn.TakeTempDiscardedInTransaction(), "the next conclusion still has the DISCARD TEMP to settle")
+}
+
+// When the ROLLBACK itself is what the cancel reaches, the pooler's own
+// ROLLBACK is the same command again. If that one fails too, the backend is
+// still inside the transaction and is closed: it is never recycled to another
+// session, and never left reserved without the transaction reason.
+func TestConcludeTransaction_StillInTransactionAfterRollbackClosesTheBackend(t *testing.T) {
+	for _, keptFor := range []string{"nothing else", "a temporary table"} {
+		t.Run("reserved for "+keptFor, func(t *testing.T) {
+			server, e, rconn := newCancelledConcludeFixture(t, "ROLLBACK")
+			if keptFor == "a temporary table" {
+				rconn.AddReservationReason(protoutil.ReasonTempTable)
+			}
+
+			_, state, err := e.ConcludeTransaction(
+				context.Background(),
+				protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+				&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+				multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK, nil, false, false, map[string]string{},
+			)
+
+			require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+			assert.Equal(t, 2, server.GetQueryCalledNum("ROLLBACK"), "the client's ROLLBACK and the pooler's")
+			assert.Nil(t, state, "the session must not keep a backend that is inside a transaction it thinks is over")
+			assert.True(t, rconn.IsReleased())
+			assert.True(t, rconn.Conn().IsClosed(), "a backend inside a transaction must be closed, not recycled")
+		})
+	}
+}
+
 // TestConcludeTransaction_CommitFailsCleanlyReleasesWhenNoOtherReason verifies
 // that a COMMIT which fails with a clean SQL-level error still releases the
 // connection when no other reservation reason (e.g. temp table) remains —
@@ -2871,4 +3165,52 @@ func TestConcludeTransaction_WithoutDiscardTempDoesNotProbe(t *testing.T) {
 
 	assert.True(t, protoutil.HasTempTableReason(reservedState.GetReservationReasons()))
 	assert.Equal(t, 0, server.GetQueryCalledNum(constants.TempObjectsProbeSQL))
+}
+
+// CancelReservedConnection passes the reserved connection ID and its user to
+// the pool manager, and reports what the pool manager found.
+func TestCancelReservedConnection(t *testing.T) {
+	ctx := context.Background()
+	newExecutor := func(pm *stubPoolManager) *Executor {
+		return &Executor{
+			logger:      slog.Default(),
+			poolerID:    &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"},
+			poolManager: pm,
+		}
+	}
+
+	t.Run("names the connection and its user", func(t *testing.T) {
+		pm := &stubPoolManager{cancelSignaled: true}
+		signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, &query.ExecuteOptions{
+			ReservedConnectionId: 42,
+			User:                 "app",
+		})
+		require.NoError(t, err)
+		assert.True(t, signaled)
+		assert.Equal(t, []cancelCall{{connID: 42, user: "app"}}, pm.cancelCalls)
+	})
+
+	t.Run("reservation gone", func(t *testing.T) {
+		pm := &stubPoolManager{cancelSignaled: false}
+		signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, &query.ExecuteOptions{ReservedConnectionId: 42})
+		require.NoError(t, err, "a reservation that is gone is not an error")
+		assert.False(t, signaled)
+	})
+
+	t.Run("names no connection", func(t *testing.T) {
+		pm := &stubPoolManager{cancelSignaled: true}
+		for _, options := range []*query.ExecuteOptions{nil, {User: "app"}} {
+			signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, options)
+			require.NoError(t, err)
+			assert.False(t, signaled)
+		}
+		assert.Empty(t, pm.cancelCalls)
+	})
+
+	t.Run("cancel could not be sent", func(t *testing.T) {
+		pm := &stubPoolManager{cancelErr: errors.New("admin pool exhausted")}
+		signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, &query.ExecuteOptions{ReservedConnectionId: 42})
+		require.ErrorContains(t, err, "admin pool exhausted")
+		assert.False(t, signaled)
+	})
 }

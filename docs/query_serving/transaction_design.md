@@ -438,6 +438,32 @@ Multipooler → Multigateway:
 released. Non-zero means the connection is still reserved for the reasons in
 `reserved_state.reservation_reasons` (e.g., temp tables).
 
+`release_portal_names` lists the `WITH HOLD` cursors declared in the
+transaction, which PostgreSQL closes when the transaction is rolled back;
+cursors from before the transaction survive it and are not listed. The
+gateway sends the list on every `COMMIT` and `ROLLBACK`. The multipooler
+drops those pins after a `ROLLBACK`, and after a `COMMIT` that ended as a
+rollback: one that failed on a deferred constraint, or that a cancel request
+stopped (for example while PostgreSQL was storing the rows of an unread
+`WITH HOLD` cursor, which it does at `COMMIT`). A `COMMIT` that succeeds
+keeps every `WITH HOLD` cursor and ignores the list. `release_all_portals`
+applies to `ROLLBACK` only.
+
+A `DISCARD TEMP` that ran in the transaction is settled after a `COMMIT` or
+`ROLLBACK` that succeeds: the multipooler asks the backend whether temporary
+objects remain. After a `COMMIT` that ended as a rollback it is not settled,
+and the reservation keeps its temp table reason until the session's next
+transaction ends. This is a known gap: if the transaction also created those
+tables, the session holds a backend for temporary tables that no longer
+exist, and is ended if that backend is reaped for inactivity. Closing it
+needs the multipooler to tell the gateway that it released the backend on
+purpose.
+
+When a failed `COMMIT` returns no `reserved_state`, the gateway does not
+count the cursors declared in that transaction as lost session state (see
+[pooler_reserved_connection_lifecycle.md](pooler_reserved_connection_lifecycle.md)):
+the rollback closed them. A cursor from before the transaction still counts.
+
 ### ReleaseReservedConnection
 
 Forceful cleanup used during client disconnect (and by `DISCARD ALL`).
@@ -453,6 +479,16 @@ Cleanup steps:
 With `keep_sticky_reservations` (passed only by `DISCARD ALL`), a connection
 that still holds a sticky reason after cleanup stays reserved and its state is
 returned; client-disconnect cleanup always releases fully.
+
+### CancelReservedConnection
+
+Asks PostgreSQL to cancel whatever is running on a reserved connection
+(`pg_cancel_backend`) and leaves the connection reserved. The gateway sends it
+for a client's cancel request when the statement runs on a reserved connection;
+the statement's own request then returns PostgreSQL's `57014` error and the
+reservation state as usual, so the transaction is failed and not lost: the
+client can `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and carry on. See
+[Query Cancellation](query_cancellation_design.md#statements-on-a-reserved-connection).
 
 ## Aborted Transaction Handling
 

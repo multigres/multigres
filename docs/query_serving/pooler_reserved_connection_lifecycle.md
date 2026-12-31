@@ -49,7 +49,15 @@ these hold:
   - it was reserved with `ReasonUnsafeConnection` (marked when the reason is
     added, even if the statement fails);
 - a release cleanup hook fails (the backend-vpid row cleanup, when
-  `--backend-vpid-tracking-enabled` is set).
+  `--backend-vpid-tracking-enabled` is set);
+- PostgreSQL reports the backend inside a transaction (the status in its last
+  `ReadyForQuery`) on a release that would otherwise be clean. Every clean
+  release follows a transaction that ended, so this is a caller that took an
+  error for the end of a transaction. A `COMMIT` or `ROLLBACK` that fails does
+  not always end one: a cancel request that reaches it before PostgreSQL
+  starts the command fails it with `57014` and leaves the transaction open.
+  `ConcludeTransaction` rolls such a transaction back itself; this check keeps
+  the backend from another session if anything is left of it.
 
 Otherwise the release is **clean** (`ReleaseCommit`, `ReleaseRollback`,
 `ReleasePortalComplete`, `ReleaseAdvisoryUnlock`, `ReleaseUnreserved`,
@@ -93,10 +101,14 @@ did not ask to end it.
   fails. Logical-replication connections have no inactivity timeout.
 
   A running operation is bounded by what bounded it before: the gateway's
-  statement timeout and a cancel request from the client, which both cancel the
-  request and with it the statement on the backend, and a drain. That holds for
+  statement timeout, which cancels the request and with it the statement on the
+  backend, a cancel request from the client, and a drain. That holds for
   every step of a `COPY ... FROM STDIN` too (start, each chunk of data, finish,
-  abort): PostgreSQL stops the COPY wherever it is and rolls it back. A client
+  abort): PostgreSQL stops the COPY wherever it is and rolls it back. A cancel
+  request for a statement on a reserved connection does not cancel the request:
+  the gateway has the pooler signal the backend (`CancelReservedConnection`,
+  `reserved.Pool.CancelRunning`), which neither marks the connection in use nor
+  ends the reservation, and the operation returns PostgreSQL's error. A client
   that only disconnects is noticed when the gateway next reads from or writes
   to it. Each chunk the client sends in a COPY is its own operation, so a
   client that sends nothing for longer than the timeout in the middle of a COPY
@@ -181,6 +193,13 @@ any `WITH HOLD` cursor open.
 
 A reservation that disappears **without** an error was released on purpose
 (`COMMIT`, an advisory unlock, a closed cursor) and loses nothing.
+
+One release comes **with** an error and still loses nothing: a `COMMIT` that
+PostgreSQL answers with an error (a deferred constraint, a cancel request)
+rolled the transaction back, and the pooler gives the backend up if nothing
+else holds it. The `WITH HOLD` cursors declared in that transaction were
+closed by the rollback, so they are not counted. A `WITH HOLD` cursor from
+before the transaction survives a rollback, and losing the backend loses it.
 
 ## Operational notes
 

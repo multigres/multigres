@@ -363,6 +363,24 @@ func (m *MultigatewayConnectionState) HoldCursorsDeclaredInTxn() []string {
 	return inTxn
 }
 
+// HasOpenHoldCursorFromBeforeTxn reports whether any open HOLD cursor would
+// still be open after a rollback of the current transaction: one that was
+// declared before its BEGIN. Outside a transaction that is every open HOLD
+// cursor. It is the complement of HoldCursorsDeclaredInTxn.
+func (m *MultigatewayConnectionState) HasOpenHoldCursorFromBeforeTxn() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.savepoints) == 0 || m.savepoints[0].name != "" {
+		return len(m.OpenHoldCursors) > 0
+	}
+	for cur := range m.savepoints[0].openHoldCursors {
+		if m.OpenHoldCursors[cur] {
+			return true
+		}
+	}
+	return false
+}
+
 // RestoreOpenHoldCursorsToBeginSnapshot restores the OpenHoldCursors set
 // to the *intersection* of the snapshot captured by BeginTransaction at the
 // depth-0 frame with the current open set, as RollbackToSavepoint does for a

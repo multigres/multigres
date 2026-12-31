@@ -44,10 +44,24 @@ import (
 // gateway hands each client a synthetic BackendKeyData (its own encoded PID + a
 // per-connection random secret) and, on a CancelRequest, looks up that client
 // connection by PID, checks the secret, and cancels only that connection's
-// in-flight query (go/services/multigateway/{cancel.go,listener.go}). The
-// backend a query happens to be borrowing is never the cancel's addressing unit,
-// so the backend-reuse race is structurally absent. This test guards that it
-// stays absent.
+// in-flight query (go/services/multigateway/{cancel.go,listener.go}). A
+// CancelRequest for a connection with no query in flight does nothing.
+//
+// How the in-flight query is cancelled depends on the backend it runs on:
+//
+//   - On a pooled backend, as in this test, the gateway cancels the query's
+//     context. The backend is not the cancel's addressing unit, so there is
+//     no reuse race to lose.
+//   - On a reserved backend (a transaction, temporary tables) the gateway
+//     asks the pooler to cancel what that backend is running, naming the
+//     reserved connection, and the pooler signals the backend process. Two
+//     things keep that signal from a reuser. The reserved connection belongs
+//     to the one session for as long as it is reserved. And the pooler does
+//     not give a released backend back to the pool while a cancel for it is
+//     on its way to PostgreSQL (reserved.Pool.CancelRunning; the unit tests
+//     in reserved_cancel_test.go race the two).
+//
+// This test guards the first; a stale cancel must stay harmless either way.
 //
 // Black-box throughout: clients read pg_backend_pid() from their own rows and
 // send a standalone CancelRequest over a raw socket (the same machinery as

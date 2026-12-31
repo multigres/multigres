@@ -102,10 +102,15 @@ backend I/O that cannot finish within the cleanup bound follow the same fatal
 failure path. Finalization and output callbacks preserve terminal reservation
 state while waiting. This does not change how the frontend reads COPY input.
 
-Explicit cancellation (including CancelRequest and client disconnect) still
-cancels the transport immediately. The current protocol has no independent
-operation-cancel message, so acknowledgement for explicit cancellation remains
-a separate change. A fatal cleanup failure always takes precedence over a
+Explicit cancellation of the operation's context (a client disconnect, or a
+CancelRequest for a statement on a pooled connection) still cancels the
+transport immediately. The stream protocol has no operation-cancel message. A
+CancelRequest for a statement on a reserved connection does not cancel the
+context: the gateway sends the dedicated unary `CancelReservedConnection` RPC,
+which is never carried by `ExecuteStream`, and the operation completes on its
+stream with PostgreSQL's error (see
+[Query Cancellation](query_cancellation_design.md#statements-on-a-reserved-connection)).
+A fatal cleanup failure always takes precedence over a
 concurrent CancelRequest when reporting the result to the client.
 Unary operations retain their conservative retry classification; no operation
 is replayed after submission, even when its completion status is UNAVAILABLE.
