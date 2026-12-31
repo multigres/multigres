@@ -77,7 +77,8 @@ func logicalReplicationClientConfig(base client.Config, connID int64) client.Con
 // instead of returning it to the idle list.
 //
 // The connection is returned in use, as from NewConn, and stays in use until
-// Release: the caller streams on it for its whole life and never calls EndUse.
+// Release: the caller streams on it for its whole life, so there is no
+// operation to end and, unlike NewConn, no done function is returned.
 //
 // The caller must call Release when the session ends. Every Release reason
 // taints the wrapper (see Pool.release) before Recycle so the underlying
@@ -135,7 +136,7 @@ func (p *Pool) NewLogicalReplicationConn(ctx context.Context) (*Conn, error) {
 	c := newConn(pooled, connID, p, nil)
 	c.AddReservationReason(protoutil.ReasonLogicalReplication)
 	// In use by the caller, as from NewConn. The caller streams on it until
-	// Release and never calls EndUse, so it stays in use for its whole life.
+	// Release, so it stays in use for its whole life: nothing ends the use.
 	c.inUse = 1
 	c.inUseSince = time.Now()
 

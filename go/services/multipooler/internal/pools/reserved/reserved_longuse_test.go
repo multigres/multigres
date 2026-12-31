@@ -48,9 +48,9 @@ func TestStats_LongestInUse(t *testing.T) {
 
 	assert.Zero(t, pool.Stats().LongestInUse, "nothing is in use in an empty pool")
 
-	older, err := pool.NewConn(t.Context(), nil)
+	older, olderDone, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
-	newer, err := pool.NewConn(t.Context(), nil)
+	newer, newerDone, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
 	inUseFor(pool, older, time.Hour)
 	inUseFor(pool, newer, time.Minute)
@@ -62,19 +62,19 @@ func TestStats_LongestInUse(t *testing.T) {
 	assert.Less(t, stats.LongestInUse, time.Hour+time.Minute)
 
 	// The older one goes idle: the other is now the longest in use.
-	older.EndUse()
+	olderDone()
 	stats = pool.Stats()
 	assert.GreaterOrEqual(t, stats.LongestInUse, time.Minute)
 	assert.Less(t, stats.LongestInUse, 2*time.Minute)
 
-	newer.EndUse()
+	newerDone()
 	assert.Zero(t, pool.Stats().LongestInUse, "nothing is in use once both are idle")
 
 	// A new operation starts a new stretch of use: the earlier one is over.
-	got, ok := pool.Get(older.ConnID())
+	_, gotDone, ok := pool.Get(older.ConnID())
 	require.True(t, ok)
 	assert.Less(t, pool.Stats().LongestInUse, time.Minute)
-	got.EndUse()
+	gotDone()
 }
 
 // TestStats_LongestInUse_SpansOverlappingOperations: a stretch of use lasts
@@ -86,18 +86,18 @@ func TestStats_LongestInUse_SpansOverlappingOperations(t *testing.T) {
 	pool := newInUseTestPool(t, server, manualKillTimeout)
 	defer pool.Close()
 
-	first, err := pool.NewConn(t.Context(), nil)
+	first, firstDone, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
 	inUseFor(pool, first, time.Hour)
 
-	second, ok := pool.Get(first.ConnID())
+	_, secondDone, ok := pool.Get(first.ConnID())
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, pool.Stats().LongestInUse, time.Hour, "a second operation must not restart the stretch")
 
-	first.EndUse()
+	firstDone()
 	assert.GreaterOrEqual(t, pool.Stats().LongestInUse, time.Hour, "the connection is still in use by the second operation")
 
-	second.EndUse()
+	secondDone()
 	assert.Zero(t, pool.Stats().LongestInUse)
 }
 
@@ -111,8 +111,9 @@ func TestStats_HeldForLife(t *testing.T) {
 	pool := newInUseTestPool(t, server, manualKillTimeout)
 	defer pool.Close()
 
-	// What the pubsub listener does with its LISTEN connection.
-	listen, err := pool.NewConn(t.Context(), nil)
+	// What the pubsub listener does with its LISTEN connection: it holds the
+	// connection for life, so it discards done.
+	listen, _, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
 	listen.AddReservationReason(protoutil.ReasonListen)
 	listen.SetInactivityTimeout(0)
@@ -130,7 +131,7 @@ func TestStats_HeldForLife(t *testing.T) {
 	assert.Zero(t, pool.WarnLongInUse(t.Context()), "a connection held for life is never reported")
 
 	// One ordinary operation next to them is what the stat reports.
-	conn, err := pool.NewConn(t.Context(), nil)
+	conn, done, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
 	inUseFor(pool, conn, time.Hour)
 
@@ -139,7 +140,7 @@ func TestStats_HeldForLife(t *testing.T) {
 	assert.Equal(t, 2, stats.HeldForLife)
 	assert.GreaterOrEqual(t, stats.LongestInUse, time.Hour)
 	assert.Less(t, stats.LongestInUse, 2*time.Hour)
-	conn.EndUse()
+	done()
 }
 
 // TestWarnLongInUse: a connection in use for longer than the limit is reported
@@ -162,14 +163,14 @@ func TestWarnLongInUse(t *testing.T) {
 	})
 	defer pool.Close()
 
-	long, err := pool.NewConn(t.Context(), nil)
+	long, longDone, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
 	long.AddReservationReason(protoutil.ReasonTransaction)
-	short, err := pool.NewConn(t.Context(), nil)
+	short, shortDone, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
-	idle, err := pool.NewConn(t.Context(), nil)
+	idle, idleDone, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
-	idle.EndUse()
+	idleDone()
 
 	assert.Zero(t, pool.WarnLongInUse(t.Context()), "nothing has been in use for long yet")
 	assert.Empty(t, logs.String())
@@ -199,20 +200,20 @@ func TestWarnLongInUse(t *testing.T) {
 	assert.Empty(t, logs.String())
 
 	// A second operation joining the stretch does not make it new.
-	joined, ok := pool.Get(long.ConnID())
+	_, joinedDone, ok := pool.Get(long.ConnID())
 	require.True(t, ok)
-	joined.EndUse()
+	joinedDone()
 	assert.Zero(t, pool.WarnLongInUse(t.Context()))
 
 	// Once the connection has gone idle, its next long use is reported again.
-	long.EndUse()
-	again, ok := pool.Get(long.ConnID())
+	longDone()
+	again, againDone, ok := pool.Get(long.ConnID())
 	require.True(t, ok)
 	assert.Zero(t, pool.WarnLongInUse(t.Context()), "the new stretch has only just started")
 	inUseFor(pool, again, 2*time.Minute)
 	assert.Equal(t, 1, pool.WarnLongInUse(t.Context()))
-	again.EndUse()
-	short.EndUse()
+	againDone()
+	shortDone()
 }
 
 // TestNewPool_LongUseWarnAfterDefault: zero selects the default.
@@ -224,9 +225,9 @@ func TestNewPool_LongUseWarnAfterDefault(t *testing.T) {
 
 	assert.Equal(t, 10*time.Minute, pool.config.LongUseWarnAfter)
 
-	conn, err := pool.NewConn(t.Context(), nil)
+	conn, done, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
-	defer conn.EndUse()
+	defer done()
 	inUseFor(pool, conn, 9*time.Minute)
 	assert.Zero(t, pool.WarnLongInUse(t.Context()))
 	inUseFor(pool, conn, 11*time.Minute)

@@ -334,7 +334,7 @@ func TestManager_GarbageCollectSkipsPoolWithHeldReservedConn(t *testing.T) {
 
 	ctx := context.Background()
 
-	rc, err := manager.NewReservedConn(ctx, nil, "listener", nil, nil)
+	rc, _, err := manager.NewReservedConn(ctx, nil, "listener", nil, nil)
 	require.NoError(t, err)
 	rc.SetInactivityTimeout(0)
 
@@ -423,7 +423,7 @@ func TestManager_GarbageCollectSkipsPoolDuringReservedSetup(t *testing.T) {
 		assert.False(t, pool.IsClosing())
 		return nil
 	}
-	rc, err := manager.NewReservedConn(ctx, nil, "setup", nil, nil, reserved.WithValidate(validate))
+	rc, _, err := manager.NewReservedConn(ctx, nil, "setup", nil, nil, reserved.WithValidate(validate))
 	require.NoError(t, err)
 	require.True(t, validated)
 	assert.False(t, rc.IsClosed(), "conn acquired during GC must stay open")
@@ -476,7 +476,7 @@ func TestUserPool_TryMarkInactive(t *testing.T) {
 	assert.ErrorIs(t, err, connpool.ErrPoolClosed)
 	_, err = pool.GetRegularConnWithSettings(ctx, nil)
 	assert.ErrorIs(t, err, connpool.ErrPoolClosed)
-	_, err = pool.NewReservedConn(ctx, nil)
+	_, _, err = pool.NewReservedConn(ctx, nil)
 	assert.ErrorIs(t, err, connpool.ErrPoolClosed)
 	_, err = pool.NewLogicalReplicationConn(ctx)
 	assert.ErrorIs(t, err, connpool.ErrPoolClosed)
@@ -531,7 +531,7 @@ func holdReservedConns(t *testing.T, ctx context.Context, manager *Manager, user
 	var wg sync.WaitGroup
 	for range n {
 		wg.Go(func() {
-			rc, err := manager.NewReservedConn(ctx, nil, user, nil, nil)
+			rc, _, err := manager.NewReservedConn(ctx, nil, user, nil, nil)
 			if err != nil {
 				return
 			}

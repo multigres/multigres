@@ -43,7 +43,7 @@ type lookupPoolManager struct {
 	pool *reserved.Pool
 }
 
-func (m *lookupPoolManager) GetReservedConn(connID int64, _ string) (*reserved.Conn, bool) {
+func (m *lookupPoolManager) GetReservedConn(connID int64, _ string) (*reserved.Conn, func(), bool) {
 	return m.pool.Get(connID)
 }
 
@@ -151,10 +151,10 @@ func TestEntryPointsLeaveReservedConnIdle(t *testing.T) {
 			ctx := t.Context()
 
 			// A reservation between two statements: nothing is running on it.
-			rconn, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
+			rconn, done, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
 			require.NoError(t, err)
 			rconn.AddReservationReason(existingReasons)
-			rconn.EndUse()
+			done()
 			require.Zero(t, pool.Stats().InUse)
 
 			err = tc.run(ctx, e, &query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())})
@@ -202,10 +202,10 @@ func TestEntryPointsLeaveReservedConnIdle(t *testing.T) {
 func TestCopySendData_CancelledRequest(t *testing.T) {
 	e, pool, cache := newInUseTestExecutor(t)
 
-	rconn, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
+	rconn, done, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonCopy)
-	rconn.EndUse()
+	done()
 	opts := &query.ExecuteOptions{ReservedConnectionId: uint64(rconn.ConnID())}
 
 	cause := errors.New("the client cancelled its COPY")
@@ -237,10 +237,10 @@ func TestCopySendData_CancelledRequest(t *testing.T) {
 func TestReleaseReservedConnection_StuckCopyHonoursDeadline(t *testing.T) {
 	e, pool, cache := newInUseTestExecutor(t)
 
-	rconn, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
+	rconn, endUse, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonCopy)
-	rconn.EndUse()
+	endUse()
 	opts := &query.ExecuteOptions{ReservedConnectionId: uint64(rconn.ConnID())}
 	backend := rconn.Conn()
 

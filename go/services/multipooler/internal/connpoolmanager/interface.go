@@ -94,19 +94,24 @@ type PoolManager interface {
 	// SettingsCache. Optional ReservedConnOption values configure
 	// validate-with-retry behavior. Key-consumption semantics match
 	// GetRegularConn. The connection is returned in use, as from
-	// GetReservedConn.
-	NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, error)
+	// GetReservedConn, with the done function that ends that use. A caller
+	// that holds the connection for its whole life discards done. done is
+	// never nil: on error it does nothing.
+	NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (conn *reserved.Conn, done func(), err error)
 
 	// NewLogicalReplicationConn opens a dedicated, session-pinned backend with
 	// replication=database in its startup packet (for the protocol tunnel /
 	// slot management). SCRAM passthrough key semantics match NewReservedConn.
+	// The connection is in use until it is released, so no done function is
+	// returned.
 	NewLogicalReplicationConn(ctx context.Context, user string, clientKey, serverKey []byte) (*reserved.Conn, error)
 
 	// GetReservedConn retrieves an existing reserved connection by ID for the
-	// specified user and marks it in use. The caller must call EndUse on it
-	// when its operation has finished: the inactivity timeout does not reap a
-	// connection that is in use.
-	GetReservedConn(connID int64, user string) (*reserved.Conn, bool)
+	// specified user and marks it in use. The caller must call the returned
+	// done function when its operation has finished: the inactivity timeout
+	// does not reap a connection that is in use. done is never nil, and
+	// calling it more than once is harmless (see reserved.Pool.Get).
+	GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool)
 
 	// --- Drain ---
 

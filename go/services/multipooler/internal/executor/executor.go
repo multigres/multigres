@@ -170,12 +170,12 @@ func (e *Executor) ExecuteQuery(ctx context.Context, target *query.Target, sql s
 	// Check if we should use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		poolType = poolTypeReserved
-		reservedConn, _ := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+		reservedConn, done, _ := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 		if reservedConn == nil {
 			// Connection destroyed — return zero state so gateway clears its tracking
 			return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
-		defer reservedConn.EndUse()
+		defer done()
 
 		// No vpid tracking here: when tracking is enabled, the mapping row was
 		// written when this connection was reserved. The backend stays bound to
@@ -290,12 +290,12 @@ func (e *Executor) StreamExecute(
 	// Case 1: Use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		poolType = poolTypeReserved
-		reservedConn, _ := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+		reservedConn, done, _ := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 		if reservedConn == nil {
 			// Connection destroyed — return zero state so gateway clears its tracking
 			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
-		defer reservedConn.EndUse()
+		defer done()
 
 		// No vpid tracking here — when tracking is enabled, the mapping row was
 		// written at reservation time and survives RESET ALL (see ExecuteQuery).
@@ -418,12 +418,12 @@ func (e *Executor) reserveAndStreamExecute(
 	// Create a reserved connection
 	clientKey, serverKey := scramKeysFromOptions(options)
 	acqStart := time.Now()
-	reservedConn, err := e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reservedOpts...)...)
+	reservedConn, done, err := e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reservedOpts...)...)
 	e.metrics.recordPoolAcquire(ctx, poolTypeReserved, time.Since(acqStart), err)
 	if err != nil {
 		return nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection: %w", err))
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	if beginTx {
 		// validate ran BEGIN via the raw *regular.Conn, which bypassed
@@ -1038,11 +1038,12 @@ func (e *Executor) portalExecuteWithReserved(
 
 	// Check if we should use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
-		reservedConn, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+		var done func()
+		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 		if reservedConn == nil {
 			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
-		defer reservedConn.EndUse()
+		defer done()
 	} else {
 		// Create a new reserved connection. Wire ensurePrepared as the
 		// validate hook so that the Parse — the first user-issued write
@@ -1057,7 +1058,8 @@ func (e *Executor) portalExecuteWithReserved(
 		// statement persists into the transaction.
 		clientKey, serverKey := scramKeysFromOptions(options)
 		acqStart := time.Now()
-		reservedConn, err = e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reserved.WithValidate(func(ctx context.Context, conn *regular.Conn) error {
+		var done func()
+		reservedConn, done, err = e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reserved.WithValidate(func(ctx context.Context, conn *regular.Conn) error {
 			_, err := e.ensurePrepared(ctx, conn, preparedStatement)
 			return err
 		}))...)
@@ -1065,7 +1067,7 @@ func (e *Executor) portalExecuteWithReserved(
 		if err != nil {
 			return nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection for user %s: %w", user, err))
 		}
-		defer reservedConn.EndUse()
+		defer done()
 		newlyReserved = true
 	}
 
@@ -1453,11 +1455,12 @@ func (e *Executor) Describe(
 	var conn *regular.Conn
 	var reservedConn *reserved.Conn // non-nil iff using an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
-		reservedConn, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+		var done func()
+		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 		if reservedConn == nil {
 			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
-		defer reservedConn.EndUse()
+		defer done()
 
 		conn = reservedConn.Conn()
 	} else {
@@ -1593,11 +1596,12 @@ func (e *Executor) CopyReady(
 
 	// Check if we should use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
-		reservedConn, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+		var done func()
+		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 		if reservedConn == nil {
 			return 0, nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
-		defer reservedConn.EndUse()
+		defer done()
 
 		// Existing reserved conns are actively held (never idle in the
 		// regular pool), so PostgreSQL's idle timeout cannot have closed
@@ -1662,11 +1666,12 @@ func (e *Executor) CopyReady(
 		}
 
 		clientKey, serverKey := scramKeysFromOptions(options)
-		reservedConn, err = e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reserved.WithValidate(validate))...)
+		var done func()
+		reservedConn, done, err = e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reserved.WithValidate(validate))...)
 		if err != nil {
 			return 0, nil, nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection for COPY: %w", err))
 		}
-		defer reservedConn.EndUse()
+		defer done()
 
 		// validate ran BEGIN via the raw *regular.Conn, which bypassed
 		// reserved.Conn.BeginWithQuery's bookkeeping. Mark the
@@ -1727,11 +1732,11 @@ func (e *Executor) CopySendData(
 	user := e.getUserFromOptions(options)
 
 	// Get the reserved connection
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok || reservedConn == nil {
 		return mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	e.logger.DebugContext(ctx, "sending COPY data",
 		"data_size", len(data),
@@ -1783,11 +1788,11 @@ func (e *Executor) CopyFinalize(
 	user := e.getUserFromOptions(options)
 
 	// Get the reserved connection
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok || reservedConn == nil {
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	e.logger.DebugContext(ctx, "finalizing COPY",
 		"final_data_size", len(finalData),
@@ -1907,14 +1912,14 @@ func (e *Executor) CopyAbort(
 	user := e.getUserFromOptions(options)
 
 	// Get the reserved connection
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok || reservedConn == nil {
 		// Already cleaned up — return zero state
 		e.logger.DebugContext(ctx, "COPY connection already cleaned up",
 			"conn_id", options.ReservedConnectionId)
 		return nil, nil
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	// If the conn is no longer in COPY mode (CopyReady never added the reason,
 	// or CopyFinalize already removed it), the backend is back at RFQ and a
@@ -2020,11 +2025,12 @@ func (e *Executor) CopyOutReady(
 	)
 
 	if options != nil && options.ReservedConnectionId > 0 {
-		reservedConn, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+		var done func()
+		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 		if reservedConn == nil {
 			return 0, nil, nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 		}
-		defer reservedConn.EndUse()
+		defer done()
 		// When tracking is enabled, the vpid mapping row was written at reservation
 		// time; no re-tracking needed (and the conn may be mid-transaction).
 		format, columnFormats, notices, err = initiateCopyToStdout(ctx, reservedConn.Conn(), copyQuery)
@@ -2063,11 +2069,12 @@ func (e *Executor) CopyOutReady(
 		}
 
 		clientKey, serverKey := scramKeysFromOptions(options)
-		reservedConn, err = e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reserved.WithValidate(validate))...)
+		var done func()
+		reservedConn, done, err = e.poolManager.NewReservedConn(ctx, settings, user, clientKey, serverKey, e.reservedConnOptions(reserved.WithValidate(validate))...)
 		if err != nil {
 			return 0, nil, notices, nil, preExecutionUnavailableError(fmt.Errorf("failed to create reserved connection for COPY OUT: %w", err))
 		}
-		defer reservedConn.EndUse()
+		defer done()
 
 		if requiresBegin {
 			reservedConn.AddReservationReason(protoutil.ReasonTransaction)
@@ -2124,11 +2131,11 @@ func (e *Executor) CopyOutStream(
 	}
 
 	user := e.getUserFromOptions(options)
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok || reservedConn == nil {
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	conn := reservedConn.Conn()
 
@@ -2312,12 +2319,12 @@ func (e *Executor) ConcludeTransaction(
 		"chain", chain)
 
 	// Get the reserved connection
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok {
 		// Connection destroyed — return zero state so gateway clears its tracking
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	// Execute COMMIT or ROLLBACK using the reserved connection's methods,
 	// which handle both the SQL execution and reason removal. Keep PostgreSQL's
@@ -2479,12 +2486,12 @@ func (e *Executor) DiscardTempTables(
 		"reserved_conn_id", options.ReservedConnectionId)
 
 	// Get the reserved connection
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok {
 		// Connection destroyed — return zero state so gateway clears its tracking
 		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	// Send DISCARD TEMP to PostgreSQL to drop all temp tables on this backend.
 	if _, err := reservedConn.Query(ctx, "DISCARD TEMP"); err != nil {
@@ -2547,12 +2554,12 @@ func (e *Executor) ReleaseReservedConnection(
 
 	user := e.getUserFromOptions(options)
 
-	reservedConn, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
+	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
 	if !ok || reservedConn == nil {
 		// Already cleaned up or timed out
 		return nil, nil
 	}
-	defer reservedConn.EndUse()
+	defer done()
 
 	e.logger.DebugContext(ctx, "releasing reserved connection",
 		"user", user,

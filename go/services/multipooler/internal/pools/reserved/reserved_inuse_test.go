@@ -79,7 +79,7 @@ func TestKillTimedOut_SparesConnInUse(t *testing.T) {
 	ctx := t.Context()
 
 	// NewConn returns the connection in use.
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, pool.Stats().InUse)
 
@@ -92,11 +92,11 @@ func TestKillTimedOut_SparesConnInUse(t *testing.T) {
 
 	// The operation ends: the connection is idle from now, not from when the
 	// operation started, so it has a full timeout ahead of it.
-	beforeEndUse := time.Now()
-	conn.EndUse()
+	beforeDone := time.Now()
+	done()
 	assert.Zero(t, pool.Stats().InUse)
-	assert.GreaterOrEqual(t, conn.expiryNanos.Load(), beforeEndUse.Add(manualKillTimeout).UnixNano(),
-		"EndUse must start the inactivity timeout afresh")
+	assert.GreaterOrEqual(t, conn.expiryNanos.Load(), beforeDone.Add(manualKillTimeout).UnixNano(),
+		"done must start the inactivity timeout afresh")
 	assert.Zero(t, pool.KillTimedOut(ctx), "a connection that just became idle must not be killed")
 	assert.False(t, conn.IsReleased())
 
@@ -120,24 +120,24 @@ func TestGet_MarksConnInUse(t *testing.T) {
 	defer pool.Close()
 	ctx := t.Context()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
-	conn.EndUse()
+	done()
 	require.Zero(t, pool.Stats().InUse)
 
-	got, ok := pool.Get(conn.ConnID())
+	got, gotDone, ok := pool.Get(conn.ConnID())
 	require.True(t, ok)
 	require.Same(t, conn, got)
 	assert.Equal(t, 1, pool.Stats().InUse)
 	assert.Zero(t, pool.Stats().OverlapCount, "a lookup of an idle connection is not an overlap")
 
 	expire(conn)
-	assert.Zero(t, pool.KillTimedOut(ctx), "a looked-up connection is in use until EndUse")
+	assert.Zero(t, pool.KillTimedOut(ctx), "a looked-up connection is in use until its done is called")
 	assert.False(t, conn.IsReleased())
 
-	got.EndUse()
+	gotDone()
 	assert.Zero(t, pool.Stats().InUse)
-	assert.False(t, conn.IsTimedOut(), "EndUse must start the inactivity timeout afresh")
+	assert.False(t, conn.IsTimedOut(), "done must start the inactivity timeout afresh")
 }
 
 // TestGet_RefusesIdleTimedOutConn: an idle connection past its timeout is as
@@ -150,15 +150,21 @@ func TestGet_RefusesIdleTimedOutConn(t *testing.T) {
 	defer pool.Close()
 	ctx := t.Context()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
-	conn.EndUse()
+	done()
 	expire(conn)
 
-	got, ok := pool.Get(conn.ConnID())
+	got, gotDone, ok := pool.Get(conn.ConnID())
 	assert.False(t, ok)
 	assert.Nil(t, got)
 	assert.Zero(t, pool.Stats().InUse, "a refused lookup must not leave the connection in use")
+
+	// The done of a refused lookup has no use to end: it must not start the
+	// timeout afresh and so save the connection from the idle killer.
+	require.NotNil(t, gotDone)
+	gotDone()
+	assert.True(t, conn.IsTimedOut(), "the done of a refused lookup must not touch the connection")
 
 	assert.Equal(t, 1, pool.KillTimedOut(ctx))
 	assert.True(t, conn.IsReleased())
@@ -175,12 +181,12 @@ func TestGet_OverlapsOnConnInUse(t *testing.T) {
 	defer pool.Close()
 	ctx := t.Context()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	// The first operation has run past the timeout when the second arrives.
 	expire(conn)
-	got, ok := pool.Get(conn.ConnID())
+	got, gotDone, ok := pool.Get(conn.ConnID())
 	require.True(t, ok, "a connection in use cannot have timed out")
 	require.Same(t, conn, got)
 	stats := pool.Stats()
@@ -188,13 +194,13 @@ func TestGet_OverlapsOnConnInUse(t *testing.T) {
 	assert.Equal(t, int64(1), stats.OverlapCount)
 
 	// One of the two ends: still in use, and still spared.
-	conn.EndUse()
+	done()
 	assert.Equal(t, 1, pool.Stats().InUse)
 	assert.Zero(t, pool.KillTimedOut(ctx), "one operation is still running")
 	assert.False(t, conn.IsReleased())
 
 	// The last one ends: idle, with a fresh timeout.
-	got.EndUse()
+	gotDone()
 	assert.Zero(t, pool.Stats().InUse)
 	assert.False(t, conn.IsTimedOut())
 	assert.Zero(t, pool.KillTimedOut(ctx))
@@ -204,10 +210,10 @@ func TestGet_OverlapsOnConnInUse(t *testing.T) {
 	assert.True(t, conn.IsReleased())
 }
 
-// TestEndUse_ExtraCallDoesNotHideALaterOperation: an unpaired EndUse must not
-// drive the count below zero, or the next lookup would bring it back to zero
-// and leave a running operation looking idle.
-func TestEndUse_ExtraCallDoesNotHideALaterOperation(t *testing.T) {
+// TestDone_ExtraCallDoesNotHideALaterOperation: a done called more than once
+// must not drive the count below zero, or the next lookup would bring it back
+// to zero and leave a running operation looking idle.
+func TestDone_ExtraCallDoesNotHideALaterOperation(t *testing.T) {
 	server := fakepgserver.New(t)
 	defer server.Close()
 	server.SetNeverFail(true)
@@ -215,41 +221,142 @@ func TestEndUse_ExtraCallDoesNotHideALaterOperation(t *testing.T) {
 	defer pool.Close()
 	ctx := t.Context()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
-	conn.EndUse()
-	conn.EndUse() // unpaired
+	done()
+	done() // extra
 
-	got, ok := pool.Get(conn.ConnID())
+	_, gotDone, ok := pool.Get(conn.ConnID())
 	require.True(t, ok)
 	assert.Equal(t, 1, pool.Stats().InUse)
 
 	expire(conn)
 	assert.Zero(t, pool.KillTimedOut(ctx), "the looked-up connection is in use")
 	assert.False(t, conn.IsReleased())
-	got.EndUse()
+	gotDone()
 }
 
-// TestEndUse_AfterRelease: operations release the connection and then return
-// through a deferred EndUse, so EndUse on a released connection must be safe.
-func TestEndUse_AfterRelease(t *testing.T) {
+// TestDone_ExtraCallDoesNotEndAnotherOperation: each done ends its own use and
+// no other. Called a second time while another operation is running on the
+// connection, it must not take that operation off the count: the connection
+// would look idle, and the idle killer would reap it under a running
+// operation.
+func TestDone_ExtraCallDoesNotEndAnotherOperation(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+	pool := newInUseTestPool(t, server, manualKillTimeout)
+	defer pool.Close()
+	ctx := t.Context()
+
+	conn, firstDone, err := pool.NewConn(ctx, nil)
+	require.NoError(t, err)
+	_, secondDone, ok := pool.Get(conn.ConnID())
+	require.True(t, ok)
+
+	firstDone()
+	firstDone() // extra: the second operation is still running
+	assert.Equal(t, 1, pool.Stats().InUse, "an extra done ended an operation that was not its own")
+
+	expire(conn)
+	assert.Zero(t, pool.KillTimedOut(ctx), "the second operation is still running")
+	assert.False(t, conn.IsReleased())
+
+	secondDone()
+	assert.Zero(t, pool.Stats().InUse)
+	assert.False(t, conn.IsTimedOut(), "the last done must start the inactivity timeout afresh")
+
+	// A done from a use that ended long ago does nothing to a later one.
+	_, thirdDone, ok := pool.Get(conn.ConnID())
+	require.True(t, ok)
+	firstDone()
+	secondDone()
+	assert.Equal(t, 1, pool.Stats().InUse, "a done from an earlier use ended a later one")
+	thirdDone()
+	assert.Zero(t, pool.Stats().InUse)
+}
+
+// TestDone_ConcurrentCalls: done may be called from any goroutine. However
+// many call it at once, the use it ends is taken off the count once. Run with
+// -race, it also covers done against itself.
+func TestDone_ConcurrentCalls(t *testing.T) {
 	server := fakepgserver.New(t)
 	defer server.Close()
 	server.SetNeverFail(true)
 	pool := newInUseTestPool(t, server, manualKillTimeout)
 	defer pool.Close()
 
-	conn, err := pool.NewConn(t.Context(), nil)
+	conn, firstDone, err := pool.NewConn(t.Context(), nil)
+	require.NoError(t, err)
+	_, secondDone, ok := pool.Get(conn.ConnID())
+	require.True(t, ok)
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(firstDone)
+	}
+	wg.Wait()
+	assert.Equal(t, 1, pool.Stats().InUse, "the second operation is still running")
+
+	secondDone()
+	assert.Zero(t, pool.Stats().InUse)
+}
+
+// TestDone_AfterRelease: operations release the connection and then return
+// through a deferred done, so done on a released connection must be safe.
+func TestDone_AfterRelease(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+	pool := newInUseTestPool(t, server, manualKillTimeout)
+	defer pool.Close()
+
+	conn, done, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
 	conn.Release(ReleaseCommit, nil)
-	conn.EndUse()
+	done()
 
 	stats := pool.Stats()
 	assert.Zero(t, stats.Active)
 	assert.Zero(t, stats.InUse)
+}
 
-	// A connection that was never in a pool has nothing to record.
-	(&Conn{}).EndUse()
+// TestDone_NeverNil: a caller may defer done before it has looked at the
+// error, so NewConn and Get return one that does nothing when they return no
+// connection.
+func TestDone_NeverNil(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+	pool := newInUseTestPool(t, server, manualKillTimeout)
+	defer pool.Close()
+	ctx := t.Context()
+
+	conn, done, err := pool.NewConn(ctx, nil)
+	require.NoError(t, err)
+	defer done()
+
+	// No such connection.
+	got, gotDone, ok := pool.Get(conn.ConnID() + 1)
+	assert.False(t, ok)
+	assert.Nil(t, got)
+	require.NotNil(t, gotDone)
+	gotDone()
+	assert.Equal(t, 1, pool.Stats().InUse, "the done of a failed lookup must not end another connection's use")
+
+	// A closed pool.
+	pool.Close()
+	got, gotDone, ok = pool.Get(conn.ConnID())
+	assert.False(t, ok)
+	assert.Nil(t, got)
+	require.NotNil(t, gotDone)
+	gotDone()
+
+	got, gotDone, err = pool.NewConn(ctx, nil)
+	require.ErrorIs(t, err, connpool.ErrPoolClosed)
+	assert.Nil(t, got)
+	require.NotNil(t, gotDone)
+	gotDone()
 }
 
 // TestKillConnection_KillsConnInUse: only the idle killer respects in use. An
@@ -262,7 +369,7 @@ func TestKillConnection_KillsConnInUse(t *testing.T) {
 	defer pool.Close()
 	ctx := t.Context()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, pool.Stats().InUse)
 
@@ -272,6 +379,10 @@ func TestKillConnection_KillsConnInUse(t *testing.T) {
 	assert.Zero(t, stats.Active)
 	assert.Equal(t, int64(1), stats.KillCount)
 	assert.Zero(t, stats.TimeoutCount)
+
+	// The operation the kill cut short still returns through its done.
+	done()
+	assert.Zero(t, pool.Stats().InUse)
 }
 
 // TestNewLogicalReplicationConn_IsInUse: a replication tunnel is in use for
@@ -308,7 +419,7 @@ func TestIdleKiller_SparesLongStatement(t *testing.T) {
 	defer pool.Close()
 	ctx := t.Context()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, done, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	_, err = conn.Query(ctx, "select slow")
@@ -319,7 +430,7 @@ func TestIdleKiller_SparesLongStatement(t *testing.T) {
 
 	// Once the statement is over the connection is idle, and is reaped after
 	// the timeout as before.
-	conn.EndUse()
+	done()
 	require.Eventually(t, func() bool { return pool.Stats().TimeoutCount == 1 }, 10*time.Second, 5*time.Millisecond,
 		"an idle connection must still be reaped after the inactivity timeout")
 	assert.True(t, conn.IsReleased())
@@ -328,8 +439,8 @@ func TestIdleKiller_SparesLongStatement(t *testing.T) {
 // TestIdleKiller_NeverKillsConnInUse runs many sessions against a pool whose
 // timeout is shorter than the operations they run, so the background killer is
 // always looking for something to reap. Whatever the interleaving, a connection
-// must never be released between a successful lookup and its EndUse. Run with
-// -race, it also covers the locking between Get, EndUse and the killer.
+// must never be released between a successful lookup and its done. Run with
+// -race, it also covers the locking between Get, done and the killer.
 func TestIdleKiller_NeverKillsConnInUse(t *testing.T) {
 	const (
 		timeout    = 2 * time.Millisecond
@@ -348,13 +459,14 @@ func TestIdleKiller_NeverKillsConnInUse(t *testing.T) {
 	killedInUse := make(chan int64, sessions*operations)
 	for s := range sessions {
 		wg.Go(func() {
-			var conn *Conn // held in use while non-nil
+			var conn *Conn  // held in use while non-nil
+			var done func() // ends that use
 			for op := range operations {
 				if conn == nil {
 					// The session has no reservation, or the killer reaped it
 					// while it was idle: start a new one.
 					var err error
-					conn, err = pool.NewConn(ctx, nil)
+					conn, done, err = pool.NewConn(ctx, nil)
 					if !assert.NoError(t, err) {
 						return
 					}
@@ -365,20 +477,20 @@ func TestIdleKiller_NeverKillsConnInUse(t *testing.T) {
 				if conn.IsReleased() {
 					killedInUse <- conn.ConnID()
 				}
-				conn.EndUse()
+				done()
 
 				// The gap before the next statement, sometimes long enough for
 				// the killer to take the connection.
 				time.Sleep(time.Duration(op%3) * time.Millisecond)
-				if next, ok := pool.Get(conn.ConnID()); ok {
-					conn = next
+				if next, nextDone, ok := pool.Get(conn.ConnID()); ok {
+					conn, done = next, nextDone
 				} else {
 					conn = nil
 				}
 			}
 			if conn != nil {
 				conn.Release(ReleaseCommit, nil)
-				conn.EndUse()
+				done()
 			}
 		})
 	}
@@ -428,26 +540,58 @@ func TestUseMetrics_OverlappingOperations(t *testing.T) {
 	pool := newInUseTestPool(t, server, manualKillTimeout)
 	defer pool.Close()
 
-	conn, err := pool.NewConn(t.Context(), nil)
+	conn, done, err := pool.NewConn(t.Context(), nil)
 	require.NoError(t, err)
-	conn.EndUse()
+	done()
 
 	// One operation at a time: no overlap.
-	got, ok := pool.Get(conn.ConnID())
+	_, gotDone, ok := pool.Get(conn.ConnID())
 	require.True(t, ok)
-	got.EndUse()
+	gotDone()
 	assert.Zero(t, overlappingOperations(t, reader))
 
 	// A second lookup while the first operation runs: one overlap.
-	first, ok := pool.Get(conn.ConnID())
+	_, firstDone, ok := pool.Get(conn.ConnID())
 	require.True(t, ok)
-	second, ok := pool.Get(conn.ConnID())
+	_, secondDone, ok := pool.Get(conn.ConnID())
 	require.True(t, ok)
-	second.EndUse()
-	first.EndUse()
+	secondDone()
+	firstDone()
 	assert.Equal(t, int64(1), overlappingOperations(t, reader))
 
 	// The nil receiver is a no-op, like txnMetrics.
 	var nilM *useMetrics
 	nilM.recordOverlap(context.Background())
+}
+
+// BenchmarkGetDone measures one lookup of an idle reserved connection and the
+// done that ends it: what every statement on an existing reservation pays for
+// in-use tracking.
+func BenchmarkGetDone(b *testing.B) {
+	server := fakepgserver.New(b)
+	defer server.Close()
+	server.SetNeverFail(true)
+	pool := NewPool(context.Background(), &PoolConfig{
+		InactivityTimeout: manualKillTimeout,
+		Logger:            slog.New(slog.DiscardHandler),
+		RegularPoolConfig: &regular.PoolConfig{
+			ClientConfig:   server.ClientConfig(),
+			ConnPoolConfig: &connpool.Config{Capacity: 1, MaxIdleCount: 1},
+		},
+	})
+	defer pool.Close()
+
+	conn, done, err := pool.NewConn(b.Context(), nil)
+	require.NoError(b, err)
+	done()
+	connID := conn.ConnID()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		_, done, ok := pool.Get(connID)
+		if !ok {
+			b.Fatal("the connection is gone")
+		}
+		done()
+	}
 }

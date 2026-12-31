@@ -134,7 +134,7 @@ func TestUserPool_NewReservedConn(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a reserved connection.
-	conn, err := pool.NewReservedConn(ctx, nil)
+	conn, _, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 
@@ -165,7 +165,7 @@ func TestUserPool_NewReservedConn_WithSettings(t *testing.T) {
 	}, 1)
 
 	// Create a reserved connection with settings.
-	conn, err := pool.NewReservedConn(ctx, settings)
+	conn, _, err := pool.NewReservedConn(ctx, settings)
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 
@@ -186,12 +186,12 @@ func TestUserPool_GetReservedConn(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a reserved connection.
-	conn, err := pool.NewReservedConn(ctx, nil)
+	conn, _, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
 	// Retrieve by ID.
-	retrieved, ok := pool.GetReservedConn(connID)
+	retrieved, _, ok := pool.GetReservedConn(connID)
 	require.True(t, ok)
 	assert.Equal(t, connID, retrieved.ConnID())
 
@@ -207,8 +207,53 @@ func TestUserPool_GetReservedConn_NotFound(t *testing.T) {
 	defer pool.Close()
 
 	// Non-existent connection ID.
-	_, ok := pool.GetReservedConn(999999)
+	_, done, ok := pool.GetReservedConn(999999)
 	assert.False(t, ok)
+	require.NotNil(t, done, "done is never nil")
+	done()
+}
+
+// TestUserPool_ReservedConnDone: the done functions that NewReservedConn and
+// GetReservedConn return end the use those calls started.
+func TestUserPool_ReservedConnDone(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+
+	pool := newTestUserPool(t, server)
+	defer pool.Close()
+
+	conn, done, err := pool.NewReservedConn(context.Background(), nil)
+	require.NoError(t, err)
+	defer conn.Release(reserved.ReleaseCommit, nil)
+	assert.Equal(t, 1, pool.Stats().Reserved.InUse)
+	done()
+	assert.Zero(t, pool.Stats().Reserved.InUse)
+
+	_, done, ok := pool.GetReservedConn(conn.ConnID())
+	require.True(t, ok)
+	assert.Equal(t, 1, pool.Stats().Reserved.InUse)
+	done()
+	assert.Zero(t, pool.Stats().Reserved.InUse)
+}
+
+// TestUserPool_NewReservedConn_ClosingPool: a pool that GC has claimed refuses
+// the acquisition before it reaches the reserved pool. done is still there to
+// be deferred, and does nothing.
+func TestUserPool_NewReservedConn_ClosingPool(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+
+	pool := newTestUserPool(t, server)
+	defer pool.Close()
+	pool.closing.Store(true)
+
+	conn, done, err := pool.NewReservedConn(context.Background(), nil)
+	require.ErrorIs(t, err, connpool.ErrPoolClosed)
+	assert.Nil(t, conn)
+	require.NotNil(t, done)
+	done()
 }
 
 func TestUserPool_Close(t *testing.T) {
@@ -225,7 +270,7 @@ func TestUserPool_Close(t *testing.T) {
 	require.NoError(t, err)
 	regularConn.Recycle()
 
-	reservedConn, err := pool.NewReservedConn(ctx, nil)
+	reservedConn, _, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 
 	// Close the pool.
@@ -283,7 +328,7 @@ func TestUserPool_Stats(t *testing.T) {
 	assert.Equal(t, int64(0), stats.Regular.Borrowed)
 
 	// Create a reserved connection.
-	reservedConn, err := pool.NewReservedConn(ctx, nil)
+	reservedConn, _, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 
 	stats = pool.Stats()
@@ -340,10 +385,10 @@ func TestUserPool_MultipleReservedConnections(t *testing.T) {
 	ctx := context.Background()
 
 	// Create multiple reserved connections.
-	conn1, err := pool.NewReservedConn(ctx, nil)
+	conn1, _, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 
-	conn2, err := pool.NewReservedConn(ctx, nil)
+	conn2, _, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 
 	// Verify unique IDs.

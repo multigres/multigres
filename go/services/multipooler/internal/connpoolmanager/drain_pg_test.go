@@ -159,7 +159,7 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		}
 		_, err := m.GetRegularConn(ctx, user, nil, nil)
 		assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "%v", err)
-		_, err = m.NewReservedConn(ctx, nil, user, nil, nil)
+		_, _, err = m.NewReservedConn(ctx, nil, user, nil, nil)
 		assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "%v", err)
 		assert.Equal(t, "1", adminScalar(t, m, "SELECT 1"), "the admin pool is never sealed")
 
@@ -185,7 +185,7 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		var held []*reserved.Conn
 		for range 64 {
 			getCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			rc, err := m.NewReservedConn(getCtx, nil, user, nil, nil)
+			rc, _, err := m.NewReservedConn(getCtx, nil, user, nil, nil)
 			cancel()
 			if err != nil {
 				break
@@ -195,7 +195,7 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		require.NotEmpty(t, held)
 		waited := make(chan error, 1)
 		go func() {
-			rc, err := m.NewReservedConn(ctx, nil, user, nil, nil)
+			rc, _, err := m.NewReservedConn(ctx, nil, user, nil, nil)
 			if err == nil {
 				rc.Release(reserved.ReleaseCommit, nil)
 			}
@@ -261,7 +261,7 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		m := newPGDrainTestManager(t, socket)
 		ctx := t.Context()
 		adminExec(t, m, "CREATE TABLE IF NOT EXISTS drain_kill_t (v int)")
-		rc, err := m.NewReservedConn(ctx, nil, user, nil, nil)
+		rc, _, err := m.NewReservedConn(ctx, nil, user, nil, nil)
 		require.NoError(t, err)
 		pid := rc.ProcessID()
 		_, err = rc.Query(ctx, "BEGIN; INSERT INTO drain_kill_t VALUES (1)")
@@ -272,7 +272,7 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, killed)
 		assert.False(t, backendAlive(t, m, pid))
-		_, ok := m.GetReservedConn(rc.ConnID(), user)
+		_, _, ok := m.GetReservedConn(rc.ConnID(), user)
 		assert.False(t, ok, "the killed reserved connection is gone from the pool")
 		assert.Equal(t, "0", adminScalar(t, m, "SELECT count(*) FROM drain_kill_t"), "nothing of the transaction committed")
 

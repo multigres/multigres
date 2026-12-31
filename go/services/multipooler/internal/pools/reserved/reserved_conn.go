@@ -72,10 +72,11 @@ type Conn struct {
 	expiryNanos atomic.Int64
 
 	// inUse counts the operations running on this connection: Pool.NewConn and
-	// Pool.Get each add one, and EndUse takes it away. The idle killer leaves
-	// the connection alone while the count is above zero, so the inactivity
-	// timeout measures the time between operations and never the length of
-	// one. It is a count and not a lock: see Pool.Get. Guarded by pool.mu.
+	// Pool.Get each add one, and the done function they return takes it away.
+	// The idle killer leaves the connection alone while the count is above
+	// zero, so the inactivity timeout measures the time between operations and
+	// never the length of one. It is a count and not a lock: see Pool.Get.
+	// Guarded by pool.mu.
 	inUse int
 
 	// inUseSince is when the connection last went from idle to in use: the
@@ -560,23 +561,6 @@ func (c *Conn) IsTimedOut() bool {
 func (c *Conn) idleDuration() time.Duration {
 	idleSince := time.Unix(0, c.expiryNanos.Load()).Add(-c.inactivityTimeout)
 	return time.Since(idleSince)
-}
-
-// EndUse marks the end of an operation on this connection. Every Pool.NewConn
-// and every successful Pool.Get must be paired with exactly one EndUse, called
-// when the operation they were made for has finished: until then the
-// connection counts as in use and the idle killer will not reap it. When the
-// last running operation ends, the inactivity timeout starts afresh.
-//
-// A caller that keeps the connection to itself for the whole reservation (it
-// holds the pointer and never has it looked up by ID) may skip EndUse and go
-// straight to Release: the connection then stays in use for its whole life.
-//
-// Safe to call after Release, where it does nothing useful.
-func (c *Conn) EndUse() {
-	if c.pool != nil {
-		c.pool.endUse(c)
-	}
 }
 
 // InactivityTimeout returns the inactivity timeout duration.

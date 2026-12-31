@@ -70,21 +70,21 @@ func TestTxnMetrics_Outcomes(t *testing.T) {
 	ctx := context.Background()
 
 	// Commit.
-	c1, err := pool.NewConn(ctx, nil)
+	c1, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, c1.Begin(ctx))
 	require.NoError(t, c1.Commit(ctx))
 	c1.Release(ReleaseCommit, nil)
 
 	// Rollback.
-	c2, err := pool.NewConn(ctx, nil)
+	c2, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, c2.Begin(ctx))
 	require.NoError(t, c2.Rollback(ctx))
 	c2.Release(ReleaseRollback, nil)
 
 	// Abort: begin then release with an error reason, without commit/rollback.
-	c3, err := pool.NewConn(ctx, nil)
+	c3, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, c3.Begin(ctx))
 	c3.Release(ReleaseError, nil)
@@ -110,7 +110,7 @@ func TestTxnMetrics_CleanReleaseNoAbort(t *testing.T) {
 	defer pool.Close()
 	ctx := context.Background()
 
-	c, err := pool.NewConn(ctx, nil)
+	c, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, c.Begin(ctx))
 	require.NoError(t, c.Commit(ctx))

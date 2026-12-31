@@ -82,8 +82,9 @@ did not ask to end it.
   `--connpool-user-reserved-inactivity-timeout` (default 30s) is killed. Idle
   means that no operation is running on it. A connection is _in use_ from the
   moment an operation creates it (`reserved.Pool.NewConn`) or looks it up by ID
-  (`reserved.Pool.Get`) until that operation returns (`Conn.EndUse`), and the
-  timeout starts afresh when the operation ends. The timeout therefore bounds
+  (`reserved.Pool.Get`) until that operation returns and calls the `done`
+  function it was given with the connection, and the timeout starts afresh when
+  the operation ends. The timeout therefore bounds
   the gap between operations and never the length of one: a statement, a
   `COMMIT` or a COPY stream that runs for longer than the timeout is not killed
   by it. A background `idleKiller` scans at 1/10th of the timeout and kills idle
