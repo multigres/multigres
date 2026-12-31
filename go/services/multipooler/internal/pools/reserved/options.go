@@ -34,6 +34,20 @@ type reservedConnOpts struct {
 
 	// releaseCleanups run before a clean release recycles the backend.
 	releaseCleanups []ReleaseCleanup
+
+	// noDone: see WithoutDone.
+	noDone bool
+}
+
+// WithoutDone declares that the caller keeps the connection in use until it
+// releases it and will never call the done function NewConn returns. A kill
+// leaves the release of a connection to the operation that holds it, which
+// releases it when it calls done (see Pool.KillConnection); a connection made
+// with this option has no such call coming, so a kill releases it itself.
+func WithoutDone() ReservedConnOption {
+	return func(o *reservedConnOpts) {
+		o.noDone = true
+	}
 }
 
 // WithValidate registers a callback that runs against the freshly acquired

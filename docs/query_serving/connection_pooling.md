@@ -157,7 +157,8 @@ the same rule.
 - Assigns unique connection IDs via atomic counter for client-side reference
 - Maintains an `active map[int64]*Conn` for ID-based lookup
 - Tracks reservation state via `reservedProps` (transaction or portal reservation)
-- Tracks which connections have an operation running on them (_in use_)
+- Holds an exclusive lock per connection while an operation runs on it (_in
+  use_), so one operation uses a connection at a time
 - Includes background `idleKiller` goroutine for idle connections that have
   timed out
 
@@ -205,12 +206,61 @@ operation creates it (`NewConn()`) or looks it up (`Get()`) until the operation
 calls the `done` function that `NewConn()` or `Get()` returned with the
 connection. `done` resets the expiry time, so the timeout measures the gap
 between operations and not the length of one: a statement that runs for longer
-than the timeout keeps its connection. Each `done` ends the one use it was
-returned for, and calling it again does nothing. A holder that keeps a
-connection for as long as it exists discards `done`, and the connection stays in
-use until it is released. In use is a count rather than a lock, so operations
-that overlap on one connection are both let through;
-`mg.pooler.reserved.overlapping_operations` counts them.
+than the timeout keeps its connection. Each `done` gives back the one hold it
+was returned for, and calling it again does nothing. A holder that keeps a
+connection for as long as it exists creates it with `reserved.WithoutDone()` and
+discards `done`: the connection stays in use until it is released, and a kill
+knows that no `done` call is coming.
+
+In use is an exclusive lock: a reserved connection has one PostgreSQL socket, so
+one operation runs on it at a time. A `Get()` on a connection that another
+operation holds waits for that operation's `done`, for as long as the context
+it was given allows, and then has one of three outcomes:
+
+| Outcome                          | When                                                                                                                                                      |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The connection, locked           | The running operation ended                                                                                                                               |
+| `reserved.ErrConnNotFound`       | The connection was released, killed or reaped while the lookup waited (or before), it is idle past its timeout and about to be reaped, or the pool closed |
+| An error wrapping `ErrConnInUse` | The context ended while the operation was still running; the error also wraps the cause of the context's end                                              |
+
+The gateway sends one request at a time for a session, so in practice a lookup
+waits only behind a cancelled statement that is still unwinding on the pooler,
+which takes milliseconds. The executor applies these rules:
+
+1. **A statement, a portal or a COPY data step** waits as long as its caller
+   does. If the caller gives up first, the request fails with an "in use" error
+   that wraps the context's error. It is never reported as
+   `reserved connection terminated`, and the reservation is left alone.
+2. **A request that ends something** (`ConcludeTransaction` for `COMMIT` and
+   `ROLLBACK`, `DiscardTempTables`, `CopyAbort`, `ReleaseReservedConnection`)
+   waits up to three seconds, whatever becomes of its caller, because the
+   gateway acts on its answer at once. If the operation has not let go by then,
+   the backend is terminated (`pg_terminate_backend`) and the request answers
+   as it does for a reservation that is already gone. PostgreSQL rolls the
+   transaction back, and the operation that held the connection fails on the
+   dead backend. If the terminate fails, the pooler closes the backend's socket
+   and ends the reservation all the same.
+3. **After the wait**, a `COMMIT`, `ROLLBACK` or `DISCARD TEMP` whose caller
+   has gone is not sent. The request returns an error and no reservation state,
+   on which the gateway clears its tracking, so the backend is closed, as it is
+   today when one of these fails on an ended context.
+
+`mg.pooler.reserved.lock_waits` counts the lookups that found their connection
+in use, by `outcome` (`acquired`, `gone`, `cancelled`).
+
+Only lookups by ID wait. `KillConnection()` and the drain
+(`KillAllForDrain()`) do not take the lock: they interrupt whatever holds the
+connection, and the lookups waiting for it find it gone. A kill never releases
+a connection that an operation holds. It takes the connection out of the pool,
+terminates the backend and closes the socket, and the operation, which fails at
+once, releases the connection when it calls `done`. A connection that nothing
+holds is released by the kill, and so is one whose holder never calls `done`
+(`reserved.WithoutDone()`: the LISTEN connection, internal transactions,
+replication tunnels). The idle killer reaps a connection only when nothing
+holds it and its timeout has passed, and it checks and removes it in the same
+critical section in which `Get()` takes the lock. `Close()` is the exception to
+the rule: it releases every connection itself, whether or not an operation
+holds it.
 
 Nothing in the pool ends a connection for being in use too long: an operation is
 bounded by its request's cancellation. Two gauges and a log line make a stuck
@@ -221,7 +271,7 @@ operation, or a caller that never called its `done`, visible:
 | `mg.pooler.reserved.in_use_connections` | Gauge | Reserved connections with an operation running                       |
 | `mg.pooler.reserved.longest_in_use`     | Gauge | Seconds the connection in use the longest has been in use; 0 if none |
 
-A connection in use for more than 10 minutes without going idle is logged once
+A connection that one operation has held for more than 10 minutes is logged once
 as `reserved connection in use for a long time`, with what it is reserved for.
 A long statement can be legitimate, so this is a warning and nothing is killed.
 Connections that are in use for as long as they exist, by design, are left out
@@ -813,8 +863,8 @@ This design provides:
 4. Return ConnID to the gateway (in ReservedState); the deferred done marks
    the conn idle and starts its inactivity timeout
    ... gateway sends the session's next queries with the same ConnID ...
-5. Manager.GetReservedConn(connID, "alice") → retrieves connection, in use,
-   and its done
+5. Manager.GetReservedConn(ctx, connID, "alice") → retrieves connection, in
+   use, and its done (waits, within ctx, for an operation still running on it)
 6. reserved.Query(ctx, "INSERT ...")
    └─ on return, the deferred done marks the conn idle and restarts the timeout
    ... eventually ...
@@ -929,7 +979,7 @@ reservedConn, done, _ := mgr.NewReservedConn(ctx, settings, user, clientKey, ser
 defer done()
 
 // Resume a reserved connection by ID
-conn, done, ok := mgr.GetReservedConn(connID, user)
+conn, done, err := mgr.GetReservedConn(ctx, connID, user)
 defer done()
 ```
 
@@ -967,7 +1017,8 @@ type PoolManager interface {
     // the done function that ends that use.
     NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (conn *reserved.Conn, done func(), err error)
     NewLogicalReplicationConn(ctx context.Context, user string, clientKey, serverKey []byte) (*reserved.Conn, error)
-    GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool)
+    GetReservedConn(ctx context.Context, connID int64, user string) (conn *reserved.Conn, done func(), err error)
+    KillReservedConn(ctx context.Context, connID int64, user string) bool
 
     // Drain (see graceful_drain_design.md)
     AddAdmitted(reservation bool)

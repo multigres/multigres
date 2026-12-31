@@ -355,13 +355,23 @@ func (p *UserPool) NewLogicalReplicationConn(ctx context.Context) (*reserved.Con
 	return acquire(p, func() (*reserved.Conn, error) { return p.reservedPool.NewLogicalReplicationConn(ctx) })
 }
 
-// GetReservedConn retrieves an existing reserved connection by ID and marks it
-// in use until the caller calls the returned done function (see
-// reserved.Pool.Get). Returns nil, false if the connection is not found or has
-// timed out. done is never nil.
-func (p *UserPool) GetReservedConn(connID int64) (conn *reserved.Conn, done func(), ok bool) {
+// GetReservedConn retrieves an existing reserved connection by ID and takes its
+// lock until the caller calls the returned done function, waiting, for as long
+// as ctx allows, for an operation already running on it (see
+// reserved.Pool.Get). Returns reserved.ErrConnNotFound if the connection is not
+// found or has timed out, and an error that wraps reserved.ErrConnInUse if ctx
+// ended during the wait. done is never nil.
+func (p *UserPool) GetReservedConn(ctx context.Context, connID int64) (conn *reserved.Conn, done func(), err error) {
 	p.touchActivity()
-	return p.reservedPool.Get(connID)
+	return p.reservedPool.Get(ctx, connID)
+}
+
+// KillReservedConn terminates the backend of a reserved connection and ends
+// the reservation without waiting for its lock (see
+// reserved.Pool.KillConnection). Returns false if the reservation was already
+// gone.
+func (p *UserPool) KillReservedConn(ctx context.Context, connID int64) bool {
+	return p.reservedPool.KillConnection(ctx, connID) == nil
 }
 
 // Seal stops both pools from lending connections until Unseal (see

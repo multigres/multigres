@@ -68,26 +68,43 @@ type Conn struct {
 	inactivityTimeout time.Duration
 
 	// expiryNanos stores the expiry time as Unix nanoseconds for atomic access.
-	// It only matters while the connection is idle (inUse == 0).
+	// It only matters while the connection is idle (inUse is false).
 	expiryNanos atomic.Int64
 
-	// inUse counts the operations running on this connection: Pool.NewConn and
-	// Pool.Get each add one, and the done function they return takes it away.
-	// The idle killer leaves the connection alone while the count is above
-	// zero, so the inactivity timeout measures the time between operations and
-	// never the length of one. It is a count and not a lock: see Pool.Get.
-	// Guarded by pool.mu.
-	inUse int
+	// inUse is the connection's exclusive lock: true while an operation holds
+	// the connection. Pool.NewConn and a successful Pool.Get take it, and the
+	// done function they return gives it back, so at most one operation runs
+	// on the connection at a time and a second one waits in Pool.Get. The idle
+	// killer leaves the connection alone while it is held, so the inactivity
+	// timeout measures the time between operations and never the length of
+	// one. Guarded by pool.mu.
+	inUse bool
 
-	// inUseSince is when the connection last went from idle to in use: the
-	// start of the current stretch of use, which lasts until every operation
-	// on it has ended. Zero while idle. Guarded by pool.mu.
+	// freed is closed to wake the lookups parked in Pool.Get: when the lock is
+	// given back, and when the connection leaves the pool, so that they find
+	// it gone. Nil while nothing has parked since it was last closed. Guarded
+	// by pool.mu.
+	freed chan struct{}
+
+	// inUseSince is when the current operation took the lock. Zero while idle.
+	// Guarded by pool.mu.
 	inUseSince time.Time
 
-	// longUseWarned records that the current stretch of use has already been
+	// longUseWarned records that the current operation has already been
 	// reported as long (see Pool.WarnLongInUse), so that it is reported once.
 	// Cleared when the connection goes idle. Guarded by pool.mu.
 	longUseWarned bool
+
+	// noDone records that whoever created the connection keeps it in use
+	// until it releases it and never calls a done function (see WithoutDone):
+	// the pubsub LISTEN connection, an internal transaction, a logical
+	// replication tunnel. Set at creation and never changed.
+	noDone bool
+
+	// killed records that a kill found an operation holding the connection
+	// and left the release to it: Pool.endUse releases the connection when
+	// the operation calls its done function. Guarded by pool.mu.
+	killed bool
 
 	// released indicates whether this connection has been released.
 	released atomic.Bool
@@ -385,8 +402,13 @@ func (c *Conn) RollbackAndChainResult(ctx context.Context) (*sqltypes.Result, er
 }
 
 // IsInTransaction returns true if there's an active transaction.
+//
+// The kill paths call it without holding the connection's lock, while the
+// operation that holds it may be changing the reasons, so the pointer is
+// loaded once: the answer may be stale there, but it cannot dereference nil.
 func (c *Conn) IsInTransaction() bool {
-	return c.reservedProps != nil && c.reservedProps.IsForTransaction()
+	props := c.reservedProps
+	return props != nil && props.IsForTransaction()
 }
 
 // --- Portal reservations ---
@@ -521,11 +543,13 @@ func (c *Conn) RemoveReservationReason(reason uint32) bool {
 }
 
 // RemainingReasons returns the current reasons bitmask, or 0 if not reserved.
+// It loads the pointer once, like IsInTransaction.
 func (c *Conn) RemainingReasons() uint32 {
-	if c.reservedProps == nil {
+	props := c.reservedProps
+	if props == nil {
 		return 0
 	}
-	return c.reservedProps.Reasons
+	return props.Reasons
 }
 
 // --- Timeout ---
@@ -546,8 +570,8 @@ func (c *Conn) ResetExpiryTime() {
 
 // IsTimedOut returns true if the inactivity timeout has passed since the
 // expiry time was last reset. It looks at the clock alone: the pool also
-// requires that no operation is running before it treats the connection as
-// timed out (see Pool.Get and Pool.KillTimedOut).
+// requires that no operation holds the connection before it treats the
+// connection as timed out (see Conn.reapable).
 func (c *Conn) IsTimedOut() bool {
 	if c.inactivityTimeout <= 0 {
 		return false
@@ -561,6 +585,25 @@ func (c *Conn) IsTimedOut() bool {
 func (c *Conn) idleDuration() time.Duration {
 	idleSince := time.Unix(0, c.expiryNanos.Load()).Add(-c.inactivityTimeout)
 	return time.Since(idleSince)
+}
+
+// reapable reports whether the idle killer may reap the connection: no
+// operation holds it and its inactivity timeout has passed. A lookup waiting
+// for the lock needs no protection here: it only waits while the connection
+// is held, and giving the lock back starts the timeout afresh. The caller
+// holds pool.mu.
+func (c *Conn) reapable() bool {
+	return !c.inUse && c.IsTimedOut()
+}
+
+// wakeWaiters wakes every lookup parked in Pool.Get for this connection. Each
+// looks the connection up again, and waits again if it is still in use. The
+// caller holds pool.mu.
+func (c *Conn) wakeWaiters() {
+	if c.freed != nil {
+		close(c.freed)
+		c.freed = nil
+	}
 }
 
 // InactivityTimeout returns the inactivity timeout duration.

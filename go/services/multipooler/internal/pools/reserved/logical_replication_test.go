@@ -391,8 +391,7 @@ func TestServingDrainPreservesLogicalReplicationTunnel(t *testing.T) {
 	assert.Equal(t, 2, stats.Active, "an unconfirmed kill keeps the normal conn reserved; the tunnel survives")
 	assert.Equal(t, 1, stats.LogicalReplicationActive)
 	assert.Zero(t, releaseCalls.Load(), "an unconfirmed kill releases nothing, so the drain still counts it")
-	_, _, ok := pool.Get(normal.ConnID())
-	assert.True(t, ok)
+	assert.Same(t, normal, pool.active[normal.ConnID()], "the normal conn is still in the pool")
 
 	// The counter stays balanced: OnRelease fires for the normal conn only.
 	normal.Release(ReleaseError, nil)

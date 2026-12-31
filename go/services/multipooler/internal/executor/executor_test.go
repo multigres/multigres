@@ -275,12 +275,30 @@ func (m *stubPoolManager) NewLogicalReplicationConn(context.Context, string, []b
 	return nil, errors.New("not implemented in test stub")
 }
 
-// GetReservedConn hands out the configured connection without looking it up
-// in a pool, so there is no use to end: done does nothing. lookupPoolManager
-// is the stub to use when a test is about in-use tracking.
-func (m *stubPoolManager) GetReservedConn(int64, string) (*reserved.Conn, func(), bool) {
-	return m.reservedConn, func() {}, m.reservedConnOK
+// reservationActive reports whether pool still holds the reservation connID,
+// without taking the connection's lock as a lookup would.
+func reservationActive(pool *reserved.Pool, connID int64) bool {
+	found := false
+	pool.ForEachActive(func(id int64, _ *reserved.Conn) bool {
+		found = id == connID
+		return !found
+	})
+	return found
 }
+
+// GetReservedConn hands out the stub's connection without going through a
+// pool, so it neither takes the connection's lock nor waits for it, and done
+// does nothing. A test that needs the lock looks the connection up in a real
+// pool (lookupPoolManager).
+func (m *stubPoolManager) GetReservedConn(context.Context, int64, string) (*reserved.Conn, func(), error) {
+	if !m.reservedConnOK || m.reservedConn == nil {
+		return nil, func() {}, reserved.ErrConnNotFound
+	}
+	return m.reservedConn, func() {}, nil
+}
+
+// KillReservedConn finds nothing to kill: the stub's connection is in no pool.
+func (m *stubPoolManager) KillReservedConn(context.Context, int64, string) bool { return false }
 
 func (m *stubPoolManager) AddAdmitted(bool)                           {}
 func (m *stubPoolManager) RemoveAdmitted(bool)                        {}
@@ -1024,8 +1042,9 @@ func TestReserveAndStreamExecute_FirstStatementErrorUnwindsStatementLocalReasons
 	assert.Equal(t, protoutil.ReasonTransaction, state.GetReservationReasons(),
 		"every statement-local reason must be unwound before returning surviving state")
 
-	rconn, _, ok := pool.Get(int64(state.GetReservedConnectionId()))
-	require.True(t, ok, "surviving transaction should still be in the reserved pool")
+	rconn, rconnDone, err := pool.Get(t.Context(), int64(state.GetReservedConnectionId()))
+	require.NoError(t, err, "surviving transaction should still be in the reserved pool")
+	defer rconnDone()
 	assert.Equal(t, protoutil.ReasonTransaction, rconn.RemainingReasons())
 	assert.False(t, rconn.HasPortal("bad"), "failed DECLARE must not leave a phantom portal pin")
 }
@@ -1659,8 +1678,7 @@ func TestStreamExecutePrepareOnlyErrors(t *testing.T) {
 		}, nil, noopCallback)
 		require.Error(t, err)
 		require.Nil(t, state)
-		_, _, ok := pool.Get(connID)
-		assert.False(t, ok)
+		assert.False(t, reservationActive(pool, connID))
 	})
 
 	t.Run("new reservation fatal parse", func(t *testing.T) {
@@ -1686,8 +1704,7 @@ func TestStreamExecutePrepareOnlyErrors(t *testing.T) {
 		}, &query.ReservationOptions{Reasons: protoutil.ReasonTransaction}, noopCallback)
 		require.Error(t, err)
 		require.Nil(t, state)
-		_, _, ok := pool.Get(connID)
-		assert.False(t, ok, "FATAL parse must release the dead reservation")
+		assert.False(t, reservationActive(pool, connID), "FATAL parse must release the dead reservation")
 	})
 
 	e := NewExecutor(slog.Default(), nil, &clustermetadatapb.ID{}, false)
@@ -2152,8 +2169,7 @@ func TestDescribeReservedConnDeadSocket_EnsurePreparedError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
+	assert.False(t, reservationActive(pool, connID), "dead reserved connection must be released, not left dangling")
 }
 
 // TestDescribeReservedConnDeadSocket_DescribePreparedError covers the case
@@ -2181,8 +2197,7 @@ func TestDescribeReservedConnDeadSocket_DescribePreparedError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
+	assert.False(t, reservationActive(pool, connID), "dead reserved connection must be released, not left dangling")
 }
 
 // TestDescribeReservedConnDeadSocket_BindAndDescribeError covers the portal
@@ -2207,8 +2222,7 @@ func TestDescribeReservedConnDeadSocket_BindAndDescribeError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
+	assert.False(t, reservationActive(pool, connID), "dead reserved connection must be released, not left dangling")
 }
 
 // TestReservedConnError_NonConnectionErrorIsWrappedNotReleased verifies
@@ -2226,8 +2240,7 @@ func TestReservedConnError_NonConnectionErrorIsWrappedNotReleased(t *testing.T) 
 	assert.NotNil(t, state, "a non-connection error must return the live reservation state")
 	assert.Equal(t, uint64(connID), state.GetReservedConnectionId())
 
-	_, _, stillActive := pool.Get(connID)
-	assert.True(t, stillActive, "a non-connection error must not release the reservation")
+	assert.True(t, reservationActive(pool, connID), "a non-connection error must not release the reservation")
 }
 
 func TestReservedConnError_NonRetryableFatalReturnsDiagnosticAndReleases(t *testing.T) {
@@ -2242,8 +2255,7 @@ func TestReservedConnError_NonRetryableFatalReturnsDiagnosticAndReleases(t *test
 	assert.False(t, mterrors.IsConnectionError(err))
 	assert.True(t, mterrors.IsConnectionDead(err))
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "a FATAL diagnostic must release the reservation even when it is not retryable")
+	assert.False(t, reservationActive(pool, connID), "a FATAL diagnostic must release the reservation even when it is not retryable")
 }
 
 func TestExecuteQueryReservedConnDeadSocket_QueryError(t *testing.T) {
@@ -2262,8 +2274,7 @@ func TestExecuteQueryReservedConnDeadSocket_QueryError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
+	assert.False(t, reservationActive(pool, connID), "dead reserved connection must be released, not left dangling")
 }
 
 // TestStreamExecuteReservedConnDeadSocket_QueryStreamingError covers
@@ -2285,8 +2296,7 @@ func TestStreamExecuteReservedConnDeadSocket_QueryStreamingError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
+	assert.False(t, reservationActive(pool, connID), "dead reserved connection must be released, not left dangling")
 }
 
 func TestCopySendDataReservedConnDeadSocket(t *testing.T) {
@@ -2303,8 +2313,7 @@ func TestCopySendDataReservedConnDeadSocket(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, _, stillActive := pool.Get(connID)
-	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
+	assert.False(t, reservationActive(pool, connID), "dead reserved connection must be released, not left dangling")
 }
 
 // TestPortalStreamExecute_ExistingReservationStatementErrorKeepsConnection is

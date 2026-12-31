@@ -183,14 +183,16 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		// Saturate the user's reserved pool, so the next reservation (a BEGIN
 		// admitted before a drain, say) waits for a connection.
 		var held []*reserved.Conn
+		var heldDone []func()
 		for range 64 {
 			getCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			rc, _, err := m.NewReservedConn(getCtx, nil, user, nil, nil)
+			rc, done, err := m.NewReservedConn(getCtx, nil, user, nil, nil)
 			cancel()
 			if err != nil {
 				break
 			}
 			held = append(held, rc)
+			heldDone = append(heldDone, done)
 		}
 		require.NotEmpty(t, held)
 		waited := make(chan error, 1)
@@ -216,6 +218,10 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		}
 		for _, rc := range held {
 			assert.False(t, backendAlive(t, m, rc.ProcessID()))
+		}
+		// The operations that held the reservations end, which releases them.
+		for _, done := range heldDone {
+			done()
 		}
 		drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -261,7 +267,7 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		m := newPGDrainTestManager(t, socket)
 		ctx := t.Context()
 		adminExec(t, m, "CREATE TABLE IF NOT EXISTS drain_kill_t (v int)")
-		rc, _, err := m.NewReservedConn(ctx, nil, user, nil, nil)
+		rc, done, err := m.NewReservedConn(ctx, nil, user, nil, nil)
 		require.NoError(t, err)
 		pid := rc.ProcessID()
 		_, err = rc.Query(ctx, "BEGIN; INSERT INTO drain_kill_t VALUES (1)")
@@ -272,10 +278,13 @@ func TestDrainAgainstPostgres(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, killed)
 		assert.False(t, backendAlive(t, m, pid))
-		_, _, ok := m.GetReservedConn(rc.ConnID(), user)
-		assert.False(t, ok, "the killed reserved connection is gone from the pool")
+		_, _, err = m.GetReservedConn(ctx, rc.ConnID(), user)
+		assert.ErrorIs(t, err, reserved.ErrConnNotFound, "the killed reserved connection is gone from the pool")
 		assert.Equal(t, "0", adminScalar(t, m, "SELECT count(*) FROM drain_kill_t"), "nothing of the transaction committed")
 
+		// The operation that held the reservation ends, which releases it.
+		assert.False(t, rc.IsReleased(), "the drain leaves the release to the operation that holds the connection")
+		done()
 		drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		require.NoError(t, m.WaitForDrain(drainCtx), "the killed reservation is released")

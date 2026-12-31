@@ -186,16 +186,20 @@ func TestUserPool_GetReservedConn(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a reserved connection.
-	conn, _, err := pool.NewReservedConn(ctx, nil)
+	conn, connDone, err := pool.NewReservedConn(ctx, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
+	// The operation that created it has finished: the connection is free.
+	connDone()
+
 	// Retrieve by ID.
-	retrieved, _, ok := pool.GetReservedConn(connID)
-	require.True(t, ok)
+	retrieved, retrievedDone, err := pool.GetReservedConn(ctx, connID)
+	require.NoError(t, err)
 	assert.Equal(t, connID, retrieved.ConnID())
 
-	conn.Release(reserved.ReleaseCommit, nil)
+	retrieved.Release(reserved.ReleaseCommit, nil)
+	retrievedDone()
 }
 
 func TestUserPool_GetReservedConn_NotFound(t *testing.T) {
@@ -207,9 +211,26 @@ func TestUserPool_GetReservedConn_NotFound(t *testing.T) {
 	defer pool.Close()
 
 	// Non-existent connection ID.
-	_, done, ok := pool.GetReservedConn(999999)
-	assert.False(t, ok)
-	require.NotNil(t, done, "done is never nil")
+	_, _, err := pool.GetReservedConn(t.Context(), 999999)
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
+}
+
+// TestUserPool_NewReservedConn_ClosingPool: a pool that GC has claimed refuses
+// the acquisition before it reaches the reserved pool. done is still there to
+// be deferred, and does nothing.
+func TestUserPool_NewReservedConn_ClosingPool(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+
+	pool := newTestUserPool(t, server)
+	defer pool.Close()
+	pool.closing.Store(true)
+
+	conn, done, err := pool.NewReservedConn(context.Background(), nil)
+	require.ErrorIs(t, err, connpool.ErrPoolClosed)
+	assert.Nil(t, conn)
+	require.NotNil(t, done)
 	done()
 }
 
@@ -230,30 +251,11 @@ func TestUserPool_ReservedConnDone(t *testing.T) {
 	done()
 	assert.Zero(t, pool.Stats().Reserved.InUse)
 
-	_, done, ok := pool.GetReservedConn(conn.ConnID())
-	require.True(t, ok)
+	_, done, err = pool.GetReservedConn(t.Context(), conn.ConnID())
+	require.NoError(t, err)
 	assert.Equal(t, 1, pool.Stats().Reserved.InUse)
 	done()
 	assert.Zero(t, pool.Stats().Reserved.InUse)
-}
-
-// TestUserPool_NewReservedConn_ClosingPool: a pool that GC has claimed refuses
-// the acquisition before it reaches the reserved pool. done is still there to
-// be deferred, and does nothing.
-func TestUserPool_NewReservedConn_ClosingPool(t *testing.T) {
-	server := fakepgserver.New(t)
-	defer server.Close()
-	server.SetNeverFail(true)
-
-	pool := newTestUserPool(t, server)
-	defer pool.Close()
-	pool.closing.Store(true)
-
-	conn, done, err := pool.NewReservedConn(context.Background(), nil)
-	require.ErrorIs(t, err, connpool.ErrPoolClosed)
-	assert.Nil(t, conn)
-	require.NotNil(t, done)
-	done()
 }
 
 func TestUserPool_Close(t *testing.T) {
