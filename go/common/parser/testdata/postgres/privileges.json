@@ -2492,7 +2492,7 @@
   {
     "comment": "privileges - Statement 553",
     "query": "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON sro_trojan_table INITIALLY DEFERRED FOR EACH ROW EXECUTE PROCEDURE sro_trojan()",
-    "expected": "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON sro_trojan_table DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION sro_trojan()"
+    "expected": "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON sro_trojan_table DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sro_trojan()"
   },
   {
     "comment": "privileges - Statement 554",

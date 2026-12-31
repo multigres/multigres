@@ -1041,7 +1041,8 @@
   },
   {
     "comment": "foreign_key - Statement 215",
-    "query": "ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey NOT DEFERRABLE INITIALLY DEFERRED"
+    "query": "ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey NOT DEFERRABLE INITIALLY DEFERRED",
+    "error": "constraint declared INITIALLY DEFERRED must be DEFERRABLE"
   },
   {
     "comment": "foreign_key - Statement 216",
@@ -3163,17 +3164,17 @@
   {
     "comment": "foreign_key - Statement 690",
     "query": "CREATE CONSTRAINT TRIGGER trig_upd_fk_parted AFTER UPDATE ON fkpart11.fk_parted INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()",
-    "expected": "CREATE CONSTRAINT TRIGGER trig_upd_fk_parted AFTER UPDATE ON fkpart11.fk_parted DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()"
+    "expected": "CREATE CONSTRAINT TRIGGER trig_upd_fk_parted AFTER UPDATE ON fkpart11.fk_parted DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()"
   },
   {
     "comment": "foreign_key - Statement 691",
     "query": "CREATE CONSTRAINT TRIGGER trig_del_fk_parted AFTER DELETE ON fkpart11.fk_parted INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()",
-    "expected": "CREATE CONSTRAINT TRIGGER trig_del_fk_parted AFTER DELETE ON fkpart11.fk_parted DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()"
+    "expected": "CREATE CONSTRAINT TRIGGER trig_del_fk_parted AFTER DELETE ON fkpart11.fk_parted DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()"
   },
   {
     "comment": "foreign_key - Statement 692",
     "query": "CREATE CONSTRAINT TRIGGER trig_ins_fk_parted AFTER INSERT ON fkpart11.fk_parted INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()",
-    "expected": "CREATE CONSTRAINT TRIGGER trig_ins_fk_parted AFTER INSERT ON fkpart11.fk_parted DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()"
+    "expected": "CREATE CONSTRAINT TRIGGER trig_ins_fk_parted AFTER INSERT ON fkpart11.fk_parted DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fkpart11.print_row()"
   },
   {
     "comment": "foreign_key - Statement 693",

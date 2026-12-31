@@ -38,6 +38,7 @@ import (
 // trackingMockExecutor tracks all statements passed to StreamExecute.
 type trackingMockExecutor struct {
 	executedStmts      []ast.Stmt
+	executedSQL        []string
 	pendingBeginAtCall []string
 	errOnCallIndex     int // which call index triggers error (-1 = never)
 	errToReturn        error
@@ -59,11 +60,12 @@ func (m *trackingMockExecutor) StreamExecute(
 	ctx context.Context,
 	_ *server.Conn,
 	state *MultigatewayConnectionState,
-	_ string,
+	sql string,
 	astStmt ast.Stmt,
 	callback func(context.Context, *sqltypes.Result) error,
 ) (*ExecuteResult, error) {
 	m.executedStmts = append(m.executedStmts, astStmt)
+	m.executedSQL = append(m.executedSQL, sql)
 	if state != nil {
 		m.pendingBeginAtCall = append(m.pendingBeginAtCall, state.PendingBeginQuery)
 		if state.PendingBeginQuery != "" && !runsWithoutBackend(astStmt) && !ast.IsBeginStatement(astStmt) && !ast.IsCommitStatement(astStmt) && !ast.IsRollbackStatement(astStmt) {
@@ -159,6 +161,27 @@ func TestExecuteWithImplicitTransaction_PureImplicit(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, []string{"BEGIN", "OTHER", "OTHER", "COMMIT"}, stmtDescriptions(mock.executedStmts))
+}
+
+// Each statement of a batch reaches the backend as a deparse of its AST, so the
+// deparse has to keep when a constraint is checked.
+func TestExecuteWithImplicitTransaction_KeepsConstraintDeferrability(t *testing.T) {
+	mock := &trackingMockExecutor{errOnCallIndex: -1}
+	h := newTestHandler(mock)
+	const sql = "CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f(); " +
+		"ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES o (id) INITIALLY DEFERRED"
+
+	err := h.executeWithImplicitTransaction(
+		context.Background(), newImplicitTxTestConn(), NewMultigatewayConnectionState(), sql, parseStmts(t, sql),
+		func(_ context.Context, _ *sqltypes.Result) error { return nil },
+	)
+
+	require.NoError(t, err)
+	require.Len(t, mock.executedSQL, 4)
+	require.Equal(t, []string{
+		"CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()",
+		"ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES o(id) DEFERRABLE INITIALLY DEFERRED",
+	}, mock.executedSQL[1:3])
 }
 
 func TestExecuteWithImplicitTransaction_UserBeginMidBatch(t *testing.T) {
