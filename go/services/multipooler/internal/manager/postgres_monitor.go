@@ -476,7 +476,10 @@ func (pm *MultipoolerManager) monitorPostgresIteration(noTimeoutCtx context.Cont
 			// Postgres came up: the FATAL-loop streak (if any) is broken. This is
 			// the common healthy path, which returns before reaching
 			// trackRecoveryOutcome, so reset the classifier here too.
-			pm.resetUnrecoverableTracking()
+			pm.resetStreakIfRestarted()
+			if !pm.rewindPending(currentState) {
+				pm.resetUnrecoverableTracking()
+			}
 		}
 		return currentState, nil
 	}
@@ -880,6 +883,29 @@ func (pm *MultipoolerManager) resetUnrecoverableTracking() {
 	pm.unrecoverableFirstFailureAt = time.Time{}
 }
 
+// resetStreakIfRestarted ends the failure streak if postgres was restarted as a
+// working standby since the last check. The sentinel in postgresState was read
+// before that restart, so rewindPending cannot tell.
+func (pm *MultipoolerManager) resetStreakIfRestarted() {
+	if pm.restartedAsStandby.Swap(false) {
+		pm.resetUnrecoverableTracking()
+	}
+}
+
+// rewindPending reports whether this node still needs a rewind to complete. A
+// running postgres is then no sign of recovery: it is started again between
+// attempts, or waits for WAL it cannot fetch, and resetting the failure streak
+// would keep the node from ever being quarantined. The sentinel survives a
+// restart of this process; suspectedDivergence also covers attempts that fail
+// before the sentinel is written. No rewind is pending while replication is
+// manually stopped, since none is attempted.
+func (pm *MultipoolerManager) rewindPending(state postgresState) bool {
+	if pm.walReceiverManuallyStopped.Load() {
+		return false
+	}
+	return state.rewindSentinelPresent || pm.consensusMgr.SuspectedDivergence()
+}
+
 // trackRecoveryOutcome is the unrecoverable-FATAL-loop classifier. It runs once
 // per monitor tick, under the action lock, after takeRemedialAction. It observes
 // consecutive failed postgres recovery attempts (start/rewind/restore) and, once
@@ -923,13 +949,10 @@ func (pm *MultipoolerManager) trackRecoveryOutcome(ctx context.Context, action r
 		return
 	}
 
-	// Postgres is up: the streak (if any) is broken — UNLESS a rewind sentinel is
-	// present, in which case "up" is the false-healthy state a half-rewound node
-	// reaches when it starts into recovery and then waits forever for WAL it cannot
-	// fetch. Resetting there would let that node spin indefinitely without ever
-	// being quarantined (the exact wedge this fix targets). While the sentinel is
-	// present we fall through so the failed rewind-repair attempts keep counting.
-	if state.postgresRunning && !state.rewindSentinelPresent {
+	pm.resetStreakIfRestarted()
+
+	// Postgres is up: the streak (if any) is broken, unless a rewind is pending.
+	if state.postgresRunning && !pm.rewindPending(state) {
 		pm.resetUnrecoverableTracking()
 		return
 	}
@@ -1425,6 +1448,10 @@ func (pm *MultipoolerManager) markSuspectedDivergence(ctx context.Context) error
 // bookkeeping all lives on the ConsensusManager.
 func (pm *MultipoolerManager) shouldRewindForDivergence() bool {
 	if !pm.consensusMgr.SuspectedDivergence() {
+		return false
+	}
+	// A rewind restarts postgres pointed at the leader, which StopReplication forbids.
+	if pm.walReceiverManuallyStopped.Load() {
 		return false
 	}
 	if _, _, ok := pm.consensusMgr.RewindTarget(); !ok {

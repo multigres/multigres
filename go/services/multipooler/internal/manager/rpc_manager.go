@@ -1218,6 +1218,7 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 		pm.logger.WarnContext(ctx, "failed to remove rewind sentinel after successful restart as standby", "error", err)
 	}
 
+	pm.restartedAsStandby.Store(true)
 	return rewindPerformed, nil
 }
 
