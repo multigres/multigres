@@ -124,23 +124,13 @@ func forwardMigrationTo[Req, Resp any](
 }
 
 // CreateMigration forwards to Multigres Migrator on the catalog shard of the
-// migration's target database, where its connection is. The Migrator runs a
-// migration against the Postgres of the pooler it lands on, so a target that
-// names another tablegroup or shard is refused rather than recorded on the
-// catalog shard under a target it does not serve. The request is forwarded with
-// the resolved catalog shard as its target, so the Migrator records the
-// database even when the caller left it out.
+// migration's target database, where its connection is. The request is
+// forwarded with that database filled in, so the Migrator records it even when
+// the caller left it out. The rest of the target is forwarded as the caller
+// sent it, for the Migrator to check: the tablegroup must be the default one,
+// and the shard comes from it.
 func (s *MultiadminServer) CreateMigration(ctx context.Context, req *migratorpb.CreateMigrationRequest) (*migratorpb.CreateMigrationResponse, error) {
-	target := req.GetMigration().GetTarget()
-	if tg := target.GetTableGroup(); tg != "" && tg != constants.DefaultTableGroup {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"migration target tablegroup %q is not supported: a migration's target is the %s tablegroup", tg, constants.DefaultTableGroup)
-	}
-	if shard := target.GetShard(); shard != "" && shard != constants.DefaultShard {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"migration target shard %q is not supported: a migration's target is shard %s", shard, constants.DefaultShard)
-	}
-	catalog, err := s.catalogShardOf(ctx, target.GetDatabase(), "target database")
+	catalog, err := s.catalogShardOf(ctx, req.GetMigration().GetTarget().GetDatabase(), "target database")
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +139,10 @@ func (s *MultiadminServer) CreateMigration(ctx context.Context, req *migratorpb.
 	if resolved.Migration == nil {
 		resolved.Migration = &migratorpb.MigrationRecord{}
 	}
-	resolved.Migration.Target = catalog
+	if resolved.Migration.Target == nil {
+		resolved.Migration.Target = &clustermetadatapb.ShardRef{}
+	}
+	resolved.Migration.Target.Database = catalog.GetDatabase()
 	return forwardMigrationTo(ctx, s, migratorpb.MigratorClient.CreateMigration, resolved, catalog)
 }
 

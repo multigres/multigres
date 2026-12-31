@@ -532,6 +532,36 @@ func TestGetShardingCatalog_AnswersOnlyWithDurableState(t *testing.T) {
 	assert.Equal(t, int64(7), resp.GetRoutingVersion())
 }
 
+// The migrator takes a migration's shard from the catalog, so it is told no
+// shard until the cohort holds what the read saw.
+func TestTableGroupShards(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	for range 4 { // two reads, each checking the primary before and after
+		st.env.expectPrimary()
+	}
+	st.env.expectSnapshotRead(7, 2)
+	st.env.expectCatalogRows()
+	st.set("0/100", "0/50")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	shards, err := st.env.pm.tableGroupShards(ctx, "default")
+	assert.Equal(t, mtrpcpb.Code_UNAVAILABLE, mterrors.Code(err), "%v", err)
+	assert.Empty(t, shards)
+
+	st.set("0/100", "0/100")
+	for name, want := range map[string][]string{
+		"default":  {"0-inf"},
+		"commerce": {"0-80", "80-inf"}, // not its retired shard
+		"future":   nil,                // not active
+		"missing":  nil,
+	} {
+		shards, err := st.env.pm.tableGroupShards(t.Context(), name)
+		require.NoError(t, err, name)
+		assert.Equal(t, want, shards, name)
+	}
+}
+
 // TestCatalogStore_PollExitRace looks for a read left waiting although the
 // standbys hold everything.
 //

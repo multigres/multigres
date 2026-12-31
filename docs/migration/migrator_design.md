@@ -1127,7 +1127,8 @@ switch](#failover-during-a-direction-switch-crash-safe-switch)_ for the crash-sa
   source from; create one first with gateway SQL `CREATE CONNECTION <name> ...` (there is no CLI command for this
   yet). Whether that DSN targets a multigres shard's gateway or a plain on-prem/standalone Postgres directly is just
   a property of the DSN string itself — the coordinator does not distinguish the two.
-- `--target-database <name>`, `--target-table-group <name>` (optional), `--target-shard <name>` (optional)
+- `--target-database <name>`, `--target-table-group <name>` (optional; only the default tablegroup). There is no shard
+  flag: the migration takes its shard from the tablegroup.
 - `--name <name>` — optional, unique per target database; addresses the migration in place of the generated id.
 - `--tables <list>` — `*` for all owned tables, `schema.*` for all owned tables in a schema, or a comma-separated list
   of qualified table names; whole-table/whole-schema selection only today, no row or column filtering (Roadmap).

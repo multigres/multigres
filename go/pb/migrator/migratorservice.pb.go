@@ -468,12 +468,12 @@ type MigrationRecord struct {
 	// reference, not a one-time copy: altering the named connection takes
 	// effect on the migration's very next action, not just at create time.
 	ConnectionName string `protobuf:"bytes,3,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
-	// target identifies the destination shard (database, table_group, shard).
-	// Reuses clustermetadata.ShardRef so the shard-identity vocabulary is the
-	// same across the topology and routing layers (see query.Target, which
-	// reuses it for the same reason) — a database can have multiple
-	// tablegroups, each with its own shard namespace, so database+shard alone
-	// do not uniquely identify a shard.
+	// target is where the migration imports into. A CreateMigrationRequest
+	// names the database and the tablegroup (empty means the default
+	// tablegroup, the only one supported) and leaves shard empty: the
+	// migration's shards come from the tablegroup, and a request that names a
+	// shard is refused with INVALID_ARGUMENT. The migration records the
+	// tablegroup and its shard, and reports them here.
 	Target  *clustermetadata.ShardRef `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
 	Objects *SelectionObject          `protobuf:"bytes,6,opt,name=objects,proto3" json:"objects,omitempty"`
 	// sequence_margin is added past each sequence's max at a direction switch.

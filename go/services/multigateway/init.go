@@ -752,7 +752,6 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 			return conn.MigratorClient()
 		},
 		TargetDatabase:   constants.DefaultPostgresDatabase,
-		TargetShard:      constants.DefaultShard,
 		TargetTableGroup: constants.DefaultTableGroup,
 	})
 
