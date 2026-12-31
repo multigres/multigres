@@ -242,7 +242,6 @@ type PgCtldService struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
-	pgBackRestCmd    *executil.Cmd
 	pgBackRestStatus *pb.PgBackRestStatus
 	statusMu         sync.RWMutex
 	restartCount     int32
@@ -446,18 +445,9 @@ func (s *PgCtldService) getPgBackRestStatus() *pb.PgBackRestStatus {
 func (s *PgCtldService) Close() {
 	s.logger.Info("shutting down pgctld service")
 
-	// Signal managePgBackRest goroutine to stop
+	// Signal managePgBackRest goroutine to stop and wait for it to
+	// gracefully terminate and reap any running pgBackRest process.
 	s.cancel()
-
-	// Kill pgBackRest process if running
-	if s.pgBackRestCmd != nil {
-		s.logger.Info("terminating pgBackRest server")
-		killCtx, killCancel := context.WithTimeout(ctxutil.Detach(s.ctx), 100*time.Millisecond)
-		_, _ = s.pgBackRestCmd.Stop(killCtx)
-		killCancel()
-	}
-
-	// Wait for goroutines to fully exit
 	s.wg.Wait()
 	s.logger.Info("pgctld service shutdown complete")
 }
@@ -521,7 +511,6 @@ func (s *PgCtldService) managePgBackRest(ctx context.Context) {
 			cmd, startErr = s.startPgBackRest(ctx)
 			if startErr == nil {
 				s.setPgBackRestStatus(true, "", false)
-				s.pgBackRestCmd = cmd
 				break // Success, exit retry loop
 			}
 			s.logger.WarnContext(ctx, "pgBackRest startup failed", "attempt", attempt+1, "error", startErr)
@@ -547,10 +536,12 @@ func (s *PgCtldService) managePgBackRest(ctx context.Context) {
 
 		case <-ctx.Done():
 			// Shutdown requested, stop process
+			s.logger.InfoContext(ctx, "terminating pgBackRest server")
 			killCtx, cancel := context.WithTimeout(ctxutil.Detach(ctx), 5*time.Second)
 			_, _ = cmd.Stop(killCtx) // Ignore error - process may already be dead
 			cancel()
 			<-done // Wait for Wait() to complete
+			s.setPgBackRestStatus(false, "", false)
 			return
 		}
 	}
