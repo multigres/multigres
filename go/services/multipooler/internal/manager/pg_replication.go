@@ -1157,112 +1157,9 @@ func (pm *MultipoolerManager) reloadPostgresConfig(ctx context.Context) error {
 	return consensus.ReloadPostgresConfig(ctx, pm.logger, pm.internalQueryService())
 }
 
-// validateExpectedLSN validates that the current replay LSN matches the expected LSN
-func (pm *MultipoolerManager) validateExpectedLSN(ctx context.Context, expectedLSN string) error {
-	if expectedLSN == "" {
-		return nil // No validation requested
-	}
-
-	queryCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	sql := "SELECT pg_last_wal_replay_lsn()::text, pg_is_wal_replay_paused()"
-	result, err := pm.adminQuery(queryCtx, sql)
-	if err != nil {
-		pm.logger.ErrorContext(ctx, "failed to get current replay LSN and pause state", "error", err)
-		return mterrors.Wrap(err, "failed to get current replay LSN and pause state")
-	}
-
-	var currentLSN string
-	var isPaused bool
-	err = executor.ScanSingleRow(result, &currentLSN, &isPaused)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to get current replay LSN")
-	}
-
-	// Best practice: WAL replay should be paused before promotion
-	// The coordinator should have called StopReplication during Discovery stage
-	if !isPaused {
-		pm.logger.WarnContext(ctx, "WAL replay is not paused before promotion - coordinator may have skipped Discovery stage",
-			"current_lsn", currentLSN,
-			"expected_lsn", expectedLSN)
-		// Note: We don't fail here as this is a soft check, but it indicates
-		// a potential issue in the consensus flow
-	}
-
-	if currentLSN != expectedLSN {
-		pm.logger.ErrorContext(ctx, "LSN mismatch - node does not have expected durable state",
-			"expected_lsn", expectedLSN,
-			"current_lsn", currentLSN)
-		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION,
-			fmt.Sprintf("LSN mismatch: expected %s, current %s. "+
-				"This indicates an error in an earlier consensus stage.",
-				expectedLSN, currentLSN))
-	}
-
-	pm.logger.InfoContext(ctx, "LSN validation passed",
-		"lsn", currentLSN,
-		"wal_replay_paused", isPaused)
-	return nil
-}
-
 // ----------------------------------------------------------------------------
 // Synchronous Replication Configuration
 // ----------------------------------------------------------------------------
-
-// applySynchronousStandbyNames applies the synchronous_standby_names setting to PostgreSQL
-func (pm *MultipoolerManager) applySynchronousStandbyNames(ctx context.Context, value string) error {
-	pm.logger.InfoContext(ctx, "setting synchronous_standby_names", "value", value)
-
-	execCtx, execCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer execCancel()
-
-	// ALTER SYSTEM SET doesn't support parameterized queries, so we use string formatting
-	sql := "ALTER SYSTEM SET synchronous_standby_names = " + ast.QuoteStringLiteral(value)
-	if err := pm.adminExec(execCtx, sql); err != nil {
-		pm.logger.ErrorContext(ctx, "failed to set synchronous_standby_names", "error", err)
-		return mterrors.Wrap(err, "failed to set synchronous_standby_names")
-	}
-
-	return nil
-}
-
-// setSynchronousStandbyNames builds and sets the PostgreSQL synchronous_standby_names configuration
-// Format: https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-SYNCHRONOUS-STANDBY-NAMES
-// Examples:
-//
-//	FIRST 2 (standby1, standby2, standby3)
-//	ANY 1 (standby1, standby2)
-//
-// Note: Use '*' to match all connected standbys, or specify explicit standby application_name values
-// Application names are generated from multipooler IDs using the shared consensus.NewReplicaID helper
-func (pm *MultipoolerManager) setSynchronousStandbyNames(ctx context.Context, synchronousMethod multipoolermanagerdatapb.SynchronousMethod, numSync int32, names []consensus.ReplicaID) error {
-	// If standby list is empty, clear synchronous_standby_names
-	if len(names) == 0 {
-		execCtx, execCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		defer execCancel()
-
-		pm.logger.InfoContext(ctx, "clearing synchronous_standby_names (empty standby list)")
-		if err := pm.adminExec(execCtx, "ALTER SYSTEM RESET synchronous_standby_names"); err != nil {
-			pm.logger.ErrorContext(ctx, "failed to clear synchronous_standby_names", "error", err)
-			return mterrors.Wrap(err, "failed to clear synchronous_standby_names")
-		}
-		return nil
-	}
-
-	// If numSync was not provided, default to 1
-	if numSync == 0 {
-		numSync = 1
-	}
-
-	// Build the synchronous_standby_names value using the shared helper
-	standbyNamesValue, err := consensus.BuildSynchronousStandbyNamesValue(synchronousMethod, numSync, names)
-	if err != nil {
-		return err
-	}
-
-	// Apply the setting
-	return pm.applySynchronousStandbyNames(ctx, standbyNamesValue)
-}
 
 // parseSyncReplicationConfig builds the synchronous replication configuration
 // from the raw synchronous_standby_names and synchronous_commit GUC values. It
@@ -1308,38 +1205,6 @@ func parseSyncReplicationConfig(syncStandbyNames, syncCommit string) (*multipool
 	config.SynchronousCommit = syncCommitLevel
 
 	return config, nil
-}
-
-// clearSyncReplicationForDemotion clears synchronous replication settings at the start of demotion.
-//
-// When a stale primary comes back online after failover:
-// 1. It still has synchronous_standby_names configured
-// 2. No standbys are connected (they're all connected to the new primary)
-// 3. Any writes (like heartbeat) block indefinitely waiting for sync acknowledgment
-// 4. This blocks the demote flow and causes timeout
-//
-// ALTER SYSTEM writes to postgresql.auto.conf, not to WAL, so it doesn't need sync
-// replication acknowledgment and won't block even with no standbys connected.
-func (pm *MultipoolerManager) clearSyncReplicationForDemotion(ctx context.Context) error {
-	pm.logger.InfoContext(ctx, "clearing synchronous replication for demotion (early)")
-
-	// Use a short timeout - if this hangs, the demote will fail anyway
-	execCtx, execCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer execCancel()
-
-	// ALTER SYSTEM writes to postgresql.auto.conf (not WAL), so it doesn't require
-	// sync replication acknowledgment and won't block.
-	if err := pm.adminExec(execCtx, "ALTER SYSTEM RESET synchronous_standby_names"); err != nil {
-		pm.logger.WarnContext(ctx, "failed to clear synchronous_standby_names for demotion", "error", err)
-		return mterrors.Wrap(err, "failed to clear synchronous_standby_names for demotion")
-	}
-
-	if err := pm.reloadPostgresConfig(ctx); err != nil {
-		return mterrors.Wrap(err, "failed to reload configuration for demotion")
-	}
-
-	pm.logger.InfoContext(ctx, "successfully cleared synchronous replication for demotion")
-	return nil
 }
 
 // ----------------------------------------------------------------------------
