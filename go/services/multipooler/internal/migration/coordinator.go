@@ -46,6 +46,12 @@ type Coordinator struct {
 	// substitute a fake source without a live Postgres — see ports.go.
 	newSource func(ctx context.Context, src *backingconn.Conn) (migrationSource, error)
 
+	// tableGroupShards returns the names of the active shards of the active
+	// tablegroup tableGroup, and none when there is no such tablegroup. It
+	// answers only with durable catalog state, so a migration never records a
+	// shard that a failover could take back.
+	tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error)
+
 	// targetConnInfo builds a libpq conninfo the external source can use to reach
 	// this (target) Postgres, for the reverse subscription in EXPORT direction.
 	// May be nil, in which case EXPORT is unavailable.
@@ -78,18 +84,21 @@ type Coordinator struct {
 }
 
 // NewCoordinator builds a Coordinator over the given admin query service.
+// tableGroupShards reads a tablegroup's shards from the sharding catalog (see
+// the tableGroupShards field).
 // targetConnInfo builds the target-reachable conninfo used for the EXPORT-side
 // reverse subscription; pass nil if EXPORT is not supported in this deployment.
 // drainForImport is the synchronous serving barrier run before IMPORT setup
 // touches the target (see the drainForImport field); pass nil to skip it.
 // releaseForExport is the synchronous serving flip run when the EXPORT cutover
 // commits (see the releaseForExport field); pass nil to leave it to the monitor.
-func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, targetConnInfo func(database string) (string, error), drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
+func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error), drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
 	return &Coordinator{
 		store:            NewStore(qs),
 		target:           newTarget(qs),
 		newSource:        func(ctx context.Context, src *backingconn.Conn) (migrationSource, error) { return newSource(ctx, src) },
 		logger:           logger,
+		tableGroupShards: tableGroupShards,
 		targetConnInfo:   targetConnInfo,
 		drainForImport:   drainForImport,
 		releaseForExport: releaseForExport,
@@ -395,7 +404,7 @@ func (c *Coordinator) resolveTarget(ctx context.Context, tableGroup, shard strin
 			"migration target tablegroup %q is not supported: a migration's target is the %s tablegroup",
 			tableGroup, constants.DefaultTableGroup)
 	}
-	shards, err := c.store.TableGroupShards(ctx, tableGroup)
+	shards, err := c.tableGroupShards(ctx, tableGroup)
 	if err != nil {
 		return "", "", err
 	}

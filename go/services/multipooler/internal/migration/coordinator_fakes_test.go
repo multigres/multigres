@@ -51,10 +51,6 @@ type fakeStore struct {
 	insertJournalErr error
 	// connErr, when set, is what GetConnectionByRef returns.
 	connErr error
-	// shards maps a tablegroup to its active shards. When nil, the default
-	// tablegroup has the single shard 0-inf, as bootstrap creates it.
-	shards    map[string][]string
-	shardsErr error
 
 	updates int
 	deletes []int64
@@ -101,19 +97,6 @@ func (f *fakeStore) ListConnections(context.Context) ([]*Connection, error) {
 		out = append(out, c)
 	}
 	return out, nil
-}
-
-func (f *fakeStore) TableGroupShards(_ context.Context, tableGroup string) ([]string, error) {
-	if f.shardsErr != nil {
-		return nil, f.shardsErr
-	}
-	if f.shards == nil {
-		if tableGroup == constants.DefaultTableGroup {
-			return []string{constants.DefaultShard}, nil
-		}
-		return nil, nil
-	}
-	return f.shards[tableGroup], nil
 }
 
 func (f *fakeStore) EnsureSchemaForTenure(context.Context) error { return f.ensureErr }
@@ -800,6 +783,12 @@ type testCoord struct {
 
 	// dialed is the canonical rendering of every source the coordinator opened.
 	dialed []string
+
+	// shards maps a tablegroup to its active shards, as the sharding catalog
+	// answers. newTestCoord gives the default tablegroup the single shard
+	// 0-inf, as bootstrap creates it. shardsErr, when set, fails the read.
+	shards    map[string][]string
+	shardsErr error
 }
 
 // infoOf is the conninfo of a test connection written as a libpq string: parsed and completed,
@@ -824,7 +813,7 @@ const defaultConnID int64 = 1
 // override fake fields to steer specific branches.
 func newTestCoord(t *testing.T) *testCoord {
 	t.Helper()
-	tc := &testCoord{store: newFakeStore()}
+	tc := &testCoord{store: newFakeStore(), shards: map[string][]string{constants.DefaultTableGroup: {constants.DefaultShard}}}
 	// slotReady defaults to healthy: most tests exercise applySwitch/Activate/
 	// Deactivate paths that incidentally go through ensureReverseExportLink, not
 	// the reverse-link repair itself (which has its own dedicated tests below
@@ -833,7 +822,10 @@ func newTestCoord(t *testing.T) *testCoord {
 	tc.src = &fakeSource{log: &tc.log}
 	tc.store.conns[defaultConnID] = &Connection{ID: defaultConnID, Name: "src", ConnInfo: infoOf("host=src port=5432 dbname=app user=u password=pw")}
 	c := &Coordinator{
-		store:            tc.store,
+		store: tc.store,
+		tableGroupShards: func(_ context.Context, tableGroup string) ([]string, error) {
+			return tc.shards[tableGroup], tc.shardsErr
+		},
 		target:           tc.tgt,
 		logger:           slog.New(slog.DiscardHandler),
 		targetConnInfo:   func(string) (string, error) { return "host=target dbname=app", nil },

@@ -25,6 +25,9 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/shardingcatalog"
+	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
+	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 	"github.com/multigres/multigres/go/tools/pgutil"
@@ -123,6 +126,31 @@ func (pm *MultipoolerManager) targetConnInfo(database string) (string, error) {
 		pgutil.QuoteConnInfoValue(password), pgutil.QuoteConnInfoValue(database)), nil
 }
 
+// tableGroupShards returns the names of the active shards of the active
+// tablegroup tableGroup, in keyspace order, and none when there is no such
+// tablegroup. It reads the catalog through GetShardingCatalog, so it answers
+// only with durable state, and only on the catalog primary.
+func (pm *MultipoolerManager) tableGroupShards(ctx context.Context, tableGroup string) ([]string, error) {
+	resp, err := pm.GetShardingCatalog(ctx, &multipoolermanagerdatapb.GetShardingCatalogRequest{})
+	if err != nil {
+		return nil, mterrors.Wrapf(err, "failed to read the shards of tablegroup %q", tableGroup)
+	}
+	snapshot, err := shardingcatalog.New(resp.GetSnapshot())
+	if err != nil {
+		return nil, mterrors.Wrapf(err, "failed to read the shards of tablegroup %q", tableGroup)
+	}
+	tg, ok := snapshot.TableGroupByName(tableGroup)
+	if !ok || tg.State() != shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE {
+		return nil, nil
+	}
+	active := tg.ActiveShards()
+	names := make([]string, len(active))
+	for i, shard := range active {
+		names[i] = shard.Name()
+	}
+	return names, nil
+}
+
 // migrationCoordinator lazily builds the coordinator from the admin query
 // service. Returns nil if the query service is not available yet.
 func (pm *MultipoolerManager) migrationCoordinator() *migration.Coordinator {
@@ -133,7 +161,7 @@ func (pm *MultipoolerManager) migrationCoordinator() *migration.Coordinator {
 		if qs == nil {
 			return nil
 		}
-		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm.targetConnInfo, pm.drainForMigrationImport, pm.releaseForMigrationExport)
+		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm.tableGroupShards, pm.targetConnInfo, pm.drainForMigrationImport, pm.releaseForMigrationExport)
 	}
 	return pm.migrationCoord
 }

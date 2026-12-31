@@ -32,16 +32,18 @@ const testDSN = "host=src.example.com port=5432 user=repl password=s3cr3t dbname
 // of its constructor args (e.g. forgetting to wire targetConnInfo through)
 // would only surface much later, as a nil-dereference deep in a live call.
 func TestNewCoordinator(t *testing.T) {
+	tableGroupShards := func(context.Context, string) ([]string, error) { return []string{"0-inf"}, nil }
 	targetConnInfo := func(string) (string, error) { return "host=target", nil }
 	drainForImport := func(context.Context) error { return nil }
 	releaseForExport := func(context.Context) error { return nil }
 
-	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), targetConnInfo, drainForImport, releaseForExport)
+	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), tableGroupShards, targetConnInfo, drainForImport, releaseForExport)
 
 	require.NotNil(t, c.store)
 	require.NotNil(t, c.target)
 	require.NotNil(t, c.newSource)
 	require.NotNil(t, c.now)
+	require.NotNil(t, c.tableGroupShards)
 	require.NotNil(t, c.targetConnInfo)
 	require.NotNil(t, c.drainForImport)
 	require.NotNil(t, c.releaseForExport)

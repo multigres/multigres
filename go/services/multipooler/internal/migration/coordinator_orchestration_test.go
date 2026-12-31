@@ -178,7 +178,7 @@ func TestCreateMigration_TargetFromTableGroup(t *testing.T) {
 	})
 	t.Run("another tablegroup is refused", func(t *testing.T) {
 		tc := newTestCoord(t)
-		tc.store.shards = map[string][]string{"orders": {constants.DefaultShard}}
+		tc.shards = map[string][]string{"orders": {constants.DefaultShard}}
 		_, err := create(tc, "orders", "")
 		require.Equal(t, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.Code(err), "%v", err)
 		require.ErrorContains(t, err, `tablegroup "orders" is not supported`)
@@ -187,7 +187,7 @@ func TestCreateMigration_TargetFromTableGroup(t *testing.T) {
 	t.Run("a tablegroup without exactly one active shard is refused", func(t *testing.T) {
 		for _, shards := range [][]string{nil, {"-80", "80-"}} {
 			tc := newTestCoord(t)
-			tc.store.shards = map[string][]string{constants.DefaultTableGroup: shards}
+			tc.shards = map[string][]string{constants.DefaultTableGroup: shards}
 			_, err := create(tc, "", "")
 			require.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "%v", err)
 			require.ErrorContains(t, err, fmt.Sprintf("has %d active shards", len(shards)))
@@ -196,7 +196,7 @@ func TestCreateMigration_TargetFromTableGroup(t *testing.T) {
 	})
 	t.Run("a catalog read error is returned", func(t *testing.T) {
 		tc := newTestCoord(t)
-		tc.store.shardsErr = errors.New("catalog down")
+		tc.shardsErr = errors.New("catalog down")
 		_, err := create(tc, "", "")
 		require.ErrorContains(t, err, "catalog down")
 		require.Empty(t, tc.store.migs)

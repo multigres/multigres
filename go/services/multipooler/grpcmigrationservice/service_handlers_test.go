@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -58,6 +59,7 @@ func newTestService(t *testing.T) (*migrationService, *mock.QueryService) {
 	t.Helper()
 	qs := mock.NewQueryService()
 	coord := migration.NewCoordinator(qs, slog.New(slog.DiscardHandler),
+		func(context.Context, string) ([]string, error) { return []string{constants.DefaultShard}, nil },
 		func(string) (string, error) { return "host=target dbname=app", nil },
 		func(context.Context) error { return nil },
 		func(context.Context) error { return nil })
