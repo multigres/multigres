@@ -689,7 +689,9 @@ sequenceDiagram
 Graceful drop requires a caught-up state, `IMPORTING` or `EXPORTING` (`--wait` blocks until then): it drains to lag-0 and advances the
 surviving writer's sequences before teardown, leaving the standby consistent. `--force` skips the drain and tears down
 from any phase with `DROP … IF EXISTS` (source best-effort, as it may be unreachable during an abort) to abort a stuck
-migration. Either way, deleting the migration row clears the serving gate; on the next ~5s monitor tick the shard serves
+migration. Neither changes anything while the standbys do not hold the migration's state: both fail with
+`UNAVAILABLE` (see _[Failover during a direction switch](#failover-during-a-direction-switch-crash-safe-switch)_).
+Either way, deleting the migration row clears the serving gate; on the next ~5s monitor tick the shard serves
 standalone again. (Shown from a non-serving IMPORT; dropping an `EXPORTING` migration is already serving and stays so.)
 
 ## Source replication user
@@ -1095,6 +1097,15 @@ sequenceDiagram
 **same target Postgres**, so they share one WAL: committing the intent before the catalog change guarantees that if the
 promoted standby can see the drop, it can also see the intent. Source-side steps are a different WAL, but they are
 re-driven idempotently, so their ordering does not matter.
+
+**The source is changed only on durable state.** A commit can be visible on the primary before its standbys hold it:
+a cancelled or timed-out wait for the standbys leaves it visible, and a failover to a standby loses it. A source step
+taken on such a row is not undone by the next primary, which may resume the migration in its old phase. So before a
+call can change the source (the reconcile tick, `SetMigrationDirection`, `DropMigration`, `ReseedReverseLink`), the
+coordinator reads the migration from Postgres, not from its cache, and waits until the standbys hold the WAL as it
+ends after that read. The wait is bounded; when the standbys are not seen to hold it, the call changes nothing and
+fails with `UNAVAILABLE`. Reads for display (`GetMigration`, `ListMigrations`, the journal, `stat_migration`) do not
+wait. A static leader has no standbys and does not wait.
 
 **Serving follows the phase.** The serving gate keys on the phase — the shard does not serve while
 `COPYING`/`IMPORTING`/`SWITCHING_TO_IMPORT`/`SWITCHING_TO_EXPORT` (the target is being populated, or the go-live has not

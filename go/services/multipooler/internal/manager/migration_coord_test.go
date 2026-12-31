@@ -32,6 +32,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
+	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 	"github.com/multigres/multigres/go/services/multipooler/internal/tableschema"
 )
 
@@ -418,6 +419,9 @@ func TestMigrationReconcileEnsuresBeforeLoading(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pm, qs := newTestManagerWithMock(t, tc.tableGroup, "0-inf")
 				t.Cleanup(func() { require.NoError(t, pm.topoClient.Close()) })
+				// The reconcile tick reads only once the primary is known.
+				pm.stateManager = NewStateManager(pm.logger, pm.record, selfLeaderConsensusStatus)
+				pm.stateManager.pgMode = pgmode.Primary
 				qs.AddQueryPattern("SELECT pg_is_in_recovery", mock.MakeQueryResult([]string{"recovery"}, [][]any{{false}}))
 				addShardRefEnsure(qs, nil)
 				qs.AddQueryPattern(exactPattern(tableschema.ColumnNamesSQL), mock.MakeQueryResult([]string{"attname"}, [][]any{{"migration_id"}}))
