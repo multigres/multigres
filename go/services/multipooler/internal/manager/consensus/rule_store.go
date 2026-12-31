@@ -230,19 +230,24 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 
 	promote := update.promotionHook
 	if stuck {
+		// First change: from the last decided rule to the stuck one. A quorum must satisfy both
+		// of their policies, or only the new rule's if the change is certified.
 		stuckProposal := current.GetPosition().GetProposal()
 		stuckNumber := consensus.FormatRuleNumber(stuckProposal.GetRuleNumber())
-		policy, err := policyForStuckProposal(current, update, values.policyWithCohort)
+		stuckRulePolicy, err := policyFromLastDecisionToStuckRule(current, update, values.policyWithCohort)
 		if err != nil {
 			return nil, fmt.Errorf("deciding the stuck rule %s: %w", stuckNumber, err)
 		}
-		if err := rs.decideStuckProposal(ctx, lockedCtx, stuckProposal, update.coordinatorID, policy, promote); err != nil {
+		if err := rs.decideStuckProposal(ctx, lockedCtx, stuckProposal, update.coordinatorID, stuckRulePolicy, promote); err != nil {
 			return nil, fmt.Errorf("deciding the stuck rule %s: %w", stuckNumber, err)
 		}
 		promote = nil // that has already promoted it
 	}
 
-	transition, err := standbyPoliciesForChange(currentRule, values.policyWithCohort, update.skipOutgoingQuorum)
+	// currentRule is now decided, even if it was stuck above. What follows is the change from
+	// it to the new rule. A quorum must satisfy both of their policies, or only the new rule's
+	// if the change is certified.
+	newRulePolicies, err := policiesFromCurrentToNewRule(currentRule, values.policyWithCohort, update.skipOutgoingQuorum)
 	if err != nil {
 		return nil, err
 	}
@@ -251,25 +256,25 @@ func (rs *ruleStore) UpdateRule(ctx context.Context, update *RuleUpdateBuilder) 
 		return nil, err
 	}
 
-	if err := rs.setStandbyPolicyAndPromote(lockedCtx, transition.Both, promote); err != nil {
+	if err := rs.setStandbyPolicyAndPromote(lockedCtx, newRulePolicies.Both, promote); err != nil {
 		return nil, err
 	}
 	if err := rs.proposeRule(ctx, params); err != nil {
 		return nil, err
 	}
 
-	// TODO: apply transition.Incoming before deciding, not after. Once the proposal is
+	// TODO: apply newRulePolicies.Incoming before deciding, not after. Once the proposal is
 	// durable under the combined policy, the decision only needs the incoming cohort's acks;
 	// an outgoing member that holds just the proposal makes multiorch push it forward and find
 	// the decided rule on the incoming side. That would also let quorumProver.refresh wait on
 	// the incoming cohort alone. Needs a safety review of how recruit and
 	// propagation treat an undecided proposal on the outgoing cohort.
-	pos, err := rs.decideProposalOnceQuorumHolds(ctx, newNumber, update.coordinatorID, update.createdAt, transition.Both)
+	pos, err := rs.decideProposalOnceQuorumHolds(ctx, newNumber, update.coordinatorID, update.createdAt, newRulePolicies.Both)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := rs.syncStandby.SetPolicy(lockedCtx, transition.Incoming); err != nil {
+	if err := rs.syncStandby.SetPolicy(lockedCtx, newRulePolicies.Incoming); err != nil {
 		return nil, fmt.Errorf("setting the standby policy after the change: %w", err)
 	}
 	return pos, nil
@@ -417,12 +422,12 @@ func (rs *ruleStore) decideStuckProposal(
 	return err
 }
 
-// policyForStuckProposal returns the policy that the undecided proposal in current must satisfy
-// before update may finish it. Normally that is both the previous decision's and the
-// proposal's own, as for any rule change. With skipOutgoingQuorum it is only incoming, the
-// policy of update's own change: the certificate already covers the change from the old
-// cohort, which may be unreachable.
-func policyForStuckProposal(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
+// policyFromLastDecisionToStuckRule returns the policy that a quorum must satisfy before update
+// may decide the stuck rule in current. Normally that is both the last decided rule's and the
+// stuck rule's own, as for any rule change. With skipOutgoingQuorum it is only incoming, the
+// policy of the new rule that update will propose next: the certificate already covers the
+// change from the old cohort, which may be unreachable.
+func policyFromLastDecisionToStuckRule(current *clustermetadatapb.PoolerPosition, update *RuleUpdateBuilder, incoming consensus.PolicyWithCohort) (consensus.PolicyWithCohort, error) {
 	if update.skipOutgoingQuorum {
 		return incoming, nil
 	}
@@ -433,11 +438,12 @@ func policyForStuckProposal(current *clustermetadatapb.PoolerPosition, update *R
 	return policy, nil
 }
 
-// standbyPoliciesForChange returns the policies to write the new rule under. Both satisfies the old
-// and new durability requirements at once and applies until the rule is decided; Incoming
-// applies after. With skipOutgoing the outgoing cohort is empty (bootstrap) or the
-// coordinator has already verified that the change is safe, so both are the new policy.
-func standbyPoliciesForChange(currentRule *clustermetadatapb.ShardRule, incoming consensus.PolicyWithCohort, skipOutgoing bool) (*consensus.PolicyTransition, error) {
+// policiesFromCurrentToNewRule returns the policies for the change from currentRule, which must
+// already be decided, to the new rule. Both satisfies the two rules' policies at once and applies
+// until the new rule is decided; Incoming is the new rule's own and applies after. With
+// skipOutgoing the outgoing cohort is empty (bootstrap) or the coordinator has already verified
+// that the change is safe, so both are the new policy.
+func policiesFromCurrentToNewRule(currentRule *clustermetadatapb.ShardRule, incoming consensus.PolicyWithCohort, skipOutgoing bool) (*consensus.PolicyTransition, error) {
 	if skipOutgoing {
 		return &consensus.PolicyTransition{Both: incoming, Incoming: incoming}, nil
 	}
@@ -526,7 +532,8 @@ func (rs *ruleStore) decideProposalOnceQuorumHolds(
 //
 // The row doesn't say whether the proposal was externally certified, so this asks for the
 // combined policy, which such a proposal may never meet. It then stays undecided until a
-// new externally certified change replaces it. See the TODO in CreateRuleTables.
+// new externally certified change decides it, then proposes its own rule. See the TODO in
+// ruleTables.create.
 func (rs *ruleStore) DecideOwnStuckProposal(ctx context.Context) error {
 	if err := actionlock.AssertActionLockHeld(ctx); err != nil {
 		return fmt.Errorf("DecideOwnStuckProposal: %w", err)
