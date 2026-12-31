@@ -286,19 +286,27 @@ func ResolveSourceTables(ctx context.Context, conn *backingconn.Conn, selectors 
 // emptySearchPathSQL empties the session's search_path.
 const emptySearchPathSQL = `SELECT pg_catalog.set_config('search_path', '', false)`
 
+// TableDiff is what DiffSourceTables found.
+type TableDiff struct {
+	// Missing are the tables the source has that are not members; Extra are
+	// the members the source no longer has (or that the role no longer owns).
+	// Both are sorted.
+	Missing, Extra []string
+	// NotOwned and Unlogged are as in SourceTables.
+	NotOwned, Unlogged []string
+}
+
 // DiffSourceTables resolves the tables selectors name as ResolveSourceTables
 // does, and compares them with members, a foreign tablegroup's qualified
-// table names. missing are the tables the source has that are not members;
-// extra are the members the source no longer has (or that the role no longer
-// owns). Both are sorted. A selected schema the source no longer has
-// contributes no table, so its members are extra. It only reads.
-func DiffSourceTables(ctx context.Context, conn *backingconn.Conn, selectors []TableSelector, members []string) (missing, extra []string, err error) {
+// table names. A selected schema the source no longer has contributes no
+// table, so its members are extra. It only reads.
+func DiffSourceTables(ctx context.Context, conn *backingconn.Conn, selectors []TableSelector, members []string) (*TableDiff, error) {
 	resolved, err := ResolveSourceTables(ctx, conn, selectors)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	missing, extra = diffTables(resolved.Tables, members)
-	return missing, extra, nil
+	missing, extra := diffTables(resolved.Tables, members)
+	return &TableDiff{Missing: missing, Extra: extra, NotOwned: resolved.NotOwned, Unlogged: resolved.Unlogged}, nil
 }
 
 // diffTables compares the tables a resolution found with members: missing are

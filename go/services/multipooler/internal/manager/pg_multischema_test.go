@@ -178,6 +178,7 @@ var currentMigrationColumns = [][]any{
 	{"operation_id"},
 	{"source_tablegroup"},
 	{"source_shard"},
+	{"created_schemas"},
 }
 
 // A tenure checks for missing objects without comparing view definitions.

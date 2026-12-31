@@ -42,34 +42,6 @@ func runE(cmd *cobra.Command, args ...string) error {
 	return cmd.Execute()
 }
 
-func TestMarkersToSelection(t *testing.T) {
-	// "*" -> the all arm.
-	obj, err := markersToSelection([]string{"*"})
-	require.NoError(t, err)
-	require.True(t, obj.GetAll())
-
-	// "schema.*" markers fold into one SchemaSpec.
-	obj, err = markersToSelection([]string{"sales.*", "reporting.*"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"sales", "reporting"}, obj.GetSchema().GetSchemata())
-
-	// Plain "schema.table" markers fold into one TableSpec.
-	obj, err = markersToSelection([]string{"public.orders", "public.customers"})
-	require.NoError(t, err)
-	require.Equal(t, []string{"public.orders", "public.customers"}, obj.GetTable().GetQualifiedNames())
-
-	// Mixing forms is rejected.
-	_, err = markersToSelection([]string{"*", "public.orders"})
-	require.ErrorContains(t, err, "cannot mix")
-	_, err = markersToSelection([]string{"sales.*", "public.orders"})
-	require.ErrorContains(t, err, "cannot mix")
-
-	// Empty input.
-	obj, err = markersToSelection(nil)
-	require.NoError(t, err)
-	require.Nil(t, obj)
-}
-
 // TestCommandConstruction checks that each subcommand constructor wires its use
 // string, its flags, and (where applicable) the required --id flag.
 func TestCommandConstruction(t *testing.T) {
@@ -84,7 +56,7 @@ func TestCommandConstruction(t *testing.T) {
 			name:  "create",
 			cmd:   AddCreateMigrationCommand(),
 			use:   "create-migration",
-			flags: []string{"admin-server", "from", "target-database", "target-table-group", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
+			flags: []string{"admin-server", "from", "target-database", "target-table-group", "name", "copy-data", "quiesce-roles"},
 		},
 		{
 			name:     "set-direction",
@@ -176,7 +148,7 @@ func TestCommandClientError(t *testing.T) {
 		cmd  *cobra.Command
 		args []string
 	}{
-		{"create", AddCreateMigrationCommand(), []string{"--tables", "*"}},
+		{"create", AddCreateMigrationCommand(), nil},
 		{"set-direction import", AddSetMigrationDirectionCommand(), []string{"--id", "m1", "--direction", "import"}},
 		{"set-direction export", AddSetMigrationDirectionCommand(), []string{"--id", "m1", "--direction", "export"}},
 		{"list", AddListMigrationsCommand(), nil},
@@ -326,7 +298,7 @@ func TestCommandSuccessPaths(t *testing.T) {
 		})
 		out, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr,
 			"--from", "v2", "--target-database", "db1", "--name", "nightly",
-			"--tables", "public.orders,public.items", "--quiesce-roles", "app,reporting",
+			"--quiesce-roles", "app,reporting",
 			"--copy-data=false")
 		require.NoError(t, err)
 		assert.Regexp(t, `"id": +"42"`, out)
@@ -337,7 +309,7 @@ func TestCommandSuccessPaths(t *testing.T) {
 		assert.Empty(t, gotReq.GetMigration().GetTarget().GetShard(), "a migration takes its shard from its tablegroup")
 		assert.Equal(t, "db1", gotReq.GetMigration().GetTarget().GetDatabase())
 		assert.Equal(t, []string{"app", "reporting"}, gotReq.GetQuiesceRoles())
-		assert.Equal(t, []string{"public.orders", "public.items"}, gotReq.GetMigration().GetObjects().GetTable().GetQualifiedNames())
+		assert.True(t, gotReq.GetMigration().GetObjects().GetAll(), "a migration takes all the tablegroup's tables")
 		assert.True(t, gotReq.GetOptions().GetSkipCopyData(), "--copy-data=false must set SkipCopyData")
 	})
 
@@ -349,17 +321,11 @@ func TestCommandSuccessPaths(t *testing.T) {
 				return &migratorpb.CreateMigrationResponse{Migration: &migratorpb.MigrationRecord{}}, nil
 			},
 		})
-		_, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr, "--tables", "*")
+		_, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr)
 		require.NoError(t, err)
 		require.NotNil(t, gotReq)
 		assert.False(t, gotReq.GetOptions().GetSkipCopyData())
 		assert.True(t, gotReq.GetMigration().GetObjects().GetAll())
-	})
-
-	t.Run("create-migration rejects a bad --tables selection", func(t *testing.T) {
-		addr := startFakeAdminServer(t, &fakeMultiadminServer{})
-		_, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr, "--tables", "*,public.orders")
-		require.ErrorContains(t, err, "cannot mix")
 	})
 
 	t.Run("create-migration wraps the RPC error", func(t *testing.T) {
@@ -368,7 +334,7 @@ func TestCommandSuccessPaths(t *testing.T) {
 				return nil, errors.New("boom")
 			},
 		})
-		_, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr, "--tables", "*")
+		_, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr)
 		require.ErrorContains(t, err, "failed to create migration")
 	})
 

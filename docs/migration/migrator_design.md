@@ -128,20 +128,19 @@ barrier, and never on saving and restoring slot state.
    leader-election signals rather than pinning to a backend.
 3. **The source is always reached by a DSN, stored in a separate, named Connection.** A `Connection`
    (`multigres.connections` on the catalog shard — created with `CREATE CONNECTION <name> ...` over gateway SQL, or
-   `CreateConnectionRequest` over gRPC) holds the source DSN, and a foreign tablegroup (`CREATE FOREIGN TABLEGROUP
-   <name> CONNECTION <connection>`) wraps it. A migration names that tablegroup (`FROM <name>` /
-   `source_tablegroup`/`--from`) rather than supplying source details itself, takes the tablegroup's registered tables,
-   and reads its DSN from the connection that serves it (reported back as `connection_name`). The deprecated
-   `CREATE MIGRATION … CONNECTION <connection>` form (`connection_name` in the request) still names the connection
-   directly and the tables to migrate, with no catalog operation. Connections are immutable, and a migration's
-   connection is fixed when it is created. For a **multigres-shard source** the stored DSN targets that shard's **gateway**,
-   which routes to the current source primary and re-pins across a source-primary failover; for an **on-prem/standalone
-   Postgres** (no shard/pooler) the DSN connects directly (incl. TLS) — the "logical replication between non-multinode
-   instances" path. Either way the coordinator never resolves or re-points the source primary itself, so a source
-   failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The connection records an `owner_role` (the gateway
-   SQL-authenticated role that created it). On the gateway's SQL path, only a role that has the owner's privileges
-   (`pg_has_role(..., 'USAGE')`) may use the connection in a migration. `SHOW CONNECTION[S]`, `DROP CONNECTION` and
-   `multigres.stat_migration` do not check ownership yet. The gRPC path carries no SQL role and is not checked.
+   `CreateConnectionRequest` over gRPC) holds the source DSN, and a foreign tablegroup
+   (`CREATE FOREIGN TABLEGROUP <name> CONNECTION <connection>`) wraps it. A migration names that tablegroup
+   (`FROM <name>` / `source_tablegroup`/`--from`) rather than supplying source details itself, takes the tablegroup's
+   registered tables, and reads its DSN from the connection that serves it (reported back as `connection_name`).
+   Connections are immutable, and a migration's connection is fixed when it is created. For a **multigres-shard source**
+   the stored DSN targets that shard's **gateway**, which routes to the current source primary and re-pins across a
+   source-primary failover; for an **on-prem/standalone Postgres** (no shard/pooler) the DSN connects directly (incl.
+   TLS) — the "logical replication between non-multinode instances" path. Either way the coordinator never resolves or
+   re-points the source primary itself, so a source failover needs no `ALTER SUBSCRIPTION ... CONNECTION`. The
+   connection records an `owner_role` (the gateway SQL-authenticated role that created it). On the gateway's SQL path,
+   only a role that has the owner's privileges (`pg_has_role(..., 'USAGE')`) may use the connection in a migration.
+   `SHOW CONNECTION[S]`, `DROP CONNECTION` and `multigres.stat_migration` do not check ownership yet. The gRPC path
+   carries no SQL role and is not checked.
 4. **multiadmin is a thin user-facing front door** that forwards operator operations to the Multigres Migrator on
    the database's catalog shard; it holds no workflow state and runs no phase engine. A migration's target is that
    catalog shard today, so it is the same pooler that runs the migration.
@@ -232,11 +231,18 @@ stateDiagram-v2
   verb — setting IMPORT on a migration still short of `COPYING` is what runs the setup pipeline): source/target
   reachable, tables exist, source `wal_level=logical`, and each table has a usable replica identity — reject a table
   with no PK/unique index and no explicit replica identity; warn on `REPLICA IDENTITY FULL`.
-- **`SCHEMA_COPY`** — ensure target tables exist: first **drop the migrated tables on the target** (`DROP TABLE IF
-EXISTS … CASCADE`) so a pre-existing table (a re-run after a partial migration, or a target that already had them)
-  does not fail the apply with "relation already exists"; then `pg_dump --schema-only` of the named tables from the
-  source, applied on the target (psql backslash meta-lines stripped). Skippable (`--skip-schema-copy`), which also skips
-  the drop — that path keeps a target seeded out-of-band.
+- **`SCHEMA_COPY`** — for an import from a foreign tablegroup, copy the schemas its tables are in, whole:
+  `pg_dump --schema-only --schema=…` of those schemas, owners and privileges included, rewritten statement by statement
+  (`dump_rewrite.go`: psql meta-commands go; a schema that exists on the target keeps its own `CREATE SCHEMA`, owner,
+  comment and privileges; the `pg_attver` column option that some minor releases record, and that a server that does not
+  know it refuses, is removed), then applied on the target as one transaction, followed by `RESET ALL` so the dump's
+  session settings do not stay on the pooled connection. The schemas must be absent on the target or empty but for
+  extension members and objects PostgreSQL made alongside another one (`pg_depend` `e` and `i`); `CREATE MIGRATION`
+  checks that and applies the dump in a transaction it rolls back, and the setup checks the schemas again before the
+  drain. The schemas the import creates are recorded (`created_schemas`) before the apply, and `DROP MIGRATION … FORCE`
+  drops them; a setup that stopped after recording them is not resumed. The copy drops no table and changes nothing in
+  the definitions. The copy keeps owners and privileges, and the target runs no sanitizer on what it applied: the
+  subscription's apply worker runs each table's triggers and defaults as the table's owner.
 - **`CREATE_PUBLICATION`** — `CREATE PUBLICATION` on the source `FOR TABLE <tables>` (plus optional `WHERE`/column
   list). Skipped if publication pre-created.
 - **`COPYING`** — `CREATE SUBSCRIPTION` on the target. `copy_data` optional: `true` = stock tablesync initial `COPY`;
@@ -352,11 +358,11 @@ Notes:
 - MVP = one source → one target, a set of whole tables, single subscription/slot (no chunking; large-table copy uses
   stock tablesync — resumable chunked copy is a Roadmap item).
 - **Reverse stream across a major version (rollback to an older source).** A common shape is onboarding an older source
-  (PG14 is the floor the migrator supports) onto a newer Multigres target (PG17+) and keeping the reverse stream armed
+  (PG15 is the oldest source an import supports; CREATE MIGRATION refuses an older one) onto a newer Multigres target (PG17+) and keeping the reverse stream armed
   so the old server stays a warm rollback. The reverse direction then has a _newer publisher → older subscriber_, which
   stock logical replication supports: negotiation is subscriber-driven (the older subscriber only knows protocol
   versions up to its own, so it requests that and the newer publisher serves it), no new `pgoutput` message types were
-  added between PG14 and PG17, and every newer wire feature (parallel-apply protocol v4, binary initial sync, `origin`
+  added between PG15 and PG17, and every newer wire feature (parallel-apply protocol v4, binary initial sync, `origin`
   filtering) is gated so an old subscriber never receives it. The constraints to respect: (1) creating the reverse
   **subscription runs on the old server**, so it needs a superuser DSN there when that version predates the
   `pg_create_subscription` role (PG16) — on PG15 this means IMPORT (the common direction, source as publisher only)
@@ -372,12 +378,12 @@ Notes:
   loop-breaker (`origin = none`) is PG16+, so a pre-PG16 subscriber cannot suppress echoed changes — keep a single
   active direction (the quiesce+switch model). Parallel apply and binary initial sync are simply unavailable on the old
   side (a degradation, not a failure).
-- **Detecting EXPORT-capability on a PG14/PG15 source must not probe for a role that doesn't exist yet.** The
+- **Detecting EXPORT-capability on a PG15 source must not probe for a role that doesn't exist yet.** The
   `pg_create_subscription` role itself is PG16+, and `pg_has_role(current_user, 'pg_create_subscription', 'MEMBER')`
   raises a hard error for a nonexistent role name rather than returning false — so the membership check only runs
   inside a `CASE WHEN server_version_num >= 160000` branch, which Postgres guarantees short-circuits (unlike a plain
   `AND`/`OR`, where evaluation order isn't guaranteed). This is what lets `capabilities()` read version + role info in
-  one round-trip against any supported source version without erroring out on PG14/PG15.
+  one round-trip against any supported source version without erroring out on PG15.
 - A switch makes the new target correct and write-ready and keeps the new standby (old source) current, so the next
   switch back is always safe. It does not move client writes — that is gateway routing (out of scope).
 
@@ -1143,10 +1149,10 @@ switch](#failover-during-a-direction-switch-crash-safe-switch)_ for the crash-sa
 - `--target-database <name>`, `--target-table-group <name>` (optional; only the default tablegroup). There is no shard
   flag: the migration takes its shard from the tablegroup.
 - `--name <name>` — optional, unique per target database; addresses the migration in place of the generated id.
-- `--tables <list>` — `*` for all owned tables, `schema.*` for all owned tables in a schema, or a comma-separated list
-  of qualified table names; whole-table/whole-schema selection only today, no row or column filtering (Roadmap).
+- There is no table selection: a migration takes all the foreign tablegroup's tables, the ones
+  `ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA` registered.
 - `--copy-data=true|false`
-- `--skip-schema-copy`
+- `--quiesce-roles <list>` — source application roles fenced at the cutover to EXPORT (see above).
 
 ## Multiadmin changes
 

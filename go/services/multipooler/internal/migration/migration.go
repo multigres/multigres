@@ -224,6 +224,10 @@ type Migration struct {
 	SourceTableGroup string
 	SourceShard      string
 	OperationID      string
+	// CreatedSchemas are the schemas an import created on the target, recorded
+	// before it creates them. DROP MIGRATION ... FORCE drops them, and only
+	// them: a schema that existed before the import is left alone.
+	CreatedSchemas []string
 
 	// OwnerRole is the PostgreSQL role the gateway's SQL client was connected
 	// as when this migration was created. Empty when created through the
@@ -279,9 +283,6 @@ type Migration struct {
 	// default) runs the stock tablesync initial COPY at subscription setup; false
 	// subscribes without a copy (target seeded out-of-band).
 	CopyData bool
-	// SkipSchemaCopy skips the pg_dump --schema-only step during setup (the target
-	// schema already exists).
-	SkipSchemaCopy bool
 
 	LastError string
 
@@ -399,6 +400,7 @@ var migrationUpgradeColumns = []tableschema.Column{
 	{Name: "operation_id", Type: "UUID NULL"},
 	{Name: "source_tablegroup", Type: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "source_shard", Type: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "created_schemas", Type: "TEXT NOT NULL DEFAULT '[]'"},
 }
 
 // AddConnectionForeignKeySQL adds the foreign key from migration.connection_id

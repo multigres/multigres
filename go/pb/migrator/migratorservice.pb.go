@@ -462,17 +462,11 @@ type MigrationRecord struct {
 	// Empty for migrations created without one. The generated id remains the stable
 	// internal key.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// connection_name is the name of the stored Connection this migration reads
-	// its source DSN from, live, for as long as the migration exists (see
-	// Connection). This is a standing reference, not a one-time copy: altering
-	// the named connection takes effect on the migration's very next action,
-	// not just at create time. For a migration from source_tablegroup, it is
-	// the connection that serves the tablegroup, resolved when the migration is
-	// created, and a CreateMigrationRequest leaves it empty. A
-	// CreateMigrationRequest that sets it instead of source_tablegroup creates
-	// a migration from the connection: the deprecated CREATE MIGRATION ...
-	// CONNECTION form, which takes the tables objects names and has no catalog
-	// operation.
+	// connection_name is the name of the stored Connection that serves
+	// source_tablegroup, resolved when the migration is created. The migration
+	// keeps that reference for as long as it exists; connections cannot be
+	// changed, and one a migration references cannot be dropped. Output only: a
+	// CreateMigrationRequest leaves it empty.
 	ConnectionName string `protobuf:"bytes,3,opt,name=connection_name,json=connectionName,proto3" json:"connection_name,omitempty"`
 	// target is where the migration imports into. A CreateMigrationRequest
 	// names the database and the tablegroup (empty means the default
@@ -487,7 +481,7 @@ type MigrationRecord struct {
 	SequenceMargin int64 `protobuf:"varint,7,opt,name=sequence_margin,json=sequenceMargin,proto3" json:"sequence_margin,omitempty"`
 	// source_tablegroup is the foreign tablegroup the migration imports from
 	// (created with CREATE FOREIGN TABLEGROUP ... CONNECTION). A
-	// CreateMigrationRequest sets it or connection_name, not both. It must be an
+	// CreateMigrationRequest requires it. It must be an
 	// active foreign tablegroup that has tables (ALTER FOREIGN TABLEGROUP ...
 	// ADD TABLES IN SCHEMA), objects must select all tables, which are the
 	// tablegroup's, and the target must be the default tablegroup.
@@ -756,11 +750,9 @@ type MigrationOptions struct {
 	// skip_copy_data skips the initial COPY at subscription setup (the data is
 	// assumed to be seeded out-of-band). false (the default) performs the
 	// initial COPY.
-	SkipCopyData bool `protobuf:"varint,1,opt,name=skip_copy_data,json=skipCopyData,proto3" json:"skip_copy_data,omitempty"`
-	// skip_schema_copy skips the pg_dump --schema-only step (target schema exists).
-	SkipSchemaCopy bool `protobuf:"varint,2,opt,name=skip_schema_copy,json=skipSchemaCopy,proto3" json:"skip_schema_copy,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	SkipCopyData  bool `protobuf:"varint,1,opt,name=skip_copy_data,json=skipCopyData,proto3" json:"skip_copy_data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MigrationOptions) Reset() {
@@ -796,13 +788,6 @@ func (*MigrationOptions) Descriptor() ([]byte, []int) {
 func (x *MigrationOptions) GetSkipCopyData() bool {
 	if x != nil {
 		return x.SkipCopyData
-	}
-	return false
-}
-
-func (x *MigrationOptions) GetSkipSchemaCopy() bool {
-	if x != nil {
-		return x.SkipSchemaCopy
 	}
 	return false
 }
@@ -1168,9 +1153,13 @@ func (x *CreateMigrationRequest) GetCallerRole() string {
 }
 
 type CreateMigrationResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Migration     *MigrationRecord       `protobuf:"bytes,1,opt,name=migration,proto3" json:"migration,omitempty"`
-	Status        *MigrationStatus       `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Migration *MigrationRecord       `protobuf:"bytes,1,opt,name=migration,proto3" json:"migration,omitempty"`
+	Status    *MigrationStatus       `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// Notices are messages for the operator about the new migration that do
+	// not refuse it, such as the source's replication slots the migration does
+	// not own. The gateway sends each one as a NOTICE.
+	Notices       []string `protobuf:"bytes,3,rep,name=notices,proto3" json:"notices,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1215,6 +1204,13 @@ func (x *CreateMigrationResponse) GetMigration() *MigrationRecord {
 func (x *CreateMigrationResponse) GetStatus() *MigrationStatus {
 	if x != nil {
 		return x.Status
+	}
+	return nil
+}
+
+func (x *CreateMigrationResponse) GetNotices() []string {
+	if x != nil {
+		return x.Notices
 	}
 	return nil
 }
@@ -1334,7 +1330,7 @@ type SetMigrationDirectionRequest struct {
 	WaitTimeoutSeconds *int64 `protobuf:"varint,4,opt,name=wait_timeout_seconds,json=waitTimeoutSeconds,proto3,oneof" json:"wait_timeout_seconds,omitempty"`
 	// caller_role is the PostgreSQL role the gateway's SCRAM-authenticated SQL
 	// client is connected as. Set only on the gateway SQL path (ALTER MIGRATION
-	// ... PHASE): it gates two checks. First, an ownership check against the
+	// ... PHASE): it gates an ownership check against the
 	// migration's connection (the same model CreateMigrationRequest.caller_role
 	// uses), re-verified here because a migration can be addressed by id/name
 	// alone — without this, a caller who merely has database CREATE +
@@ -1343,12 +1339,9 @@ type SetMigrationDirectionRequest struct {
 	// stored credentials for replication it was never authorized to drive. A
 	// caller that fails this first check sees the same not-found error a
 	// nonexistent migration would produce, so it cannot tell "doesn't exist"
-	// from "exists but not mine." Second, the destructive DropTables step a
-	// not-yet-started IMPORT runs, so that same caller cannot name an existing
-	// target table it does not own and have it dropped via the admin pool.
-	// Left empty on the CLI/multiadmin path, which has no SQL-authenticated
-	// identity to set it from; both checks are skipped in that case, unchanged
-	// from before this field existed.
+	// from "exists but not mine." Left empty on the CLI/multiadmin path, which
+	// has no SQL-authenticated identity to set it from; the check is skipped
+	// in that case.
 	CallerRole string `protobuf:"bytes,5,opt,name=caller_role,json=callerRole,proto3" json:"caller_role,omitempty"`
 	// database is the database whose migrations the call addresses. multiadmin
 	// forwards the call to that database's catalog shard, the leader of its
@@ -2702,10 +2695,9 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\tlag_bytes\x18\f \x01(\x04R\blagBytes\x12\x1f\n" +
 	"\vlag_seconds\x18\r \x01(\x01R\n" +
 	"lagSeconds\x12,\n" +
-	"\x12reverse_link_error\x18\x0e \x01(\tR\x10reverseLinkError\"b\n" +
+	"\x12reverse_link_error\x18\x0e \x01(\tR\x10reverseLinkError\"P\n" +
 	"\x10MigrationOptions\x12$\n" +
-	"\x0eskip_copy_data\x18\x01 \x01(\bR\fskipCopyData\x12(\n" +
-	"\x10skip_schema_copy\x18\x02 \x01(\bR\x0eskipSchemaCopy\"\xb3\x03\n" +
+	"\x0eskip_copy_data\x18\x01 \x01(\bR\fskipCopyDataJ\x04\b\x02\x10\x03R\x10skip_schema_copy\"\xb3\x03\n" +
 	"\x15MigrationJournalEntry\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x129\n" +
 	"\n" +
@@ -2735,10 +2727,11 @@ const file_migratorservice_proto_rawDesc = "" +
 	"\rquiesce_roles\x18\t \x03(\tR\fquiesceRoles\x12\x1f\n" +
 	"\vcaller_role\x18\n" +
 	" \x01(\tR\n" +
-	"callerRole\"\x85\x01\n" +
+	"callerRole\"\x9f\x01\n" +
 	"\x17CreateMigrationResponse\x127\n" +
 	"\tmigration\x18\x01 \x01(\v2\x19.migrator.MigrationRecordR\tmigration\x121\n" +
-	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\"=\n" +
+	"\x06status\x18\x02 \x01(\v2\x19.migrator.MigrationStatusR\x06status\x12\x18\n" +
+	"\anotices\x18\x03 \x03(\tR\anotices\"=\n" +
 	"\fMigrationRef\x12\x10\n" +
 	"\x02id\x18\x01 \x01(\x03H\x00R\x02id\x12\x14\n" +
 	"\x04name\x18\x02 \x01(\tH\x00R\x04nameB\x05\n" +

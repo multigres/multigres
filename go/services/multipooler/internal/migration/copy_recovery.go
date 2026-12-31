@@ -91,9 +91,6 @@ func (c *Coordinator) startCopyRecovery(ctx context.Context, m *Migration) error
 		if err := src.ValidateCopyPublication(m.PublicationName(), m.Tables); err != nil {
 			return err
 		}
-		if m.SkipSchemaCopy {
-			return errors.New("automatic table copy recovery requires a Multigres-created target schema")
-		}
 		diagnosed = recovery
 		return nil
 	})
@@ -132,7 +129,7 @@ func (c *Coordinator) reconcileCopyRecovery(ctx context.Context, m *Migration) e
 	if recovery == nil {
 		return nil
 	}
-	if m.Phase != PhaseCopying || !m.CopyData || m.SkipSchemaCopy {
+	if m.Phase != PhaseCopying || !m.CopyData {
 		return errors.New("cannot recover table copy outside an initial data copy")
 	}
 	s, err := c.target.CopySnapshot(ctx, m.SubscriptionName())

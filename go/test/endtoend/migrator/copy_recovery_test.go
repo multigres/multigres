@@ -30,7 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
-	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
@@ -299,10 +298,11 @@ INSERT INTO public.recovery_stuck SELECT * FROM public.recovery_healthy`)
 	mt, closeMT := migrationClient(t, primary)
 	defer closeMT()
 	proxyPort := proxy.listener.Addr().(*net.TCPAddr).Port
+	// The import takes the source's public schema: the two tables.
 	created, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{
-		Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-		ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(proxyPort)),
-		Objects:        objs("public.recovery_healthy", "public.recovery_stuck"),
+		Target:           importTarget(targetDB),
+		SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(proxyPort)),
+		Objects:          sel("*"),
 	}})
 	require.NoError(t, err)
 	id := created.GetMigration().GetId()

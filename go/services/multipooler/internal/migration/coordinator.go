@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -63,7 +64,11 @@ type Coordinator struct {
 	// diffSourceTables compares a foreign tablegroup's tables with what its
 	// external database has now (see DiffSourceTables). A field for the same
 	// reason as newSource.
-	diffSourceTables func(ctx context.Context, src *backingconn.Conn, selectors []TableSelector, members []string) (missing, extra []string, err error)
+	diffSourceTables func(ctx context.Context, src *backingconn.Conn, selectors []TableSelector, members []string) (*TableDiff, error)
+
+	// pgDumpVersion is this pooler's pg_dump version, as server_version_num
+	// reads (see checkPgDump). A field for the same reason as newSource.
+	pgDumpVersion func(ctx context.Context) (int, error)
 
 	// targetConnInfo builds a libpq conninfo the external source can use to reach
 	// this (target) Postgres, for the reverse subscription in EXPORT direction.
@@ -113,6 +118,7 @@ func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, catal
 		target:           newTarget(qs),
 		newSource:        func(ctx context.Context, src *backingconn.Conn) (migrationSource, error) { return newSource(ctx, src) },
 		diffSourceTables: DiffSourceTables,
+		pgDumpVersion:    pgDumpVersionNum,
 		logger:           logger,
 		tableGroupShards: tableGroupShards,
 		targetConnInfo:   targetConnInfo,
@@ -366,16 +372,11 @@ func (c *Coordinator) checkConnectionOwnershipByID(ctx context.Context, connID i
 type CreateParams struct {
 	// SourceTableGroup names the foreign tablegroup the migration imports
 	// from: the migration is an import (see ImportCatalog). The migration
-	// reads its source DSN, live, from the connection that serves it (see
-	// Connection) for as long as the migration exists: altering that
-	// connection takes effect on the migration's very next action.
+	// keeps a reference to the connection that serves it, resolved at
+	// creation, for as long as the migration exists; connections cannot be
+	// changed, and one a migration references cannot be dropped.
 	SourceTableGroup string
-	// ConnectionName names the connection the migration reads its source DSN
-	// from, live, instead of a source tablegroup: the deprecated CREATE
-	// MIGRATION ... CONNECTION form. Such a migration has no catalog
-	// operation. Exactly one of SourceTableGroup and ConnectionName is set.
-	ConnectionName string
-	TargetDatabase string
+	TargetDatabase   string
 	// TargetTableGroup is the tablegroup the migration imports into. Empty
 	// means the default tablegroup, the only one supported: the coordinator
 	// runs on the catalog shard and migrates into its own Postgres.
@@ -388,15 +389,12 @@ type CreateParams struct {
 	Name string
 	// Tables is the flat selection ("*", "schema.*", "schema.table"); the RPC
 	// handler folds the structured selection (all_tables/schemas/table_specs) into
-	// it before calling. A migration from a foreign tablegroup takes all of
-	// the tablegroup's tables, so it must be "*": the tables are the ones
-	// ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA registered. A migration from
-	// a connection resolves the wildcards against the source itself.
+	// it before calling. A migration takes all of the tablegroup's tables, so
+	// it must be "*": the tables are the ones ALTER FOREIGN TABLEGROUP ... ADD
+	// TABLES IN SCHEMA registered.
 	Tables []string
 	// CopyData chooses the initial-copy behavior (default true).
-	CopyData bool
-	// SkipSchemaCopy skips the pg_dump --schema-only step.
-	SkipSchemaCopy bool
+	CopyData       bool
 	SequenceMargin int64
 	// QuiesceRoles are the optional application role names whose CONNECT on the
 	// source is revoked during the ACTIVATE cutover, so they cannot write once
@@ -459,16 +457,11 @@ func (c *Coordinator) checkNoMigration(ctx context.Context) error {
 // reachability, wal_level, and a usable replica identity per table — so an
 // unusable source is rejected at create time rather than at start.
 //
-// A migration from a foreign tablegroup (SourceTableGroup) is an import: it
+// A migration is an import from a foreign tablegroup (SourceTableGroup): it
 // takes the tablegroup's tables, and its row commits with the import's catalog
-// operation. A migration from a connection (ConnectionName, the deprecated
-// form) takes the tables it names, and has none.
+// operation.
 func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Projection, error) {
-	isImport := p.SourceTableGroup != ""
-	switch {
-	case isImport && p.ConnectionName != "":
-		return nil, errors.New("a migration has a source tablegroup or a source connection, not both")
-	case !isImport && p.ConnectionName == "":
+	if p.SourceTableGroup == "" {
 		return nil, errors.New("source tablegroup is required")
 	}
 	if p.TargetDatabase == "" {
@@ -478,29 +471,23 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		return nil, errors.New("at least one table is required")
 	}
 
-	connectionName := p.ConnectionName
-	selection := p.Tables
-	// selectors are what an import's source tablegroup was asked for (see
-	// ImportSource.Selectors).
-	var selectors []TableSelector
-	if isImport {
-		// An import's catalog operation commits with the migration row, which
-		// needs the coordinator to serve the catalog (see ImportCatalog).
-		if c.catalog == nil {
-			return nil, errors.New("migrations are not available on this pooler: it does not serve the catalog")
-		}
-		if len(p.Tables) != 1 || p.Tables[0] != "*" {
-			return nil, unsupportedMigration(fmt.Sprintf(
-				"migrating some tables of foreign tablegroup %q is not supported: a migration takes all its tables (FOR ALL TABLES)",
-				p.SourceTableGroup))
-		}
-		// The source tablegroup's connection and tables.
-		source, err := c.catalog.ResolveImportSource(ctx, p.SourceTableGroup)
-		if err != nil {
-			return nil, err
-		}
-		connectionName, selection, selectors = source.ConnectionName, source.Tables, source.Selectors
+	// An import's catalog operation commits with the migration row, which
+	// needs the coordinator to serve the catalog (see ImportCatalog).
+	if c.catalog == nil {
+		return nil, errors.New("migrations are not available on this pooler: it does not serve the catalog")
 	}
+	if len(p.Tables) != 1 || p.Tables[0] != "*" {
+		return nil, unsupportedMigration(fmt.Sprintf(
+			"migrating some tables of foreign tablegroup %q is not supported: a migration takes all its tables (FOR ALL TABLES)",
+			p.SourceTableGroup))
+	}
+	// The source tablegroup's connection and tables. selectors are what the
+	// tablegroup was asked for (see ImportSource.Selectors).
+	source, err := c.catalog.ResolveImportSource(ctx, p.SourceTableGroup)
+	if err != nil {
+		return nil, err
+	}
+	connectionName, selection, selectors := source.ConnectionName, source.Tables, source.Selectors
 
 	// The source's connection. Its DSN is used once, here, to validate
 	// reachability — it is not what gets persisted on the row (the row
@@ -527,7 +514,7 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if err := conn.Unreadable(); err != nil {
 		return nil, err
 	}
-	if isImport && len(selection) == 0 {
+	if len(selection) == 0 {
 		return nil, noImportTables(p.SourceTableGroup)
 	}
 
@@ -545,22 +532,29 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		return nil, err
 	}
 
-	if isImport {
-		// The tablegroup's tables must still be every table its selectors
-		// resolve to now: a table the source has gained would not be
-		// migrated, and one it has lost cannot be.
-		missing, extra, err := c.diffSourceTables(ctx, srcConn, selectors, selection)
-		if err != nil {
-			return nil, err
-		}
-		if len(missing) > 0 || len(extra) > 0 {
-			return nil, staleImportTables(p.SourceTableGroup, selectors, missing, extra)
-		}
+	// The tablegroup's tables must still be every table its selectors
+	// resolve to now: a table the source has gained would not be migrated,
+	// and one it has lost cannot be.
+	diff, err := c.diffSourceTables(ctx, srcConn, selectors, selection)
+	if err != nil {
+		return nil, err
+	}
+	if len(diff.Missing) > 0 || len(diff.Extra) > 0 {
+		return nil, staleImportTables(p.SourceTableGroup, selectors, diff.Missing, diff.Extra)
+	}
+	if err := checkImportTables(p.SourceTableGroup, diff); err != nil {
+		return nil, err
+	}
+	// The import copies the tablegroup's schemas whole, into schemas the
+	// default tablegroup does not have, or has empty. absentSchemas are the
+	// ones it does not have.
+	absentSchemas, err := c.checkTargetSchemas(ctx, importSchemas(selection))
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate the source read-only before recording anything (no DB changes).
-	// An import's tables are named tables; a migration from a connection has
-	// its "*"/"schema.*" wildcards resolved to the concrete owned tables.
+	// The tables are named tables.
 	src, err := c.newSource(ctx, srcConn)
 	if err != nil {
 		return nil, err
@@ -573,10 +567,38 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "warning", w)
 	}
+	if err := checkSourceVersion(info.ServerVersionNum); err != nil {
+		return nil, err
+	}
+	if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
+		return nil, err
+	}
+	if err := checkSchemaUsage(src, importSchemas(selection)); err != nil {
+		return nil, err
+	}
+	if err := c.checkRolesAndExtensions(ctx, src, importSchemas(selection)); err != nil {
+		return nil, err
+	}
+	if err := c.checkLoginVerifiers(ctx, src); err != nil {
+		return nil, err
+	}
+	if err := c.checkOutsideReferences(ctx, src, importSchemas(selection)); err != nil {
+		return nil, err
+	}
+	if err := c.dryRunImport(ctx, src, importSchemas(selection), absentSchemas); err != nil {
+		return nil, err
+	}
 	// Validate quiesce roles up front so a bad role fails at create time
 	// rather than mid-cutover.
 	if err := src.checkQuiesceRoles(p.QuiesceRoles); err != nil {
 		return nil, err
+	}
+	// The source's replication slots the migration does not own are only
+	// reported: they never refuse it, and neither does failing to read them.
+	otherSlots, err := src.OtherReplicationSlots()
+	if err != nil {
+		c.logger.WarnContext(ctx, "could not list the migration source's replication slots", "error", err)
+		otherSlots = nil
 	}
 	// EXPORT makes the source a subscriber; if it cannot create subscriptions
 	// (PG<16 without superuser), warn now so the operator knows fail-back is
@@ -627,7 +649,6 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		TargetTableGroup: targetTableGroup,
 		Tables:           resolvedTables,
 		CopyData:         p.CopyData,
-		SkipSchemaCopy:   p.SkipSchemaCopy,
 		SequenceMargin:   p.SequenceMargin,
 		QuiesceRoles:     p.QuiesceRoles,
 		OwnerRole:        p.CallerRole,
@@ -635,13 +656,6 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		// hard quiesce overwrites this with the source's actual PUBLIC CONNECT
 		// state before revoking it.
 		PublicHadConnect: true,
-	}
-	if !isImport {
-		if err := c.store.Insert(ctx, m); err != nil {
-			return nil, err
-		}
-		c.journal(ctx, m, JournalEventCreate, "")
-		return c.project(ctx, m, nil), nil
 	}
 	m.SourceTableGroup = p.SourceTableGroup
 	m.SourceShard = constants.DefaultShard
@@ -657,39 +671,94 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		return nil, err
 	}
 	c.journal(ctx, m, JournalEventCreate, "")
-	return c.project(ctx, m, nil), nil
+	proj := c.project(ctx, m, nil)
+	if notice := otherSlotsNotice(otherSlots); notice != "" {
+		proj.Notices = append(proj.Notices, notice)
+	}
+	return proj, nil
 }
 
 // runSetup runs VALIDATING -> SCHEMA_COPY -> CREATE_PUBLICATION -> COPYING.
-// callerRole is ActivateOptions.CallerRole, threaded through to gate DropTables.
-func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole string) error {
+// It copies the import's schemas whole (copyImportSchemas).
+func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
+	// A migration without a catalog operation was created by the removed
+	// CREATE MIGRATION ... CONNECTION form, before an upgrade. Its setup no
+	// longer exists: it can only be dropped.
+	if m.OperationID == "" {
+		diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("migration %q was created with the removed CREATE MIGRATION ... CONNECTION form and cannot run", m.displayName()), "")
+		diag.Hint = "DROP MIGRATION ... FORCE removes it; then create it from a foreign tablegroup."
+		return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+	}
 	srcConn, err := c.resolveSourceConn(ctx, m)
 	if err != nil {
 		return err
 	}
 	// One source connection drives the whole setup (validate, publication);
-	// DumpSchema still shells out to pg_dump separately.
+	// DumpSchemas still shells out to pg_dump separately.
 	src, err := c.newSource(ctx, srcConn)
 	if err != nil {
 		return err
 	}
 	defer src.close()
 
+	// An import whose setup stopped after it recorded the schemas it creates
+	// may have created them. Its setup is not run again: the schemas would no
+	// longer be empty.
+	if len(m.CreatedSchemas) > 0 {
+		diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("the setup of migration %q stopped while it copied the schemas and cannot be resumed", m.displayName()), "")
+		diag.Hint = "DROP MIGRATION ... FORCE cancels it and drops the schemas it created; then create it again."
+		return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+	}
+
 	if err := c.advancePhase(ctx, m, PhaseValidating); err != nil {
 		return err
 	}
-	_, _, warnings, err := src.Validate(m.Tables)
+	info, _, warnings, err := src.Validate(m.Tables)
 	if err != nil {
 		return err
 	}
 	for _, w := range warnings {
 		c.logger.WarnContext(ctx, "migration source validation warning", "migration", m.ID, "warning", w)
 	}
+	// Check again what CREATE MIGRATION checked: the schemas, their
+	// privileges, roles, extensions and references, the login roles'
+	// verifiers, pg_dump, the migration's tables and its quiesce roles. They
+	// run before the drain, so a failing check never drains the shard, and
+	// just before the dump. create are the schemas the copy creates.
+	if err := checkSourceVersion(info.ServerVersionNum); err != nil {
+		return err
+	}
+	if err := c.checkPgDump(ctx, info.ServerVersionNum); err != nil {
+		return err
+	}
+	if err := checkSchemaUsage(src, importSchemas(m.Tables)); err != nil {
+		return err
+	}
+	if err := c.checkRolesAndExtensions(ctx, src, importSchemas(m.Tables)); err != nil {
+		return err
+	}
+	if err := c.checkLoginVerifiers(ctx, src); err != nil {
+		return err
+	}
+	if err := c.checkOutsideReferences(ctx, src, importSchemas(m.Tables)); err != nil {
+		return err
+	}
+	create, err := c.checkTargetSchemas(ctx, importSchemas(m.Tables))
+	if err != nil {
+		return err
+	}
+	if err := c.checkMigrationTables(ctx, m, srcConn); err != nil {
+		return err
+	}
+	if err := src.checkQuiesceRoles(m.QuiesceRoles); err != nil {
+		return err
+	}
 
 	// Serving barrier: make this pooler non-serving and drain in-flight writes
-	// BEFORE any destructive target change (DropTables) or streaming, so a client
-	// cannot read a half-dropped table or land a write that the drop/initial COPY
-	// then silently discards. The phase already left CREATED, so the ~5s monitor
+	// BEFORE the schema copy or streaming, so a client cannot land a write that
+	// the initial COPY then silently discards. The phase already left CREATED, so the ~5s monitor
 	// would eventually hold serving — but setup usually finishes within one tick,
 	// so hold it synchronously here. Runs after the read-only Validate, so a source
 	// that fails validation never drains the shard needlessly.
@@ -702,83 +771,7 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 	if err := c.advancePhase(ctx, m, PhaseSchemaCopy); err != nil {
 		return err
 	}
-	// A caller that merely passed the gateway's CanCreateMigration gate
-	// (database CREATE + pg_create_subscription) does not necessarily own
-	// these target tables; verify DROP privilege before the admin pool does
-	// anything on their behalf. This must run unconditionally, not just under
-	// schema copy: even with SkipSchemaCopy, the subscription created below
-	// streams source writes into these tables through the superuser admin
-	// pool, so a caller who doesn't own a pre-existing target table could
-	// otherwise have it written to without authorization. See
-	// CheckDropPrivilege and ActivateOptions.CallerRole's doc comments.
-	if err := c.target.CheckDropPrivilege(ctx, m.Tables, callerRole); err != nil {
-		return err
-	}
-	// SkipSchemaCopy: the target schema already exists (seeded out-of-band), so
-	// bypass the pg_dump --schema-only + apply. The phase still advances so the
-	// resume path and progress reporting stay monotonic.
-	if !m.SkipSchemaCopy {
-		// Drop the migrated tables on the target first, so a pre-existing table (a
-		// re-run after a partial migration, or a target that already had them) does
-		// not fail the schema apply with "relation already exists".
-		if err := c.target.DropTables(ctx, m.Tables); err != nil {
-			return err
-		}
-		schemaSQL, err := src.DumpSchema(m.Tables)
-		if err != nil {
-			return err
-		}
-		if err := c.target.ApplySchema(ctx, schemaSQL); err != nil {
-			return err
-		}
-	}
-	// The sanitizers below must run unconditionally, not just under schema
-	// copy, the same reasoning as CheckDropPrivilege above: the subscription
-	// created below applies through the admin pool regardless of whether this
-	// migration dumped the schema, and the apply worker runs as that same
-	// admin/superuser role — so a pre-existing trigger, CHECK constraint,
-	// rewrite rule, or expression/partial index on a SkipSchemaCopy target
-	// table fires with that elevated privilege once replicated rows arrive,
-	// even though its owner (not ApplySchema) created it.
-	//
-	// Disable every user trigger before anything can fire it — not just the
-	// subscription below (apply worker, session_replication_role=replica) but
-	// ordinary application DML once the migration completes, since (when
-	// schema copy ran) the trigger function itself is now owned by the target
-	// admin regardless of fire mode. See DisableUserTriggers's doc comment for
-	// the attack this closes.
-	if err := c.target.DisableUserTriggers(ctx, m.Tables); err != nil {
-		return err
-	}
-	// CHECK constraints have no DISABLE equivalent and evaluate
-	// unconditionally on every write, including replicated ones — see
-	// DropUserCheckConstraints's doc comment for the same SECURITY DEFINER
-	// vector this closes for constraints instead of triggers.
-	if err := c.target.DropUserCheckConstraints(ctx, m.Tables); err != nil {
-		return err
-	}
-	// A domain's CHECK constraint is invisible to the table-scoped query
-	// above (see DropUserDomainChecks's doc comment) but evaluates on every
-	// write to a column of that domain type, same vector again.
-	if err := c.target.DropUserDomainChecks(ctx, m.Tables); err != nil {
-		return err
-	}
-	// A rewrite rule's action is arbitrary DML, same SECURITY DEFINER vector
-	// again — see DisableUserRewriteRules's doc comment for why DISABLE RULE
-	// (unlike a CHECK constraint) is unconditional, same as a trigger.
-	if err := c.target.DisableUserRewriteRules(ctx, m.Tables); err != nil {
-		return err
-	}
-	// An expression or partial index's function runs on every write too —
-	// see DropUserExpressionIndexes's doc comment for why IMMUTABLE does not
-	// make this safe.
-	if err := c.target.DropUserExpressionIndexes(ctx, m.Tables); err != nil {
-		return err
-	}
-	// A generated column's expression runs on every replicated write too,
-	// since logical replication recomputes it locally instead of
-	// transmitting its value — see DropUserGeneratedColumns's doc comment.
-	if err := c.target.DropUserGeneratedColumns(ctx, m.Tables); err != nil {
+	if err := c.copyImportSchemas(ctx, m, src, create); err != nil {
 		return err
 	}
 
@@ -798,6 +791,30 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration, callerRole str
 		return err
 	}
 	return c.advancePhase(ctx, m, PhaseCopying)
+}
+
+// copyImportSchemas copies an import's schemas whole: it records the schemas
+// in create, which the target does not have, then applies the source's
+// definitions of every object in the schemas, owners and privileges included.
+// The definitions apply in one transaction, so a failure leaves nothing
+// behind. The target applies them as they are: nothing runs as the admin
+// role on the import's behalf after the copy, since the subscription applies
+// each table's rows as its owner.
+func (c *Coordinator) copyImportSchemas(ctx context.Context, m *Migration, src migrationSource, create []string) error {
+	if len(create) > 0 {
+		// Recorded before the schemas exist, so a crash in between leaves a
+		// record that DROP MIGRATION ... FORCE acts on, rather than a schema
+		// it does not know it created.
+		m.CreatedSchemas = create
+		if err := c.store.Update(ctx, m); err != nil {
+			return err
+		}
+	}
+	script, err := src.DumpSchemas(importSchemas(m.Tables), create)
+	if err != nil {
+		return err
+	}
+	return c.target.ApplySchema(ctx, script)
 }
 
 // GetMigration returns the projection for one migration.
@@ -1021,6 +1038,14 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	}
 
 	c.teardown(ctx, m, dir)
+	// A cancelled import drops the schemas it created, and only those, so that
+	// the same import can be created again. A failure keeps the row, and the
+	// drop can be run again.
+	if len(m.CreatedSchemas) > 0 {
+		if err := c.target.DropSchemas(ctx, m.CreatedSchemas); err != nil {
+			return nil, err
+		}
+	}
 	// DROP journal entry, best-effort (audit only). from_lsn carries a graceful
 	// drop's drained-to LSN (the final quiesce position); empty for a forced drop.
 	if err := c.store.InsertJournal(ctx, &JournalEntry{
@@ -1081,22 +1106,133 @@ func noImportTables(source string) error {
 func staleImportTables(source string, selectors []TableSelector, missing, extra []string) error {
 	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
 		fmt.Sprintf("the tables of foreign tablegroup %q no longer match its external database", source), "")
+	diag.Detail = staleTablesDetail("Not in the tablegroup", missing, extra)
+	diag.Hint = registerAgain(source, selectors) + ", registers its current tables."
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// staleMigrationTables is the error for the first PHASE IMPORT of m when its
+// tables are no longer the tables the selectors of its source resolve to:
+// missing are tables the external database has that m does not, extra m's
+// tables it no longer has. A migration's tables are fixed when it is created,
+// so the hint cancels it, registers the tables again and creates it again.
+func staleMigrationTables(m *Migration, selectors []TableSelector, missing, extra []string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the tables of migration %q no longer match the external database of foreign tablegroup %q",
+			m.displayName(), m.SourceTableGroup), "")
+	diag.Detail = staleTablesDetail("Not in the migration", missing, extra)
+	diag.Hint = recreateMigrationHint(m, selectors)
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// recreateMigrationHint is the hint of a refused setup of m whose tables no
+// longer match: cancel it, register the source's tables again from
+// selectors, and create it again.
+func recreateMigrationHint(m *Migration, selectors []TableSelector) string {
+	drop := "DROP MIGRATION ... FORCE"
+	if m.Name != "" {
+		drop = "DROP MIGRATION " + ast.QuoteIdentifier(m.Name) + " FORCE"
+	}
+	return fmt.Sprintf("A migration's tables are fixed when it is created. %s cancels it; then %s registers the current tables, and CREATE MIGRATION creates it again.",
+		drop, registerAgain(m.SourceTableGroup, selectors))
+}
+
+// staleTablesDetail names the tables missing, under notIn, and extra.
+func staleTablesDetail(notIn string, missing, extra []string) string {
 	var detail []string
 	if len(missing) > 0 {
-		detail = append(detail, "Not in the tablegroup: "+namedTables(missing)+".")
+		detail = append(detail, notIn+": "+namedTables(missing)+".")
 	}
 	if len(extra) > 0 {
 		detail = append(detail, "No longer in the external database: "+namedTables(extra)+".")
 	}
-	diag.Detail = strings.Join(detail, " ")
+	return strings.Join(detail, " ")
+}
+
+// registerAgain is the statements that register the current tables of the
+// foreign tablegroup source again, from the schemas of selectors.
+func registerAgain(source string, selectors []TableSelector) string {
 	schemas := make([]string, 0, len(selectors))
 	for _, s := range selectors {
 		if s.Kind == SelectorSchema {
 			schemas = append(schemas, ast.QuoteIdentifier(s.Schema))
 		}
 	}
-	diag.Hint = fmt.Sprintf("ALTER FOREIGN TABLEGROUP %[1]s DROP ALL TABLES, then ALTER FOREIGN TABLEGROUP %[1]s ADD TABLES IN SCHEMA %[2]s, registers its current tables.",
+	return fmt.Sprintf("ALTER FOREIGN TABLEGROUP %[1]s DROP ALL TABLES, then ALTER FOREIGN TABLEGROUP %[1]s ADD TABLES IN SCHEMA %[2]s",
 		source, strings.Join(schemas, ", "))
+}
+
+// checkMigrationTables refuses the setup of m unless its tables are still
+// the members of its source in the catalog, and every table the selectors of
+// the source resolve to on the source srcConn, each one the connection's role
+// owns and none unlogged: the checks CREATE MIGRATION ran. The tables stay
+// members of the source until the cutover, and ALTER FOREIGN TABLEGROUP is
+// refused while the import exists, so the members change only if the catalog
+// was changed some other way. The schema copy dumps the schemas whole, so a
+// table created on the source since would be copied empty, and one dropped
+// since cannot be published.
+func (c *Coordinator) checkMigrationTables(ctx context.Context, m *Migration, srcConn *backingconn.Conn) error {
+	if c.catalog == nil {
+		return errors.New("migrations are not available on this pooler: it does not serve the catalog")
+	}
+	source, err := c.catalog.ResolveImportSource(ctx, m.SourceTableGroup)
+	if err != nil {
+		return err
+	}
+	if missing, extra := diffTableNames(source.Tables, m.Tables); len(missing) > 0 || len(extra) > 0 {
+		return changedMigrationTables(m, source.Selectors, missing, extra)
+	}
+	diff, err := c.diffSourceTables(ctx, srcConn, source.Selectors, m.Tables)
+	if err != nil {
+		return err
+	}
+	if len(diff.Missing) > 0 || len(diff.Extra) > 0 {
+		return staleMigrationTables(m, source.Selectors, diff.Missing, diff.Extra)
+	}
+	return checkImportTables(m.SourceTableGroup, diff)
+}
+
+// diffTableNames compares members, a foreign tablegroup's tables, with tables,
+// a migration's: missing are the members the migration lacks, extra the
+// migration's tables that are not members. Both are sorted and unique.
+func diffTableNames(members, tables []string) (missing, extra []string) {
+	inTables := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		inTables[t] = true
+	}
+	inMembers := make(map[string]bool, len(members))
+	for _, m := range members {
+		inMembers[m] = true
+		if !inTables[m] {
+			missing = append(missing, m)
+		}
+	}
+	for _, t := range tables {
+		if !inMembers[t] {
+			extra = append(extra, t)
+		}
+	}
+	slices.Sort(missing)
+	slices.Sort(extra)
+	return slices.Compact(missing), slices.Compact(extra)
+}
+
+// changedMigrationTables is the refusal of the setup of m when the members of
+// its source are no longer its tables: missing are the members it lacks,
+// extra its tables that are no longer members.
+func changedMigrationTables(m *Migration, selectors []TableSelector, missing, extra []string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the tables of foreign tablegroup %q changed since migration %q was created",
+			m.SourceTableGroup, m.displayName()), "")
+	var detail []string
+	if len(missing) > 0 {
+		detail = append(detail, "Not in the migration: "+namedTables(missing)+".")
+	}
+	if len(extra) > 0 {
+		detail = append(detail, "No longer in the tablegroup: "+namedTables(extra)+".")
+	}
+	diag.Detail = strings.Join(detail, " ")
+	diag.Hint = recreateMigrationHint(m, selectors)
 	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 
@@ -1482,17 +1618,11 @@ type ActivateOptions struct {
 
 	// CallerRole is the PostgreSQL role the gateway's SCRAM-authenticated
 	// client is connected as, set only on the gateway SQL path (ALTER
-	// MIGRATION ... PHASE). Besides gating an ownership check against the
+	// MIGRATION ... PHASE). It gates an ownership check against the
 	// migration's connection (see GetConnection's doc comment for that
-	// model), it also gates the destructive DropTables step a not-yet-started
-	// IMPORT runs: the gateway's CanCreateMigration check only confirms the
-	// caller could perform logical-replication setup in principle, not that
-	// it owns the specific target tables this migration names — without
-	// this, that role could name an arbitrary existing table and have it
-	// dropped via the admin pool regardless of ownership. Empty on the
-	// CLI/multiadmin path, which never touches the gateway and has no
-	// SQL-authenticated identity to check; both checks are skipped in that
-	// case, unchanged from today's behavior.
+	// model). Empty on the CLI/multiadmin path, which never touches the
+	// gateway and has no SQL-authenticated identity to check; the check is
+	// skipped in that case.
 	CallerRole string
 }
 
@@ -1679,7 +1809,7 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 			return nil, fmt.Errorf("start is only valid in IMPORT direction; migration %d is %s", m.ID, directionOf(m.Phase))
 		}
 		c.journal(ctx, m, JournalEventStart, "")
-		if err := c.runSetup(ctx, m, opts.CallerRole); err != nil {
+		if err := c.runSetup(ctx, m); err != nil {
 			c.fail(ctx, m, err)
 			return nil, err
 		}
@@ -2473,6 +2603,9 @@ func (c *Coordinator) switchTo(ctx context.Context, m *Migration, target Directi
 // and safe to re-run (the reconcile poller finishes an interrupted drop this way).
 // Source-side failures are best-effort — the source may be unreachable during an
 // abort — so they are logged, never returned.
+//
+// Teardown never drops, truncates or alters the source's tables: an import that
+// ends leaves the source data in place, and removing it is the operator's call.
 func (c *Coordinator) teardown(ctx context.Context, m *Migration, dir Direction) {
 	logErr := func(step string, err error) {
 		if err != nil {
@@ -2787,6 +2920,9 @@ type Projection struct {
 	LagBytes   uint64
 	LagSeconds float64
 	LastError  string
+	// Notices are messages for the operator that do not refuse the call.
+	// Only CreateMigration sets them (see otherSlotsNotice).
+	Notices []string
 	// ReverseLinkError is non-empty when the EXPORT reverse link is degraded
 	// (see Migration.ReverseLinkError) — the migration is still EXPORTING and
 	// serving, but its rollback path needs Coordinator.ReseedReverseLink.

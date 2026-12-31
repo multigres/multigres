@@ -211,15 +211,8 @@ func (f *fakeStore) put(m *Migration) { f.migs[m.ID] = m }
 type fakeTarget struct {
 	log *[]string
 
-	applySchemaErr          error
-	disableTriggersErr      error
-	dropCheckConstraintsErr error
-	dropDomainChecksErr     error
-	disableRulesErr         error
-	dropExprIndexesErr      error
-	dropGeneratedColsErr    error
-	checkDropPrivilegeErr   error
-	lastCallerRole          string
+	applySchemaErr error
+	lastCallerRole string
 	// subscribedWith is the conninfo of every CREATE SUBSCRIPTION handed to the local postgres.
 	subscribedWith []string
 	// checkConnectionOwnershipErr, when set, is wrapped as a stock
@@ -249,11 +242,37 @@ type fakeTarget struct {
 	// rows.
 	deniedConnectionOwnersErr error
 	lastOwnerRole             string
-	dropTablesErr             error
-	createPubErr              error
-	dropPubErr                error
-	createSubErr              error
-	dropSubErr                error
+	// schemaObjects answers SchemaObjects: the existing schemas, each with
+	// the objects in it. schemaObjectsErr fails it.
+	schemaObjects    map[string][]string
+	schemaObjectsErr error
+	// droppedSchemas records every DropSchemas call; dropSchemasErr fails it.
+	droppedSchemas [][]string
+	dropSchemasErr error
+	// appliedSchema is the script of the last ApplySchema call.
+	appliedSchema string
+	// missingRoles and missingExtensions are what MissingRolesAndExtensions
+	// reports; checkedRoles and checkedExtensions record its last call.
+	missingRoles, missingExtensions []string
+	checkedRoles, checkedExtensions []string
+	missingErr                      error
+	// roleRights is what RoleRights reports.
+	roleRights    []RoleRights
+	roleRightsErr error
+	// verifiers is what RoleVerifiers reports, by role name.
+	verifiers    map[string]string
+	verifiersErr error
+	// hasObjects are the objects HasObject finds, by their first name
+	// joined with "."; lookedUp counts its calls.
+	hasObjects map[string]bool
+	lookedUp   int
+	// dryRunSchema is the script of the last DryRunSchema call.
+	dryRunSchema string
+	dryRunErr    error
+	createPubErr error
+	dropPubErr   error
+	createSubErr error
+	dropSubErr   error
 
 	status    *SubscriptionStatus
 	statusErr error
@@ -297,45 +316,58 @@ func (t *fakeTarget) record(name string) {
 	}
 }
 
-func (t *fakeTarget) ApplySchema(context.Context, string) error {
+func (t *fakeTarget) ApplySchema(_ context.Context, script string) error {
 	t.record("ApplySchema")
+	t.appliedSchema = script
 	return t.applySchemaErr
 }
 
-func (t *fakeTarget) DisableUserTriggers(context.Context, []string) error {
-	t.record("DisableUserTriggers")
-	return t.disableTriggersErr
+func (t *fakeTarget) MissingRolesAndExtensions(_ context.Context, roles, extensions []string) ([]string, []string, error) {
+	t.record("MissingRolesAndExtensions")
+	t.checkedRoles, t.checkedExtensions = slices.Clone(roles), slices.Clone(extensions)
+	return t.missingRoles, t.missingExtensions, t.missingErr
 }
 
-func (t *fakeTarget) DropUserCheckConstraints(context.Context, []string) error {
-	t.record("DropUserCheckConstraints")
-	return t.dropCheckConstraintsErr
+func (t *fakeTarget) RoleRights(context.Context, []string) ([]RoleRights, error) {
+	t.record("RoleRights")
+	return t.roleRights, t.roleRightsErr
 }
 
-func (t *fakeTarget) DropUserDomainChecks(context.Context, []string) error {
-	t.record("DropUserDomainChecks")
-	return t.dropDomainChecksErr
+func (t *fakeTarget) RoleVerifiers(context.Context, []string) (map[string]string, error) {
+	t.record("RoleVerifiers")
+	return t.verifiers, t.verifiersErr
 }
 
-func (t *fakeTarget) DisableUserRewriteRules(context.Context, []string) error {
-	t.record("DisableUserRewriteRules")
-	return t.disableRulesErr
+func (t *fakeTarget) HasObject(_ context.Context, _ string, names, _ []string) (bool, error) {
+	t.record("HasObject")
+	t.lookedUp++
+	return t.hasObjects[strings.Join(names, ".")], nil
 }
 
-func (t *fakeTarget) DropUserExpressionIndexes(context.Context, []string) error {
-	t.record("DropUserExpressionIndexes")
-	return t.dropExprIndexesErr
+func (t *fakeTarget) DryRunSchema(_ context.Context, script string) error {
+	t.record("DryRunSchema")
+	t.dryRunSchema = script
+	return t.dryRunErr
 }
 
-func (t *fakeTarget) DropUserGeneratedColumns(context.Context, []string) error {
-	t.record("DropUserGeneratedColumns")
-	return t.dropGeneratedColsErr
+func (t *fakeTarget) SchemaObjects(_ context.Context, schemas []string) (map[string][]string, error) {
+	t.record("SchemaObjects")
+	if t.schemaObjectsErr != nil {
+		return nil, t.schemaObjectsErr
+	}
+	out := make(map[string][]string)
+	for _, s := range schemas {
+		if objects, ok := t.schemaObjects[s]; ok {
+			out[s] = objects
+		}
+	}
+	return out, nil
 }
 
-func (t *fakeTarget) CheckDropPrivilege(_ context.Context, _ []string, callerRole string) error {
-	t.record("CheckDropPrivilege")
-	t.lastCallerRole = callerRole
-	return t.checkDropPrivilegeErr
+func (t *fakeTarget) DropSchemas(_ context.Context, schemas []string) error {
+	t.record("DropSchemas")
+	t.droppedSchemas = append(t.droppedSchemas, slices.Clone(schemas))
+	return t.dropSchemasErr
 }
 
 func (t *fakeTarget) CheckConnectionOwnership(_ context.Context, callerRole, ownerRole string) error {
@@ -367,11 +399,6 @@ func (t *fakeTarget) DeniedConnectionOwners(_ context.Context, _ string, ownerRo
 		}
 	}
 	return denied, nil
-}
-
-func (t *fakeTarget) DropTables(context.Context, []string) error {
-	t.record("DropTables")
-	return t.dropTablesErr
 }
 
 func (t *fakeTarget) CreatePublication(context.Context, string, []string) error {
@@ -488,6 +515,29 @@ type fakeSource struct {
 
 	dumpSchema string
 	dumpErr    error
+	// dumpedSchemas and dumpCreate record the last DumpSchemas call.
+	dumpedSchemas, dumpCreate []string
+	// noUsage are the schemas SchemasWithoutUsage reports.
+	noUsage    []string
+	noUsageErr error
+	// depRoles and depExtensions are what SchemaDependencies reports;
+	// extRows, what ExtensionTablesWithRows reports.
+	depRoles, depExtensions []string
+	depErr                  error
+	// owners is what OwnerRights reports.
+	owners     []RoleRights
+	ownersErr  error
+	extRows    []string
+	extRowsErr error
+	// logins is what LoginRoleVerifiers reports.
+	logins    []RoleVerifier
+	loginsErr error
+	// slots is what OtherReplicationSlots reports.
+	slots    []ReplicationSlot
+	slotsErr error
+	// outside is what OutsideReferences reports.
+	outside    []OutsideReference
+	outsideErr error
 
 	createPubErr error
 	dropPubErr   error
@@ -615,7 +665,48 @@ func (s *fakeSource) Info() (*SourceInfo, error) {
 	}
 	return &SourceInfo{ServerVersionNum: 170000, CanCreateSubscription: true}, nil
 }
-func (s *fakeSource) DumpSchema([]string) (string, error) { return s.dumpSchema, s.dumpErr }
+
+func (s *fakeSource) DumpSchemas(schemas, create []string) (string, error) {
+	s.record("DumpSchemas")
+	s.dumpedSchemas, s.dumpCreate = slices.Clone(schemas), slices.Clone(create)
+	return s.dumpSchema, s.dumpErr
+}
+
+func (s *fakeSource) SchemasWithoutUsage([]string) ([]string, error) {
+	s.record("SchemasWithoutUsage")
+	return s.noUsage, s.noUsageErr
+}
+
+func (s *fakeSource) SchemaDependencies([]string) ([]string, []string, error) {
+	s.record("SchemaDependencies")
+	return s.depRoles, s.depExtensions, s.depErr
+}
+
+func (s *fakeSource) OwnerRights([]string) ([]RoleRights, error) {
+	s.record("OwnerRights")
+	return s.owners, s.ownersErr
+}
+
+func (s *fakeSource) OtherReplicationSlots() ([]ReplicationSlot, error) {
+	s.record("OtherReplicationSlots")
+	return s.slots, s.slotsErr
+}
+
+func (s *fakeSource) LoginRoleVerifiers() ([]RoleVerifier, error) {
+	s.record("LoginRoleVerifiers")
+	return s.logins, s.loginsErr
+}
+
+func (s *fakeSource) ExtensionTablesWithRows([]string) ([]string, error) {
+	s.record("ExtensionTablesWithRows")
+	return s.extRows, s.extRowsErr
+}
+
+func (s *fakeSource) OutsideReferences([]string) ([]OutsideReference, error) {
+	s.record("OutsideReferences")
+	return s.outside, s.outsideErr
+}
+
 func (s *fakeSource) CreatePublication(string, []string) error {
 	s.record("CreatePublication")
 	return s.createPubErr
@@ -791,6 +882,11 @@ func (s *fakeSource) close() { s.closed++ }
 // default connection, "src".
 const testSourceTableGroup = "v2"
 
+// testSeedOperationID is the catalog operation of a seeded migration that
+// runs its setup: a migration without one was created by the removed
+// CONNECTION form.
+const testSeedOperationID = "00000000-0000-0000-0000-00000000005e"
+
 // fakeCatalog is the catalog side of an import. It resolves testSourceTableGroup
 // (and any tablegroup in sources) to a connection and its tables, and records
 // the imports it creates and cancels. Like the real one, it runs the caller's
@@ -895,6 +991,11 @@ type testCoord struct {
 	// srcErr, when set, makes the source factory fail (source unreachable).
 	srcErr error
 
+	// pgDump is the pooler's pg_dump version (default 17.6),
+	// and pgDumpErr its failure.
+	pgDump    int
+	pgDumpErr error
+
 	// dialed is the canonical rendering of every source the coordinator opened.
 	dialed []string
 
@@ -908,6 +1009,8 @@ type testCoord struct {
 	// Coordinator.diffSourceTables), diffErr its failure, and diffed and
 	// diffedSelectors the members and selectors it was given.
 	missing, extra  []string
+	notOwned        []string
+	unlogged        []string
 	diffErr         error
 	diffed          [][]string
 	diffedSelectors [][]TableSelector
@@ -935,7 +1038,7 @@ const defaultConnID int64 = 1
 // override fake fields to steer specific branches.
 func newTestCoord(t *testing.T) *testCoord {
 	t.Helper()
-	tc := &testCoord{store: newFakeStore(), catalog: newFakeCatalog(), shards: map[string][]string{constants.DefaultTableGroup: {constants.DefaultShard}}}
+	tc := &testCoord{store: newFakeStore(), catalog: newFakeCatalog(), pgDump: 170006, shards: map[string][]string{constants.DefaultTableGroup: {constants.DefaultShard}}}
 	// slotReady defaults to healthy: most tests exercise applySwitch/Activate/
 	// Deactivate paths that incidentally go through ensureReverseExportLink, not
 	// the reverse-link repair itself (which has its own dedicated tests below
@@ -963,11 +1066,15 @@ func newTestCoord(t *testing.T) *testCoord {
 		}
 		return tc.src, nil
 	}
-	c.diffSourceTables = func(_ context.Context, _ *backingconn.Conn, selectors []TableSelector, members []string) ([]string, []string, error) {
+	c.diffSourceTables = func(_ context.Context, _ *backingconn.Conn, selectors []TableSelector, members []string) (*TableDiff, error) {
 		tc.diffed = append(tc.diffed, slices.Clone(members))
 		tc.diffedSelectors = append(tc.diffedSelectors, slices.Clone(selectors))
-		return tc.missing, tc.extra, tc.diffErr
+		if tc.diffErr != nil {
+			return nil, tc.diffErr
+		}
+		return &TableDiff{Missing: tc.missing, Extra: tc.extra, NotOwned: tc.notOwned, Unlogged: tc.unlogged}, nil
 	}
+	c.pgDumpVersion = func(context.Context) (int, error) { return tc.pgDump, tc.pgDumpErr }
 	tc.c = c
 	return tc
 }
@@ -984,6 +1091,10 @@ func (tc *testCoord) seed(m *Migration) *Migration {
 	}
 	if len(m.Tables) == 0 {
 		m.Tables = []string{"public.orders"}
+	}
+	// An import reads from the test's source tablegroup.
+	if m.OperationID != "" && m.SourceTableGroup == "" {
+		m.SourceTableGroup = testSourceTableGroup
 	}
 	tc.store.put(m)
 	return m

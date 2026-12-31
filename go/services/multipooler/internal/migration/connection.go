@@ -47,8 +47,7 @@ type Connection struct {
 	// client was connected as when this connection was created. Empty when
 	// created through the CLI/multiadmin path, which has no SQL-authenticated
 	// identity to stamp it from — CreateMigration's ownership check is skipped
-	// in that case, the same empty-callerRole convention CheckDropPrivilege
-	// already uses. See CreateMigration's doc comment: the gateway's
+	// in that case. See CreateMigration's doc comment: the gateway's
 	// CanCreateMigration gate only confirms a caller could perform
 	// logical-replication setup in principle, not that it may use this
 	// specific connection's credentials.

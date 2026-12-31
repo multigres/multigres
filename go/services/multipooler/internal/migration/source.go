@@ -453,6 +453,269 @@ func (s *source) checkSchemasExist(schemas []string) error {
 	return nil
 }
 
+// SchemasWithoutUsage returns those of schemas the connection's role has no
+// USAGE on, sorted. pg_dump locks every table it dumps, which needs USAGE on
+// the table's schema.
+func (s *source) SchemasWithoutUsage(schemas []string) ([]string, error) {
+	rows, err := s.conn.Query(s.ctx,
+		`SELECT s FROM unnest($1::text[]) AS s
+		  WHERE NOT pg_catalog.has_schema_privilege(s, 'USAGE')
+		  ORDER BY s`, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("check schema privileges: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var schema string
+		if err := rows.Scan(&schema); err != nil {
+			return nil, fmt.Errorf("check schema privileges: %w", err)
+		}
+		out = append(out, schema)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("check schema privileges: %w", err)
+	}
+	return out, nil
+}
+
+// dumpedObjectsCTE names, as the CTE "dumped", the objects in the schemas $1
+// that pg_dump dumps: (classid, oid, owner, acl), leaving out extension
+// members. s is the schemas' oids.
+const dumpedObjectsCTE = `s AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = ANY ($1::text[])),
+objs AS (
+  SELECT 'pg_catalog.pg_class'::regclass AS classid, oid, relowner AS owner, relacl AS acl FROM pg_catalog.pg_class WHERE relnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_proc'::regclass, oid, proowner, proacl FROM pg_catalog.pg_proc WHERE pronamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_type'::regclass, oid, typowner, typacl FROM pg_catalog.pg_type WHERE typnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_namespace'::regclass, oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE oid IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_collation'::regclass, oid, collowner, NULL FROM pg_catalog.pg_collation WHERE collnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_conversion'::regclass, oid, conowner, NULL FROM pg_catalog.pg_conversion WHERE connamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_operator'::regclass, oid, oprowner, NULL FROM pg_catalog.pg_operator WHERE oprnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_opclass'::regclass, oid, opcowner, NULL FROM pg_catalog.pg_opclass WHERE opcnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_opfamily'::regclass, oid, opfowner, NULL FROM pg_catalog.pg_opfamily WHERE opfnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_statistic_ext'::regclass, oid, stxowner, NULL FROM pg_catalog.pg_statistic_ext WHERE stxnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_ts_config'::regclass, oid, cfgowner, NULL FROM pg_catalog.pg_ts_config WHERE cfgnamespace IN (SELECT oid FROM s)
+  UNION ALL SELECT 'pg_catalog.pg_ts_dict'::regclass, oid, dictowner, NULL FROM pg_catalog.pg_ts_dict WHERE dictnamespace IN (SELECT oid FROM s)
+),
+dumped AS (
+  SELECT * FROM objs o WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+    WHERE d.classid = o.classid AND d.objid = o.oid AND d.objsubid = 0 AND d.deptype = 'e')
+)`
+
+// schemaDependenciesSQL lists the roles and extensions the definitions of
+// the schemas $1 use, as (kind, name) rows: the roles that own the objects
+// pg_dump dumps, that their privileges name as grantee or grantor, that their
+// policies name, and that the schemas' default privileges name; and the
+// extensions installed in the schemas, or one of whose members an object in
+// them depends on. pg_dump leaves out extension members, and so does this.
+const schemaDependenciesSQL = `WITH ` + dumpedObjectsCTE + `,
+roles AS (
+  SELECT owner AS r FROM dumped
+  UNION SELECT (pg_catalog.aclexplode(acl)).grantee FROM dumped WHERE acl IS NOT NULL
+  UNION SELECT (pg_catalog.aclexplode(acl)).grantor FROM dumped WHERE acl IS NOT NULL
+  UNION SELECT (pg_catalog.aclexplode(a.attacl)).grantee FROM pg_catalog.pg_attribute a JOIN dumped o ON o.classid = 'pg_catalog.pg_class'::regclass AND a.attrelid = o.oid WHERE a.attacl IS NOT NULL
+  UNION SELECT (pg_catalog.aclexplode(a.attacl)).grantor FROM pg_catalog.pg_attribute a JOIN dumped o ON o.classid = 'pg_catalog.pg_class'::regclass AND a.attrelid = o.oid WHERE a.attacl IS NOT NULL
+  UNION SELECT unnest(p.polroles) FROM pg_catalog.pg_policy p JOIN dumped o ON o.classid = 'pg_catalog.pg_class'::regclass AND p.polrelid = o.oid
+  UNION SELECT defaclrole FROM pg_catalog.pg_default_acl WHERE defaclnamespace IN (SELECT oid FROM s)
+  UNION SELECT (pg_catalog.aclexplode(defaclacl)).grantee FROM pg_catalog.pg_default_acl WHERE defaclnamespace IN (SELECT oid FROM s)
+)
+SELECT 'role', rolname::text FROM roles JOIN pg_catalog.pg_roles ON pg_roles.oid = roles.r
+UNION
+SELECT 'extension', e.extname::text FROM pg_catalog.pg_extension e
+ WHERE e.extnamespace IN (SELECT oid FROM s)
+    OR EXISTS (SELECT 1 FROM dumped o JOIN pg_catalog.pg_depend d ON d.classid = o.classid AND d.objid = o.oid
+               JOIN pg_catalog.pg_depend m ON m.classid = d.refclassid AND m.objid = d.refobjid AND m.deptype = 'e'
+                AND m.refclassid = 'pg_catalog.pg_extension'::regclass AND m.refobjid = e.oid)
+ORDER BY 1, 2`
+
+// SchemaDependencies returns the roles and extensions the definitions of
+// schemas use (see schemaDependenciesSQL), each sorted.
+func (s *source) SchemaDependencies(schemas []string) (roles, extensions []string, err error) {
+	rows, err := s.conn.Query(s.ctx, schemaDependenciesSQL, schemas)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, name string
+		if err := rows.Scan(&kind, &name); err != nil {
+			return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
+		}
+		if kind == "role" {
+			roles = append(roles, name)
+		} else {
+			extensions = append(extensions, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("read the roles and extensions the schemas use: %w", err)
+	}
+	return roles, extensions, nil
+}
+
+// ownerRightsSQL lists the roles that own the objects in the schemas $1 that
+// pg_dump dumps, with their SUPERUSER and BYPASSRLS attributes.
+const ownerRightsSQL = `WITH ` + dumpedObjectsCTE + `
+SELECT r.rolname::text, r.rolsuper, r.rolbypassrls
+  FROM (SELECT DISTINCT owner FROM dumped) o
+  JOIN pg_catalog.pg_roles r ON r.oid = o.owner
+ ORDER BY 1`
+
+// RoleRights are the attributes of a role that let its objects' code bypass
+// privileges or row-level security.
+type RoleRights struct {
+	Name      string
+	Superuser bool
+	BypassRLS bool
+}
+
+// OwnerRights returns the roles that own the objects pg_dump dumps from
+// schemas, with their rights on the source, sorted by name.
+func (s *source) OwnerRights(schemas []string) ([]RoleRights, error) {
+	rows, err := s.conn.Query(s.ctx, ownerRightsSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read the owners of the schemas' objects: %w", err)
+	}
+	defer rows.Close()
+	var out []RoleRights
+	for rows.Next() {
+		var r RoleRights
+		if err := rows.Scan(&r.Name, &r.Superuser, &r.BypassRLS); err != nil {
+			return nil, fmt.Errorf("read the owners of the schemas' objects: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the owners of the schemas' objects: %w", err)
+	}
+	return out, nil
+}
+
+// OutsideReference is an object in the schemas an import copies that
+// depends on an object outside them.
+type OutsideReference struct {
+	// Object and Referenced name the two objects, as pg_identify_object
+	// does: "table constraint fk on app.items", "table auth.users".
+	Object, Referenced string
+	// Type, Names and Args are the referenced object's address, as
+	// pg_identify_object_as_address gives it, for pg_get_object_address.
+	Type        string
+	Names, Args []string
+}
+
+// outsideReferencesSQL lists the dependencies (pg_depend deptype 'n' or 'a')
+// of the objects in the schemas $1 on objects in other schemas, other than
+// the system's and extension members (see SchemaDependencies). A default,
+// rule, trigger or policy is in its table's schema. A reference to an index
+// goes with one to its table, so it is left out. Function bodies are not
+// parsed, and what they use is not listed.
+const outsideReferencesSQL = `WITH sel AS (SELECT unnest($1::text[]) AS nspname),
+d AS (
+  SELECT DISTINCT d.classid, d.objid, d.refclassid, d.refobjid
+    FROM pg_catalog.pg_depend d
+   WHERE d.deptype IN ('n', 'a')
+     AND d.refclassid <> 'pg_catalog.pg_namespace'::regclass
+),
+pairs AS (
+  SELECT o.type || ' ' || o.identity AS object, r.type AS ref_type, r.identity AS ref_identity,
+         d.refclassid, d.refobjid
+    FROM d
+   CROSS JOIN LATERAL pg_catalog.pg_identify_object(d.classid, d.objid, 0) o
+   CROSS JOIN LATERAL pg_catalog.pg_identify_object(d.refclassid, d.refobjid, 0) r
+   WHERE COALESCE(o.schema, (
+           SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.oid = CASE d.classid
+              WHEN 'pg_catalog.pg_attrdef'::regclass THEN (SELECT adrelid FROM pg_catalog.pg_attrdef WHERE oid = d.objid)
+              WHEN 'pg_catalog.pg_rewrite'::regclass THEN (SELECT ev_class FROM pg_catalog.pg_rewrite WHERE oid = d.objid)
+              WHEN 'pg_catalog.pg_trigger'::regclass THEN (SELECT tgrelid FROM pg_catalog.pg_trigger WHERE oid = d.objid)
+              WHEN 'pg_catalog.pg_policy'::regclass THEN (SELECT polrelid FROM pg_catalog.pg_policy WHERE oid = d.objid)
+            END)) IN (SELECT nspname FROM sel)
+     AND r.schema IS NOT NULL
+     AND r.type <> 'index'
+     AND r.schema NOT IN (SELECT nspname FROM sel)
+     AND r.schema NOT IN ('pg_catalog', 'information_schema')
+     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend e
+                      WHERE e.classid = d.refclassid AND e.objid = d.refobjid AND e.deptype = 'e')
+)
+SELECT p.object, p.ref_type || ' ' || p.ref_identity, a.type, a.object_names::text[], a.object_args::text[]
+  FROM pairs p
+ CROSS JOIN LATERAL pg_catalog.pg_identify_object_as_address(p.refclassid, p.refobjid, 0) a
+ ORDER BY 1, 2`
+
+// OutsideReferences returns the dependencies of objects in schemas on
+// objects outside them (see outsideReferencesSQL), sorted.
+func (s *source) OutsideReferences(schemas []string) ([]OutsideReference, error) {
+	rows, err := s.conn.Query(s.ctx, outsideReferencesSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read references outside the schemas: %w", err)
+	}
+	defer rows.Close()
+	var out []OutsideReference
+	for rows.Next() {
+		var r OutsideReference
+		if err := rows.Scan(&r.Object, &r.Referenced, &r.Type, &r.Names, &r.Args); err != nil {
+			return nil, fmt.Errorf("read references outside the schemas: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read references outside the schemas: %w", err)
+	}
+	return out, nil
+}
+
+// extensionConfigTablesSQL lists the configuration tables of extensions in
+// the schemas $1 (pg_extension.extconfig), with the condition that selects
+// the rows a user added (extcondition, a WHERE clause, or empty for all).
+const extensionConfigTablesSQL = `SELECT pg_catalog.format('%I.%I', n.nspname, c.relname), COALESCE(e.extcondition[u.i], '')
+  FROM pg_catalog.pg_extension e
+  CROSS JOIN LATERAL pg_catalog.unnest(e.extconfig) WITH ORDINALITY AS u(cfg, i)
+  JOIN pg_catalog.pg_class c ON c.oid = u.cfg
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = ANY ($1::text[]) AND c.relkind = 'r'
+ ORDER BY 1`
+
+// ExtensionTablesWithRows returns the configuration tables of extensions in
+// schemas that hold rows a user added, by their condition, sorted. The
+// checks run in a read-only transaction, since the conditions come from the
+// source's catalog.
+func (s *source) ExtensionTablesWithRows(schemas []string) ([]string, error) {
+	tx, err := s.conn.BeginTx(s.ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("read extension configuration tables: %w", err)
+	}
+	defer func() { _ = tx.Rollback(s.ctx) }()
+	rows, err := tx.Query(s.ctx, extensionConfigTablesSQL, schemas)
+	if err != nil {
+		return nil, fmt.Errorf("read extension configuration tables: %w", err)
+	}
+	type configTable struct{ name, condition string }
+	var tables []configTable
+	for rows.Next() {
+		var t configTable
+		if err := rows.Scan(&t.name, &t.condition); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read extension configuration tables: %w", err)
+		}
+		tables = append(tables, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read extension configuration tables: %w", err)
+	}
+	var withRows []string
+	for _, t := range tables {
+		var has bool
+		if err := tx.QueryRow(s.ctx, "SELECT EXISTS (SELECT 1 FROM "+t.name+" "+t.condition+")").Scan(&has); err != nil {
+			return nil, fmt.Errorf("read extension configuration table %s: %w", t.name, err)
+		}
+		if has {
+			withRows = append(withRows, t.name)
+		}
+	}
+	return withRows, nil
+}
+
 // readTableMetadata resolves the "*" (allTables) and "schema.*" (schemas)
 // wildcards together with the explicit table names in a single query and reads
 // each matched table's validation metadata. It returns the concrete table list
@@ -495,12 +758,11 @@ func (s *source) readTableMetadata(allTables bool, schemas, explicit []string) (
 //     DDL. A dot inside either part makes that split ambiguous — e.g. schema
 //     "my.schema" with table "orders" joins to "my.schema.orders" and splits
 //     back as schema "my", table "schema.orders", silently misidentifying the
-//     relation (and, for DropTables's CASCADE, risking an unrelated existing
-//     target table).
+//     relation.
 //   - An embedded newline: pg_dump emits a quoted identifier's raw bytes
-//     verbatim, and DumpSchema itself does line-based processing on that
-//     output (stripping psql meta-commands) — a crafted identifier could
-//     split a legitimate DDL statement across lines in a way that processing
+//     verbatim, and DumpSchemas does line-based processing on that output
+//     (stripping psql meta-commands) — a crafted identifier could split a
+//     legitimate DDL statement across lines in a way that processing
 //     mishandles.
 func checkQualifiedNamePartsSupported(nspname, relname string) error {
 	if strings.ContainsAny(nspname, ".\n\r") || strings.ContainsAny(relname, ".\n\r") {
@@ -519,62 +781,95 @@ func checkQualifiedNamePartsSupported(nspname, relname string) error {
 	return nil
 }
 
-// DumpSchema runs pg_dump --schema-only against the source for the named tables
-// and strips psql backslash meta-commands (pg_dump emits a few that only psql
-// understands). pg_dump accepts a libpq conninfo as its dbname argument, but
-// any password in it must not travel that way: positional/flag arguments are
-// visible to any local user or co-resident process that can read this
-// process's argv. The password is left out of the conninfo passed as the
-// argument and supplied instead via the PGPASSWORD environment variable,
-// which libpq checks when the conninfo has no password of its own.
-//
-// The returned dump is applied by ApplySchema exactly as pg_dump wrote it,
-// including any trigger fire-mode statement a source trigger carries — this
-// package does not try to textually identify and strip it from pg_dump's
-// output. DisableUserTriggers, called right after ApplySchema, neutralizes it
-// instead.
-func (s *source) DumpSchema(tables []string) (string, error) {
-	args := dumpSchemaArgs(tables)
-	// The dbname argument is the string a libpq client is dialed with (Conn.LibpqString), without
-	// the password (see above).
+// DumpSchemas dumps the definitions of schemas from the source, owners and
+// privileges included, as a script ApplySchema runs. Each schema's own
+// statements, its CREATE SCHEMA, owner, privileges and comment, are kept only
+// for the schemas in create, which do not exist on the target yet; for the
+// others they are left out, and the target's schema is left as it is. The
+// script goes through rewriteDump (see dumpImportRules). pg_dump accepts a
+// libpq conninfo as its dbname argument, but the password must not travel
+// that way: arguments are visible to any local user that can read this
+// process's argv. It is left out of the conninfo and supplied through
+// PGPASSWORD, which libpq reads when the conninfo has none.
+func (s *source) DumpSchemas(schemas, create []string) (string, error) {
+	args := []string{"--schema-only", "--no-publications", "--no-subscriptions"}
+	for _, schema := range schemas {
+		// Quoted, the name is an exact, case-sensitive literal rather than a
+		// pattern.
+		args = append(args, "--schema="+ast.QuoteIdentifier(schema))
+	}
 	noPassword := s.src.Clone()
 	noPassword.Password = ""
 	args = append(args, noPassword.LibpqString())
-	cmd := executil.Command(s.ctx, "pg_dump", args...)
-	cmd.AddEnv("PGPASSWORD=" + s.src.Password)
+	out, err := runDumpTool(executil.Command(s.ctx, "pg_dump", args...).AddEnv("PGPASSWORD="+s.src.Password), "pg_dump")
+	if err != nil {
+		return "", err
+	}
+	return rewriteDump(string(out), dumpImportRules(schemas, create)...)
+}
+
+// runDumpTool runs pg_dump or pg_restore and returns its standard output. A
+// failure carries its standard error, which never holds the password.
+func runDumpTool(cmd *executil.Cmd, name string) ([]byte, error) {
 	out, err := cmd.Output()
 	if err != nil {
-		// pg_dump's standard error says why; it never repeats the password, which was not an argument.
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return "", fmt.Errorf("pg_dump: %w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+			return nil, fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(exitErr.Stderr)))
 		}
-		return "", fmt.Errorf("pg_dump: %w", err)
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
+	return out, nil
+}
+
+// stripMetaCommands drops the psql backslash meta-commands pg_dump and
+// pg_restore emit, which only psql understands.
+func stripMetaCommands(script string) string {
 	var b strings.Builder
-	for line := range strings.SplitSeq(string(out), "\n") {
+	for line := range strings.SplitSeq(script, "\n") {
 		if strings.HasPrefix(line, "\\") {
-			continue // psql-only meta-command
+			continue
 		}
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
-	return b.String(), nil
+	return b.String()
 }
 
-// dumpSchemaArgs builds the fixed pg_dump flags plus one --table= per table.
-// pg_dump's --table treats its argument as a pattern, not a literal name — an
-// unquoted table name containing a pattern metacharacter (*, ?, [...], all
-// valid in a quoted Postgres identifier) would match beyond the exact table
-// resolved for this migration, dumping schema this migration never selected.
-// quoteQualifiedName double-quotes each identifier part, which pg_dump takes
-// as an exact, case-sensitive literal rather than a pattern.
-func dumpSchemaArgs(tables []string) []string {
-	args := []string{"--schema-only", "--no-owner", "--no-privileges", "--no-publications", "--no-subscriptions"}
-	for _, tbl := range tables {
-		args = append(args, "--table="+quoteQualifiedName(tbl))
+// pgDumpVersionNum runs pg_dump --version and returns its version as
+// server_version_num does: major*10000 + minor.
+func pgDumpVersionNum(ctx context.Context) (int, error) {
+	out, err := runDumpTool(executil.Command(ctx, "pg_dump", "--version"), "pg_dump")
+	if err != nil {
+		return 0, err
 	}
-	return args
+	return parsePgDumpVersion(string(out))
+}
+
+// parsePgDumpVersion parses pg_dump --version output, such as
+// "pg_dump (PostgreSQL) 17.12 (Homebrew)".
+func parsePgDumpVersion(out string) (int, error) {
+	fields := strings.Fields(out)
+	if len(fields) < 3 || fields[0] != "pg_dump" {
+		return 0, fmt.Errorf("unrecognized pg_dump version %q", strings.TrimSpace(out))
+	}
+	major, minor, _ := strings.Cut(fields[2], ".")
+	// A development build reads "18devel" or "18beta1": its minor is 0.
+	ma, err := strconv.Atoi(leadingDigits(major))
+	if err != nil {
+		return 0, fmt.Errorf("unrecognized pg_dump version %q", strings.TrimSpace(out))
+	}
+	mi, _ := strconv.Atoi(leadingDigits(minor))
+	return ma*10000 + mi, nil
+}
+
+// leadingDigits returns the digits s starts with.
+func leadingDigits(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i]
 }
 
 // CreatePublication creates a publication FOR TABLE the given tables on the

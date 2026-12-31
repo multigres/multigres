@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/multigres/multigres/go/common/constants"
@@ -259,7 +260,7 @@ func TestCreateMigration_ConnectionOwnership(t *testing.T) {
 
 func TestStartMigration_RunSetupErrorMarksFailed(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated})
+	tc.seed(&Migration{Phase: PhaseCreated, OperationID: testSeedOperationID})
 	tc.tgt.createSubErr = errors.New("subscription blew up")
 
 	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{})
@@ -270,7 +271,7 @@ func TestStartMigration_RunSetupErrorMarksFailed(t *testing.T) {
 
 func TestStartMigration_SuccessReachesImporting(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated})
+	tc.seed(&Migration{Phase: PhaseCreated, OperationID: testSeedOperationID})
 	tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1} // caught up
 
 	proj, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{})
@@ -279,128 +280,30 @@ func TestStartMigration_SuccessReachesImporting(t *testing.T) {
 	// runSetup must have created the publication (source) and subscription (target).
 	require.Contains(t, tc.log, "source.CreatePublication")
 	require.Contains(t, tc.log, "target.CreateSubscription")
-	require.Contains(t, tc.log, "target.DropTables") // schema copy path (not skipped)
-
-	// DisableUserTriggers must run between the schema copy landing and the
-	// subscription that would start applying rows under
-	// session_replication_role=replica — see its doc comment for the attack
-	// this closes (a source trigger otherwise firing, in any mode, with the
-	// target admin's privileges). DropUserCheckConstraints, DropUserDomainChecks,
-	// DisableUserRewriteRules, DropUserExpressionIndexes, and
-	// DropUserGeneratedColumns close the same vector for CHECK constraints,
-	// domain CHECK constraints, rewrite rules, expression/partial indexes,
-	// and generated columns respectively.
-	applySchema := logIndex(tc.log, "target.ApplySchema")
-	disableTriggers := logIndex(tc.log, "target.DisableUserTriggers")
-	dropChecks := logIndex(tc.log, "target.DropUserCheckConstraints")
-	dropDomainChecks := logIndex(tc.log, "target.DropUserDomainChecks")
-	disableRules := logIndex(tc.log, "target.DisableUserRewriteRules")
-	dropExprIndexes := logIndex(tc.log, "target.DropUserExpressionIndexes")
-	dropGeneratedCols := logIndex(tc.log, "target.DropUserGeneratedColumns")
-	createSub := logIndex(tc.log, "target.CreateSubscription")
-	require.NotEqual(t, -1, disableTriggers, "triggers must be disabled after every schema copy")
-	require.NotEqual(t, -1, dropChecks, "check constraints must be dropped after every schema copy")
-	require.NotEqual(t, -1, dropDomainChecks, "domain check constraints must be dropped after every schema copy")
-	require.NotEqual(t, -1, disableRules, "rewrite rules must be disabled after every schema copy")
-	require.NotEqual(t, -1, dropExprIndexes, "expression/partial indexes must be dropped after every schema copy")
-	require.NotEqual(t, -1, dropGeneratedCols, "generated columns must be dropped after every schema copy")
-	require.Less(t, applySchema, disableTriggers, "triggers can only be disabled once the schema (and its triggers) exist")
-	require.Less(t, applySchema, dropChecks, "check constraints can only be dropped once the schema (and its constraints) exist")
-	require.Less(t, applySchema, dropDomainChecks, "domain check constraints can only be dropped once the schema (and its domains) exist")
-	require.Less(t, applySchema, disableRules, "rewrite rules can only be disabled once the schema (and its rules) exist")
-	require.Less(t, applySchema, dropExprIndexes, "expression/partial indexes can only be dropped once the schema (and its indexes) exist")
-	require.Less(t, applySchema, dropGeneratedCols, "generated columns can only be dropped once the schema (and its columns) exist")
-	require.Less(t, disableTriggers, createSub, "triggers must be disabled before the subscription can apply any row")
-	require.Less(t, dropChecks, createSub, "check constraints must be dropped before the subscription can apply any row")
-	require.Less(t, dropDomainChecks, createSub, "domain check constraints must be dropped before the subscription can apply any row")
-	require.Less(t, disableRules, createSub, "rewrite rules must be disabled before the subscription can apply any row")
-	require.Less(t, dropExprIndexes, createSub, "expression/partial indexes must be dropped before the subscription can apply any row")
-	require.Less(t, dropGeneratedCols, createSub, "generated columns must be dropped before the subscription can apply any row")
+	// The schemas are copied before the subscription can apply any row.
+	require.Less(t, logIndex(tc.log, "target.ApplySchema"), logIndex(tc.log, "target.CreateSubscription"))
 }
 
-// TestStartMigration_ChecksDropPrivilegeBeforeDropTables is the regression
-// test for the HIGH finding this ordering guards against: CheckDropPrivilege
-// must run, and must run before the admin pool drops anything, so a caller
-// who only passed the gateway's CanCreateMigration gate (database CREATE +
-// pg_create_subscription, not ownership of these specific tables) cannot have
-// an existing target table it does not own destroyed via DropTables.
-func TestStartMigration_ChecksDropPrivilegeBeforeDropTables(t *testing.T) {
+// A migration created by the removed CONNECTION form has no catalog
+// operation. Its setup does not run, and DROP MIGRATION ... FORCE removes it.
+func TestStartMigration_RefusesAMigrationFromTheRemovedConnectionForm(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated})
-	tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
+	tc.store.put(&Migration{ID: testMigID, Phase: PhaseCreated, ConnectionID: defaultConnID, Tables: []string{"public.orders"}})
 
-	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport,
-		ActivateOptions{CallerRole: "app"})
+	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{})
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err), "error: %v", err)
+	var diag *mterrors.PgDiagnostic
+	require.True(t, errors.As(err, &diag))
+	assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+	assert.Contains(t, diag.Message, "removed CREATE MIGRATION ... CONNECTION form")
+	assert.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE")
+	require.NotContains(t, tc.log, "source.DumpSchemas", "nothing of the setup ran")
+	require.NotContains(t, tc.log, "target.CreateSubscription")
+
+	_, err = tc.c.DropMigration(context.Background(), Ref{ID: testMigID}, DropOptions{Force: true})
 	require.NoError(t, err)
-
-	checkPriv := logIndex(tc.log, "target.CheckDropPrivilege")
-	dropTables := logIndex(tc.log, "target.DropTables")
-	require.NotEqual(t, -1, checkPriv, "CheckDropPrivilege must run")
-	require.Less(t, checkPriv, dropTables, "the privilege check must run before DropTables, not after")
-	require.Equal(t, "app", tc.tgt.lastCallerRole, "ActivateOptions.CallerRole must reach the check")
-}
-
-// TestStartMigration_DropPrivilegeErrorMarksFailed is the regression test for
-// the HIGH finding this guards against: a CheckDropPrivilege rejection must
-// abort setup before DropTables ever runs, not merely get logged or ignored.
-func TestStartMigration_DropPrivilegeErrorMarksFailed(t *testing.T) {
-	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated})
-	tc.tgt.checkDropPrivilegeErr = errors.New("role \"app\" lacks DROP privilege on existing target table(s): public.orders")
-
-	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport,
-		ActivateOptions{CallerRole: "app"})
-	require.ErrorContains(t, err, "lacks DROP privilege")
-	require.NotContains(t, tc.log, "target.DropTables", "a rejected privilege check must never reach DropTables")
-	require.Equal(t, PhaseFailed, tc.store.migs[testMigID].Phase)
-}
-
-// TestStartMigration_SkipSchemaCopy is also the regression test for the HIGH
-// finding that the sanitizers must run even when SkipSchemaCopy bypasses
-// ApplySchema: a caller who owns the pre-existing target table can install
-// its own trigger/constraint/rule/index before the migration starts, and the
-// subscription's apply worker still runs as the admin/superuser role that
-// owns the subscription regardless of who created the table or what is on
-// it — so skipping the sanitizers here would let that object fire with
-// elevated privilege once replicated rows arrive, same as the ApplySchema
-// case the sanitizers were originally written for.
-func TestStartMigration_SkipSchemaCopy(t *testing.T) {
-	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated, SkipSchemaCopy: true})
-	tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
-
-	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{CallerRole: "app"})
-	require.NoError(t, err)
-	require.NotContains(t, tc.log, "target.DropTables", "SkipSchemaCopy must bypass the drop/apply schema step")
-	require.NotContains(t, tc.log, "target.ApplySchema")
-	require.Contains(t, tc.log, "target.DisableUserTriggers", "the table predates this migration, but its apply worker still runs as admin regardless of who created the table or its triggers")
-	require.Contains(t, tc.log, "target.DropUserCheckConstraints", "same reasoning as DisableUserTriggers, for CHECK constraints")
-	require.Contains(t, tc.log, "target.DropUserDomainChecks", "same reasoning as DisableUserTriggers, for domain CHECK constraints")
-	require.Contains(t, tc.log, "target.DisableUserRewriteRules", "same reasoning as DisableUserTriggers, for rewrite rules")
-	require.Contains(t, tc.log, "target.DropUserExpressionIndexes", "same reasoning as DisableUserTriggers, for expression/partial indexes")
-	require.Contains(t, tc.log, "target.DropUserGeneratedColumns", "same reasoning as DisableUserTriggers, for generated columns")
-	require.Contains(t, tc.log, "target.CheckDropPrivilege", "the privilege check must still run: the subscription below writes into these tables via the admin pool regardless of whether schema copy ran")
-}
-
-// TestStartMigration_SkipSchemaCopyStillChecksDropPrivilege is the regression
-// test for the HIGH finding this guards against: with SkipSchemaCopy=true,
-// CheckDropPrivilege was previously skipped entirely (it lived inside the
-// `if !m.SkipSchemaCopy` block alongside DropTables), letting a caller who
-// only passed the gateway's CanCreateMigration gate — not ownership of these
-// specific tables — have the subscription stream source writes into a
-// pre-existing target table it does not own, via the superuser admin pool. A
-// rejected privilege check must abort setup before CreateSubscription ever
-// runs, exactly as it already does on the non-skip path.
-func TestStartMigration_SkipSchemaCopyStillChecksDropPrivilege(t *testing.T) {
-	tc := newTestCoord(t)
-	tc.seed(&Migration{Phase: PhaseCreated, SkipSchemaCopy: true})
-	tc.tgt.checkDropPrivilegeErr = errors.New("role \"app\" lacks DROP privilege on existing target table(s): public.orders")
-
-	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport,
-		ActivateOptions{CallerRole: "app"})
-	require.ErrorContains(t, err, "lacks DROP privilege")
-	require.NotContains(t, tc.log, "target.CreateSubscription", "a rejected privilege check must never reach CreateSubscription")
-	require.Equal(t, PhaseFailed, tc.store.migs[testMigID].Phase)
+	assert.Empty(t, tc.store.migs)
 }
 
 // TestSetMigrationDirection_ConnectionOwnership is the regression test for the
@@ -464,7 +367,7 @@ func TestSetMigrationDirection_ConnectionOwnership(t *testing.T) {
 
 	t.Run("a non-owning caller is rejected before a not-yet-started IMPORT runs setup", func(t *testing.T) {
 		tc := newTestCoord(t)
-		tc.seed(&Migration{Phase: PhaseCreated})
+		tc.seed(&Migration{Phase: PhaseCreated, OperationID: testSeedOperationID})
 		tc.store.conns[defaultConnID].OwnerRole = "alice"
 		tc.tgt.checkConnectionOwnershipErr = errors.New("role \"mallory\" lacks privilege to use this connection")
 

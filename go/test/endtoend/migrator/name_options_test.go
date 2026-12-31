@@ -29,8 +29,8 @@ import (
 // gateway SQL surface:
 //   - a user-supplied unique name that addresses the migration (start/get/drop by
 //     name) in place of the generated id, and a duplicate-name rejection;
-//   - skip_copy_data + skip_schema_copy: the target schema is seeded out-of-band
-//     and no initial COPY runs, so only streamed changes apply.
+//   - skip_copy_data: the import copies the schema but runs no initial COPY,
+//     so only streamed changes apply.
 func TestNamedMigrationAndOptions(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -49,13 +49,9 @@ func TestNamedMigrationAndOptions(t *testing.T) {
 	srcPort := startStandaloneSource(t)
 	seedSource(t, ctx, srcPort) // source has 3 rows in public.orders
 
-	// Seed the target schema out-of-band (empty table) so skip_copy_data +
-	// skip_schema_copy has a table to stream into. Only the id PK is needed on the
-	// subscriber; streamed rows carry the source-generated id.
+	// The import copies the schema; skip_copy_data leaves the table empty.
 	tc := targetConn(t, ctx, primary, targetDB)
 	defer tc.Close()
-	_, err := tc.Query(ctx, "CREATE TABLE public.orders (id bigint PRIMARY KEY, v text)")
-	require.NoError(t, err)
 
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
@@ -68,8 +64,7 @@ func TestNamedMigrationAndOptions(t *testing.T) {
 			Objects:          sel("*"),
 		},
 		Options: &migratorpb.MigrationOptions{
-			SkipCopyData:   true,
-			SkipSchemaCopy: true,
+			SkipCopyData: true,
 		},
 	})
 	require.NoError(t, err)

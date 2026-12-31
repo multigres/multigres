@@ -56,6 +56,7 @@ const (
 	PgSSObjectInUse               = "55006" // object_in_use
 
 	PgSSDuplicateObject              = "42710" // duplicate_object
+	PgSSReservedName                 = "42939" // reserved_name
 	PgSSObjectNotInPrerequisiteState = "55000" // object_not_in_prerequisite_state
 	PgSSProgramLimitExceeded         = "54000" // program_limit_exceeded
 	PgSSOperatorIntervention         = "57000" // operator_intervention

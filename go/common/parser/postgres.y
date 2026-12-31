@@ -12802,12 +12802,6 @@ ShowConnectionsStmt:
  * A migration moves tables FROM one tablegroup INTO another, or reshards a
  * tablegroup INTO new shards of its own. FOR defaults to ALL TABLES. The
  * grammar takes every form; the gateway refuses the ones not supported yet.
- *
- * CREATE MIGRATION [IF NOT EXISTS] name CONNECTION conn
- *     FOR { ALL TABLES | object [, ...] } [WITH (option [= value], ...)]
- *
- * is the deprecated form, which names a connection instead of a foreign
- * tablegroup.
  */
 CreateMigrationStmt:
 		CREATE MIGRATION name FROM migration_tablegroup opt_tablegroup_shards INTO migration_target opt_migration_tables opt_definition
@@ -12817,14 +12811,6 @@ CreateMigrationStmt:
 	|	CREATE MIGRATION IF_P NOT EXISTS name FROM migration_tablegroup opt_tablegroup_shards INTO migration_target opt_migration_tables opt_definition
 			{
 				$$ = ast.NewCreateMigrationStmt($6, &ast.MigrationEndpoint{TableGroup: $8, Shards: $9}, $11, $12, $13, true)
-			}
-	|	CREATE MIGRATION name CONNECTION name FOR migration_tables opt_definition
-			{
-				$$ = ast.NewCreateMigrationConnectionStmt($3, $5, $7, $8, false)
-			}
-	|	CREATE MIGRATION IF_P NOT EXISTS name CONNECTION name FOR migration_tables opt_definition
-			{
-				$$ = ast.NewCreateMigrationConnectionStmt($6, $8, $10, $11, true)
 			}
 	;
 

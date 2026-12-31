@@ -64,12 +64,12 @@ func TestJournal_LifecycleSequence(t *testing.T) {
 	})
 	require.NoError(t, err)
 	id := created.ID
-	// An import does not switch yet, so the switches journaled below run on
-	// the migration as if it had no catalog operation.
-	tc.store.migs[id].OperationID = ""
 
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionImport, ActivateOptions{})
 	require.NoError(t, err)
+	// An import does not switch yet, so the switches journaled below run on
+	// the migration as if it had no catalog operation.
+	tc.store.migs[id].OperationID = ""
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionExport, ActivateOptions{MaxLagBytes: 1024, WaitTimeout: time.Second})
 	require.NoError(t, err)
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionImport, ActivateOptions{})
@@ -128,7 +128,7 @@ func TestJournal_LifecycleSequence(t *testing.T) {
 // failure point.
 func TestJournal_FailAppendsEntry(t *testing.T) {
 	tc := newTestCoord(t)
-	m := tc.seed(&Migration{Phase: PhaseCreated})
+	m := tc.seed(&Migration{Phase: PhaseCreated, OperationID: testSeedOperationID})
 	tc.tgt.createSubErr = errors.New("subscription blew up")
 
 	_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: m.ID}, DirectionImport, ActivateOptions{})

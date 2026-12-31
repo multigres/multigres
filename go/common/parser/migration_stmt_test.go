@@ -180,31 +180,13 @@ func TestParseCreateMigration(t *testing.T) {
 	assert.Equal(t, []string{"0-inf"}, shards(cm.TargetShards))
 }
 
-// TestParseCreateMigrationConnection covers the deprecated CONNECTION form,
-// which names a connection instead of the tablegroups.
-func TestParseCreateMigrationConnection(t *testing.T) {
-	cm := parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES").(*ast.CreateMigrationStmt)
-	assert.Equal(t, "m", cm.Name)
-	assert.Equal(t, "onprem", cm.Connection)
-	assert.Empty(t, cm.Source)
-	assert.Empty(t, cm.Target)
-	assert.True(t, cm.ForAllTables)
-	assert.False(t, cm.IfNotExists)
-
-	cm = parseOne(t, "CREATE MIGRATION IF NOT EXISTS m CONNECTION onprem FOR TABLE public.orders WITH (copy_data = false)").(*ast.CreateMigrationStmt)
-	assert.True(t, cm.IfNotExists)
-	assert.Equal(t, "onprem", cm.Connection)
-	assert.False(t, cm.ForAllTables)
-	require.NotNil(t, cm.Objects)
-	assert.Len(t, cm.Objects.Items, 1)
-	require.NotNil(t, cm.Options)
-	assert.Len(t, cm.Options.Items, 1)
-}
-
 // TestParseCreateMigrationRejects covers forms the grammar refuses.
 func TestParseCreateMigrationRejects(t *testing.T) {
 	for _, sql := range []string{
+		// The CONNECTION form is removed: a migration comes from a foreign tablegroup.
 		"CREATE MIGRATION m CONNECTION onprem",
+		"CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES",
+		"CREATE MIGRATION IF NOT EXISTS m CONNECTION onprem FOR TABLE public.orders",
 		"CREATE MIGRATION m CONNECTION onprem FROM v2 INTO default",
 		"CREATE MIGRATION m FROM v2",
 		"CREATE MIGRATION m INTO default",
@@ -228,22 +210,17 @@ func TestCreateMigrationRoundTrip(t *testing.T) {
 		"CREATE MIGRATION m FROM a INTO b FOR TABLE sales.orders, public.items",
 		"CREATE MIGRATION s FROM tpcc SHARDS ('0-80') INTO SHARDS ('0-40', '40-80')",
 		"CREATE MIGRATION m FROM ext SHARDS ('0-inf') INTO app SHARDS ('0-80', '80-inf')",
-		"CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES",
-		"CREATE MIGRATION IF NOT EXISTS m CONNECTION onprem FOR TABLE public.orders WITH (copy_data = false)",
 	} {
 		first := parseOne(t, sql).(*ast.CreateMigrationStmt)
 		rendered := first.SqlString()
 		second := parseOne(t, rendered).(*ast.CreateMigrationStmt)
 		assert.Equal(t, rendered, second.SqlString(), "%s renders stably", sql)
-		assert.Equal(t, first.Connection, second.Connection, sql)
 		assert.Equal(t, first.Source, second.Source, sql)
 		assert.Equal(t, first.Target, second.Target, sql)
 		assert.Equal(t, first.ForAllTables, second.ForAllTables, sql)
 	}
 	assert.Equal(t, "CREATE MIGRATION v2_in FROM v2 INTO default FOR ALL TABLES",
 		parseOne(t, "CREATE MIGRATION v2_in FROM v2 INTO default").SqlString())
-	assert.Equal(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES",
-		parseOne(t, "CREATE MIGRATION m CONNECTION onprem FOR ALL TABLES").SqlString())
 }
 
 func TestParseAlterMigration(t *testing.T) {

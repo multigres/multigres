@@ -43,12 +43,11 @@ func TestSubscribingRefusesAConnectionWithoutAPassword(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tc := newTestCoord(t)
 			tc.store.conns[defaultConnID].ConnInfo = infoOf("host=attacker.example.com port=5432 user=postgres dbname=app")
-			tc.seed(&Migration{Phase: phase})
+			tc.seed(&Migration{Phase: phase, OperationID: testSeedOperationID})
 			_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{})
 			require.ErrorContains(t, err, "password is required")
 			require.Empty(t, tc.dialed)
 			require.NotContains(t, tc.log, "source.CreatePublication")
-			require.NotContains(t, tc.log, "target.DropTables")
 			require.NotContains(t, tc.log, "target.DropLogicalSlot", "nothing is torn down")
 			require.NotContains(t, tc.log, "target.CreateSubscription")
 		})
@@ -65,7 +64,7 @@ func TestSubscriptionIsGivenTheRenderedValidatedConnInfo(t *testing.T) {
 		conn, err := backingconn.FromDSN("postgres://repl:p%40ss@src.example.com:5433/appdb?sslmode=disable&connect_timeout=5")
 		require.NoError(t, err)
 		tc.store.conns[defaultConnID].ConnInfo = conn
-		tc.seed(&Migration{Phase: PhaseCreated})
+		tc.seed(&Migration{Phase: PhaseCreated, OperationID: testSeedOperationID})
 		tc.tgt.status = &SubscriptionStatus{TotalRelations: 1, ReadyRelations: 1}
 
 		_, err = tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{})
@@ -85,7 +84,7 @@ func TestSubscriptionIsGivenTheRenderedValidatedConnInfo(t *testing.T) {
 		for _, param := range []string{"passfile=/etc/pgbackrest.pgpass", "service=s", "sslcert=/c.pem", "sslkey=/k.pem"} {
 			tc := newTestCoord(t)
 			tc.store.conns[defaultConnID].ConnInfo = infoOf("host=attacker.example.com port=5432 user=postgres password=pw dbname=app " + param)
-			tc.seed(&Migration{Phase: PhaseCreated})
+			tc.seed(&Migration{Phase: PhaseCreated, OperationID: testSeedOperationID})
 			_, err := tc.c.SetMigrationDirection(context.Background(), Ref{ID: testMigID}, DirectionImport, ActivateOptions{})
 			require.ErrorIs(t, err, ErrInvalidConnection, param)
 			require.Empty(t, tc.tgt.subscribedWith, param)

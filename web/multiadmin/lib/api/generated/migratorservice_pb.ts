@@ -401,17 +401,11 @@ export class MigrationRecord extends Message<MigrationRecord> {
   name = "";
 
   /**
-   * connection_name is the name of the stored Connection this migration reads
-   * its source DSN from, live, for as long as the migration exists (see
-   * Connection). This is a standing reference, not a one-time copy: altering
-   * the named connection takes effect on the migration's very next action,
-   * not just at create time. For a migration from source_tablegroup, it is
-   * the connection that serves the tablegroup, resolved when the migration is
-   * created, and a CreateMigrationRequest leaves it empty. A
-   * CreateMigrationRequest that sets it instead of source_tablegroup creates
-   * a migration from the connection: the deprecated CREATE MIGRATION ...
-   * CONNECTION form, which takes the tables objects names and has no catalog
-   * operation.
+   * connection_name is the name of the stored Connection that serves
+   * source_tablegroup, resolved when the migration is created. The migration
+   * keeps that reference for as long as it exists; connections cannot be
+   * changed, and one a migration references cannot be dropped. Output only: a
+   * CreateMigrationRequest leaves it empty.
    *
    * @generated from field: string connection_name = 3;
    */
@@ -445,7 +439,7 @@ export class MigrationRecord extends Message<MigrationRecord> {
   /**
    * source_tablegroup is the foreign tablegroup the migration imports from
    * (created with CREATE FOREIGN TABLEGROUP ... CONNECTION). A
-   * CreateMigrationRequest sets it or connection_name, not both. It must be an
+   * CreateMigrationRequest requires it. It must be an
    * active foreign tablegroup that has tables (ALTER FOREIGN TABLEGROUP ...
    * ADD TABLES IN SCHEMA), objects must select all tables, which are the
    * tablegroup's, and the target must be the default tablegroup.
@@ -650,13 +644,6 @@ export class MigrationOptions extends Message<MigrationOptions> {
    */
   skipCopyData = false;
 
-  /**
-   * skip_schema_copy skips the pg_dump --schema-only step (target schema exists).
-   *
-   * @generated from field: bool skip_schema_copy = 2;
-   */
-  skipSchemaCopy = false;
-
   constructor(data?: PartialMessage<MigrationOptions>) {
     super();
     proto3.util.initPartial(data, this);
@@ -666,7 +653,6 @@ export class MigrationOptions extends Message<MigrationOptions> {
   static readonly typeName = "migrator.MigrationOptions";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "skip_copy_data", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
-    { no: 2, name: "skip_schema_copy", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): MigrationOptions {
@@ -1016,6 +1002,15 @@ export class CreateMigrationResponse extends Message<CreateMigrationResponse> {
    */
   status?: MigrationStatus;
 
+  /**
+   * Notices are messages for the operator about the new migration that do
+   * not refuse it, such as the source's replication slots the migration does
+   * not own. The gateway sends each one as a NOTICE.
+   *
+   * @generated from field: repeated string notices = 3;
+   */
+  notices: string[] = [];
+
   constructor(data?: PartialMessage<CreateMigrationResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -1026,6 +1021,7 @@ export class CreateMigrationResponse extends Message<CreateMigrationResponse> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "migration", kind: "message", T: MigrationRecord },
     { no: 2, name: "status", kind: "message", T: MigrationStatus },
+    { no: 3, name: "notices", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CreateMigrationResponse {
@@ -1151,7 +1147,7 @@ export class SetMigrationDirectionRequest extends Message<SetMigrationDirectionR
   /**
    * caller_role is the PostgreSQL role the gateway's SCRAM-authenticated SQL
    * client is connected as. Set only on the gateway SQL path (ALTER MIGRATION
-   * ... PHASE): it gates two checks. First, an ownership check against the
+   * ... PHASE): it gates an ownership check against the
    * migration's connection (the same model CreateMigrationRequest.caller_role
    * uses), re-verified here because a migration can be addressed by id/name
    * alone — without this, a caller who merely has database CREATE +
@@ -1160,12 +1156,9 @@ export class SetMigrationDirectionRequest extends Message<SetMigrationDirectionR
    * stored credentials for replication it was never authorized to drive. A
    * caller that fails this first check sees the same not-found error a
    * nonexistent migration would produce, so it cannot tell "doesn't exist"
-   * from "exists but not mine." Second, the destructive DropTables step a
-   * not-yet-started IMPORT runs, so that same caller cannot name an existing
-   * target table it does not own and have it dropped via the admin pool.
-   * Left empty on the CLI/multiadmin path, which has no SQL-authenticated
-   * identity to set it from; both checks are skipped in that case, unchanged
-   * from before this field existed.
+   * from "exists but not mine." Left empty on the CLI/multiadmin path, which
+   * has no SQL-authenticated identity to set it from; the check is skipped
+   * in that case.
    *
    * @generated from field: string caller_role = 5;
    */

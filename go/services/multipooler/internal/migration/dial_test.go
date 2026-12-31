@@ -304,7 +304,7 @@ func TestDialConfigHonorsKeepalives(t *testing.T) {
 // pg_dump is given the string every libpq client of a connection is dialed with, which has the
 // connection's parameters and the pins of params.go and not the password; the password is in its
 // environment.
-func TestDumpSchemaGivesPgDumpThePinnedStringAndThePasswordInTheEnvironment(t *testing.T) {
+func TestDumpSchemasGivesPgDumpThePinnedStringAndThePasswordInTheEnvironment(t *testing.T) {
 	bin := t.TempDir()
 	out := filepath.Join(t.TempDir(), "invocation")
 	script := "#!/bin/sh\n" +
@@ -317,14 +317,14 @@ func TestDumpSchemaGivesPgDumpThePinnedStringAndThePasswordInTheEnvironment(t *t
 
 	conn, err := backingconn.FromDSN("host=src.example.com dbname=app user=u password='s3 cr3t' connect_timeout=7")
 	require.NoError(t, err)
-	dump, err := (&source{src: conn, ctx: context.Background()}).DumpSchema([]string{"public.t"})
+	dump, err := (&source{src: conn, ctx: context.Background()}).DumpSchemas([]string{"public"}, nil)
 	require.NoError(t, err)
 	require.Contains(t, dump, "CREATE TABLE t ();")
 
 	raw, err := os.ReadFile(out)
 	require.NoError(t, err)
 	invocation := string(raw)
-	require.Contains(t, invocation, "ARG --table=public.t\n")
+	require.Contains(t, invocation, "ARG --schema=public\n")
 	require.Contains(t, invocation, "PGPASSWORD s3 cr3t\n", "the connection's password, not the one of the environment")
 	require.NotContains(t, invocation, "from-the-environment")
 

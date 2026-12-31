@@ -262,11 +262,14 @@ func TestMigrationDDL_CreateMigrationOptionErrors(t *testing.T) {
 	assert.ErrorContains(t, err, "integer")
 
 	// All the accepted options in one go.
-	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (copy_data = false, skip_schema_copy = true, sequence_margin = 7)")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (copy_data = false, sequence_margin = 7)")
 	require.NoError(t, err)
 
-	// The two options the backend never implemented are gone from the wire
-	// entirely now, so they are rejected like any other unknown option.
+	// Removed options are rejected like any other unknown option.
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (skip_schema_copy = true)")
+	assert.ErrorContains(t, err, "skip_schema_copy")
+	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (quiesce_roles = 'app')")
+	assert.ErrorContains(t, err, "quiesce_roles")
 	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (source_publication = pub)")
 	assert.ErrorContains(t, err, "source_publication")
 	_, err = runSQL(t, backend, "CREATE MIGRATION m FROM c INTO default FOR ALL TABLES WITH (publish_via_partition_root = true)")
@@ -366,15 +369,11 @@ func TestMigrationDDLHelpers_applyMigrationOptions(t *testing.T) {
 	list := ast.NewNodeList(
 		defElem("copy_data", "false"),
 		ast.NewString("skip"), // non-DefElem skipped
-		defElem("skip_schema_copy", "true"),
 		defElem("sequence_margin", "9"),
-		defElem("quiesce_roles", "app, reporting"),
 	)
 	require.NoError(t, applyMigrationOptions(req, list))
 	assert.True(t, req.GetOptions().GetSkipCopyData(), "copy_data=false inverts to skip_copy_data=true")
-	assert.True(t, req.GetOptions().GetSkipSchemaCopy())
 	assert.Equal(t, int64(9), req.GetMigration().GetSequenceMargin())
-	assert.Equal(t, []string{"app", "reporting"}, req.GetQuiesceRoles())
 
 	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
 		ast.NewNodeList(defElem("sequence_margin", "x"))), "integer")
@@ -385,49 +384,15 @@ func TestMigrationDDLHelpers_applyMigrationOptions(t *testing.T) {
 	// the initial copy while streaming still appears caught up).
 	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
 		ast.NewNodeList(defElem("copy_data", "typo"))), "copy_data must be a boolean value")
+	// Removed options are no longer recognized at all.
 	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
-		ast.NewNodeList(defElem("skip_schema_copy", "typo"))), "skip_schema_copy must be a boolean value")
-	// The two removed backend options are no longer recognized at all.
+		ast.NewNodeList(defElem("skip_schema_copy", "true"))), "unknown migration option")
+	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
+		ast.NewNodeList(defElem("quiesce_roles", "app"))), "unknown migration option")
 	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
 		ast.NewNodeList(defElem("source_publication", "pub1"))), "unknown migration option")
 	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
 		ast.NewNodeList(defElem("publish_via_partition_root", "yes"))), "unknown migration option")
-}
-
-func TestParseRoleList(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		in   string
-		want []string
-	}{
-		{"two names", "app, reporting", []string{"app", "reporting"}},
-		{"one name", "app", []string{"app"}},
-		{"empty", "", nil},
-		{"blank entries between separators are dropped", "  ,  ,", nil},
-		{"unquoted names keep their case", "App,reporting", []string{"App", "reporting"}},
-		{"repeats are dropped, order kept", "app,reporting,app", []string{"app", "reporting"}},
-		{"a quoted name may hold a comma", `"a,b", c`, []string{"a,b", "c"}},
-		{"a quoted name keeps inner spaces", `" app "`, []string{" app "}},
-		{"a doubled quote is one quote", `"say ""hi"""`, []string{`say "hi"`}},
-		{"a quoted and an unquoted spelling are the same role", `app, "app"`, []string{"app"}},
-		{"a quoted name between separators", `a, "b" ,c`, []string{"a", "b", "c"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseRoleList(tc.in)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
-		})
-	}
-
-	_, err := parseRoleList(`"app`)
-	assert.ErrorContains(t, err, "unterminated")
-	_, err = parseRoleList(`"app" x`)
-	assert.ErrorContains(t, err, "unexpected text")
-
-	// A malformed value is a syntax error from the option list, not a silently
-	// empty role set.
-	assert.ErrorContains(t, applyMigrationOptions(&migratorpb.CreateMigrationRequest{},
-		ast.NewNodeList(defElem("quiesce_roles", `"app`))), "unterminated")
 }
 
 func TestMigrationDDLHelpers_applyDropWithOptions(t *testing.T) {
