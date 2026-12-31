@@ -45,7 +45,6 @@ import (
 // Postgres directly (--migration-target-advertise-port is the pooler PG port), so
 // it is independent of the gateway — the same reverse path switch_test exercises.
 func TestActivateBuffersClientQueriesAcrossCutover(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator cutover-buffering e2e in short mode")
 	}

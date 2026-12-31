@@ -77,7 +77,21 @@ func (fakeImportCatalog) CreateImport(ctx context.Context, _, _ string, _, _ int
 	return write(ctx, nil)
 }
 
-func (fakeImportCatalog) FenceImportTarget(context.Context, string) error { return nil }
+func (fakeImportCatalog) FenceImport(context.Context, string, migration.ImportSide, time.Duration) error {
+	return nil
+}
+
+func (fakeImportCatalog) UnfenceImport(context.Context, string, migration.ImportSide) error {
+	return nil
+}
+
+func (fakeImportCatalog) SwitchImport(ctx context.Context, _ string, _ migration.ImportSide, _ []string, write func(context.Context, executor.InternalTx) error) error {
+	return write(ctx, nil)
+}
+
+func (fakeImportCatalog) CompleteImport(ctx context.Context, _ string, write func(context.Context, executor.InternalTx) error) error {
+	return write(ctx, nil)
+}
 
 func (fakeImportCatalog) CancelImport(ctx context.Context, _, _ string, write func(context.Context, executor.InternalTx) error) error {
 	return write(ctx, nil)

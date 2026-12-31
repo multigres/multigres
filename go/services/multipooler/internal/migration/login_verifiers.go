@@ -188,3 +188,15 @@ func namedRoles(roles []string) string {
 	}
 	return named
 }
+
+// checkSourceLoginVerifiers is checkLoginVerifiers over a connection of its
+// own to m's source: a switch back to the source runs it before it fences the
+// target, since the gateway then passes the clients' keys to the source again.
+func (c *Coordinator) checkSourceLoginVerifiers(ctx context.Context, m *Migration) error {
+	src, err := c.openSource(ctx, m)
+	if err != nil {
+		return err
+	}
+	defer src.close()
+	return c.checkLoginVerifiers(ctx, src)
+}

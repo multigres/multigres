@@ -330,15 +330,6 @@ func importTarget(db string) *clustermetadatapb.ShardRef {
 	return &clustermetadatapb.ShardRef{Database: db, TableGroup: constants.DefaultTableGroup}
 }
 
-// skipUntilImportsSwitch skips a test that switches a migration to EXPORT or
-// completes it with a graceful DROP MIGRATION. Every migration is an import
-// from a foreign tablegroup, and an import does not switch yet: until it
-// does, the migrator refuses PHASE EXPORT and a graceful drop of an import.
-func skipUntilImportsSwitch(t *testing.T) {
-	t.Helper()
-	t.Skip("an import does not switch to its target or complete yet; this test returns with the import's cutover")
-}
-
 // dialSource opens a pgprotocol connection to the standalone source.
 func dialSource(t *testing.T, ctx context.Context, port int) *client.Conn {
 	t.Helper()

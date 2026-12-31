@@ -66,17 +66,18 @@ import (
 // again, and nothing but replication writes to the copy. The fence leaves the
 // default tablegroup serving: a login reads its credentials there, which a
 // fence lets through. The setup waits until the fence has drained the default
-// tablegroup before it copies anything (see FenceImportTarget).
+// tablegroup before it copies anything (see FenceImport).
 //
-// The switch to the target, which must lift the fence, and anything after it,
-// are not written here.
+// The switch between the source and the target, and the completion of an
+// import that switched, are in import_switch.go.
 // ============================================================================
 
 // importOperationKind is the multigres.operation kind of an import.
 const importOperationKind = "import"
 
 // importStatePreparing is the state an import operation is created in and
-// keeps until it first switches to its target.
+// keeps until it finishes: switching between its source and its target does
+// not change it.
 const importStatePreparing = "preparing"
 
 // importOperationRequest is the JSON stored in multigres.operation.request for
@@ -127,10 +128,6 @@ FROM multigres.foreign_tablegroup_selector WHERE tablegroup_id = $1 ORDER BY sel
 
 	insertImportOperationSQL = `INSERT INTO multigres.operation (operation_id, kind, state, request)
 VALUES ($1::uuid, $2, $3, $4::jsonb)`
-
-	// selectImportOperationSQL locks an operation ($1) until the writing
-	// transaction ends.
-	selectImportOperationSQL = `SELECT kind, state FROM multigres.operation WHERE operation_id = $1::uuid FOR UPDATE`
 
 	// selectTableGroupIDSQL reads a tablegroup's catalog id by name ($1).
 	selectTableGroupIDSQL = `SELECT tablegroup_id FROM multigres.tablegroup WHERE name = $1`
@@ -470,15 +467,6 @@ func (s importFenceStore) raiseFences(ctx context.Context, change fenceChange) (
 	return result, nil
 }
 
-// FenceImportTarget returns once the import operation operationID's fence on
-// the default tablegroup is FENCED: its primary has drained and acknowledged
-// it (see fenceScopes). It raises the fence again if it is gone.
-func (pm *MultipoolerManager) FenceImportTarget(ctx context.Context, operationID string) error {
-	change := fenceChange{operationID: operationID, scopes: []fenceScopeSpec{{tablegroup: constants.DefaultTableGroup}}}
-	_, err := pm.fenceScopes(ctx, importFenceStore{catalogFenceStore{pm: pm}}, change, pm.qsc.FenceDrainTimeout(0))
-	return err
-}
-
 // createImportOperation is the catalog part of CreateImport, in tx. next is the
 // routing_version the write commits at.
 func createImportOperation(ctx context.Context, tx executor.InternalTx, next int64, c importCreation) (catalogChange, error) {
@@ -570,9 +558,10 @@ func checkImportTableGroupsUnused(ctx context.Context, tx executor.InternalTx, s
 	return targetID, nil
 }
 
-// Only DROP MIGRATION finishes an import's operation: FORCE cancels it here.
+// Only DROP MIGRATION finishes an import's operation: FORCE before a switch
+// cancels it here, and a drop after a switch completes it (CompleteImport).
 // The gateway refuses schema changes while the operation is unfinished, so
-// switching an import, PHASE EXPORT, must leave it unfinished.
+// switching an import, PHASE EXPORT, leaves it unfinished.
 //
 // CancelImport cancels the import operation operationID, in one catalog
 // write: it deletes the operation's fences, moves it to failed with reason as
@@ -582,7 +571,8 @@ func checkImportTableGroupsUnused(ctx context.Context, tx executor.InternalTx, s
 //
 // Cancelling an import already failed changes nothing in the catalog and
 // still runs write, so a retry of a cancellation whose caller failed after
-// this committed completes; one that is done is refused.
+// this committed completes; one that is done is refused, and so is one that
+// has switched to its target (see checkImportNotSwitched).
 func (pm *MultipoolerManager) CancelImport(ctx context.Context, operationID, reason string, write func(context.Context, executor.InternalTx) error) error {
 	versions, err := pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		change, err := cancelImportOperation(ctx, tx, operationID, reason)
@@ -610,27 +600,20 @@ func cancelImportOperation(ctx context.Context, tx executor.InternalTx, operatio
 	}
 	operationID = canonicalOperationID(operationID)
 
-	result, err := tx.QueryArgs(ctx, selectImportOperationSQL, operationID)
+	op, err := readImportOperation(ctx, tx, operationID)
 	if err != nil {
-		return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read operation")
+		return catalogNoSnapshotChange, err
 	}
-	if len(result.Rows) == 0 {
-		return catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "operation %s does not exist", operationID)
-	}
-	var kind, state string
-	if err := executor.ScanRow(result.Rows[0], &kind, &state); err != nil {
-		return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to read operation")
-	}
-	switch {
-	case kind != importOperationKind:
-		return catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
-			"operation %s is a %s, not an import", operationID, kind)
-	case state == opStateFailed:
+	switch op.state {
+	case opStateFailed:
 		// Already cancelled: finishing it deleted its fences.
 		return catalogNoSnapshotChange, nil
-	case state == opStateDone:
+	case opStateDone:
 		return catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 			"import %s is done and can no longer be cancelled", operationID)
+	}
+	if err := checkImportNotSwitched(ctx, tx, op); err != nil {
+		return catalogNoSnapshotChange, err
 	}
 
 	// A finished operation holds no fence, and is not in a snapshot, so the

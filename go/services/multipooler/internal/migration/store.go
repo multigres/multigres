@@ -268,6 +268,36 @@ const (
 // Update writes back the mutable fields of a migration and replaces its table
 // list, atomically. The id and migration_target are immutable and not updated.
 func (s *Store) Update(ctx context.Context, m *Migration) error {
+	// Invalid intent never reaches the database.
+	if m.CopyRecovery != nil {
+		if err := validateCopyRecovery(m.CopyRecovery); err != nil {
+			return fmt.Errorf("update migration: %w", err)
+		}
+	}
+	tx, err := s.qs.BeginAdmin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin update migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := updateMigration(ctx, tx, m); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit update migration: %w", err)
+	}
+	s.cacheStore(m)
+	return nil
+}
+
+// UpdateIn is Update inside the caller's transaction tx, which commits or
+// rolls it back (see InsertIn). The cache is dropped either way.
+func (s *Store) UpdateIn(ctx context.Context, tx executor.InternalTx, m *Migration) error {
+	defer s.invalidateCache()
+	return updateMigration(ctx, tx, m)
+}
+
+// updateMigration writes back m's mutable fields and table list in tx.
+func updateMigration(ctx context.Context, tx executor.InternalTx, m *Migration) error {
 	var copyRecoveryJSON any
 	if m.CopyRecovery != nil {
 		if err := validateCopyRecovery(m.CopyRecovery); err != nil {
@@ -285,11 +315,6 @@ func (s *Store) Update(ctx context.Context, m *Migration) error {
 	}
 	connLimitsJSON := marshalQuiesceColumn(m.QuiesceRoleConnLimits, "{}")
 	hadConnectJSON := marshalQuiesceColumn(m.QuiesceRolesHadConnect, "{}")
-	tx, err := s.qs.BeginAdmin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin update migration: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.QueryArgs(
 		ctx, updateMigrationSQL,
 		m.ID, string(m.Phase), m.ConnectionID,
@@ -306,14 +331,7 @@ func (s *Store) Update(ctx context.Context, m *Migration) error {
 	if _, err := tx.QueryArgs(ctx, deleteMigrationTablesSQL, m.ID); err != nil {
 		return fmt.Errorf("clear migration tables: %w", err)
 	}
-	if err := insertMigrationTables(ctx, tx, m.ID, m.Tables); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit update migration: %w", err)
-	}
-	s.cacheStore(m)
-	return nil
+	return insertMigrationTables(ctx, tx, m.ID, m.Tables)
 }
 
 const deleteMigrationSQL = `DELETE FROM multigres.migration WHERE migration_id=$1`

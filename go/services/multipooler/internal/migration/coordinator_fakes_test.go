@@ -135,6 +135,10 @@ func (f *fakeStore) Update(_ context.Context, m *Migration) error {
 	return nil
 }
 
+func (f *fakeStore) UpdateIn(ctx context.Context, _ executor.InternalTx, m *Migration) error {
+	return f.Update(ctx, m)
+}
+
 func (f *fakeStore) Delete(_ context.Context, id int64) error {
 	if f.deleteErr != nil {
 		return f.deleteErr
@@ -273,6 +277,9 @@ type fakeTarget struct {
 	dropPubErr   error
 	createSubErr error
 	dropSubErr   error
+	// detached is set by DetachSubscription and cleared by a reattach.
+	detached    bool
+	reattachErr error
 
 	status    *SubscriptionStatus
 	statusErr error
@@ -419,7 +426,28 @@ func (t *fakeTarget) CreateSubscription(_ context.Context, _, conninfo, _ string
 
 func (t *fakeTarget) DropSubscription(context.Context, string) error {
 	t.record("DropSubscription")
-	return t.dropSubErr
+	if t.dropSubErr != nil {
+		return t.dropSubErr
+	}
+	t.subExists = false
+	return nil
+}
+
+func (t *fakeTarget) DetachSubscription(context.Context, string) error {
+	t.record("DetachSubscription")
+	if t.subExists {
+		t.detached = true
+	}
+	return nil
+}
+
+func (t *fakeTarget) ReattachSubscription(context.Context, string, string) error {
+	t.record("ReattachSubscription")
+	if t.reattachErr != nil {
+		return t.reattachErr
+	}
+	t.detached = false
+	return nil
 }
 
 func (t *fakeTarget) SubscriptionStatus(_ context.Context, sub string) (*SubscriptionStatus, error) {
@@ -494,6 +522,7 @@ func (t *fakeTarget) ReplicationLag(context.Context, string) (uint64, float64, b
 }
 
 func (t *fakeTarget) AdvanceSequences(context.Context, []string, int64) error {
+	t.record("AdvanceSequences")
 	return t.advanceSeqErr
 }
 
@@ -550,10 +579,13 @@ type fakeSource struct {
 	// CreateSubscription call.
 	createSubApplyRole string
 	dropSubErr         error
-	setROErr           error
-	setSessionROErr    error
-	currentLSNErr      error
-	currentLSN         string
+	// detached is set once DropSubscription began, and cleared by a reattach.
+	detached        bool
+	dropSlotErr     error
+	setROErr        error
+	setSessionROErr error
+	currentLSNErr   error
+	currentLSN      string
 
 	// failbackOwnerErr, ensureRoleErr and dropRoleErr are what the fail-back
 	// apply role methods return.
@@ -599,6 +631,9 @@ type fakeSource struct {
 	advSeqErr   error
 
 	terminateErr error
+	// onTerminate runs in TerminateClientBackends, to change the source midway
+	// through a quiesce.
+	onTerminate func()
 
 	revokeConnectErr error
 
@@ -721,12 +756,35 @@ func (s *fakeSource) CreateSubscription(_, _, _ string, copyData bool, _, applyR
 	s.record("CreateSubscription")
 	s.createSubCopyData = copyData
 	s.createSubApplyRole = applyRole
-	return s.createSubErr
+	if s.createSubErr != nil {
+		return s.createSubErr
+	}
+	s.subExists = true
+	return nil
 }
 
 func (s *fakeSource) DropSubscription(string) error {
 	s.record("DropSubscription")
-	return s.dropSubErr
+	if s.subExists {
+		// The real drop detaches first, in statements of their own.
+		s.detached = true
+	}
+	if s.dropSubErr != nil {
+		return s.dropSubErr
+	}
+	s.subExists = false
+	return nil
+}
+
+func (s *fakeSource) ReattachSubscription(string, string) error {
+	s.record("ReattachSubscription")
+	s.detached = false
+	return nil
+}
+
+func (s *fakeSource) DropReplicationSlot(name string) error {
+	s.record("DropReplicationSlot(" + name + ")")
+	return s.dropSlotErr
 }
 
 func (s *fakeSource) FailbackTableOwner([]string) (string, bool, error) {
@@ -772,6 +830,9 @@ func (s *fakeSource) setSessionReadOnly(ro bool) error {
 
 func (s *fakeSource) TerminateClientBackends() error {
 	s.record("TerminateClientBackends")
+	if s.onTerminate != nil {
+		s.onTerminate()
+	}
 	return s.terminateErr
 }
 
@@ -913,8 +974,35 @@ type fakeCatalog struct {
 	migrationIDs map[string]int64
 	// tables maps each created operation to the tables it was given.
 	tables map[string][]string
-	// fenceTarget, when set, answers FenceImportTarget.
+	// fenceTarget and fenceSource, when set, answer FenceImport for that
+	// side; unfenceErr, switchErr and completeErr fail the other calls.
 	fenceTarget func() error
+	fenceSource func() error
+	// fenceSourceCtx, if set, also answers a fence of the source, given the
+	// call's context.
+	fenceSourceCtx func(context.Context) error
+	// drainTimeouts is each FenceImport's drain timeout, in order.
+	drainTimeouts []time.Duration
+	unfenceErr    error
+	switchErr     error
+	completeErr   error
+	// fenced is the sides the import's operation holds a fence on; home is
+	// the side that is the home. CreateImport fences the target and makes the
+	// source the home.
+	fenced map[ImportSide]bool
+	home   ImportSide
+	// completed lists the operation ids completed.
+	completed []string
+	// log, when set, is the shared call log the target and source fakes
+	// write to.
+	log *[]string
+}
+
+// record appends call to the shared log.
+func (f *fakeCatalog) record(call string) {
+	if f.log != nil {
+		*f.log = append(*f.log, call)
+	}
 }
 
 func newFakeCatalog() *fakeCatalog {
@@ -925,6 +1013,8 @@ func newFakeCatalog() *fakeCatalog {
 		created:      map[string]string{},
 		migrationIDs: map[string]int64{},
 		tables:       map[string][]string{},
+		fenced:       map[ImportSide]bool{ImportSideTarget: true},
+		home:         ImportSideSource,
 	}
 }
 
@@ -969,6 +1059,7 @@ func (f *fakeCatalog) CreateImport(ctx context.Context, operationID, source stri
 }
 
 func (f *fakeCatalog) CancelImport(ctx context.Context, operationID, reason string, write func(context.Context, executor.InternalTx) error) error {
+	f.record("catalog.CancelImport")
 	if f.cancelErr != nil {
 		return f.cancelErr
 	}
@@ -981,10 +1072,69 @@ func (f *fakeCatalog) CancelImport(ctx context.Context, operationID, reason stri
 	return nil
 }
 
-func (f *fakeCatalog) FenceImportTarget(context.Context, string) error {
-	if f.fenceTarget != nil {
-		return f.fenceTarget()
+func (f *fakeCatalog) FenceImport(ctx context.Context, _ string, side ImportSide, drainTimeout time.Duration) error {
+	f.drainTimeouts = append(f.drainTimeouts, drainTimeout)
+	f.record("catalog.FenceImport(" + side.String() + ")")
+	if side == ImportSideSource && f.fenceSourceCtx != nil {
+		if err := f.fenceSourceCtx(ctx); err != nil {
+			return err
+		}
 	}
+	answer := f.fenceTarget
+	if side == ImportSideSource {
+		answer = f.fenceSource
+	}
+	if answer != nil {
+		if err := answer(); err != nil {
+			return err
+		}
+	}
+	f.fenced[side] = true
+	return nil
+}
+
+func (f *fakeCatalog) UnfenceImport(_ context.Context, _ string, side ImportSide) error {
+	f.record("catalog.UnfenceImport(" + side.String() + ")")
+	if f.unfenceErr != nil {
+		return f.unfenceErr
+	}
+	delete(f.fenced, side)
+	return nil
+}
+
+// SwitchImport checks what the manager checks: the other side is the home and
+// fenced.
+func (f *fakeCatalog) SwitchImport(ctx context.Context, _ string, to ImportSide, _ []string, write func(context.Context, executor.InternalTx) error) error {
+	f.record("catalog.SwitchImport(" + to.String() + ")")
+	if f.switchErr != nil {
+		return f.switchErr
+	}
+	from := ImportSideSource
+	if to == ImportSideSource {
+		from = ImportSideTarget
+	}
+	if f.home != from || !f.fenced[from] {
+		return fmt.Errorf("cannot switch to the %s: the %s is not the fenced home", to, from)
+	}
+	if err := write(ctx, nil); err != nil {
+		return err
+	}
+	f.home = to
+	delete(f.fenced, to)
+	return nil
+}
+
+func (f *fakeCatalog) CompleteImport(ctx context.Context, operationID string, write func(context.Context, executor.InternalTx) error) error {
+	f.record("catalog.CompleteImport")
+	if f.completeErr != nil {
+		return f.completeErr
+	}
+	if err := write(ctx, nil); err != nil {
+		return err
+	}
+	delete(f.created, operationID)
+	f.completed = append(f.completed, operationID)
+	f.fenced = map[ImportSide]bool{}
 	return nil
 }
 
@@ -1054,6 +1204,7 @@ func newTestCoord(t *testing.T) *testCoord {
 	// that explicitly set slotReady/subExists to exercise the degraded path).
 	tc.tgt = &fakeTarget{log: &tc.log, slotReady: true}
 	tc.src = &fakeSource{log: &tc.log}
+	tc.catalog.log = &tc.log
 	tc.store.conns[defaultConnID] = &Connection{ID: defaultConnID, Name: "src", ConnInfo: infoOf("host=src port=5432 dbname=app user=u password=pw")}
 	c := &Coordinator{
 		store:   tc.store,
@@ -1099,10 +1250,30 @@ func (tc *testCoord) seed(m *Migration) *Migration {
 	if len(m.Tables) == 0 {
 		m.Tables = []string{"public.orders"}
 	}
-	// An import reads from the test's source tablegroup.
-	if m.OperationID != "" && m.SourceTableGroup == "" {
+	// Every migration is an import; store.put seeds one without an operation,
+	// as the removed CONNECTION form left. An import reads from the test's
+	// source tablegroup.
+	if m.OperationID == "" {
+		m.OperationID = testSeedOperationID
+	}
+	if m.SourceTableGroup == "" {
 		m.SourceTableGroup = testSourceTableGroup
 	}
+	// A migration that exports has switched: its target is the home, and its
+	// source is fenced.
+	if directionOf(m.Phase) == DirectionExport || m.Direction == DirectionExport {
+		tc.catalog.home = ImportSideTarget
+		tc.catalog.fenced = map[ImportSide]bool{ImportSideSource: true}
+	}
 	tc.store.put(m)
+	return m
+}
+
+// seedLegacy is seed for a row of the removed CONNECTION form, which has no
+// catalog operation.
+func (tc *testCoord) seedLegacy(m *Migration) *Migration {
+	tc.seed(m)
+	m.OperationID = ""
+	m.SourceTableGroup = ""
 	return m
 }

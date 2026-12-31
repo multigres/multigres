@@ -36,7 +36,7 @@ func (tc *testCoord) journalEntriesFor(id int64) []*JournalEntry {
 }
 
 // TestJournal_LifecycleSequence drives create -> start -> activate -> deactivate
-// -> drop through the coordinator's public API and asserts the journal
+// -> forced drop through the coordinator's public API and asserts the journal
 // accumulates exactly the expected event sequence, that the direction switches
 // carry the handoff LSNs, and that the entries are retained after the drop.
 func TestJournal_LifecycleSequence(t *testing.T) {
@@ -67,14 +67,12 @@ func TestJournal_LifecycleSequence(t *testing.T) {
 
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionImport, ActivateOptions{})
 	require.NoError(t, err)
-	// An import does not switch yet, so the switches journaled below run on
-	// the migration as if it had no catalog operation.
-	tc.store.migs[id].OperationID = ""
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionExport, ActivateOptions{MaxLagBytes: 1024, WaitTimeout: time.Second})
 	require.NoError(t, err)
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionImport, ActivateOptions{})
 	require.NoError(t, err)
-	_, err = tc.c.DropMigration(ctx, Ref{ID: id}, DropOptions{})
+	// Back on its source, the import can only be cancelled.
+	_, err = tc.c.DropMigration(ctx, Ref{ID: id}, DropOptions{Force: true})
 	require.NoError(t, err)
 
 	require.Equal(t, []JournalEvent{

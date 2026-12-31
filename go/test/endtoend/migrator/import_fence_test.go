@@ -42,8 +42,10 @@ import (
 //	activate (EXPORT) -> no fence
 //	deactivate (IMPORT) -> FENCED
 //	drop -> no fence (standalone)
+//
+// The source is fenced the other way round, and the home and the tables move
+// with each switch.
 func TestImportFence(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator import-fence e2e in short mode")
 	}
@@ -74,16 +76,31 @@ func TestImportFence(t *testing.T) {
 
 	mt, mtClose := migrationClient(t, primary)
 	defer mtClose()
+	srcTG := createTestSource(t, ctx, setup, mt, sourceDSN(srcPort))
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
 			Target:           importTarget(targetDB),
-			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			SourceTablegroup: srcTG,
 			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)
 	id := createResp.GetMigration().GetId()
+	admin := setup.ConnectPrimaryAdmin(t)
+	// requireSide checks the fences and the home: the side that serves is
+	// the home, holds the tables, and has no fence.
+	requireSide := func(serving, msg string) {
+		t.Helper()
+		fenced := srcTG
+		if serving == srcTG {
+			fenced = "default"
+		}
+		require.Equal(t, serving, homeTableGroup(t, ctx, admin), msg+": the home")
+		require.Contains(t, tablegroupMembers(t, ctx, admin, serving), "public.orders", msg+": the tables")
+		require.Empty(t, tablegroupFence(t, setup, serving), msg+": the serving side's fence")
+		require.Equal(t, "FENCED", tablegroupFence(t, setup, fenced), msg+": the other side's fence")
+	}
 
 	// As soon as a migration exists on the shard — even CREATED, before it is
 	// started — the target is fenced, so clients cannot change the database
@@ -107,11 +124,13 @@ func TestImportFence(t *testing.T) {
 	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT})
 	require.NoError(t, err)
 	requireTargetFence(t, setup, "", "activate (EXPORT) must lift the fence")
+	requireSide("default", "after PHASE EXPORT")
 
 	// deactivate -> IMPORTING: fenced again.
 	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT})
 	require.NoError(t, err)
 	requireTargetFence(t, setup, "FENCED", "deactivate (IMPORT) must fence the target again")
+	requireSide(srcTG, "after PHASE IMPORT")
 
 	// drop -> the migration is gone, so the fence is lifted and the shard serves as
 	// a standalone shard. Force tears down immediately (skipping the caught-up/drain
@@ -119,16 +138,25 @@ func TestImportFence(t *testing.T) {
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Force: true})
 	require.NoError(t, err)
 	requireTargetFence(t, setup, "", "the drop must lift the fence")
+	require.Empty(t, tablegroupFence(t, setup, srcTG), "the drop leaves the source unfenced")
+	require.Equal(t, srcTG, homeTableGroup(t, ctx, admin), "a cancelled import leaves its source the home")
 }
 
 // targetFence returns the state of the admission fence on the default
 // tablegroup, the target of every import; empty when it has none.
 func targetFence(t *testing.T, setup *shardsetup.ShardSetup) string {
 	t.Helper()
+	return tablegroupFence(t, setup, "default")
+}
+
+// tablegroupFence returns the state of the admission fences on tablegroup;
+// empty when it has none.
+func tablegroupFence(t *testing.T, setup *shardsetup.ShardSetup, tablegroup string) string {
+	t.Helper()
 	var state string
 	require.NoError(t, setup.ConnectPrimaryAdmin(t).QueryRow(t.Context(),
 		`SELECT coalesce(string_agg(f.state, ','), '') FROM multigres.admission_fence f
-JOIN multigres.tablegroup t USING (tablegroup_id) WHERE t.name = 'default'`).Scan(&state))
+JOIN multigres.tablegroup t USING (tablegroup_id) WHERE t.name = $1`, tablegroup).Scan(&state))
 	return state
 }
 

@@ -16,6 +16,7 @@ package migration
 
 import (
 	"context"
+	"time"
 
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 )
@@ -35,6 +36,7 @@ type migrationStore interface {
 	Insert(ctx context.Context, m *Migration) error
 	InsertIn(ctx context.Context, tx executor.InternalTx, m *Migration) error
 	Update(ctx context.Context, m *Migration) error
+	UpdateIn(ctx context.Context, tx executor.InternalTx, m *Migration) error
 	Delete(ctx context.Context, id int64) error
 	DeleteIn(ctx context.Context, tx executor.InternalTx, id int64) error
 	GetByRef(ctx context.Context, ref Ref) (*Migration, error)
@@ -65,6 +67,8 @@ type migrationTarget interface {
 	DropPublication(ctx context.Context, name string) error
 	CreateSubscription(ctx context.Context, name, conninfo, publication string, copyData bool) error
 	DropSubscription(ctx context.Context, name string) error
+	DetachSubscription(ctx context.Context, name string) error
+	ReattachSubscription(ctx context.Context, name, slot string) error
 	SubscriptionStatus(ctx context.Context, name string) (*SubscriptionStatus, error)
 	CopySnapshot(ctx context.Context, name string) (*CopySnapshot, error)
 	WithCopyLock(ctx context.Context, name string, fn func(*CopySnapshot) error) error
@@ -103,6 +107,8 @@ type migrationSource interface {
 	DropPublication(name string) error
 	CreateSubscription(name, conninfo, publication string, copyData bool, slotName, applyRole string) error
 	DropSubscription(name string) error
+	ReattachSubscription(name, slot string) error
+	DropReplicationSlot(name string) error
 	FailbackTableOwner(tables []string) (owner string, superuser bool, err error)
 	EnsureFailbackApplyRole(role string, tables []string) error
 	DropFailbackApplyRole(role string) error
@@ -139,6 +145,24 @@ var (
 	_ migrationSource = (*source)(nil)
 )
 
+// ImportSide is one side of an import: its target, the default tablegroup,
+// or its source, the foreign tablegroup it imports from.
+type ImportSide int
+
+const (
+	// ImportSideTarget is the default tablegroup, which the import fills.
+	ImportSideTarget ImportSide = iota
+	// ImportSideSource is the foreign tablegroup the import reads from.
+	ImportSideSource
+)
+
+func (s ImportSide) String() string {
+	if s == ImportSideSource {
+		return "source"
+	}
+	return "target"
+}
+
 // ImportSource is a foreign tablegroup an import reads from, as the catalog
 // has it.
 type ImportSource struct {
@@ -170,13 +194,27 @@ type ImportCatalog interface {
 	// unless tables ("schema.table") are still exactly the tables of source.
 	// The tables stay members of source.
 	CreateImport(ctx context.Context, operationID, source string, connectionID, migrationID int64, tables []string, write func(context.Context, executor.InternalTx) error) error
-	// FenceImportTarget returns once the target, the default tablegroup, is
-	// closed to application work by the import operation's admission fence:
-	// everything it admitted before has ended, and it admits nothing new.
-	// CreateImport raises the fence; this raises it again if it is gone, and
-	// waits. When it fails, the fence it waited for is lifted.
-	FenceImportTarget(ctx context.Context, operationID string) error
+	// FenceImport returns once side of the import, the default tablegroup or
+	// the source, is closed to application work by the import operation's
+	// admission fence: everything it admitted before has ended, and it admits
+	// nothing new. CreateImport raises the target's fence; this raises a
+	// side's fence if it is gone, and waits. When it fails, the fence it
+	// waited for is lifted.
+	FenceImport(ctx context.Context, operationID string, side ImportSide, drainTimeout time.Duration) error
+	// UnfenceImport lifts the import operation's fence on side, if it holds
+	// one.
+	UnfenceImport(ctx context.Context, operationID string, side ImportSide) error
+	// SwitchImport makes side to the home in one catalog write: the tables
+	// ("schema.table") move there from the other side, to's fence is lifted,
+	// and write runs in the same transaction. The other side must be the home
+	// and be FENCED by the operation.
+	SwitchImport(ctx context.Context, operationID string, to ImportSide, tables []string, write func(context.Context, executor.InternalTx) error) error
+	// CompleteImport moves the import operation to done, deleting its fences,
+	// and runs write in the same transaction. The import must have switched
+	// to its target.
+	CompleteImport(ctx context.Context, operationID string, write func(context.Context, executor.InternalTx) error) error
 	// CancelImport moves the import operation to failed with reason, and runs
-	// write in the same transaction.
+	// write in the same transaction. The source stays the home. It is refused
+	// once the import has switched to its target.
 	CancelImport(ctx context.Context, operationID, reason string, write func(context.Context, executor.InternalTx) error) error
 }

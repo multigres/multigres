@@ -41,7 +41,6 @@ import (
 // the real-Postgres complement to the coordinator orchestration unit tests, which
 // assert the call sequencing but cannot exercise the actual PostgreSQL fence.
 func TestActivateHardQuiesceCutsOffSourceWriter(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator quiesce e2e in short mode")
 	}

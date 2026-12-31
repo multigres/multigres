@@ -319,7 +319,8 @@ Notes:
   also verified, because `GRANT` and `REVOKE ... ON DATABASE` by a role that is neither a superuser nor the database
   owner only raise a warning, so the migrator's role must be one of the two or the cutover fails. A failed restore does
   not fail an already-completed switch or drop; it is logged and recorded as a `QUIESCE_RESTORE_FAILED` journal entry.
-  If an un-fence fails, the `CONNECT` grants stay revoked until the migration is dropped or switched back.
+  If an un-fence fails, for example because the source cannot be reached, the reconcile loop retries it every 10 s
+  while the migration is `IMPORTING`, and dropping the migration retries it too.
 
   The cluster-wide read-only barrier stays up through the switch itself — the switch's own catalog work (e.g.
   `DROP PUBLICATION`) uses only a session-local override, not a full un-quiesce — and only lifts once the reverse
@@ -396,8 +397,10 @@ complete, caught-up copy. An admission fence on the default tablegroup, the targ
 - **IMPORT: fenced.** The catalog write that creates the import raises the fence, `FENCING`, and makes the source the
   database's home tablegroup. So clients cannot change the target while a migration is staged against it, and the
   gateway sends their statements to the source.
-- **EXPORT: not fenced.** The switch to EXPORT must lift the fence once the drain barrier holds. An import does not
-  switch yet, so nothing lifts it but `DROP MIGRATION … FORCE`, which leaves the source the home.
+- **EXPORT: not fenced.** The switch to EXPORT lifts the fence in the catalog write that makes `default` the home.
+  The same write fences nothing new: the switch fenced the source before it, and the source stays fenced while the
+  import exports. `DROP MIGRATION … FORCE` of an import that imports lifts the fence too, and leaves the source the
+  home.
 
 **What a fence does.** The pooler keeps serving: the fence refuses application statements on the primary with `MTF02`
 and lets through what an import needs, such as a login's credential lookup. Replication and the migrator's own
@@ -406,11 +409,66 @@ and plans it again, so it moves to the source.
 
 **Mechanism.** The fence is a row in `multigres.admission_fence`, owned by the import's operation, so it survives a
 pooler restart and a failover: a promoted primary reads the fences before it admits anything. The first
-`SetMigrationDirection(IMPORT)` calls `FenceImportTarget` after its read-only checks and before it creates anything on
+`SetMigrationDirection(IMPORT)` calls `FenceImport` on the target after its read-only checks and before it creates anything on
 the target. It returns once the primary has drained the work it admitted before the fence and acknowledged it, and the
 fence is `FENCED`. So no client write lands in a shard the initial copy is about to fill. If the drain does not finish
 in time, the setup fails and the fence it waited for is lifted; calling it again raises the fence again. The home stays
 the source meanwhile.
+
+## Switching an import
+
+`PHASE EXPORT` switches an import to its target: `default` becomes the home and serves, and the source follows it
+through the reverse link. `PHASE IMPORT` switches it back. Each switch keeps one rule: at every catalog version at
+least one side is fenced by the import, so no snapshot shows both sides open.
+
+**The switch to EXPORT**, after the readiness gate:
+
+1. Record `SWITCHING_TO_EXPORT`.
+2. Fence the source tablegroup and wait until its unmanaged pooler has drained and acknowledged. New statements
+   get `MTF02`, and the gateway buffers them.
+3. Quiesce the source hard: revoke `CONNECT`, set it read-only, end its client backends. This catches clients that
+   reach the source directly.
+4. Take a barrier LSN on the source, and wait until the forward slot confirms it.
+5. Advance the target's sequences.
+6. Disable the forward subscription and detach it from its slot. The slot stays on the source.
+7. **Drop the detached forward subscription. Its commit is the point of no return.**
+8. Build the reverse side on the target: the publication, and the reverse slot at the handoff LSN.
+9. In one catalog write: move the import's tables from the source to `default`, make `default` the home, lift the
+   fence on `default`, and record `EXPORTING`. The plan epoch advances, so the gateway plans buffered statements
+   again, for `default`.
+10. Attach the reverse subscription on the source, and drop the forward slot there.
+
+**The switch back** is the mirror: fence `default`, drain the reverse link to a barrier, advance the source's
+sequences, detach and drop the reverse subscription (the point of no return), drop the reverse slot, create the
+forward subscription without a copy, restore the source's `CONNECT`, and in one catalog write move the tables back,
+make the source the home, and lift its fence. It first checks that the login roles still have the same SCRAM
+verifier on both sides.
+
+**Why the drop is of a detached subscription.** A plain `DROP SUBSCRIPTION` drops the slot on the publisher before
+its own transaction commits, and that drop does not roll back. A crash in between would leave a subscription with no
+slot. Detached first, the drop changes only the subscriber's catalog, in one transaction. So while the subscription
+exists, its slot exists too.
+
+**Failure and recovery.** A failure before the point of no return undoes the switch: the old link is attached to its
+slot again and enabled, the source's quiesce is undone, the fence the switch raised is lifted, and the old streaming
+phase is recorded. The side that served serves again. If the source cannot be reached to undo its quiesce, the undo
+still completes, so that the import can be dropped, and the reconcile loop retries the source. A failure after the point rolls forward: the phase stays
+`SWITCHING_*`, both sides stay fenced, and the reconcile loop finishes the switch. After a crash, the reconcile loop
+decides by the old subscription: if it exists, it undoes; if not, it finishes. The marker is in the same database as
+the phase. A switch retried after it stopped between the detach and the drop attaches the link again before its
+barrier.
+
+**Bounded by the buffer window.** The gateway buffers the statements the fence holds for its `--buffer-window`, 10 s
+by default. The switch fences with its own bounds: each primary drains within 3 s, and the whole fence is given up
+after 5 s. A transaction open longer fails the fence, and the switch undoes itself before a buffered statement fails.
+These bounds are constants: the pooler does not know the gateway's window.
+
+**Completing and cancelling.** `DROP MIGRATION` of an import that exports completes it, graceful or `FORCE`: the
+reverse link and the export side are torn down, and one catalog write ends the operation `done`, deletes its fences
+and deletes the migration row. The tables stay in `default`, and the source keeps its selectors. Before the switch,
+or after a switch back, a graceful drop is refused and `FORCE` cancels the import. No drop runs during a switch, not
+even `FORCE`: the switch finishes or undoes itself first. If the source is lost for good during a switch back, the
+switch can neither finish nor undo, and the import cannot be dropped.
 
 ## Migrator operation sequences
 
@@ -455,8 +513,8 @@ import's operation (`ImportCatalog` in `ports.go`, served by the manager): the t
 `DROP MIGRATION … FORCE` tears the replication link down first, then deletes the row in the catalog write that moves
 the operation to `failed`; if the pooler fails between the two, the row stays and the drop can be run again. The
 write that creates the import also makes its source the database's home tablegroup, so the gateway serves the source
-while the import runs, and cancelling it leaves the source the home. Switching an import (`PHASE EXPORT`) is not implemented yet;
-until it is, `PHASE EXPORT` and a drop without `FORCE` are refused for an import.
+while the import runs, and cancelling it leaves the source the home. `PHASE EXPORT` switches the home
+to `default`, and a drop after it completes the import (see _[Switching an import](#switching-an-import)_).
 
 ### SetMigrationDirection
 
@@ -584,7 +642,7 @@ already pointed at the gateway sees no error and loses no write. Two mechanisms 
    and have the primary read its fences again at once rather than at its next periodic read. Prompt admission is what
    lets the gateway run the statements it buffers inside its window; a slow lift risks the buffer timing out and
    refusing them. The same lift unblocks the reverse subscription, which the source can only attach once the target
-   admits it. An import does not switch yet, so this is not implemented.
+   admits it. The catalog write that switches the import lifts it, and this pooler reads its fences again at once.
 
 **The buffer-window / threshold relationship.** The cutover wall-clock is `T_drain + T_flip + T_serve`.
 `T_flip + T_serve` are a handful of catalog operations plus the synchronous flip (a fixed budget). `T_drain` scales with

@@ -68,12 +68,11 @@ func containsInOrder(got, want []string) bool {
 }
 
 // TestMigrationJournalLifecycle drives a migration through create -> start ->
-// activate -> deactivate -> drop and asserts the durable journal accumulates the
+// activate -> deactivate -> activate -> drop and asserts the durable journal accumulates the
 // expected lifecycle events, that the direction switches record their handoff
 // LSNs, and that the journal is retained (still readable) after the DROP removes
 // the migration row.
 func TestMigrationJournalLifecycle(t *testing.T) {
-	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator journal e2e in short mode")
 	}
@@ -155,8 +154,11 @@ func TestMigrationJournalLifecycle(t *testing.T) {
 	require.Equal(t, migratorpb.MigrationDirection_MIGRATION_DIRECTION_IMPORT, deactivate.GetDirection())
 	require.NotEmpty(t, deactivate.GetFromLsn(), "DEACTIVATE records the drained-to (quiesce) LSN")
 
-	// Drop (graceful): tears the migration down and removes its row.
-	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id), Wait: true, WaitTimeoutSeconds: 30})
+	// Switch to the target again, then drop (graceful): that completes the
+	// import, tears the migration down and removes its row.
+	_, err = mt.SetMigrationDirection(ctx, &migratorpb.SetMigrationDirectionRequest{Ref: idRef(id), Direction: migratorpb.MigrationDirection_MIGRATION_DIRECTION_EXPORT})
+	require.NoError(t, err)
+	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(id)})
 	require.NoError(t, err)
 
 	// The migration row is gone from the live projection...
@@ -165,7 +167,7 @@ func TestMigrationJournalLifecycle(t *testing.T) {
 
 	// ...but its journal is retained and addressable by id, ending with DROP.
 	events, _ = journalEvents(t, ctx, mt, id)
-	require.True(t, containsInOrder(events, []string{"CREATE", "START", "ACTIVATE", "DEACTIVATE", "DROP"}),
+	require.True(t, containsInOrder(events, []string{"CREATE", "START", "ACTIVATE", "DEACTIVATE", "ACTIVATE", "DROP"}),
 		"the journal survives the drop with the full lifecycle in order, got %v", events)
 	require.Equal(t, "DROP", events[len(events)-1], "DROP is the final entry")
 }

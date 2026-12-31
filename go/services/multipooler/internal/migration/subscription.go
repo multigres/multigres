@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 )
@@ -150,6 +152,74 @@ func (t *target) DropSubscription(ctx context.Context, name string) error {
 		return fmt.Errorf("drop subscription: %w", err)
 	}
 	return nil
+}
+
+// subscriptionSlotSQL reads whether a subscription ($1) is enabled and the
+// name of the slot it streams from, empty when detached.
+const subscriptionSlotSQL = `SELECT subenabled, coalesce(subslotname::text, '') FROM pg_subscription WHERE subname = $1`
+
+// DetachSubscription disables a subscription on the local Postgres and
+// detaches it from its slot, which stays on the publisher. A DROP
+// SUBSCRIPTION of a detached subscription then changes only the local
+// catalog, in one transaction. A plain DROP SUBSCRIPTION drops the remote
+// slot before its transaction commits, and that drop does not roll back: a
+// crash in between leaves a subscription whose slot is gone. ALTER
+// SUBSCRIPTION has no IF EXISTS, so it reads the subscription first; a
+// missing one is not an error. Neither statement dials the publisher.
+func (t *target) DetachSubscription(ctx context.Context, name string) error {
+	enabled, slot, exists, err := t.subscriptionSlot(ctx, name)
+	if err != nil || !exists {
+		return err
+	}
+	q := ast.QuoteIdentifier(name)
+	if enabled {
+		if _, err := t.qs.QueryAdmin(ctx, "ALTER SUBSCRIPTION "+q+" DISABLE"); err != nil {
+			return fmt.Errorf("disable subscription: %w", err)
+		}
+	}
+	if slot != "" {
+		if _, err := t.qs.QueryAdmin(ctx, "ALTER SUBSCRIPTION "+q+" SET (slot_name = NONE)"); err != nil {
+			return fmt.Errorf("detach subscription from its slot: %w", err)
+		}
+	}
+	return nil
+}
+
+// ReattachSubscription undoes DetachSubscription: it attaches the
+// subscription to slot again and enables it. It resumes from the slot and
+// the subscription's origin, so nothing the publisher wrote is lost. A
+// missing subscription is not an error.
+func (t *target) ReattachSubscription(ctx context.Context, name, slot string) error {
+	enabled, attached, exists, err := t.subscriptionSlot(ctx, name)
+	if err != nil || !exists {
+		return err
+	}
+	q := ast.QuoteIdentifier(name)
+	if attached == "" {
+		if _, err := t.qs.QueryAdmin(ctx, "ALTER SUBSCRIPTION "+q+" SET (slot_name = "+ast.QuoteStringLiteral(slot)+")"); err != nil {
+			return fmt.Errorf("attach subscription to its slot: %w", err)
+		}
+	}
+	if !enabled {
+		if _, err := t.qs.QueryAdmin(ctx, "ALTER SUBSCRIPTION "+q+" ENABLE"); err != nil {
+			return fmt.Errorf("enable subscription: %w", err)
+		}
+	}
+	return nil
+}
+
+func (t *target) subscriptionSlot(ctx context.Context, name string) (enabled bool, slot string, exists bool, err error) {
+	res, err := t.qs.QueryAdminArgs(ctx, subscriptionSlotSQL, name)
+	if err != nil {
+		return false, "", false, fmt.Errorf("read subscription: %w", err)
+	}
+	if res == nil || len(res.Rows) == 0 {
+		return false, "", false, nil
+	}
+	if err := executor.ScanSingleRow(res, &enabled, &slot); err != nil {
+		return false, "", false, fmt.Errorf("read subscription: %w", err)
+	}
+	return enabled, slot, true, nil
 }
 
 // ApplyProgress is how far a subscription's apply worker has received and
@@ -351,6 +421,48 @@ func (s *source) DropSubscription(name string) error {
 	}
 	if _, err := s.conn.Exec(s.ctx, "DROP SUBSCRIPTION IF EXISTS "+q); err != nil {
 		return fmt.Errorf("drop subscription on source: %w", err)
+	}
+	return nil
+}
+
+// ReattachSubscription attaches the reverse subscription on the source to
+// slot again and enables it, undoing the detach that DropSubscription starts
+// with when the drop itself did not run. A missing subscription is not an
+// error.
+func (s *source) ReattachSubscription(name, slot string) error {
+	var enabled bool
+	var attached string
+	err := s.conn.QueryRow(s.ctx, subscriptionSlotSQL, name).Scan(&enabled, &attached)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read subscription on source: %w", err)
+	}
+	q := ast.QuoteIdentifier(name)
+	if attached == "" {
+		if _, err := s.conn.Exec(s.ctx, "ALTER SUBSCRIPTION "+q+" SET (slot_name = "+ast.QuoteStringLiteral(slot)+")"); err != nil {
+			return fmt.Errorf("attach subscription on source to its slot: %w", err)
+		}
+	}
+	if !enabled {
+		if _, err := s.conn.Exec(s.ctx, "ALTER SUBSCRIPTION "+q+" ENABLE"); err != nil {
+			return fmt.Errorf("enable subscription on source: %w", err)
+		}
+	}
+	return nil
+}
+
+// dropInactiveSlotSQL drops the slot $1 if it exists and nothing streams
+// from it.
+const dropInactiveSlotSQL = `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1 AND NOT active`
+
+// DropReplicationSlot drops the import's slot on the source, which its
+// subscription on the target no longer uses once the switch to EXPORT
+// detached and dropped it. A missing slot is not an error.
+func (s *source) DropReplicationSlot(name string) error {
+	if _, err := s.conn.Exec(s.ctx, dropInactiveSlotSQL, name); err != nil {
+		return fmt.Errorf("drop replication slot %q on source: %w", name, err)
 	}
 	return nil
 }
