@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,18 +93,25 @@ type Conn struct {
 	// released indicates whether this connection has been released.
 	released atomic.Bool
 
+	// cancels counts the cancels in flight for this connection's backend (see
+	// Pool.CancelRunning). The pool waits for them before it gives the backend
+	// back, so a cancel never reaches a backend that another session has.
+	cancels sync.WaitGroup
+
 	// closeOnRelease marks this backend as no longer safe to hand to another
 	// logical session: at release it is closed rather than recycled into the
 	// pool. It is one-way — nothing clears it — because the conditions that
 	// set it are ones no cleanup statement can reliably undo.
 	//
-	// Temporary-object access is currently the only thing that sets it (via
-	// MarkTempTainted), and it is set only after a temp-reason statement
-	// SUCCEEDS: a rejected statement leaves no temp objects behind (an aborted
-	// creating transaction rolls back even the namespace instantiation), so it
-	// must not cost the backend its life. That case is also why the flag is
-	// one-way — DISCARD TEMP drops the objects but cannot unfreeze
-	// temp_buffers. Other reasons to retire a backend can set it the same way.
+	// Temporary-object access sets it (via MarkTempTainted), and only after a
+	// temp-reason statement SUCCEEDS: a rejected statement leaves no temp
+	// objects behind (an aborted creating transaction rolls back even the
+	// namespace instantiation), so it must not cost the backend its life. That
+	// case is also why the flag is one-way — DISCARD TEMP drops the objects
+	// but cannot unfreeze temp_buffers. An unsafe connection sets it
+	// (AddReservationReason), and so does a cancel whose delivery is not known
+	// (Pool.CancelRunning). Other reasons to retire a backend can set it the
+	// same way.
 	closeOnRelease atomic.Bool
 
 	// txnStartTime is when the current transaction began. Set by the begin

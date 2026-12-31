@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -629,6 +630,41 @@ func TestFence_HonoursTheStatementContext(t *testing.T) {
 	cancel()
 	err := <-done
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+	assert.Equal(t, 1, exec.calls())
+}
+
+// A cancel request ends the wait even when the refused attempt routed cancels
+// to a reserved connection, as an attempt of a session holding one outside a
+// transaction does: nothing of the statement runs on that backend during the
+// wait, so a cancel forwarded to it would be lost.
+func TestFence_ACancelRequestEndsTheWait(t *testing.T) {
+	exec := newFencedExec(mterrors.MTF02.New())
+	snapshots := newFakeCatalog(true)
+	e := newFenceTestExecutor(t, exec, snapshots, 10*time.Second)
+
+	conn := testConn()
+	ctx := conn.BeginQueryCancel()
+	defer conn.EndQueryCancel()
+	var forwarded atomic.Int32
+	exec.onCall = func(int) {
+		conn.ForwardQueryCancel(func() bool {
+			forwarded.Add(1)
+			return true
+		})
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- runSelect(ctx, t, e, conn, noopCallback) }()
+	require.Eventually(t, func() bool { return snapshots.waits() == 1 }, 5*time.Second, time.Millisecond)
+	require.True(t, conn.CancelQuery())
+
+	select {
+	case err := <-done:
+		assert.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancel request did not end the wait for the fence")
+	}
+	assert.Zero(t, forwarded.Load(), "the cancel must not go to a backend the statement is not running on")
 	assert.Equal(t, 1, exec.calls())
 }
 

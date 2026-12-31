@@ -93,10 +93,14 @@ did not ask to end it.
   fails. Logical-replication connections have no inactivity timeout.
 
   A running operation is bounded by what bounded it before: the gateway's
-  statement timeout and a cancel request from the client, which both cancel the
-  request and with it the statement on the backend, and a drain. That holds for
+  statement timeout, which cancels the request and with it the statement on the
+  backend, a cancel request from the client, and a drain. That holds for
   every step of a `COPY ... FROM STDIN` too (start, each chunk of data, finish,
-  abort): PostgreSQL stops the COPY wherever it is and rolls it back. A client
+  abort): PostgreSQL stops the COPY wherever it is and rolls it back. A cancel
+  request for a statement on a reserved connection does not cancel the request:
+  the gateway has the pooler signal the backend (`CancelReservedConnection`,
+  `reserved.Pool.CancelRunning`), which neither marks the connection in use nor
+  ends the reservation, and the operation returns PostgreSQL's error. A client
   that only disconnects is noticed when the gateway next reads from or writes
   to it. Each chunk the client sends in a COPY is its own operation, so a
   client that sends nothing for longer than the timeout in the middle of a COPY

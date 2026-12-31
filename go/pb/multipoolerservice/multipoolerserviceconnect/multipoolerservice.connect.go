@@ -82,6 +82,9 @@ const (
 	// MultipoolerServiceReleaseReservedConnectionProcedure is the fully-qualified name of the
 	// MultipoolerService's ReleaseReservedConnection RPC.
 	MultipoolerServiceReleaseReservedConnectionProcedure = "/multipoolerservice.MultipoolerService/ReleaseReservedConnection"
+	// MultipoolerServiceCancelReservedConnectionProcedure is the fully-qualified name of the
+	// MultipoolerService's CancelReservedConnection RPC.
+	MultipoolerServiceCancelReservedConnectionProcedure = "/multipoolerservice.MultipoolerService/CancelReservedConnection"
 	// MultipoolerServiceStreamPoolerHealthProcedure is the fully-qualified name of the
 	// MultipoolerService's StreamPoolerHealth RPC.
 	MultipoolerServiceStreamPoolerHealthProcedure = "/multipoolerservice.MultipoolerService/StreamPoolerHealth"
@@ -144,6 +147,19 @@ type MultipoolerServiceClient interface {
 	// If the connection has portals, they are released.
 	// If any cleanup step fails, the connection is tainted and closed.
 	ReleaseReservedConnection(context.Context, *connect.Request[multipoolerservice.ReleaseReservedConnectionRequest]) (*connect.Response[multipoolerservice.ReleaseReservedConnectionResponse], error)
+	// CancelReservedConnection asks PostgreSQL to cancel whatever is running on
+	// one reserved connection (pg_cancel_backend) and leaves the connection
+	// reserved. It does not wait for the statement to end: the operation that
+	// is running the statement gets PostgreSQL's own error (SQLSTATE 57014) and
+	// returns it, with the reservation state, the usual way. As with a cancel
+	// request sent to PostgreSQL, a backend that is running nothing ignores it.
+	//
+	// The gateway sends this for a client's cancel request when the statement
+	// runs on a reserved connection, so that the cancel does not cost the
+	// session its transaction or its temporary tables. It is a plain unary RPC
+	// and is never carried by ExecuteStream: the stream is busy with the
+	// statement being cancelled.
+	CancelReservedConnection(context.Context, *connect.Request[multipoolerservice.CancelReservedConnectionRequest]) (*connect.Response[multipoolerservice.CancelReservedConnectionResponse], error)
 	// StreamPoolerHealth streams health updates from the multipooler.
 	//
 	// The server sends an initial health response immediately upon connection,
@@ -246,6 +262,12 @@ func NewMultipoolerServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(multipoolerServiceMethods.ByName("ReleaseReservedConnection")),
 			connect.WithClientOptions(opts...),
 		),
+		cancelReservedConnection: connect.NewClient[multipoolerservice.CancelReservedConnectionRequest, multipoolerservice.CancelReservedConnectionResponse](
+			httpClient,
+			baseURL+MultipoolerServiceCancelReservedConnectionProcedure,
+			connect.WithSchema(multipoolerServiceMethods.ByName("CancelReservedConnection")),
+			connect.WithClientOptions(opts...),
+		),
 		streamPoolerHealth: connect.NewClient[multipoolerservice.StreamPoolerHealthRequest, multipoolerservice.StreamPoolerHealthResponse](
 			httpClient,
 			baseURL+MultipoolerServiceStreamPoolerHealthProcedure,
@@ -280,6 +302,7 @@ type multipoolerServiceClient struct {
 	concludeTransaction       *connect.Client[multipoolerservice.ConcludeTransactionRequest, multipoolerservice.ConcludeTransactionResponse]
 	discardTempTables         *connect.Client[multipoolerservice.DiscardTempTablesRequest, multipoolerservice.DiscardTempTablesResponse]
 	releaseReservedConnection *connect.Client[multipoolerservice.ReleaseReservedConnectionRequest, multipoolerservice.ReleaseReservedConnectionResponse]
+	cancelReservedConnection  *connect.Client[multipoolerservice.CancelReservedConnectionRequest, multipoolerservice.CancelReservedConnectionResponse]
 	streamPoolerHealth        *connect.Client[multipoolerservice.StreamPoolerHealthRequest, multipoolerservice.StreamPoolerHealthResponse]
 	notificationStream        *connect.Client[multipoolerservice.NotificationStreamRequest, multipoolerservice.NotificationStreamResponse]
 	getBackingConnection      *connect.Client[multipoolerservice.GetBackingConnectionRequest, multipoolerservice.GetBackingConnectionResponse]
@@ -338,6 +361,11 @@ func (c *multipoolerServiceClient) DiscardTempTables(ctx context.Context, req *c
 // ReleaseReservedConnection calls multipoolerservice.MultipoolerService.ReleaseReservedConnection.
 func (c *multipoolerServiceClient) ReleaseReservedConnection(ctx context.Context, req *connect.Request[multipoolerservice.ReleaseReservedConnectionRequest]) (*connect.Response[multipoolerservice.ReleaseReservedConnectionResponse], error) {
 	return c.releaseReservedConnection.CallUnary(ctx, req)
+}
+
+// CancelReservedConnection calls multipoolerservice.MultipoolerService.CancelReservedConnection.
+func (c *multipoolerServiceClient) CancelReservedConnection(ctx context.Context, req *connect.Request[multipoolerservice.CancelReservedConnectionRequest]) (*connect.Response[multipoolerservice.CancelReservedConnectionResponse], error) {
+	return c.cancelReservedConnection.CallUnary(ctx, req)
 }
 
 // StreamPoolerHealth calls multipoolerservice.MultipoolerService.StreamPoolerHealth.
@@ -407,6 +435,19 @@ type MultipoolerServiceHandler interface {
 	// If the connection has portals, they are released.
 	// If any cleanup step fails, the connection is tainted and closed.
 	ReleaseReservedConnection(context.Context, *connect.Request[multipoolerservice.ReleaseReservedConnectionRequest]) (*connect.Response[multipoolerservice.ReleaseReservedConnectionResponse], error)
+	// CancelReservedConnection asks PostgreSQL to cancel whatever is running on
+	// one reserved connection (pg_cancel_backend) and leaves the connection
+	// reserved. It does not wait for the statement to end: the operation that
+	// is running the statement gets PostgreSQL's own error (SQLSTATE 57014) and
+	// returns it, with the reservation state, the usual way. As with a cancel
+	// request sent to PostgreSQL, a backend that is running nothing ignores it.
+	//
+	// The gateway sends this for a client's cancel request when the statement
+	// runs on a reserved connection, so that the cancel does not cost the
+	// session its transaction or its temporary tables. It is a plain unary RPC
+	// and is never carried by ExecuteStream: the stream is busy with the
+	// statement being cancelled.
+	CancelReservedConnection(context.Context, *connect.Request[multipoolerservice.CancelReservedConnectionRequest]) (*connect.Response[multipoolerservice.CancelReservedConnectionResponse], error)
 	// StreamPoolerHealth streams health updates from the multipooler.
 	//
 	// The server sends an initial health response immediately upon connection,
@@ -505,6 +546,12 @@ func NewMultipoolerServiceHandler(svc MultipoolerServiceHandler, opts ...connect
 		connect.WithSchema(multipoolerServiceMethods.ByName("ReleaseReservedConnection")),
 		connect.WithHandlerOptions(opts...),
 	)
+	multipoolerServiceCancelReservedConnectionHandler := connect.NewUnaryHandler(
+		MultipoolerServiceCancelReservedConnectionProcedure,
+		svc.CancelReservedConnection,
+		connect.WithSchema(multipoolerServiceMethods.ByName("CancelReservedConnection")),
+		connect.WithHandlerOptions(opts...),
+	)
 	multipoolerServiceStreamPoolerHealthHandler := connect.NewServerStreamHandler(
 		MultipoolerServiceStreamPoolerHealthProcedure,
 		svc.StreamPoolerHealth,
@@ -547,6 +594,8 @@ func NewMultipoolerServiceHandler(svc MultipoolerServiceHandler, opts ...connect
 			multipoolerServiceDiscardTempTablesHandler.ServeHTTP(w, r)
 		case MultipoolerServiceReleaseReservedConnectionProcedure:
 			multipoolerServiceReleaseReservedConnectionHandler.ServeHTTP(w, r)
+		case MultipoolerServiceCancelReservedConnectionProcedure:
+			multipoolerServiceCancelReservedConnectionHandler.ServeHTTP(w, r)
 		case MultipoolerServiceStreamPoolerHealthProcedure:
 			multipoolerServiceStreamPoolerHealthHandler.ServeHTTP(w, r)
 		case MultipoolerServiceNotificationStreamProcedure:
@@ -604,6 +653,10 @@ func (UnimplementedMultipoolerServiceHandler) DiscardTempTables(context.Context,
 
 func (UnimplementedMultipoolerServiceHandler) ReleaseReservedConnection(context.Context, *connect.Request[multipoolerservice.ReleaseReservedConnectionRequest]) (*connect.Response[multipoolerservice.ReleaseReservedConnectionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.ReleaseReservedConnection is not implemented"))
+}
+
+func (UnimplementedMultipoolerServiceHandler) CancelReservedConnection(context.Context, *connect.Request[multipoolerservice.CancelReservedConnectionRequest]) (*connect.Response[multipoolerservice.CancelReservedConnectionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("multipoolerservice.MultipoolerService.CancelReservedConnection is not implemented"))
 }
 
 func (UnimplementedMultipoolerServiceHandler) StreamPoolerHealth(context.Context, *connect.Request[multipoolerservice.StreamPoolerHealthRequest], *connect.ServerStream[multipoolerservice.StreamPoolerHealthResponse]) error {

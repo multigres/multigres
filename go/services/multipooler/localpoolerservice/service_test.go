@@ -75,6 +75,36 @@ func TestServer_RefusedAfterStop(t *testing.T) {
 	requireNotServing(t, err)
 }
 
+// cancellingQueryService records the cancel it is asked to send. Other
+// methods are not used.
+type cancellingQueryService struct {
+	queryservice.QueryService
+	options *query.ExecuteOptions
+}
+
+func (c *cancellingQueryService) CancelReservedConnection(_ context.Context, _ *query.Target, options *query.ExecuteOptions) (bool, error) {
+	c.options = options
+	return true, nil
+}
+
+// TestServer_CancelReservedConnection checks that a cancel is passed to the
+// pooler's query service while the pooler serves, and refused like any other
+// call when it does not.
+func TestServer_CancelReservedConnection(t *testing.T) {
+	options := &query.ExecuteOptions{ReservedConnectionId: 42}
+
+	var notServing Server
+	_, err := notServing.CancelReservedConnection(t.Context(), &query.Target{}, options)
+	requireNotServing(t, err)
+
+	inner := &cancellingQueryService{}
+	l := Server{inner: inner}
+	signaled, err := l.CancelReservedConnection(t.Context(), &query.Target{}, options)
+	require.NoError(t, err)
+	assert.True(t, signaled)
+	assert.Same(t, options, inner.options)
+}
+
 // TestServer_StopWaitsForInFlight checks that Stop waits for a
 // running call to return, as the gRPC server's graceful stop does, and that
 // the running call completes normally.

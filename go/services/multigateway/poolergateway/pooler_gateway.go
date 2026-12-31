@@ -971,6 +971,23 @@ func (pg *PoolerGateway) ReleaseReservedConnection(
 	return conn.QueryService().ReleaseReservedConnection(ctx, target, options, keepStickyReservations)
 }
 
+// CancelReservedConnection implements queryservice.QueryService. A reserved
+// connection lives on one pooler, so callers that know which (see
+// QueryServiceByID) should ask that pooler directly, as ScatterConn does.
+func (pg *PoolerGateway) CancelReservedConnection(
+	ctx context.Context,
+	target *query.Target,
+	options *query.ExecuteOptions,
+) (bool, error) {
+	// Get a connection matching the target
+	conn, err := pg.loadBalancer.getConnection(target)
+	if err != nil {
+		return false, err
+	}
+
+	return conn.QueryService().CancelReservedConnection(ctx, target, options)
+}
+
 // StreamReplication implements queryservice.QueryService.
 //
 // All replication routes to the shard's PRIMARY (consensus leader) in v1: the

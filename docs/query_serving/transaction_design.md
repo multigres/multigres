@@ -454,6 +454,16 @@ With `keep_sticky_reservations` (passed only by `DISCARD ALL`), a connection
 that still holds a sticky reason after cleanup stays reserved and its state is
 returned; client-disconnect cleanup always releases fully.
 
+### CancelReservedConnection
+
+Asks PostgreSQL to cancel whatever is running on a reserved connection
+(`pg_cancel_backend`) and leaves the connection reserved. The gateway sends it
+for a client's cancel request when the statement runs on a reserved connection;
+the statement's own request then returns PostgreSQL's `57014` error and the
+reservation state as usual, so the transaction is failed and not lost: the
+client can `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and carry on. See
+[Query Cancellation](query_cancellation_design.md#statements-on-a-reserved-connection).
+
 ## Aborted Transaction Handling
 
 When a query fails while in `TxnStatusInBlock`, the connection

@@ -227,6 +227,78 @@ This design means there is no window where a cancel request can
 affect a _subsequent_ query on the same connection, the cancel
 function only exists for the duration of the active query.
 
+### Statements on a reserved connection
+
+Cancelling the context abandons the request to the multipooler, and
+with it the reserved connection the statement ran on. For a session
+in a transaction that would lose the transaction: the client could
+not `ROLLBACK TO SAVEPOINT` and carry on, as it can in PostgreSQL. A
+session holding temporary tables would lose them.
+
+So when the statement in flight runs on a reserved connection, the
+cancel takes another path and the query context is left alone:
+
+1. **Route:** Each request the execution layer sends for a statement
+   (`ScatterConn.routeCancel`) tells the connection how a cancel
+   reaches it, with `Conn.ForwardQueryCancel`. For a request on a
+   reserved connection that is a function that asks the multipooler
+   holding it to cancel; for any other request it is nothing, and a
+   cancel cancels the context as above. The route ends with the
+   query, like the cancel function, and while a fenced statement
+   waits in the gateway to be run again: nothing of it runs on the
+   backend then.
+2. **Cancel signal:** The cancel handler calls the route, outside the
+   connection's cancel mutex. The gateway sends the unary
+   `CancelReservedConnection` RPC, naming the reserved connection, to
+   the multipooler that holds it. The RPC never travels on the
+   reusable execute stream, which is busy with the statement.
+3. **Multipooler:** The reserved pool looks the connection up without
+   marking it in use or waiting for the operation running on it, and
+   sends `pg_cancel_backend()` for its backend over the admin pool
+   (`reserved.Pool.CancelRunning`). If that call fails, PostgreSQL may
+   still act on it later, so the backend is closed when the
+   reservation ends instead of going back to the pool.
+4. **The statement ends:** PostgreSQL ends the statement with `57014`.
+   The statement's own request returns that error and the reservation
+   state, and the gateway keeps the reservation.
+5. **Fallback:** If the cancel cannot be forwarded (a multipooler that
+   does not have the RPC yet during a rolling upgrade, no answer
+   within 5 seconds, a reservation the multipooler no longer holds),
+   the gateway cancels the query context, as above.
+
+The guarantees are PostgreSQL's, and no stronger:
+
+- **A cancel never reaches another session.** The RPC names the
+  reserved connection, which belongs to one session for as long as it
+  is reserved. On the multipooler, a released backend does not go back
+  to the pool while a cancel for it is on its way to PostgreSQL:
+  release, kill and the idle killer all wait for it.
+- **A late cancel can reach the session's next statement, or
+  nothing.** A cancel that arrives after its statement has ended finds
+  the same backend running the session's next statement, which it
+  cancels, or idle, where PostgreSQL ignores it. PostgreSQL behaves
+  the same when a cancel request loses the race with the end of its
+  statement.
+- **`COPY ... FROM STDIN` waiting for data.** PostgreSQL does not act
+  on a cancel while it waits for the client's next `CopyData`: it
+  raises the cancel when the next row arrives, and drops it if the
+  client ends the data first. The gateway forwards the cancel and
+  behaves the same.
+- **No time limit.** A statement that does not react to the cancel
+  (PostgreSQL checks for it only at certain points) keeps running, as
+  it does in PostgreSQL. The statement timeout still bounds it.
+
+A statement that _creates_ the reservation (the first statement of a
+transaction to reach a multipooler) has no reserved connection to
+name yet, so its cancel cancels the context. Nothing is lost: that
+connection holds no savepoint before its first statement, and the
+client's only move after the cancel is to end the transaction. A
+reservation the session holds on another target is not touched.
+
+A client that disconnects is not a cancel request: the gateway
+notices when it next reads from or writes to the client, and releases
+the session's reservations then.
+
 ## Error Handling
 
 Both query cancellation and statement timeout produce SQLSTATE

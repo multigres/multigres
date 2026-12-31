@@ -154,6 +154,11 @@ type mockMultipoolerServiceClient struct {
 	concludeResponse *multipoolerservice.ConcludeTransactionResponse
 	concludeErr      error
 
+	// CancelReservedConnection behavior
+	cancelRequests []*multipoolerservice.CancelReservedConnectionRequest
+	cancelResponse *multipoolerservice.CancelReservedConnectionResponse
+	cancelErr      error
+
 	// Describe behavior
 	describeResponse *multipoolerservice.DescribeResponse
 	describeErr      error
@@ -214,6 +219,11 @@ func (m *mockMultipoolerServiceClient) ConcludeTransaction(ctx context.Context, 
 
 func (m *mockMultipoolerServiceClient) ReleaseReservedConnection(ctx context.Context, in *multipoolerservice.ReleaseReservedConnectionRequest, opts ...grpc.CallOption) (*multipoolerservice.ReleaseReservedConnectionResponse, error) {
 	return &multipoolerservice.ReleaseReservedConnectionResponse{}, nil
+}
+
+func (m *mockMultipoolerServiceClient) CancelReservedConnection(ctx context.Context, in *multipoolerservice.CancelReservedConnectionRequest, opts ...grpc.CallOption) (*multipoolerservice.CancelReservedConnectionResponse, error) {
+	m.cancelRequests = append(m.cancelRequests, in)
+	return m.cancelResponse, m.cancelErr
 }
 
 func (m *mockMultipoolerServiceClient) StreamPoolerHealth(ctx context.Context, in *multipoolerservice.StreamPoolerHealthRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[multipoolerservice.StreamPoolerHealthResponse], error) {
@@ -1293,4 +1303,52 @@ func TestStreamReplication_UnexpectedFirstMessage(t *testing.T) {
 	require.Nil(t, stream)
 	require.Contains(t, err.Error(), "expected Ready")
 	require.True(t, mockStream.closeSendCalled.Load(), "CloseSend should be called on error")
+}
+
+// CancelReservedConnection reports what the pooler answered, and an error when
+// the pooler could not be asked: the caller then cancels some other way.
+func TestCancelReservedConnection(t *testing.T) {
+	ctx := context.Background()
+	target := &query.Target{Mode: query.Mode_MODE_WRITABLE}
+	options := &query.ExecuteOptions{ReservedConnectionId: 42, User: "alice"}
+
+	t.Run("signaled", func(t *testing.T) {
+		client := &mockMultipoolerServiceClient{
+			cancelResponse: &multipoolerservice.CancelReservedConnectionResponse{Signaled: true},
+		}
+		signaled, err := newTestGRPCQueryService(client).CancelReservedConnection(ctx, target, options)
+		require.NoError(t, err)
+		assert.True(t, signaled)
+		require.Len(t, client.cancelRequests, 1)
+		assert.Equal(t, uint64(42), client.cancelRequests[0].GetOptions().GetReservedConnectionId())
+		assert.Equal(t, "alice", client.cancelRequests[0].GetOptions().GetUser())
+	})
+
+	t.Run("reservation gone", func(t *testing.T) {
+		client := &mockMultipoolerServiceClient{
+			cancelResponse: &multipoolerservice.CancelReservedConnectionResponse{},
+		}
+		signaled, err := newTestGRPCQueryService(client).CancelReservedConnection(ctx, target, options)
+		require.NoError(t, err)
+		assert.False(t, signaled)
+	})
+
+	t.Run("pooler without the RPC", func(t *testing.T) {
+		client := &mockMultipoolerServiceClient{
+			cancelErr: status.Error(codes.Unimplemented, "unknown method CancelReservedConnection"),
+		}
+		signaled, err := newTestGRPCQueryService(client).CancelReservedConnection(ctx, target, options)
+		require.Error(t, err)
+		assert.False(t, signaled)
+	})
+
+	t.Run("names no connection", func(t *testing.T) {
+		client := &mockMultipoolerServiceClient{}
+		for _, options := range []*query.ExecuteOptions{nil, {User: "alice"}} {
+			signaled, err := newTestGRPCQueryService(client).CancelReservedConnection(ctx, target, options)
+			require.NoError(t, err)
+			assert.False(t, signaled)
+		}
+		assert.Empty(t, client.cancelRequests)
+	})
 }

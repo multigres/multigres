@@ -218,6 +218,15 @@ type stubPoolManager struct {
 	settingsCache    *connstate.SettingsCache
 	adminConnFactory func(context.Context) (admin.PooledConn, error)
 	adminErr         error
+	cancelCalls      []cancelCall
+	cancelSignaled   bool
+	cancelErr        error
+}
+
+// cancelCall is one CancelReservedConn call a stubPoolManager received.
+type cancelCall struct {
+	connID int64
+	user   string
 }
 
 func (m *stubPoolManager) Open(context.Context, *connpoolmanager.ConnectionConfig) {}
@@ -280,6 +289,11 @@ func (m *stubPoolManager) NewLogicalReplicationConn(context.Context, string, []b
 // is the stub to use when a test is about in-use tracking.
 func (m *stubPoolManager) GetReservedConn(int64, string) (*reserved.Conn, func(), bool) {
 	return m.reservedConn, func() {}, m.reservedConnOK
+}
+
+func (m *stubPoolManager) CancelReservedConn(_ context.Context, connID int64, user string) (bool, error) {
+	m.cancelCalls = append(m.cancelCalls, cancelCall{connID: connID, user: user})
+	return m.cancelSignaled, m.cancelErr
 }
 
 func (m *stubPoolManager) AddAdmitted(bool)                           {}
@@ -2871,4 +2885,52 @@ func TestConcludeTransaction_WithoutDiscardTempDoesNotProbe(t *testing.T) {
 
 	assert.True(t, protoutil.HasTempTableReason(reservedState.GetReservationReasons()))
 	assert.Equal(t, 0, server.GetQueryCalledNum(constants.TempObjectsProbeSQL))
+}
+
+// CancelReservedConnection passes the reserved connection ID and its user to
+// the pool manager, and reports what the pool manager found.
+func TestCancelReservedConnection(t *testing.T) {
+	ctx := context.Background()
+	newExecutor := func(pm *stubPoolManager) *Executor {
+		return &Executor{
+			logger:      slog.Default(),
+			poolerID:    &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"},
+			poolManager: pm,
+		}
+	}
+
+	t.Run("names the connection and its user", func(t *testing.T) {
+		pm := &stubPoolManager{cancelSignaled: true}
+		signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, &query.ExecuteOptions{
+			ReservedConnectionId: 42,
+			User:                 "app",
+		})
+		require.NoError(t, err)
+		assert.True(t, signaled)
+		assert.Equal(t, []cancelCall{{connID: 42, user: "app"}}, pm.cancelCalls)
+	})
+
+	t.Run("reservation gone", func(t *testing.T) {
+		pm := &stubPoolManager{cancelSignaled: false}
+		signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, &query.ExecuteOptions{ReservedConnectionId: 42})
+		require.NoError(t, err, "a reservation that is gone is not an error")
+		assert.False(t, signaled)
+	})
+
+	t.Run("names no connection", func(t *testing.T) {
+		pm := &stubPoolManager{cancelSignaled: true}
+		for _, options := range []*query.ExecuteOptions{nil, {User: "app"}} {
+			signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, options)
+			require.NoError(t, err)
+			assert.False(t, signaled)
+		}
+		assert.Empty(t, pm.cancelCalls)
+	})
+
+	t.Run("cancel could not be sent", func(t *testing.T) {
+		pm := &stubPoolManager{cancelErr: errors.New("admin pool exhausted")}
+		signaled, err := newExecutor(pm).CancelReservedConnection(ctx, nil, &query.ExecuteOptions{ReservedConnectionId: 42})
+		require.ErrorContains(t, err, "admin pool exhausted")
+		assert.False(t, signaled)
+	})
 }

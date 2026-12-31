@@ -61,6 +61,10 @@ func TestUnaryHandlers_RejectMismatchedTarget(t *testing.T) {
 			_, err := srv.ReleaseReservedConnection(ctx, &multipoolerpb.ReleaseReservedConnectionRequest{Target: target, Options: reserved})
 			return err
 		},
+		"CancelReservedConnection": func() error {
+			_, err := srv.CancelReservedConnection(ctx, &multipoolerpb.CancelReservedConnectionRequest{Target: target, Options: reserved})
+			return err
+		},
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {

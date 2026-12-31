@@ -73,6 +73,8 @@ func TestQueryService_AdmissionPerMethod(t *testing.T) {
 	requireAdmitted(t, err)
 	_, err = qs.ReleaseReservedConnection(ctx, nil, reserved, false)
 	requireAdmitted(t, err)
+	_, err = qs.CancelReservedConnection(ctx, nil, reserved)
+	requireAdmitted(t, err)
 	_, err = qs.StreamExecute(ctx, nil, "SELECT 1", reserved, withReasons, nil)
 	requireAdmitted(t, err)
 }

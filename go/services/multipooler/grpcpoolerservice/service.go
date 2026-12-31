@@ -761,6 +761,19 @@ func (s *poolerService) ReleaseReservedConnection(ctx context.Context, req *mult
 	return &multipoolerpb.ReleaseReservedConnectionResponse{ReservedState: reservedState}, nil
 }
 
+// CancelReservedConnection cancels whatever is running on a reserved connection.
+func (s *poolerService) CancelReservedConnection(ctx context.Context, req *multipoolerpb.CancelReservedConnectionRequest) (*multipoolerpb.CancelReservedConnectionResponse, error) {
+	callerid.AnnotateSpan(ctx, req.GetCallerId())
+
+	// The pooler's query service admits it as an existing reservation.
+	signaled, err := s.pooler.QueryService().CancelReservedConnection(ctx, req.Target, req.Options)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+
+	return &multipoolerpb.CancelReservedConnectionResponse{Signaled: signaled}, nil
+}
+
 // StreamPoolerHealth streams health updates to the client.
 // Sends an initial health state immediately, then updates when state changes.
 func (s *poolerService) StreamPoolerHealth(req *multipoolerpb.StreamPoolerHealthRequest, stream multipoolerpb.MultipoolerService_StreamPoolerHealthServer) error {

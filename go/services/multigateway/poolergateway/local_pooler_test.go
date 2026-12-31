@@ -30,6 +30,7 @@ import (
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/pb/multipoolerservice"
+	querypb "github.com/multigres/multigres/go/pb/query"
 )
 
 // unreachablePooler returns a pooler record whose address cannot be reached.
@@ -149,4 +150,29 @@ func TestLocalPooler_RecordFindsPoolerWithoutTopology(t *testing.T) {
 	})
 	defer func() { _ = gw.Close() }()
 	assert.Equal(t, 1, gw.PoolerCount(), "the pooler is known without the topology")
+}
+
+// cancellingPooler stands in for the local pooler: it records the cancel it is
+// asked to send. Other methods panic through the nil embedded interface.
+type cancellingPooler struct {
+	queryservice.Pooler
+	options *querypb.ExecuteOptions
+}
+
+func (p *cancellingPooler) CancelReservedConnection(_ context.Context, _ *querypb.Target, options *querypb.ExecuteOptions) (bool, error) {
+	p.options = options
+	return true, nil
+}
+
+// TestLocalPooler_CancelReservedConnection checks that a cancel for a reserved
+// connection of the local pooler is a direct call too.
+func TestLocalPooler_CancelReservedConnection(t *testing.T) {
+	local := &cancellingPooler{}
+	direct := &directQueryService{local: local}
+	options := &querypb.ExecuteOptions{ReservedConnectionId: 42, User: "alice"}
+
+	signaled, err := direct.CancelReservedConnection(t.Context(), &querypb.Target{}, options)
+	require.NoError(t, err)
+	assert.True(t, signaled)
+	assert.Same(t, options, local.options)
 }

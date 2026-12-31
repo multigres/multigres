@@ -120,6 +120,14 @@ func (s *operationTestServer) ReleaseReservedConnection(ctx context.Context, req
 	return response.(*pb.ReleaseReservedConnectionResponse), err
 }
 
+func (s *operationTestServer) CancelReservedConnection(ctx context.Context, req *pb.CancelReservedConnectionRequest) (*pb.CancelReservedConnectionResponse, error) {
+	response, err := s.call(ctx, req)
+	if response == nil {
+		return nil, err
+	}
+	return response.(*pb.CancelReservedConnectionResponse), err
+}
+
 func queryServiceForOperations(t *testing.T, s *operationTestServer, dialOptions ...grpc.DialOption) *grpcQueryService {
 	t.Helper()
 	client, pool := connectStreamPool(t, s, dialOptions...)
@@ -446,4 +454,48 @@ func TestUnsupportedQueryStreamsDoNotFallback(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A cancel has to reach the pooler while the session's stream is busy with the
+// statement it cancels, so it goes out as its own unary RPC and opens no
+// stream of its own.
+func TestCancelReservedConnectionBypassesTheStream(t *testing.T) {
+	cid := callerid.New("alice", "cancel-test")
+	ctx := callerid.NewContext(t.Context(), cid)
+	target := &querypb.Target{Mode: querypb.Mode_MODE_WRITABLE}
+	options := &querypb.ExecuteOptions{ReservedConnectionId: 42, User: "alice"}
+	running := make(chan struct{})
+	finish := make(chan struct{})
+	cancelRequests := make(chan proto.Message, 1)
+	s := &operationTestServer{call: func(_ context.Context, req proto.Message) (proto.Message, error) {
+		switch req.(type) {
+		case *pb.StreamExecuteRequest:
+			close(running)
+			<-finish
+			return &pb.StreamExecuteResponse{ReservedState: &querypb.ReservedState{ReservedConnectionId: 42}}, nil
+		case *pb.CancelReservedConnectionRequest:
+			cancelRequests <- req
+			return &pb.CancelReservedConnectionResponse{Signaled: true}, nil
+		default:
+			return nil, status.Error(codes.Internal, "unexpected request")
+		}
+	}}
+	qs := queryServiceForOperations(t, s)
+
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := qs.StreamExecute(ctx, target, "SELECT pg_sleep(60)", options, nil,
+			func(context.Context, *sqltypes.Result) error { return nil })
+		statementDone <- err
+	}()
+	<-running
+
+	signaled, err := qs.CancelReservedConnection(ctx, target, options)
+	require.NoError(t, err)
+	require.True(t, signaled)
+	require.True(t, proto.Equal(&pb.CancelReservedConnectionRequest{Target: target, Options: options, CallerId: cid}, <-cancelRequests), "request fields changed")
+	require.Equal(t, int32(1), s.streams.Load(), "the cancel must not use an execute stream")
+
+	close(finish)
+	require.NoError(t, <-statementDone, "the statement's stream is untouched by the cancel")
 }

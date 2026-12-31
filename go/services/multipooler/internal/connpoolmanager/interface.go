@@ -113,6 +113,13 @@ type PoolManager interface {
 	// calling it more than once is harmless (see reserved.Pool.Get).
 	GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool)
 
+	// CancelReservedConn asks PostgreSQL to cancel whatever is running on the
+	// user's reserved connection connID, without marking the connection in
+	// use or waiting for the operation running on it, and leaves it reserved.
+	// It reports whether the connection was found and PostgreSQL accepted the
+	// signal.
+	CancelReservedConn(ctx context.Context, connID int64, user string) (bool, error)
+
 	// --- Drain ---
 
 	// AddAdmitted counts a request the query server admitted, which may not

@@ -2530,6 +2530,35 @@ func (e *Executor) DiscardTempTables(
 	return result, e.buildReservedState(reservedConn), nil
 }
 
+// CancelReservedConnection asks PostgreSQL to cancel whatever is running on a
+// reserved connection, and leaves the connection reserved. It does not look
+// the connection up as an operation would: the operation running the
+// statement holds it, and ends with PostgreSQL's own error.
+//
+// It reports whether the cancel was sent. False with no error means the user
+// has no such reserved connection (released, killed or timed out), or
+// PostgreSQL no longer has its backend: there is nothing on it to cancel.
+func (e *Executor) CancelReservedConnection(
+	ctx context.Context,
+	target *query.Target,
+	options *query.ExecuteOptions,
+) (bool, error) {
+	if options == nil || options.ReservedConnectionId == 0 {
+		return false, nil // Names no connection
+	}
+
+	user := e.getUserFromOptions(options)
+	signaled, err := e.poolManager.CancelReservedConn(ctx, int64(options.ReservedConnectionId), user)
+	if err != nil {
+		return false, mterrors.Wrapf(err, "cancelling reserved connection %d", options.ReservedConnectionId)
+	}
+	e.logger.DebugContext(ctx, "cancel sent to reserved connection",
+		"user", user,
+		"reserved_conn_id", options.ReservedConnectionId,
+		"signaled", signaled)
+	return signaled, nil
+}
+
 // ReleaseReservedConnection releases a reserved connection. Handles
 // transaction rollback, COPY abort, temp table discard, and advisory unlock
 // internally. If any cleanup step fails, the connection is tainted and closed

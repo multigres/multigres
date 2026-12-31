@@ -234,11 +234,15 @@ type Conn struct {
 	// This allows different handler implementations to maintain their own state.
 	state any
 
-	// queryCancelMu protects queryCancelFunc.
+	// queryCancelMu protects queryCancelFunc and queryCancelForward.
 	queryCancelMu sync.Mutex
 	// queryCancelFunc cancels the current in-flight query context.
 	// Set by BeginQueryCancel, cleared by EndQueryCancel.
 	queryCancelFunc context.CancelCauseFunc
+	// queryCancelForward, when set, is how a cancel request reaches the
+	// in-flight query in place of cancelling its context. Set by
+	// ForwardQueryCancel, cleared by BeginQueryCancel and EndQueryCancel.
+	queryCancelForward func() bool
 
 	// drain is what Listener.Shutdown uses to end the session.
 	drain sessionDrain
@@ -586,6 +590,7 @@ func (c *Conn) BeginQueryCancel() context.Context {
 
 	queryCtx, cancel := context.WithCancelCause(c.operationContext())
 	c.queryCancelFunc = cancel
+	c.queryCancelForward = nil
 	return queryCtx
 }
 
@@ -599,20 +604,58 @@ func (c *Conn) EndQueryCancel() {
 		c.queryCancelFunc(nil)
 		c.queryCancelFunc = nil
 	}
+	c.queryCancelForward = nil
+}
+
+// ForwardQueryCancel sets how a cancel request reaches the in-flight query
+// from now until the query ends (EndQueryCancel) or the next call. With
+// forward set, CancelQuery calls it and leaves the query context alone when
+// it returns true; when it returns false the context is cancelled as if
+// forward had not been set. A nil forward restores cancelling the context.
+//
+// A handler uses it for a query that something else can interrupt without
+// abandoning the work in flight: the gateway forwards the cancel to the
+// PostgreSQL backend a reserved connection runs the query on, so that the
+// query ends with PostgreSQL's own error and the reservation survives.
+//
+// It is the handler's to call, from the goroutine that runs the query.
+// forward runs on the goroutine that delivers the cancel request, at most
+// once per request, and must return in bounded time.
+func (c *Conn) ForwardQueryCancel(forward func() bool) {
+	c.queryCancelMu.Lock()
+	defer c.queryCancelMu.Unlock()
+
+	c.queryCancelForward = forward
 }
 
 // CancelQuery cancels the in-flight query on this connection.
 // Returns true if a query was in flight and was canceled.
 func (c *Conn) CancelQuery() bool {
 	c.queryCancelMu.Lock()
-	defer c.queryCancelMu.Unlock()
-
-	if c.queryCancelFunc != nil {
-		c.queryCancelFunc(errQueryCanceled)
+	cancel := c.queryCancelFunc
+	forward := c.queryCancelForward
+	if cancel == nil {
+		c.queryCancelMu.Unlock()
+		return false
+	}
+	if forward == nil {
+		cancel(errQueryCanceled)
 		c.queryCancelFunc = nil
+		c.queryCancelMu.Unlock()
 		return true
 	}
-	return false
+	// forward makes a request of its own, so it runs without the mutex: the
+	// query's goroutine takes the mutex when the query ends.
+	c.queryCancelMu.Unlock()
+
+	if forward() {
+		return true
+	}
+	// Not forwarded: cancel the context of the query the request arrived
+	// for. If that query has ended meanwhile, its context is already done and
+	// this does nothing, so a query that began after it is not cancelled.
+	cancel(errQueryCanceled)
+	return true
 }
 
 // PipelineContinues reports whether, during a HandleExecute call, the next

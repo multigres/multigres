@@ -310,6 +310,29 @@ type QueryService interface {
 		keepStickyReservations bool,
 	) (*query.ReservedState, error)
 
+	// CancelReservedConnection asks PostgreSQL to cancel whatever is running
+	// on a reserved connection, and leaves the connection reserved. It does
+	// not wait for the statement: the operation running it gets PostgreSQL's
+	// own error (SQLSTATE 57014) and returns it, with the reservation state,
+	// the usual way. A backend that is running nothing ignores the cancel.
+	//
+	// It is how a client's cancel request reaches a statement on a reserved
+	// connection without costing the session that connection. It travels as
+	// its own request, never on the stream that carries the statement.
+	//
+	// Parameters:
+	//   ctx: Context for cancellation and timeouts
+	//   target: Target specifying tablegroup, shard, and pooler type
+	//   options: Execute options including the reserved connection ID and user
+	//
+	// Returns true when the cancel was sent, and false with no error when the
+	// pooler no longer holds the reserved connection.
+	CancelReservedConnection(
+		ctx context.Context,
+		target *query.Target,
+		options *query.ExecuteOptions,
+	) (bool, error)
+
 	// StreamReplication opens a replication tunnel to the pooler, sends the init
 	// message, waits for the backend to be opened (Ready), and returns the live
 	// stream for the caller to pump opaque bytes through (see OpenReplication).

@@ -47,6 +47,7 @@ const (
 	MultipoolerService_ConcludeTransaction_FullMethodName       = "/multipoolerservice.MultipoolerService/ConcludeTransaction"
 	MultipoolerService_DiscardTempTables_FullMethodName         = "/multipoolerservice.MultipoolerService/DiscardTempTables"
 	MultipoolerService_ReleaseReservedConnection_FullMethodName = "/multipoolerservice.MultipoolerService/ReleaseReservedConnection"
+	MultipoolerService_CancelReservedConnection_FullMethodName  = "/multipoolerservice.MultipoolerService/CancelReservedConnection"
 	MultipoolerService_StreamPoolerHealth_FullMethodName        = "/multipoolerservice.MultipoolerService/StreamPoolerHealth"
 	MultipoolerService_NotificationStream_FullMethodName        = "/multipoolerservice.MultipoolerService/NotificationStream"
 	MultipoolerService_GetBackingConnection_FullMethodName      = "/multipoolerservice.MultipoolerService/GetBackingConnection"
@@ -107,6 +108,19 @@ type MultipoolerServiceClient interface {
 	// If the connection has portals, they are released.
 	// If any cleanup step fails, the connection is tainted and closed.
 	ReleaseReservedConnection(ctx context.Context, in *ReleaseReservedConnectionRequest, opts ...grpc.CallOption) (*ReleaseReservedConnectionResponse, error)
+	// CancelReservedConnection asks PostgreSQL to cancel whatever is running on
+	// one reserved connection (pg_cancel_backend) and leaves the connection
+	// reserved. It does not wait for the statement to end: the operation that
+	// is running the statement gets PostgreSQL's own error (SQLSTATE 57014) and
+	// returns it, with the reservation state, the usual way. As with a cancel
+	// request sent to PostgreSQL, a backend that is running nothing ignores it.
+	//
+	// The gateway sends this for a client's cancel request when the statement
+	// runs on a reserved connection, so that the cancel does not cost the
+	// session its transaction or its temporary tables. It is a plain unary RPC
+	// and is never carried by ExecuteStream: the stream is busy with the
+	// statement being cancelled.
+	CancelReservedConnection(ctx context.Context, in *CancelReservedConnectionRequest, opts ...grpc.CallOption) (*CancelReservedConnectionResponse, error)
 	// StreamPoolerHealth streams health updates from the multipooler.
 	//
 	// The server sends an initial health response immediately upon connection,
@@ -277,6 +291,16 @@ func (c *multipoolerServiceClient) ReleaseReservedConnection(ctx context.Context
 	return out, nil
 }
 
+func (c *multipoolerServiceClient) CancelReservedConnection(ctx context.Context, in *CancelReservedConnectionRequest, opts ...grpc.CallOption) (*CancelReservedConnectionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelReservedConnectionResponse)
+	err := c.cc.Invoke(ctx, MultipoolerService_CancelReservedConnection_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerServiceClient) StreamPoolerHealth(ctx context.Context, in *StreamPoolerHealthRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StreamPoolerHealthResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &MultipoolerService_ServiceDesc.Streams[5], MultipoolerService_StreamPoolerHealth_FullMethodName, cOpts...)
@@ -374,6 +398,19 @@ type MultipoolerServiceServer interface {
 	// If the connection has portals, they are released.
 	// If any cleanup step fails, the connection is tainted and closed.
 	ReleaseReservedConnection(context.Context, *ReleaseReservedConnectionRequest) (*ReleaseReservedConnectionResponse, error)
+	// CancelReservedConnection asks PostgreSQL to cancel whatever is running on
+	// one reserved connection (pg_cancel_backend) and leaves the connection
+	// reserved. It does not wait for the statement to end: the operation that
+	// is running the statement gets PostgreSQL's own error (SQLSTATE 57014) and
+	// returns it, with the reservation state, the usual way. As with a cancel
+	// request sent to PostgreSQL, a backend that is running nothing ignores it.
+	//
+	// The gateway sends this for a client's cancel request when the statement
+	// runs on a reserved connection, so that the cancel does not cost the
+	// session its transaction or its temporary tables. It is a plain unary RPC
+	// and is never carried by ExecuteStream: the stream is busy with the
+	// statement being cancelled.
+	CancelReservedConnection(context.Context, *CancelReservedConnectionRequest) (*CancelReservedConnectionResponse, error)
 	// StreamPoolerHealth streams health updates from the multipooler.
 	//
 	// The server sends an initial health response immediately upon connection,
@@ -439,6 +476,9 @@ func (UnimplementedMultipoolerServiceServer) DiscardTempTables(context.Context, 
 }
 func (UnimplementedMultipoolerServiceServer) ReleaseReservedConnection(context.Context, *ReleaseReservedConnectionRequest) (*ReleaseReservedConnectionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ReleaseReservedConnection not implemented")
+}
+func (UnimplementedMultipoolerServiceServer) CancelReservedConnection(context.Context, *CancelReservedConnectionRequest) (*CancelReservedConnectionResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CancelReservedConnection not implemented")
 }
 func (UnimplementedMultipoolerServiceServer) StreamPoolerHealth(*StreamPoolerHealthRequest, grpc.ServerStreamingServer[StreamPoolerHealthResponse]) error {
 	return status.Errorf(codes.Unimplemented, "method StreamPoolerHealth not implemented")
@@ -621,6 +661,24 @@ func _MultipoolerService_ReleaseReservedConnection_Handler(srv interface{}, ctx 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerService_CancelReservedConnection_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelReservedConnectionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerServiceServer).CancelReservedConnection(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerService_CancelReservedConnection_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerServiceServer).CancelReservedConnection(ctx, req.(*CancelReservedConnectionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerService_StreamPoolerHealth_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(StreamPoolerHealthRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -687,6 +745,10 @@ var MultipoolerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReleaseReservedConnection",
 			Handler:    _MultipoolerService_ReleaseReservedConnection_Handler,
+		},
+		{
+			MethodName: "CancelReservedConnection",
+			Handler:    _MultipoolerService_CancelReservedConnection_Handler,
 		},
 		{
 			MethodName: "GetBackingConnection",
