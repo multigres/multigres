@@ -387,6 +387,7 @@ func TestDropForeignTableGroup(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectLock()
 	env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
+	env.expectUnused("")
 	env.expectTableCount(0)
 	env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
 	env.expect("INSERT INTO multigres.operation", nil, nil)
@@ -400,4 +401,44 @@ func TestDropForeignTableGroup(t *testing.T) {
 	assert.NotEmpty(t, resp.OperationId)
 	assert.False(t, resp.NotFound)
 	assert.False(t, resp.CancelledCreation)
+	assert.Empty(t, env.queriesMatching("SET home_tablegroup_id"), "another tablegroup is the home, and stays it")
+}
+
+// A cancelled import leaves its source the home. Dropping the source makes the
+// default tablegroup the home in the same catalog write.
+func TestDropForeignTableGroup_TheHomeMovesToDefault(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
+	env.expectUnused("")
+	env.expectTableCount(0)
+	env.expectIsHome()
+	env.expectSetHome("", true)
+	env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
+	env.expect("INSERT INTO multigres.operation", nil, nil)
+	env.expectCatalogRows()
+	env.expectAdvanceBoth()
+	env.expectCommit()
+
+	resp, err := env.pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "commerce"})
+	require.NoError(t, err)
+	assert.NotEmpty(t, resp.OperationId)
+	assert.Equal(t, [][]any{{int64(0)}}, env.argsOf("SET home_tablegroup_id"))
+	assert.Len(t, env.queriesMatching(advanceBothVersionsSQL), 1, "cached plans that routed by the home are stale")
+	assert.Len(t, env.queriesMatching("COMMIT"), 1)
+}
+
+// An import that switched to its target left its source without tables, and not
+// the home, but the source cannot be dropped until the migration is.
+func TestDropForeignTableGroup_InUseByAnImportIsRefused(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
+	env.expectUnused(importOperationKind)
+	env.expectTableCount(0)
+
+	_, err := env.pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "commerce"})
+	diag := requireDiag(t, err, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.PgSSObjectInUse)
+	assert.Contains(t, diag.Message, `foreign tablegroup "commerce" is in use by unfinished import operation`)
+	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
 }

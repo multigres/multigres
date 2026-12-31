@@ -961,8 +961,10 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 	if err := checkDropKind(ctx, tx, req.GetName(), id, foreign); err != nil {
 		return nil, catalogNoSnapshotChange, err
 	}
-	if err := checkNotHomeTableGroup(ctx, tx, req.GetName(), id); err != nil {
-		return nil, catalogNoSnapshotChange, err
+	if !foreign {
+		if err := checkNotHomeTableGroup(ctx, tx, req.GetName(), id); err != nil {
+			return nil, catalogNoSnapshotChange, err
+		}
 	}
 
 	switch state {
@@ -987,6 +989,13 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 		return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id, CancelledCreation: true}, catalogNoSnapshotChange, nil
 
 	case tableGroupStateActive:
+		if foreign {
+			// An import that switched to its target left the source without
+			// tables, but switching back needs it.
+			if err := checkTableGroupUnused(ctx, tx, req.GetName(), id); err != nil {
+				return nil, catalogNoSnapshotChange, err
+			}
+		}
 		// Whatever assigns tables to a tablegroup must check state = active
 		// under the row lock taken above, or a table could be assigned to a
 		// tablegroup that is already dropping, which the foreign key would
@@ -1008,6 +1017,15 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 			}
 			return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup %q contains %d table(s)", req.GetName(), tables)
 		}
+		change := catalogRoutingChange
+		if foreign {
+			// A cancelled import leaves its source the home.
+			moved, err := leaveHomeTableGroupTx(ctx, tx, id)
+			if err != nil {
+				return nil, catalogNoSnapshotChange, err
+			}
+			change = max(change, moved)
+		}
 		if _, err := tx.QueryArgs(ctx,
 			"UPDATE multigres.tablegroup SET state = $2 WHERE tablegroup_id = $1 AND state = $3",
 			id, tableGroupStateDropping, tableGroupStateActive); err != nil {
@@ -1017,7 +1035,7 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 		if err != nil {
 			return nil, catalogNoSnapshotChange, err
 		}
-		return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id}, catalogRoutingChange, nil
+		return &multipoolermanagerdatapb.DropTableGroupResponse{OperationId: opID, TablegroupId: id}, change, nil
 
 	case tableGroupStateDropping:
 		res, err := tx.QueryArgs(ctx,

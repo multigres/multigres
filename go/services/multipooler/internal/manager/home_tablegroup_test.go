@@ -205,38 +205,23 @@ func TestGetShardingCatalog_CarriesTheHome(t *testing.T) {
 	assert.Equal(t, int64(7), resp.GetSnapshot().GetHomeTablegroupId())
 }
 
+// A managed tablegroup that is the home is not dropped. A foreign one is: see
+// TestDropForeignTableGroup_TheHomeMovesToDefault.
 func TestDropTableGroup_TheHomeIsRefused(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		drop func(env *tableGroupTestEnv) error
-	}{
-		{"managed", func(env *tableGroupTestEnv) error {
-			env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
-			_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
-			return err
-		}},
-		{"foreign", func(env *tableGroupTestEnv) error {
-			env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
-			_, err := env.pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "commerce"})
-			return err
-		}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			env := newCatalogTestEnv(t)
-			env.expectLock()
-			env.expectIsHome()
-			env.expectTableCount(0)
-			env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
-			env.expectCommit()
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
+	env.expectIsHome()
+	env.expectTableCount(0)
+	env.expect("UPDATE multigres.tablegroup SET state", nil, nil)
+	env.expectCommit()
 
-			err := tt.drop(env)
-			require.Error(t, err)
-			assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
-			assert.Contains(t, err.Error(), `tablegroup "commerce" is the database's home tablegroup and cannot be dropped`)
-			assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
-			assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
-		})
-	}
+	_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+	assert.Contains(t, err.Error(), `tablegroup "commerce" is the database's home tablegroup and cannot be dropped`)
+	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
+	assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
 }
 
 // failingTx fails the statement failing and answers every other statement as
@@ -293,6 +278,9 @@ func TestHomeTableGroup_EveryStatementIsChecked(t *testing.T) {
 	t.Run("the drop's check", func(t *testing.T) {
 		tx := &failingTx{fakeCatalogTx: newFakeCatalogTx(), failing: selectIsHomeTableGroupSQL}
 		require.ErrorContains(t, checkNotHomeTableGroup(ctx, tx, "v2", 9), "failed to read the home tablegroup: lock timeout")
+		change, err := leaveHomeTableGroupTx(ctx, tx, 9)
+		require.ErrorContains(t, err, "failed to read the home tablegroup: lock timeout")
+		assert.Equal(t, catalogNoSnapshotChange, change)
 	})
 	t.Run("the snapshot's read", func(t *testing.T) {
 		tx := &failingTx{fakeCatalogTx: newFakeCatalogTx(), failing: snapshotHomeQuery}

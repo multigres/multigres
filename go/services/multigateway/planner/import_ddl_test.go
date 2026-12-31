@@ -181,7 +181,7 @@ func TestPlan_RefusesRoleChangesWhileImporting(t *testing.T) {
 		assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
 		assert.Equal(t, "role changes are not allowed while a migration imports into this database", diag.Message, sql)
 		assert.Contains(t, diag.Detail, testImportOperation)
-		assert.Contains(t, diag.Hint, "DROP MIGRATION ... FORCE")
+		assert.Contains(t, diag.Hint, "switched to its target")
 	}
 
 	sql := "SET ROLE app"
@@ -191,6 +191,42 @@ func TestPlan_RefusesRoleChangesWhileImporting(t *testing.T) {
 	sql = "CREATE ROLE app LOGIN"
 	_, err = p.Plan(sql, parseOne(t, sql), conn("other"), PlanOptions{})
 	assert.NoError(t, err, "no import into other")
+}
+
+// A cancelled import leaves its source the home. Logins still check the default
+// tablegroup, so role changes stay refused; schema changes go to the source.
+func TestPlan_RefusesRoleChangesWhileAForeignTablegroupIsTheHome(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil))
+	snap, err := shardingcatalog.New(&shardingcatalogpb.Snapshot{
+		RoutingVersion:   1,
+		HomeTablegroupId: 2,
+		Tablegroups: []*shardingcatalogpb.TableGroup{
+			{TablegroupId: 1, Name: "default", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE},
+			{TablegroupId: 2, Name: "v2-src", State: shardingcatalogpb.TableGroupState_TABLE_GROUP_STATE_ACTIVE},
+		},
+		Shards: []*shardingcatalogpb.Shard{
+			{ShardId: 1, TablegroupId: 1, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE},
+			{ShardId: 2, TablegroupId: 2, Name: "0-inf", KeyRange: &clustermetadatapb.KeyRange{}, State: shardingcatalogpb.ShardState_SHARD_STATE_ACTIVE},
+		},
+	})
+	require.NoError(t, err)
+	p := NewPlanner("default", logger, nil)
+	p.SetShardingCatalog(fakeCatalog{"app": snap})
+	conn := server.NewTestConn(&bytes.Buffer{}, server.WithTestDatabase("app")).Conn
+
+	for _, sql := range []string{"CREATE ROLE app LOGIN", "ALTER ROLE app PASSWORD 'x'", "GRANT app TO other"} {
+		_, err := p.Plan(sql, parseOne(t, sql), conn, PlanOptions{})
+		require.Error(t, err, sql)
+		var diag *mterrors.PgDiagnostic
+		require.True(t, errors.As(err, &diag), "%T: %v", err, err)
+		assert.Equal(t, mterrors.PgSSObjectNotInPrerequisiteState, diag.Code)
+		assert.Equal(t, `role changes are not allowed while tablegroup "v2-src" serves this database`, diag.Message, sql)
+		assert.Contains(t, diag.Hint, `DROP FOREIGN TABLEGROUP "v2-src"`)
+	}
+	for _, sql := range []string{"SET ROLE app", "CREATE TABLE t (id int)"} {
+		_, err := p.Plan(sql, parseOne(t, sql), conn, PlanOptions{})
+		assert.NoError(t, err, sql)
+	}
 }
 
 // During an import a DROP runs only when it can drop nothing but the session's

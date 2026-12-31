@@ -287,9 +287,12 @@ stay its members until the import's cutover: the catalog write that creates
 the import's operation moves no table, and neither does cancelling the import.
 Membership is plain placement, which no operation owns. The same write makes the
 foreign tablegroup the database's home tablegroup and fences the default
-tablegroup, and the write that cancels the import lifts the fence and makes the
-default tablegroup the home again (`setHomeTableGroupTx`). While
-it is the home, the foreign tablegroup cannot be dropped.
+tablegroup (`setHomeTableGroupTx`). The write that cancels the import lifts the
+fence and leaves the home where it is, so the external database keeps serving,
+and the same tablegroup can be imported again. Dropping the foreign tablegroup
+makes the default tablegroup the home in the write that marks it `dropping`. The
+drop is refused while the import is unfinished, and while the tablegroup has
+tables.
 
 The routing snapshot lists each unfinished import (`Snapshot.operations`).
 Only `DROP MIGRATION` finishes an import's operation; switching does not.

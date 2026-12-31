@@ -17,6 +17,7 @@ package planner
 import (
 	"fmt"
 
+	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	"github.com/multigres/multigres/go/common/shardingcatalog"
@@ -35,7 +36,10 @@ import (
 // authenticates the client, and on the source, where the source's pooler
 // connects as the client's role. A role statement reaches only one of them,
 // and nothing copies it to the other, so a new role could not log in, or a
-// changed password would still be accepted.
+// changed password would still be accepted. A cancelled import leaves its source
+// the home tablegroup, so role changes stay refused until the home is the
+// default tablegroup again: when the foreign tablegroup is dropped, or an
+// import from it switches to its target.
 //
 // Temporary objects last only for their session, so creating and dropping them
 // is allowed. A DROP does not say whether what it names is temporary: see
@@ -62,7 +66,8 @@ func (p *Planner) SetShardingCatalog(catalog CatalogSource) {
 }
 
 // checkImportDDL refuses stmt when it changes a role, or the schema of
-// database, while a migration imports into it. For a DROP that may run
+// database, while a migration imports into it, and when it changes a role while
+// the home is not the default tablegroup. For a DROP that may run
 // because it can only drop temporary objects, it returns the statement to run
 // in place of stmt (see tempDrop).
 func (p *Planner) checkImportDDL(stmt ast.Stmt, database string, state *handler.MultigatewayConnectionState) (*ast.DropStmt, error) {
@@ -79,6 +84,9 @@ func (p *Planner) checkImportDDL(stmt ast.Stmt, database string, state *handler.
 	}
 	ops := snap.Operations()
 	if len(ops) == 0 {
+		if home := snap.Home().Name(); roles && home != constants.DefaultTableGroup {
+			return nil, roleChangeAwayFromDefault(home)
+		}
 		return nil, nil
 	}
 	if roles {
@@ -156,7 +164,17 @@ func roleChangeDuringImport(operationID string) error {
 	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
 		"role changes are not allowed while a migration imports into this database", "")
 	diag.Detail = fmt.Sprintf("Import %s is in progress, and a role must stay the same on the default tablegroup and on the import's source.", operationID)
-	diag.Hint = "Run the statement once the migration is dropped, or cancel the migration with DROP MIGRATION ... FORCE."
+	diag.Hint = "Run the statement once the import has switched to its target and the migration is dropped."
+	return diag
+}
+
+// roleChangeAwayFromDefault is the error for a role change while home, not the
+// default tablegroup, is the home tablegroup and no import is in progress.
+func roleChangeAwayFromDefault(home string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("role changes are not allowed while tablegroup %q serves this database", home), "")
+	diag.Detail = "Clients log in against the default tablegroup, and a role must stay the same on both."
+	diag.Hint = fmt.Sprintf("Import the tablegroup and complete the migration, or drop it with DROP FOREIGN TABLEGROUP %s.", ast.QuoteIdentifier(home))
 	return diag
 }
 

@@ -27,6 +27,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/mterrors"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
+	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 	"github.com/multigres/multigres/go/test/utils"
 )
@@ -34,9 +35,10 @@ import (
 // TestImportServesTheSourceThroughTheGateway checks what a client of the
 // gateway sees of an import: from CREATE MIGRATION the source serves every
 // statement of every session, opened before the import or during it, while the
-// default tablegroup, fenced, copies it, and once the import is cancelled the
-// default tablegroup serves again. The system identifier says which PostgreSQL
-// ran a statement.
+// default tablegroup, fenced, copies it. The source keeps serving once the
+// import is cancelled, with role changes still refused, until the source's
+// tablegroup is dropped: then the default tablegroup serves. The system
+// identifier says which PostgreSQL ran a statement.
 func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -151,6 +153,33 @@ func TestImportServesTheSourceThroughTheGateway(t *testing.T) {
 	require.NoError(t, err)
 	waitForGateway()
 	require.Empty(t, targetFence(t, setup), "cancelling lifts the fence")
-	require.Equal(t, defaultID, text(gw, systemID), "default serves once the import is cancelled")
+	require.Equal(t, sourceID, text(gw, systemID), "the source still serves once the import is cancelled")
+	require.Equal(t, sourceID, text(login(), systemID), "a new session too")
+
+	// Schema changes reach the source again. A role change would too, but
+	// logins are checked on the default tablegroup, so it is refused.
+	_, err = gw.Exec(ctx, "CREATE TABLE public.after_cancel (id int)")
+	require.NoError(t, err)
+	require.Equal(t, "true", text(src, "SELECT (to_regclass('public.after_cancel') IS NOT NULL)::text"))
+	_, err = gw.Exec(ctx, "CREATE ROLE after_cancel")
+	require.ErrorContains(t, err, "role changes are not allowed while tablegroup")
+
+	// Dropping the source makes the default tablegroup the home.
+	pc := setup.NewPrimaryClient(t)
+	defer pc.Close()
+	_, err = pc.Manager.AlterForeignTableGroupTables(ctx, &multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest{
+		Name:      source,
+		Action:    multipoolermanagerdatapb.ForeignTableGroupTablesAction_FOREIGN_TABLE_GROUP_TABLES_ACTION_DROP,
+		AllTables: true,
+	})
+	require.NoError(t, err)
+	waitForGateway()
+	require.Equal(t, sourceID, text(gw, systemID), "the source serves without registered tables")
+	_, err = pc.Manager.DropForeignTableGroup(ctx, &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: source})
+	require.NoError(t, err)
+	waitForGateway()
+	require.Equal(t, defaultID, text(gw, systemID), "default serves once the source is dropped")
 	require.Equal(t, defaultID, text(login(), systemID), "a new session too")
+	_, err = gw.Exec(ctx, "CREATE ROLE after_cancel")
+	require.NoError(t, err, "role changes are allowed again")
 }

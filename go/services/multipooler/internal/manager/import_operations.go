@@ -53,8 +53,11 @@ import (
 // While an import runs, its source is the database's home tablegroup (see
 // home_tablegroup.go): the write that creates the import moves the home there,
 // so the gateway sends the source every statement no table places elsewhere,
-// and the write that cancels it moves the home back. The default tablegroup
-// must hold no application table when the import is created (see
+// and only the switch to its target moves the home back. Cancelling the import
+// leaves the home at the source: its tables are still the source's, so
+// everything else the application uses must stay there too. The same source can
+// be imported again from there; dropping it makes the default tablegroup the
+// home (see dropTableGroupTx). The default tablegroup must hold no application table when the import is created (see
 // checkImportMovesHome), so moving the home needs no drain first.
 //
 // The same write raises the operation's admission fence on the default
@@ -274,12 +277,13 @@ func checkImportTablesUnchanged(src importSource, tables, members []string) erro
 // more).
 const maxNamedDefaultTables = 10
 
-// checkImportMovesHome refuses an import unless it can move the database's
-// home from the default tablegroup to its source: the default tablegroup must
-// be the home, and hold no application table. The gateway sends a statement on
+// checkImportMovesHome refuses an import unless the database's home can be its
+// source, the tablegroup with catalog id sourceID: the home must be the default
+// tablegroup, or already the source, where an earlier import that was
+// cancelled left it, and the default tablegroup must hold no application table. The gateway sends a statement on
 // a table the catalog does not place to the home, so the tables default holds
 // could no longer be reached while the import runs.
-func checkImportMovesHome(ctx context.Context, tx executor.InternalTx) error {
+func checkImportMovesHome(ctx context.Context, tx executor.InternalTx, sourceID int64) error {
 	result, err := tx.QueryArgs(ctx, snapshotHomeQuery)
 	if err != nil {
 		return mterrors.Wrap(err, "failed to read the home tablegroup")
@@ -291,10 +295,10 @@ func checkImportMovesHome(ctx context.Context, tx executor.InternalTx) error {
 	if err := executor.ScanRow(result.Rows[0], &home); err != nil {
 		return mterrors.Wrap(err, "failed to read the home tablegroup")
 	}
-	if home != 0 {
+	if home != 0 && home != sourceID {
 		return mterrors.WithCode(mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
-			fmt.Sprintf("the %s tablegroup is not the database's home tablegroup", constants.DefaultTableGroup),
-			"An import moves the home from the default tablegroup to its source."),
+			"another tablegroup is the database's home tablegroup",
+			"A cancelled import leaves its foreign tablegroup the home. Import from that tablegroup, or drop it first."),
 			mtrpcpb.Code_FAILED_PRECONDITION)
 	}
 
@@ -495,7 +499,7 @@ func createImportOperation(ctx context.Context, tx executor.InternalTx, next int
 	if err != nil {
 		return catalogNoSnapshotChange, err
 	}
-	if err := checkImportMovesHome(ctx, tx); err != nil {
+	if err := checkImportMovesHome(ctx, tx, src.tablegroupID); err != nil {
 		return catalogNoSnapshotChange, err
 	}
 	members, err := readImportSourceTables(ctx, tx, src)
@@ -572,9 +576,9 @@ func checkImportTableGroupsUnused(ctx context.Context, tx executor.InternalTx, s
 //
 // CancelImport cancels the import operation operationID, in one catalog
 // write: it deletes the operation's fences, moves it to failed with reason as
-// its last error, makes the default tablegroup the home again, and runs write
-// in the same transaction (the migrator's removal of its own record of the
-// import).
+// its last error, and runs write in the same transaction (the migrator's
+// removal of its own record of the import). The source stays the home, so the
+// application keeps using it.
 //
 // Cancelling an import already failed changes nothing in the catalog and
 // still runs write, so a retry of a cancellation whose caller failed after
@@ -630,16 +634,13 @@ func cancelImportOperation(ctx context.Context, tx executor.InternalTx, operatio
 	}
 
 	// A finished operation holds no fence, and is not in a snapshot, so the
-	// write is a routing change at least.
+	// write is a routing change. The home does not move, so no cached plan is
+	// stale.
 	if err := deleteOperationFences(ctx, tx, operationID); err != nil {
 		return catalogNoSnapshotChange, err
 	}
 	if _, err := tx.QueryArgs(ctx, failImportOperationSQL, operationID, opStateFailed, reason); err != nil {
 		return catalogNoSnapshotChange, mterrors.Wrap(err, "failed to finish import operation")
 	}
-	moved, err := setHomeTableGroupTx(ctx, tx, 0)
-	if err != nil {
-		return catalogNoSnapshotChange, err
-	}
-	return max(catalogRoutingChange, moved), nil
+	return catalogRoutingChange, nil
 }

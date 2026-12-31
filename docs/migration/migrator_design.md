@@ -397,8 +397,7 @@ complete, caught-up copy. An admission fence on the default tablegroup, the targ
   database's home tablegroup. So clients cannot change the target while a migration is staged against it, and the
   gateway sends their statements to the source.
 - **EXPORT: not fenced.** The switch to EXPORT must lift the fence once the drain barrier holds. An import does not
-  switch yet, so nothing lifts it but `DROP MIGRATION … FORCE`, in the catalog write that makes `default` the home
-  again.
+  switch yet, so nothing lifts it but `DROP MIGRATION … FORCE`, which leaves the source the home.
 
 **What a fence does.** The pooler keeps serving: the fence refuses application statements on the primary with `MTF02`
 and lets through what an import needs, such as a login's credential lookup. Replication and the migrator's own
@@ -456,7 +455,7 @@ import's operation (`ImportCatalog` in `ports.go`, served by the manager): the t
 `DROP MIGRATION … FORCE` tears the replication link down first, then deletes the row in the catalog write that moves
 the operation to `failed`; if the pooler fails between the two, the row stays and the drop can be run again. The
 write that creates the import also makes its source the database's home tablegroup, so the gateway serves the source
-while the import runs, and the write that cancels it makes `default` the home again. Switching an import (`PHASE EXPORT`) is not implemented yet;
+while the import runs, and cancelling it leaves the source the home. Switching an import (`PHASE EXPORT`) is not implemented yet;
 until it is, `PHASE EXPORT` and a drop without `FORCE` are refused for an import.
 
 ### SetMigrationDirection
@@ -686,7 +685,7 @@ sequenceDiagram
         MIG->>TGT: DROP SUBSCRIPTION or PUBLICATION IF EXISTS
         MIG->>SRC: DROP IF EXISTS (source best-effort)
     end
-    MGR->>TGT: one catalog transaction: operation failed, fence deleted,<br/>default the home again, DELETE multigres.migration row
+    MGR->>TGT: one catalog transaction: operation failed, fence deleted,<br/>source stays the home, DELETE multigres.migration row
     MGR->>POOL: read the fences again
     Note over POOL: not fenced (standalone)
 ```
