@@ -212,6 +212,14 @@ func (c *catalogStore) forget() {
 // commit: only then can a read see something new, so only then is the WAL
 // position taken and its durability checked. unconfirmed is the backend of a commit
 // that did not report its outcome, 0 when the commit did.
+//
+// The end of a write with an unconfirmed commit is recorded by a goroutine of
+// the store's own, and the writer returns its commit error at once. The wait
+// for that backend (awaitCommitRecorded) lasts as long as PostgreSQL cannot be
+// asked, and a writer may hold what is needed to bring PostgreSQL back: the
+// catalog schema write of a bootstrap holds the action lock. Until the
+// goroutine is done the write counts as running, which holds the catalog
+// reads.
 func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed bool, unconfirmed uint32)) {
 	if !c.tracksDurability() {
 		return func(context.Context, bool, uint32) {}
@@ -221,34 +229,44 @@ func (c *catalogStore) beginWrite() (end func(ctx context.Context, committed boo
 	generation := c.generation
 	c.mu.Unlock()
 	return func(ctx context.Context, committed bool, unconfirmed uint32) {
-		var lsn pgutil.LSN
-		if committed {
-			// The write's own context may be the reason it ended.
-			ctx = context.WithoutCancel(ctx)
-			if unconfirmed != 0 {
+		if committed && unconfirmed != 0 {
+			go func() {
+				ctx := telemetry.WithTask(c.pm.shutdownCtx, "catalog-unconfirmed-commit")
 				c.awaitCommitRecorded(ctx, unconfirmed)
-			}
-			c.positionMu.Lock()
-			defer c.positionMu.Unlock()
-			// A position that cannot be read leaves written unknown.
-			lsn, _ = c.position(ctx)
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.writing--
-		c.wakeLocked()
-		if !committed {
+				c.endWrite(ctx, generation, true)
+			}()
 			return
 		}
-		// A position read for a write of an earlier generation is not this
-		// generation's to keep. Its commit may still have landed, so written
-		// goes back to unknown, and the next read takes it.
-		if generation != c.generation {
-			lsn = 0
-		}
-		c.setWrittenLocked(lsn)
-		c.startPollLocked()
+		// The write's own context may be the reason it ended.
+		c.endWrite(context.WithoutCancel(ctx), generation, committed)
 	}
+}
+
+// endWrite records the end of a write that began in generation. Nothing of
+// the write can land in the WAL after it is called.
+func (c *catalogStore) endWrite(ctx context.Context, generation catalogGeneration, committed bool) {
+	var lsn pgutil.LSN
+	if committed {
+		c.positionMu.Lock()
+		defer c.positionMu.Unlock()
+		// A position that cannot be read leaves written unknown.
+		lsn, _ = c.position(ctx)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writing--
+	c.wakeLocked()
+	if !committed {
+		return
+	}
+	// A position read for a write of an earlier generation is not this
+	// generation's to keep. Its commit may still have landed, so written
+	// goes back to unknown, and the next read takes it.
+	if generation != c.generation {
+		lsn = 0
+	}
+	c.setWrittenLocked(lsn)
+	c.startPollLocked()
 }
 
 // catalogCommitCheckInterval is how often awaitCommitRecorded looks at the
@@ -279,10 +297,12 @@ WHERE pid = $1 AND state <> 'idle' AND wait_event IS DISTINCT FROM 'SyncRep'
 // idle outside a transaction, or waiting for the standbys. While it waits the
 // write counts as running, which holds the catalog reads.
 //
-// It keeps trying while PostgreSQL cannot be asked (after a crash the backend
-// is gone, which the first answer shows), and gives up only when the pooler
-// shuts down. The wait has no other bound: until that backend is past its
-// commit record, no position this pooler can read covers the commit.
+// It keeps trying while PostgreSQL cannot be asked (after a crash or a restart
+// the backend is gone, which the first answer shows), and gives up only when
+// the pooler shuts down. The wait has no other bound: until that backend is
+// past its commit record, no position this pooler can read covers the commit.
+// It runs on the store's own goroutine, so it holds the catalog reads and
+// nothing else (see beginWrite).
 func (c *catalogStore) awaitCommitRecorded(ctx context.Context, pid uint32) {
 	started := ""
 	for {

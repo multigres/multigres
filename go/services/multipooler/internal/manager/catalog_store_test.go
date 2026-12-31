@@ -101,6 +101,16 @@ func (st *catalogStoreTest) write(t *testing.T, lsn string) {
 	end(t.Context(), true, 0)
 }
 
+// requireWritten waits for the store to hold lsn as its last write position.
+func (st *catalogStoreTest) requireWritten(t *testing.T, lsn string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		st.store.mu.Lock()
+		defer st.store.mu.Unlock()
+		return st.store.writing == 0 && st.store.written.String() == lsn
+	}, 5*time.Second, time.Millisecond)
+}
+
 // requireDurable requires that a read begun in generation is found durable.
 func (st *catalogStoreTest) requireDurable(t *testing.T, ctx context.Context, generation catalogGeneration, msgAndArgs ...any) {
 	t.Helper()
@@ -314,12 +324,51 @@ func TestCatalogStore_WaitsForAnUnconfirmedCommitToBeRecorded(t *testing.T) {
 	st.set("0/150", "0/100") // the position before the commit record
 	end(t.Context(), true, 4242)
 
-	st.store.mu.Lock()
-	written := st.store.written.String()
-	st.store.mu.Unlock()
-	assert.Equal(t, "0/200", written)
+	st.requireWritten(t, "0/200")
 	require.Len(t, looks, 1)
 	assert.Equal(t, []any{int64(4242), started}, looks[0])
+}
+
+// A writer whose commit did not report its outcome is not kept waiting for
+// its backend: it may hold what is needed to bring PostgreSQL back, as the
+// catalog schema write of a bootstrap holds the action lock. While PostgreSQL
+// cannot be asked the write still counts as running, which holds the reads.
+func TestCatalogStore_UnconfirmedCommitDoesNotHoldItsWriter(t *testing.T) {
+	st := newCatalogStoreTest(t)
+	st.set("0/100", "0/100")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
+	st.idle(t)
+
+	// PostgreSQL is down for the first looks at the backend. Once it is back,
+	// the backend is gone and the WAL ends at 0/200.
+	for range 3 {
+		st.env.qs.AddQueryPatternOnceWithError("FROM pg_stat_activity", errors.New("postgres is not reachable"))
+	}
+	st.env.qs.AddQueryPatternWithCallback("FROM pg_stat_activity", mock.MakeQueryResult(nil, nil), func(string) {
+		st.set("0/200", "0/100")
+	})
+
+	end := st.store.beginWrite()
+	ended := make(chan struct{})
+	go func() {
+		end(t.Context(), true, 4242)
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer waited for its backend")
+	}
+	st.store.mu.Lock()
+	writing := st.store.writing
+	st.store.mu.Unlock()
+	assert.Equal(t, 1, writing, "the write counts as running until its backend is accounted for")
+	st.readFails(t)
+
+	st.requireWritten(t, "0/200")
+	st.readFails(t)
+	st.set("0/200", "0/200")
+	st.requireDurable(t, t.Context(), st.store.beginRead())
 }
 
 // A read that began in one generation is not answered in the next, even when
