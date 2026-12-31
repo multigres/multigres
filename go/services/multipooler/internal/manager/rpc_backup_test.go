@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -36,6 +37,7 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
 	"github.com/multigres/multigres/go/test/utils"
+	"github.com/multigres/multigres/go/tools/executil"
 	"github.com/multigres/multigres/go/tools/timer"
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -1256,6 +1258,87 @@ func TestBackup_LeaseAcquisitionFailure_DoesNotInvokeCallback(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to acquire backup lease")
 	assert.True(t, errors.Is(err, context.DeadlineExceeded),
 		"expected the lease-acquisition timeout to surface as context.DeadlineExceeded, got: %v", err)
+}
+
+// newBackupManagerWithRun returns a replica manager ready to back up, whose
+// long-running pgbackrest commands go to run instead of a real process.
+func newBackupManagerWithRun(t *testing.T, run backupengine.RunFunc) (*MultipoolerManager, map[string]string) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	// "info" does not go through run, so it still needs a binary.
+	mockScript := `#!/bin/bash
+echo '[{"backup":[{"label":"20250104-100000F","annotation":{"job_id":"test-job-id"}}]}]'
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "pgbackrest"), []byte(mockScript), 0o755))
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	poolerDir := filepath.Join(tmpDir, "pooler")
+	require.NoError(t, os.MkdirAll(poolerDir, 0o755))
+	configPath := setupMockPgBackRestConfig(t, poolerDir)
+	pm := createTestManagerWithBackupLocation(t, poolerDir, "", "", clustermetadatapb.PoolerType_REPLICA, tmpDir)
+	backupConfig, err := backup.NewConfig(utils.FilesystemBackupLocation(tmpDir))
+	require.NoError(t, err)
+	pm.backup = backupengine.NewEngine(pm.logger, run, pm.record, backupengine.Settings{PgDataDir: poolerDir})
+	pm.backup.SetBackupConfig(backupConfig)
+	pm.backup.SetConfigPath(configPath)
+	setBackupPrimary(t, pm, "primary-pooler", "primary.local", 5432)
+	return pm, map[string]string{"pg2_path": filepath.Join(poolerDir, "pg_data")}
+}
+
+// TestBackup_OutlivesCaller verifies that a backup already running completes
+// when the caller's RPC context is cancelled, as when multiadmin restarts.
+func TestBackup_OutlivesCaller(t *testing.T) {
+	ctx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+
+	pm, overrides := newBackupManagerWithRun(t, func(ctx context.Context, _ *executil.Cmd, operation string) ([]byte, error) {
+		if operation == "pgbackrest backup" {
+			disconnect()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		return nil, ctx.Err()
+	})
+
+	backupID, err := pm.Backup(ctx, false, "full", "test-job-id", overrides)
+	require.NoError(t, err)
+	assert.Equal(t, "20250104-100000F", backupID)
+	require.Error(t, ctx.Err(), "the caller must have been gone while the backup ran")
+}
+
+// TestBackup_LeaseLossStopsBackupAfterCallerLeft verifies that a backup whose
+// caller is gone is still aborted when another pooler takes its lease.
+func TestBackup_LeaseLossStopsBackupAfterCallerLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, disconnect := context.WithCancel(t.Context())
+		defer disconnect()
+
+		var pm *MultipoolerManager
+		var overrides map[string]string
+		var cause error
+		pm, overrides = newBackupManagerWithRun(t, func(ctx context.Context, _ *executil.Cmd, _ string) ([]byte, error) {
+			disconnect()
+			if err := pm.topoClient.RevokeBackup(context.WithoutCancel(ctx), pm.shardRef()); err != nil {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				cause = context.Cause(ctx)
+			case <-time.After(2 * topoclient.BackupLeaseCheckInterval):
+			}
+			return nil, errors.New("pgbackrest stopped")
+		})
+		defer pm.topoClient.Close()
+
+		_, err := pm.Backup(ctx, false, "full", "test-job-id", overrides)
+		require.Error(t, err)
+		assert.ErrorIs(t, cause, topoclient.ErrLeaseLost)
+	})
 }
 
 // TestBackup_StaticLeaderTakesNoLease shows that a static leader backs up
