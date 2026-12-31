@@ -309,12 +309,40 @@ func (p *UserPool) GetRegularConnWithSettings(ctx context.Context, settings *con
 	return acquire(p, func() (regular.PooledConn, error) { return p.regularPool.GetWithSettings(ctx, settings) })
 }
 
+// reservedUse pairs a reserved connection with the done function that ends
+// the caller's use of it, so that the two travel as one value through the
+// generic acquire and withReopenRetry helpers.
+type reservedUse struct {
+	conn *reserved.Conn
+	done func()
+}
+
+// unpack returns the pair. done is never nil: a zero reservedUse, which is
+// what the helpers return alongside an error, yields one that does nothing.
+func (u reservedUse) unpack() (*reserved.Conn, func()) {
+	if u.done == nil {
+		return u.conn, noopDone
+	}
+	return u.conn, u.done
+}
+
+// noopDone is the done function returned when there is no reserved connection
+// whose use it could end. It lets a caller defer done before it has looked at
+// the error.
+func noopDone() {}
+
 // NewReservedConn creates a new reserved connection for transactions or portal operations.
 // The connection is already authenticated as the pool's user. Optional
 // ReservedConnOption values configure validate-with-retry behavior. The
-// connection is returned in use (see reserved.Pool.NewConn).
-func (p *UserPool) NewReservedConn(ctx context.Context, settings *connstate.Settings, opts ...reserved.ReservedConnOption) (*reserved.Conn, error) {
-	return acquire(p, func() (*reserved.Conn, error) { return p.reservedPool.NewConn(ctx, settings, opts...) })
+// connection is returned in use, with the done function that ends that use
+// (see reserved.Pool.NewConn). done is never nil.
+func (p *UserPool) NewReservedConn(ctx context.Context, settings *connstate.Settings, opts ...reserved.ReservedConnOption) (conn *reserved.Conn, done func(), err error) {
+	use, err := acquire(p, func() (reservedUse, error) {
+		conn, done, err := p.reservedPool.NewConn(ctx, settings, opts...)
+		return reservedUse{conn: conn, done: done}, err
+	})
+	conn, done = use.unpack()
+	return conn, done, err
 }
 
 // NewLogicalReplicationConn returns a Postgres connection opened with
@@ -328,9 +356,10 @@ func (p *UserPool) NewLogicalReplicationConn(ctx context.Context) (*reserved.Con
 }
 
 // GetReservedConn retrieves an existing reserved connection by ID and marks it
-// in use until the caller calls EndUse on it (see reserved.Pool.Get).
-// Returns nil, false if the connection is not found or has timed out.
-func (p *UserPool) GetReservedConn(connID int64) (*reserved.Conn, bool) {
+// in use until the caller calls the returned done function (see
+// reserved.Pool.Get). Returns nil, false if the connection is not found or has
+// timed out. done is never nil.
+func (p *UserPool) GetReservedConn(connID int64) (conn *reserved.Conn, done func(), ok bool) {
 	p.touchActivity()
 	return p.reservedPool.Get(connID)
 }

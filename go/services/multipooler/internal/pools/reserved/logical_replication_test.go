@@ -118,7 +118,7 @@ func TestNewLogicalReplicationConnMarksBackendTaintedAtAcquire(t *testing.T) {
 	conn.Release(ReleaseCommit, nil)
 	assert.Equal(t, pgserver.ReplicationOff, server.LastReplicationMode())
 
-	plain, err := pool.NewConn(context.Background(), nil)
+	plain, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	plain.Release(ReleaseCommit, nil)
 }
@@ -317,7 +317,7 @@ func TestPoolStatsLogicalReplicationActive(t *testing.T) {
 	require.NoError(t, err)
 	c2, err := pool.NewLogicalReplicationConn(context.Background())
 	require.NoError(t, err)
-	plain, err := pool.NewConn(context.Background(), nil)
+	plain, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	s := pool.Stats()
@@ -370,7 +370,7 @@ func TestServingDrainPreservesLogicalReplicationTunnel(t *testing.T) {
 	defer pool.Close()
 
 	// A normal reserved connection IS tracked by the serving-drain counter.
-	normal, err := pool.NewConn(context.Background(), nil)
+	normal, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	// A logical-replication tunnel is NOT tracked (read-only walsender).
 	tunnel, err := pool.NewLogicalReplicationConn(context.Background())
@@ -391,7 +391,7 @@ func TestServingDrainPreservesLogicalReplicationTunnel(t *testing.T) {
 	assert.Equal(t, 2, stats.Active, "an unconfirmed kill keeps the normal conn reserved; the tunnel survives")
 	assert.Equal(t, 1, stats.LogicalReplicationActive)
 	assert.Zero(t, releaseCalls.Load(), "an unconfirmed kill releases nothing, so the drain still counts it")
-	_, ok := pool.Get(normal.ConnID())
+	_, _, ok := pool.Get(normal.ConnID())
 	assert.True(t, ok)
 
 	// The counter stays balanced: OnRelease fires for the normal conn only.

@@ -97,7 +97,9 @@ func (s *QueryPoolerServer) ServeReplication(
 	metrics := s.ReplicationMetrics().NewStream(user)
 
 	// Open the dedicated replication=database backend, authenticating as the
-	// requesting role via SCRAM passthrough keys.
+	// requesting role via SCRAM passthrough keys. Unlike NewReservedConn, this
+	// returns no done function: the tunnel streams on the connection until the
+	// deferred Release below, so it is in use for its whole life.
 	setupStart := time.Now()
 	conn, err := pm.NewLogicalReplicationConn(ctx, user,
 		init.GetUserAuth().GetClientKey(), init.GetUserAuth().GetServerKey())

@@ -106,7 +106,7 @@ func TestPortalStreamExecute_ExistingReservationRecordsQueryMetrics(t *testing.T
 
 	pool := newReservedTestPool(t, server)
 	defer pool.Close()
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	e, reader := newMetricsExecutor(t, &stubPoolManager{reservedConn: rconn, reservedConnOK: true})
@@ -135,7 +135,7 @@ func TestPortalStreamExecute_ExistingReservationRecordsErrorMetrics(t *testing.T
 
 	pool := newReservedTestPool(t, server)
 	defer pool.Close()
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	e, reader := newMetricsExecutor(t, &stubPoolManager{reservedConn: rconn, reservedConnOK: true})

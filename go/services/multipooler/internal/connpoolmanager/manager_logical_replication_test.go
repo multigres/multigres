@@ -91,9 +91,9 @@ func TestManager_LogicalReplicationSharesReservedCap(t *testing.T) {
 	require.NoError(t, pool.SetCapacity(ctx, 4, 2))
 
 	// Fill the reserved cap with transactional reserved conns.
-	r1, err := mgr.NewReservedConn(ctx, nil, user, nil, nil)
+	r1, _, err := mgr.NewReservedConn(ctx, nil, user, nil, nil)
 	require.NoError(t, err)
-	r2, err := mgr.NewReservedConn(ctx, nil, user, nil, nil)
+	r2, _, err := mgr.NewReservedConn(ctx, nil, user, nil, nil)
 	require.NoError(t, err)
 
 	// Sanity-check that the rebalancer hasn't moved the reserved cap out

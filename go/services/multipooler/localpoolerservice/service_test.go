@@ -350,9 +350,9 @@ type stalledPoolManager struct {
 
 func (stalledPoolManager) PgUser() string { return "postgres" }
 
-func (stalledPoolManager) NewReservedConn(ctx context.Context, _ map[string]string, _ string, _, _ []byte, _ ...reserved.ReservedConnOption) (*reserved.Conn, error) {
+func (stalledPoolManager) NewReservedConn(ctx context.Context, _ map[string]string, _ string, _, _ []byte, _ ...reserved.ReservedConnOption) (*reserved.Conn, func(), error) {
 	<-ctx.Done()
-	return nil, ctx.Err()
+	return nil, func() {}, ctx.Err()
 }
 
 // TestServer_NotificationStreamCallerCancelWhileLoopBlocked checks that a

@@ -73,7 +73,7 @@ func TestPool_NewConn(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a new reserved connection.
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 
@@ -98,13 +98,13 @@ func TestPool_StatsActiveByReason(t *testing.T) {
 	ctx := context.Background()
 
 	// c1 holds two reasons at once (overlapping breakdown).
-	c1, err := pool.NewConn(ctx, nil)
+	c1, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	c1.AddReservationReason(protoutil.ReasonTransaction)
 	c1.AddReservationReason(protoutil.ReasonUnsafeConnection)
 
 	// c2 holds only the unsafe reason.
-	c2, err := pool.NewConn(ctx, nil)
+	c2, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	c2.AddReservationReason(protoutil.ReasonUnsafeConnection)
 
@@ -135,7 +135,7 @@ func TestPool_ReleaseCleanupRunsOnCleanRelease(t *testing.T) {
 
 	ctx := context.Background()
 	called := false
-	conn, err := pool.NewConn(ctx, nil, WithReleaseCleanup(func(conn *regular.Conn) bool {
+	conn, _, err := pool.NewConn(ctx, nil, WithReleaseCleanup(func(conn *regular.Conn) bool {
 		called = true
 		return true
 	}))
@@ -145,7 +145,7 @@ func TestPool_ReleaseCleanupRunsOnCleanRelease(t *testing.T) {
 	assert.True(t, called)
 
 	called = false
-	conn, err = pool.NewConn(ctx, nil, WithReleaseCleanup(func(conn *regular.Conn) bool {
+	conn, _, err = pool.NewConn(ctx, nil, WithReleaseCleanup(func(conn *regular.Conn) bool {
 		called = true
 		return true
 	}))
@@ -165,17 +165,17 @@ func TestPool_Get(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a connection.
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
 	// Get by ID should work.
-	retrieved, ok := pool.Get(connID)
+	retrieved, _, ok := pool.Get(connID)
 	require.True(t, ok)
 	assert.Equal(t, connID, retrieved.ConnID())
 
 	// Get with invalid ID should fail.
-	_, ok = pool.Get(999999)
+	_, _, ok = pool.Get(999999)
 	assert.False(t, ok)
 
 	conn.Release(ReleaseCommit, nil)
@@ -191,10 +191,10 @@ func TestPool_Close(t *testing.T) {
 	ctx := context.Background()
 
 	// Create connections.
-	conn1, err := pool.NewConn(ctx, nil)
+	conn1, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
-	conn2, err := pool.NewConn(ctx, nil)
+	conn2, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	// Close the pool.
@@ -225,7 +225,7 @@ func TestPool_Stats(t *testing.T) {
 	assert.Equal(t, int64(0), stats.ReserveCount)
 
 	// Create a connection.
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	stats = pool.Stats()
@@ -256,7 +256,7 @@ func TestConn_Transaction(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("begin and commit", func(t *testing.T) {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		defer conn.Release(ReleaseCommit, nil)
 
@@ -275,7 +275,7 @@ func TestConn_Transaction(t *testing.T) {
 	})
 
 	t.Run("begin and rollback", func(t *testing.T) {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		defer conn.Release(ReleaseRollback, nil)
 
@@ -289,7 +289,7 @@ func TestConn_Transaction(t *testing.T) {
 	})
 
 	t.Run("double begin should fail", func(t *testing.T) {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		defer conn.Release(ReleaseRollback, nil)
 
@@ -302,7 +302,7 @@ func TestConn_Transaction(t *testing.T) {
 	})
 
 	t.Run("commit without begin should fail", func(t *testing.T) {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		defer conn.Release(ReleaseCommit, nil)
 
@@ -330,7 +330,7 @@ func TestConn_CommitResultIncludesNotices(t *testing.T) {
 	defer pool.Close()
 
 	ctx := context.Background()
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	defer conn.Release(ReleaseCommit, nil)
 
@@ -396,7 +396,7 @@ func TestConn_CommitResult_ContextCancelDoesNotAssumeCleanRollback(t *testing.T)
 	defer close(release)
 
 	ctx := context.Background()
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, conn.Begin(ctx))
@@ -443,7 +443,7 @@ func TestConn_RollbackResult_CleanFailureClearsTransactionReason(t *testing.T) {
 	defer pool.Close()
 
 	ctx := context.Background()
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, conn.Begin(ctx))
@@ -468,7 +468,7 @@ func TestConn_PortalReservation(t *testing.T) {
 
 	ctx := context.Background()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	defer conn.Release(ReleasePortalComplete, nil)
 
@@ -542,7 +542,7 @@ func TestTempTableStateClosesConnectionOnRelease(t *testing.T) {
 	// A clean release of a temp-tainted connection must close the backend but
 	// keep the caller's reason for metrics — the taint must not masquerade as
 	// an error release.
-	rc, err := pool.NewConn(context.Background(), nil)
+	rc, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	rc.AddReservationReason(protoutil.ReasonTempTable)
 	rc.MarkTempTainted()
@@ -553,7 +553,7 @@ func TestTempTableStateClosesConnectionOnRelease(t *testing.T) {
 
 	// An untainted temp-reason connection (statement never succeeded) is
 	// recycled normally on a clean release.
-	rc, err = pool.NewConn(context.Background(), nil)
+	rc, _, err = pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	rc.AddReservationReason(protoutil.ReasonTempTable)
 	rc.RemoveReservationReason(protoutil.ReasonTempTable)
@@ -574,7 +574,7 @@ func TestConn_MultipleReasons(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("transaction and portal concurrent reservation", func(t *testing.T) {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		defer conn.Release(ReleaseError, nil) // Safety net
 
@@ -605,7 +605,7 @@ func TestConn_MultipleReasons(t *testing.T) {
 	})
 
 	t.Run("remove reservation reason directly", func(t *testing.T) {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		defer conn.Release(ReleaseError, nil) // Safety net
 
@@ -645,7 +645,7 @@ func TestConn_Timeout(t *testing.T) {
 
 	ctx := context.Background()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	// Initially not timed out.
@@ -679,7 +679,7 @@ func TestConn_ResetExpiryTime(t *testing.T) {
 
 	ctx := context.Background()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	defer conn.Release(ReleaseCommit, nil)
 
@@ -707,7 +707,7 @@ func TestConn_Release(t *testing.T) {
 
 	ctx := context.Background()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
@@ -719,7 +719,7 @@ func TestConn_Release(t *testing.T) {
 	assert.True(t, conn.IsReleased())
 
 	// Should no longer be in active map.
-	_, ok := pool.Get(connID)
+	_, _, ok := pool.Get(connID)
 	assert.False(t, ok)
 
 	// Double release should be no-op.
@@ -737,11 +737,11 @@ func TestPool_ForEachActive(t *testing.T) {
 	ctx := context.Background()
 
 	// Create multiple connections.
-	conn1, err := pool.NewConn(ctx, nil)
+	conn1, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	defer conn1.Release(ReleaseCommit, nil)
 
-	conn2, err := pool.NewConn(ctx, nil)
+	conn2, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	defer conn2.Release(ReleaseCommit, nil)
 
@@ -798,7 +798,7 @@ func TestPool_TimestampBasedConnectionIDs(t *testing.T) {
 	var prevID int64
 
 	for i := range numConns {
-		conn, err := pool.NewConn(ctx, nil)
+		conn, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err)
 		conns[i] = conn
 
@@ -834,7 +834,7 @@ func TestConn_ReleaseError(t *testing.T) {
 
 	ctx := context.Background()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
@@ -849,7 +849,7 @@ func TestConn_ReleaseError(t *testing.T) {
 	assert.True(t, conn.IsReleased())
 
 	// Should no longer be in active map.
-	_, ok := pool.Get(connID)
+	_, _, ok := pool.Get(connID)
 	assert.False(t, ok)
 
 	// Release count should be incremented.
@@ -871,7 +871,7 @@ func TestConn_ReleaseError_DoubleRelease(t *testing.T) {
 
 	ctx := context.Background()
 
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	// Release with error.
@@ -898,7 +898,7 @@ func TestConn_ReleaseError_TaintsConnection(t *testing.T) {
 	ctx := context.Background()
 
 	// Create and release a connection with error (taints it).
-	conn1, err := pool.NewConn(ctx, nil)
+	conn1, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	conn1.Release(ReleaseError, nil)
 
@@ -910,7 +910,7 @@ func TestConn_ReleaseError_TaintsConnection(t *testing.T) {
 	// would have been leaked and only 3 connections would be available.
 	conns := make([]*Conn, 4)
 	for i := range conns {
-		c, err := pool.NewConn(ctx, nil)
+		c, _, err := pool.NewConn(ctx, nil)
 		require.NoError(t, err, "should be able to acquire connection %d of 4", i+1)
 		conns[i] = c
 	}
@@ -945,7 +945,7 @@ func TestPool_NewConn_ValidateRetriesOnConnectionError(t *testing.T) {
 		return nil
 	}
 
-	conn, err := pool.NewConn(ctx, nil, WithValidate(validate))
+	conn, _, err := pool.NewConn(ctx, nil, WithValidate(validate))
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 	defer conn.Release(ReleaseCommit, nil)
@@ -987,7 +987,7 @@ func TestPool_NewConn_ValidateNonConnectionErrorPropagates(t *testing.T) {
 		return sentinel
 	}
 
-	conn, err := pool.NewConn(ctx, nil, WithValidate(validate))
+	conn, _, err := pool.NewConn(ctx, nil, WithValidate(validate))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, sentinel, "non-connection errors must propagate unchanged")
 	assert.Nil(t, conn)
@@ -1022,7 +1022,7 @@ func TestPool_NewConn_ValidateExhaustsRetries(t *testing.T) {
 		return connErrFATAL()
 	}
 
-	conn, err := pool.NewConn(ctx, nil, WithValidate(validate))
+	conn, _, err := pool.NewConn(ctx, nil, WithValidate(validate))
 	require.Error(t, err)
 	assert.Nil(t, conn)
 	assert.Equal(t, constants.MaxConnPoolRetryAttempts, calls, "validate should be invoked exactly constants.MaxConnPoolRetryAttempts times")
@@ -1047,13 +1047,13 @@ func TestPool_NewConn_NilValidateUnchanged(t *testing.T) {
 	ctx := context.Background()
 
 	// Passing no options is the canonical "no validate" call.
-	conn, err := pool.NewConn(ctx, nil)
+	conn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 	defer conn.Release(ReleaseCommit, nil)
 
 	// Passing WithValidate(nil) should also behave like no validate at all.
-	conn2, err := pool.NewConn(ctx, nil, WithValidate(nil))
+	conn2, _, err := pool.NewConn(ctx, nil, WithValidate(nil))
 	require.NoError(t, err)
 	require.NotNil(t, conn2)
 	defer conn2.Release(ReleaseCommit, nil)
@@ -1079,7 +1079,7 @@ func TestPool_NewConnAfterPoolRecreation(t *testing.T) {
 	const numConns = 5
 	var maxPool1ID int64
 	for range numConns {
-		conn, err := pool1.NewConn(ctx, nil)
+		conn, _, err := pool1.NewConn(ctx, nil)
 		require.NoError(t, err)
 		if conn.ConnID() > maxPool1ID {
 			maxPool1ID = conn.ConnID()
@@ -1097,7 +1097,7 @@ func TestPool_NewConnAfterPoolRecreation(t *testing.T) {
 	defer pool2.Close()
 
 	for range numConns {
-		conn, err := pool2.NewConn(ctx, nil)
+		conn, _, err := pool2.NewConn(ctx, nil)
 		require.NoError(t, err)
 		// New pool's IDs should all be greater than the max from the old pool
 		// because they're based on a later timestamp.
@@ -1120,7 +1120,7 @@ func TestPool_CleanReleaseWithoutSettingsCacheTaints(t *testing.T) {
 
 	cacheless := newTestPool(t, server)
 	defer cacheless.Close()
-	conn, err := cacheless.NewConn(ctx, nil)
+	conn, _, err := cacheless.NewConn(ctx, nil)
 	require.NoError(t, err)
 	underlying := conn.Conn()
 	conn.Release(ReleaseCommit, map[string]string{"work_mem": "64MB"})
@@ -1136,7 +1136,7 @@ func TestPool_CleanReleaseWithoutSettingsCacheTaints(t *testing.T) {
 		},
 	})
 	defer cached.Close()
-	conn, err = cached.NewConn(ctx, nil)
+	conn, _, err = cached.NewConn(ctx, nil)
 	require.NoError(t, err)
 	underlying = conn.Conn()
 	conn.Release(ReleaseCommit, map[string]string{"work_mem": "64MB"})
@@ -1150,7 +1150,7 @@ func TestPool_NewConnAfterCloseReturnsErrPoolClosed(t *testing.T) {
 	pool := newTestPool(t, server)
 	pool.Close()
 
-	_, err := pool.NewConn(context.Background(), nil)
+	_, _, err := pool.NewConn(context.Background(), nil)
 	require.ErrorIs(t, err, connpool.ErrPoolClosed, "must be retryable by the manager's closed-pool path")
 }
 
@@ -1170,9 +1170,9 @@ func TestPool_CloseReleasesTheReservationsItDrops(t *testing.T) {
 			ConnPoolConfig: &connpool.Config{Capacity: 4, MaxIdleCount: 4},
 		},
 	})
-	rc, err := pool.NewConn(context.Background(), nil)
+	rc, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
-	_, err = pool.NewConn(context.Background(), nil)
+	_, _, err = pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, reserves.Load())
 

@@ -192,20 +192,26 @@ func (p *Pool) idleKiller(interval time.Duration) {
 // The connection is assigned a unique ID for client-side tracking.
 // The connection is already authenticated as the pool's configured user.
 //
-// The connection is returned in use, as from Get: the caller must call EndUse
-// on it when the operation it was created for has finished, or the idle killer
-// will never reap it (see Conn.EndUse).
+// The connection is returned in use, as from Get, together with the done
+// function that ends that use: the caller must call done when the operation the
+// connection was created for has finished, or the idle killer will never reap
+// it (see Get). A caller that keeps the connection to itself for the whole
+// reservation (it holds the pointer and never has it looked up by ID) discards
+// done and goes straight to Release: the connection then stays in use for its
+// whole life.
+//
+// done is never nil: when NewConn fails it does nothing.
 //
 // If WithValidate is supplied, the callback runs against the freshly
 // acquired *regular.Conn before the reserved connection is registered.
 // On a connection error from validate (e.g. the pool handed back a socket
 // that PostgreSQL has silently closed), the underlying connection is
 // tainted and a replacement is fetched, up to constants.MaxConnPoolRetryAttempts total.
-func (p *Pool) NewConn(ctx context.Context, settings *connstate.Settings, opts ...ReservedConnOption) (*Conn, error) {
+func (p *Pool) NewConn(ctx context.Context, settings *connstate.Settings, opts ...ReservedConnOption) (conn *Conn, done func(), err error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil, fmt.Errorf("reserved pool: %w", connpool.ErrPoolClosed)
+		return nil, noopDone, fmt.Errorf("reserved pool: %w", connpool.ErrPoolClosed)
 	}
 	p.mu.Unlock()
 
@@ -216,7 +222,7 @@ func (p *Pool) NewConn(ctx context.Context, settings *connstate.Settings, opts .
 
 	pooled, err := p.acquireValidated(ctx, settings, o.validate)
 	if err != nil {
-		return nil, err
+		return nil, noopDone, err
 	}
 
 	// Generate unique ID. Since lastID is initialized with Unix nanoseconds,
@@ -246,7 +252,7 @@ func (p *Pool) NewConn(ctx context.Context, settings *connstate.Settings, opts .
 		"conn_id", connID,
 		"process_id", rc.ProcessID())
 
-	return rc, nil
+	return rc, p.doneFunc(rc), nil
 }
 
 // acquireValidated borrows a regular connection from the underlying pool
@@ -322,13 +328,23 @@ func (p *Pool) acquireValidated(
 	return nil, fmt.Errorf("reserved connection validate failed after %d attempts: %w", constants.MaxConnPoolRetryAttempts, lastErr)
 }
 
-// Get retrieves a reserved connection by ID and marks it in use. The caller
-// must call EndUse on the connection when its operation has finished. While a
-// connection is in use the idle killer leaves it alone, however long the
-// operation runs; EndUse starts the inactivity timeout afresh.
+// Get retrieves a reserved connection by ID and marks it in use. It returns the
+// connection together with the done function that ends that use: the caller
+// must call done, normally with defer, when its operation has finished. While
+// a connection is in use the idle killer leaves it alone, however long the
+// operation runs; when the last running operation is done, the inactivity
+// timeout starts afresh.
+//
+// Every successful Get, and every NewConn, hands out its own done, which ends
+// that one use and no other. Calling it again does nothing, so a second call
+// cannot end an operation that another caller still has running. It is safe to
+// call from any goroutine, and after the connection has been released, where
+// it does nothing useful. The connection must not be used once done has been
+// called: from then on the idle killer may reap it.
 //
 // Returns nil, false if the connection is not found, or if it is idle and has
-// timed out: the idle killer is about to reap it.
+// timed out: the idle killer is about to reap it. done is never nil: when no
+// connection is returned it does nothing.
 //
 // In use is a count and not a lock, so a Get on a connection that already has
 // an operation running succeeds, as it did before in-use tracking existed.
@@ -336,24 +352,24 @@ func (p *Pool) acquireValidated(
 // client disconnect can arrive while a cancelled statement is still unwinding
 // here, and refusing it would leave the reservation behind. Overlaps are
 // counted in mg.pooler.reserved.overlapping_operations.
-func (p *Pool) Get(connID int64) (*Conn, bool) {
+func (p *Pool) Get(connID int64) (conn *Conn, done func(), ok bool) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil, false
+		return nil, noopDone, false
 	}
 
 	rc, ok := p.active[connID]
 	if !ok {
 		p.mu.Unlock()
-		return nil, false
+		return nil, noopDone, false
 	}
 
 	// Only an idle connection can time out. One with an operation running has
 	// an expiry left over from before that operation started.
 	if rc.inUse == 0 && rc.IsTimedOut() {
 		p.mu.Unlock()
-		return nil, false
+		return nil, noopDone, false
 	}
 
 	overlap := rc.inUse > 0
@@ -370,7 +386,26 @@ func (p *Pool) Get(connID int64) (*Conn, bool) {
 		p.useMetrics.recordOverlap(p.ctx)
 	}
 
-	return rc, true
+	return rc, p.doneFunc(rc), true
+}
+
+// noopDone is the done function that NewConn and Get return when they return
+// no connection. It lets a caller defer done before it has looked at the
+// error.
+func noopDone() {}
+
+// doneFunc returns the done function for one use of rc: the one the caller has
+// just been given by NewConn or Get. The first call ends that use; later calls
+// do nothing, so that each use is taken off the count exactly once, however
+// many times its done is called.
+func (p *Pool) doneFunc(rc *Conn) func() {
+	var ended atomic.Bool
+	return func() {
+		if ended.Swap(true) {
+			return
+		}
+		p.endUse(rc)
+	}
 }
 
 // endUse records that one operation on rc has finished. When the last one
@@ -669,7 +704,7 @@ type PoolStats struct {
 	// LongestInUse is how long the reserved conn that has been in use the
 	// longest has been in use without going idle, leaving out the HeldForLife
 	// ones. Zero when none is in use. A value that only grows points at a
-	// stuck operation, or at a caller that never called Conn.EndUse.
+	// stuck operation, or at a caller that never called its done function.
 	LongestInUse time.Duration
 
 	// LogicalReplicationActive is the number of active reserved conns that
@@ -789,7 +824,8 @@ func (p *Pool) KillAllForDrain(ctx context.Context, timeout time.Duration) (int,
 // many it reported. Each stretch of use is reported once. Nothing is killed:
 // what bounds an operation is its request's cancellation, and a long one can
 // be legitimate. The warning is there so that an operation that is stuck, or a
-// caller that never called Conn.EndUse, does not hold a backend unnoticed.
+// caller that never called its done function, does not hold a backend
+// unnoticed.
 //
 // Connections held for life (see Conn.heldForLife) are not reported.
 // This should be called periodically by a background goroutine.
@@ -837,7 +873,7 @@ func (p *Pool) WarnLongInUse(ctx context.Context) int {
 // KillTimedOut kills every connection that is idle and has exceeded its
 // inactivity timeout, and returns how many it killed. A connection with an
 // operation running is never killed here, however long that operation has
-// run: its timeout starts when the operation ends (see Conn.EndUse).
+// run: its timeout starts when the operation ends (see Get).
 // This should be called periodically by a background goroutine.
 func (p *Pool) KillTimedOut(ctx context.Context) int {
 	// Decide and remove in one critical section: once a connection is chosen

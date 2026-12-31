@@ -95,7 +95,8 @@ const (
 //	// Get connections as needed
 //	adminConn, _ := mgr.GetAdminConn(ctx)
 //	regularConn, _ := mgr.GetRegularConn(ctx, user)
-//	reservedConn, _ := mgr.NewReservedConn(ctx, settings, user)
+//	reservedConn, done, _ := mgr.NewReservedConn(ctx, settings, user)
+//	defer done()
 type Manager struct {
 	config *Config
 	logger *slog.Logger // Set by Open()
@@ -749,14 +750,18 @@ func (m *Manager) GetRegularConnWithSettings(ctx context.Context, settings map[s
 // shared SettingsCache for consistent bucket assignment. The connection is
 // assigned a unique ID for client-side tracking. Optional ReservedConnOption
 // values configure validate-with-retry behavior. Key-consumption semantics
-// match GetRegularConn. The connection is returned in use: the caller must
-// call EndUse() when the operation it was created for has finished, and
-// Release() when done with the connection.
-func (m *Manager) NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, error) {
+// match GetRegularConn. The connection is returned in use, with the done
+// function that ends that use: the caller must call done when the operation
+// the connection was created for has finished, and Release() when finished
+// with the connection. done is never nil: on error it does nothing.
+func (m *Manager) NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (conn *reserved.Conn, done func(), err error) {
 	s := m.settingsCache.GetOrCreate(settings)
-	return withReopenRetry(ctx, m, user, clientKey, serverKey, func(pool *UserPool) (*reserved.Conn, error) {
-		return pool.NewReservedConn(ctx, s, opts...)
+	use, err := withReopenRetry(ctx, m, user, clientKey, serverKey, func(pool *UserPool) (reservedUse, error) {
+		conn, done, err := pool.NewReservedConn(ctx, s, opts...)
+		return reservedUse{conn: conn, done: done}, err
 	})
+	conn, done = use.unpack()
+	return conn, done, err
 }
 
 // NewLogicalReplicationConn returns a Postgres connection opened in
@@ -975,19 +980,20 @@ func (m *Manager) reopenWaitCh() <-chan struct{} {
 }
 
 // GetReservedConn retrieves an existing reserved connection by ID for the specified user
-// and marks it in use. The caller must call EndUse() on it when its operation has
-// finished; until then the inactivity timeout does not reap it.
+// and marks it in use. The caller must call the returned done function when its
+// operation has finished; until then the inactivity timeout does not reap the connection.
 // Returns nil, false if the user pool doesn't exist, the connection is not found, or has timed out.
-func (m *Manager) GetReservedConn(connID int64, user string) (*reserved.Conn, bool) {
+// done is never nil: when no connection is returned it does nothing.
+func (m *Manager) GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool) {
 	// Lock-free read via atomic snapshot
 	pools := m.userPoolsSnapshot.Load()
 	if pools == nil {
-		return nil, false
+		return nil, noopDone, false
 	}
 
 	pool, ok := (*pools)[user]
 	if !ok {
-		return nil, false
+		return nil, noopDone, false
 	}
 
 	return pool.GetReservedConn(connID)

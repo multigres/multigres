@@ -247,19 +247,19 @@ func (m *stubPoolManager) GetRegularConnWithSettings(context.Context, map[string
 	return m.regularConn, nil
 }
 
-func (m *stubPoolManager) NewReservedConn(ctx context.Context, settings map[string]string, _ string, _, _ []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, error) {
+func (m *stubPoolManager) NewReservedConn(ctx context.Context, settings map[string]string, _ string, _, _ []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, func(), error) {
 	if m.newReservedErr != nil {
-		return nil, m.newReservedErr
+		return nil, func() {}, m.newReservedErr
 	}
 	if m.newReservedConn != nil {
-		return m.newReservedConn, nil
+		return m.newReservedConn, func() {}, nil
 	}
 	pool := m.newReservedPool
 	if pool == nil {
 		pool = m.reservedPool
 	}
 	if pool == nil {
-		return nil, errors.New("not implemented in test stub")
+		return nil, func() {}, errors.New("not implemented in test stub")
 	}
 	var cached *connstate.Settings
 	if len(settings) > 0 {
@@ -275,8 +275,11 @@ func (m *stubPoolManager) NewLogicalReplicationConn(context.Context, string, []b
 	return nil, errors.New("not implemented in test stub")
 }
 
-func (m *stubPoolManager) GetReservedConn(int64, string) (*reserved.Conn, bool) {
-	return m.reservedConn, m.reservedConnOK
+// GetReservedConn hands out the configured connection without looking it up
+// in a pool, so there is no use to end: done does nothing. lookupPoolManager
+// is the stub to use when a test is about in-use tracking.
+func (m *stubPoolManager) GetReservedConn(int64, string) (*reserved.Conn, func(), bool) {
+	return m.reservedConn, func() {}, m.reservedConnOK
 }
 
 func (m *stubPoolManager) AddAdmitted(bool)                           {}
@@ -380,7 +383,7 @@ func TestReserveAndStreamExecute_BeginRetriesIdleSessionTimeout(t *testing.T) {
 
 	// Put a backend through a successful borrow/recycle cycle so the BEGIN below
 	// exercises a pooled idle socket rather than a brand-new connection.
-	warm, err := pool.NewConn(context.Background(), nil)
+	warm, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	_, err = warm.Query(context.Background(), "SELECT warmup")
 	require.NoError(t, err)
@@ -445,7 +448,7 @@ func TestReserveAndStreamExecute_TempReservationRetriesStaleSocket(t *testing.T)
 	})
 	defer pool.Close()
 
-	warm, err := pool.NewConn(context.Background(), nil)
+	warm, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	_, err = warm.Query(context.Background(), "SELECT warmup")
 	require.NoError(t, err)
@@ -1021,7 +1024,7 @@ func TestReserveAndStreamExecute_FirstStatementErrorUnwindsStatementLocalReasons
 	assert.Equal(t, protoutil.ReasonTransaction, state.GetReservationReasons(),
 		"every statement-local reason must be unwound before returning surviving state")
 
-	rconn, ok := pool.Get(int64(state.GetReservedConnectionId()))
+	rconn, _, ok := pool.Get(int64(state.GetReservedConnectionId()))
 	require.True(t, ok, "surviving transaction should still be in the reserved pool")
 	assert.Equal(t, protoutil.ReasonTransaction, rconn.RemainingReasons())
 	assert.False(t, rconn.HasPortal("bad"), "failed DECLARE must not leave a phantom portal pin")
@@ -1054,7 +1057,7 @@ func TestPortalReservedError_UnwindsAddedStatementLocalReasons(t *testing.T) {
 	e := newTestExecutor()
 
 	t.Run("transaction survives, added reasons unwind", func(t *testing.T) {
-		rconn, err := pool.NewConn(context.Background(), nil)
+		rconn, _, err := pool.NewConn(context.Background(), nil)
 		require.NoError(t, err)
 		rconn.AddReservationReason(protoutil.ReasonTransaction | protoutil.ReasonTempTable)
 
@@ -1069,7 +1072,7 @@ func TestPortalReservedError_UnwindsAddedStatementLocalReasons(t *testing.T) {
 	})
 
 	t.Run("sole added statement-local reason drains and releases", func(t *testing.T) {
-		rconn, err := pool.NewConn(context.Background(), nil)
+		rconn, _, err := pool.NewConn(context.Background(), nil)
 		require.NoError(t, err)
 		rconn.AddReservationReason(protoutil.ReasonTempTable)
 
@@ -1360,7 +1363,7 @@ func TestTrackVpidOnReserved_HappyPath(t *testing.T) {
 
 	ctx := context.Background()
 	e := newVpidTrackingExecutor(t, server)
-	rconn, err := pool.NewConn(ctx, nil, reserved.WithReleaseCleanup(e.vpidReleaseCleanup()))
+	rconn, _, err := pool.NewConn(ctx, nil, reserved.WithReleaseCleanup(e.vpidReleaseCleanup()))
 	require.NoError(t, err)
 	defer rconn.Release(reserved.ReleaseCommit, nil)
 
@@ -1396,7 +1399,7 @@ func TestReservedConnOptionsAttachVpidCleanup(t *testing.T) {
 
 	ctx := context.Background()
 	e := newVpidTrackingExecutor(t, server)
-	rconn, err := pool.NewConn(ctx, nil, e.reservedConnOptions()...)
+	rconn, _, err := pool.NewConn(ctx, nil, e.reservedConnOptions()...)
 	require.NoError(t, err)
 
 	server.ResetQueryLog()
@@ -1463,7 +1466,7 @@ func TestReleaseReservedConnection_KeepStickyReservations_SetSeedStaysReserved(t
 
 	ctx := context.Background()
 
-	rconn, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
+	rconn, _, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonSetSeed)
 
@@ -1515,7 +1518,7 @@ func TestReleaseReservedConnection_KeepStickyReservations_TempTableReasonCleared
 
 	ctx := context.Background()
 
-	rconn, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
+	rconn, _, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonTempTable)
 	rconn.AddReservationReason(protoutil.ReasonSetSeed)
@@ -1566,7 +1569,7 @@ func TestReleaseReservedConnection_RealDisconnectReleasesSetSeed(t *testing.T) {
 
 	ctx := context.Background()
 
-	rconn, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
+	rconn, _, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonSetSeed)
 
@@ -1633,7 +1636,7 @@ func TestStreamExecutePrepareOnlyErrors(t *testing.T) {
 			},
 		})
 		defer pool.Close()
-		rconn, err := pool.NewConn(context.Background(), nil)
+		rconn, _, err := pool.NewConn(context.Background(), nil)
 		require.NoError(t, err)
 		e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true}, &clustermetadatapb.ID{}, false)
 
@@ -1656,7 +1659,7 @@ func TestStreamExecutePrepareOnlyErrors(t *testing.T) {
 		}, nil, noopCallback)
 		require.Error(t, err)
 		require.Nil(t, state)
-		_, ok := pool.Get(connID)
+		_, _, ok := pool.Get(connID)
 		assert.False(t, ok)
 	})
 
@@ -1673,7 +1676,7 @@ func TestStreamExecutePrepareOnlyErrors(t *testing.T) {
 			},
 		})
 		defer pool.Close()
-		rconn, err := pool.NewConn(context.Background(), nil)
+		rconn, _, err := pool.NewConn(context.Background(), nil)
 		require.NoError(t, err)
 		connID := rconn.ConnID()
 		e := NewExecutor(slog.Default(), &stubPoolManager{newReservedConn: rconn}, &clustermetadatapb.ID{}, false)
@@ -1683,7 +1686,7 @@ func TestStreamExecutePrepareOnlyErrors(t *testing.T) {
 		}, &query.ReservationOptions{Reasons: protoutil.ReasonTransaction}, noopCallback)
 		require.Error(t, err)
 		require.Nil(t, state)
-		_, ok := pool.Get(connID)
+		_, _, ok := pool.Get(connID)
 		assert.False(t, ok, "FATAL parse must release the dead reservation")
 	})
 
@@ -1775,7 +1778,7 @@ func TestConcludeTransaction_CommitFailsCleanlyKeepsSurvivingReason(t *testing.T
 	defer pool.Close()
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, rconn.Begin(ctx))
@@ -1823,7 +1826,7 @@ func TestConcludeTransaction_CommitConnectionDeathReleases(t *testing.T) {
 	defer pool.Close()
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, rconn.Begin(ctx))
@@ -1870,7 +1873,7 @@ func TestConcludeTransaction_CommitFailsCleanlyReleasesWhenNoOtherReason(t *test
 	defer pool.Close()
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, rconn.Begin(ctx))
@@ -1918,7 +1921,7 @@ func TestConcludeTransaction_CommitAndChainFailsCleanlyKeepsSurvivingReason(t *t
 	defer pool.Close()
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, rconn.Begin(ctx))
@@ -1983,7 +1986,7 @@ func TestConcludeTransaction_CommitContextCancelReleasesEvenWithSurvivingReason(
 	defer close(release)
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, rconn.Begin(ctx))
@@ -2116,7 +2119,7 @@ func newDeadReservedConnTestExecutor(t *testing.T) (*Executor, *reserved.Pool, *
 	})
 	t.Cleanup(pool.Close)
 
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true},
@@ -2149,7 +2152,7 @@ func TestDescribeReservedConnDeadSocket_EnsurePreparedError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
 }
 
@@ -2178,7 +2181,7 @@ func TestDescribeReservedConnDeadSocket_DescribePreparedError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
 }
 
@@ -2204,7 +2207,7 @@ func TestDescribeReservedConnDeadSocket_BindAndDescribeError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
 }
 
@@ -2223,7 +2226,7 @@ func TestReservedConnError_NonConnectionErrorIsWrappedNotReleased(t *testing.T) 
 	assert.NotNil(t, state, "a non-connection error must return the live reservation state")
 	assert.Equal(t, uint64(connID), state.GetReservedConnectionId())
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.True(t, stillActive, "a non-connection error must not release the reservation")
 }
 
@@ -2239,7 +2242,7 @@ func TestReservedConnError_NonRetryableFatalReturnsDiagnosticAndReleases(t *test
 	assert.False(t, mterrors.IsConnectionError(err))
 	assert.True(t, mterrors.IsConnectionDead(err))
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "a FATAL diagnostic must release the reservation even when it is not retryable")
 }
 
@@ -2259,7 +2262,7 @@ func TestExecuteQueryReservedConnDeadSocket_QueryError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
 }
 
@@ -2282,7 +2285,7 @@ func TestStreamExecuteReservedConnDeadSocket_QueryStreamingError(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
 }
 
@@ -2300,7 +2303,7 @@ func TestCopySendDataReservedConnDeadSocket(t *testing.T) {
 		"must not leak the raw wrap/connection error")
 	assert.Equal(t, mterrors.NewReservedConnectionTerminated(uint64(connID)), err)
 
-	_, stillActive := pool.Get(connID)
+	_, _, stillActive := pool.Get(connID)
 	assert.False(t, stillActive, "dead reserved connection must be released, not left dangling")
 }
 
@@ -2329,7 +2332,7 @@ func TestPortalStreamExecute_ExistingReservationStatementErrorKeepsConnection(t 
 	defer pool.Close()
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true}, &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}, false)
@@ -2368,7 +2371,7 @@ func TestPortalStreamExecute_ExistingReservationConnectionErrorReleases(t *testi
 	defer pool.Close()
 
 	ctx := context.Background()
-	rconn, err := pool.NewConn(ctx, nil)
+	rconn, _, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 
 	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true}, &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}, false)
@@ -2409,7 +2412,7 @@ func newConcludeStampFixture(t *testing.T, rejectCommitWith error) (*Executor, *
 	})
 	t.Cleanup(pool.Close)
 
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	require.NoError(t, rconn.Begin(context.Background()))
 
@@ -2544,7 +2547,7 @@ func TestStreamExecuteOnReservedConn_CleanStatementErrorKeepsBackend(t *testing.
 	})
 	defer pool.Close()
 
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true},
@@ -2585,7 +2588,7 @@ func TestReserveAndStreamExecute_CleanStatementErrorKeepsBackend(t *testing.T) {
 	})
 	defer pool.Close()
 
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true, newReservedConn: rconn},
@@ -2626,7 +2629,7 @@ func TestReserveAndStreamExecute_CleanErrorKeepsNonTransactionalReasons(t *testi
 	})
 	defer pool.Close()
 
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 
 	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true, newReservedConn: rconn},
@@ -2670,7 +2673,7 @@ func TestReleaseReservedConnection_StampsOptionsMapVerbatim(t *testing.T) {
 	})
 	defer pool.Close()
 
-	rconn, err := pool.NewConn(context.Background(), nil)
+	rconn, _, err := pool.NewConn(context.Background(), nil)
 	require.NoError(t, err)
 	require.NoError(t, rconn.BeginWithQuery(context.Background(), "BEGIN"))
 	require.True(t, rconn.IsInTransaction())
@@ -2748,7 +2751,7 @@ func newDiscardTempExecutorWithServer(t *testing.T, reasons uint32) (*Executor, 
 	})
 	t.Cleanup(pool.Close)
 
-	rconn, err := pool.NewConn(context.Background(), cache.GetOrCreate(nil))
+	rconn, _, err := pool.NewConn(context.Background(), cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(reasons)
 	return &Executor{

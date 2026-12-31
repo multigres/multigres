@@ -202,15 +202,19 @@ A background goroutine runs at 1/10th of the inactivity timeout interval to scan
 for and kill connections that have been idle for longer than the timeout. A
 connection is _in use_, and never killed by this scan, from the moment an
 operation creates it (`NewConn()`) or looks it up (`Get()`) until the operation
-calls `EndUse()` on it. `EndUse()` resets the expiry time, so the timeout
-measures the gap between operations and not the length of one: a statement that
-runs for longer than the timeout keeps its connection. In use is a count rather
-than a lock, so operations that overlap on one connection are both let through;
+calls the `done` function that `NewConn()` or `Get()` returned with the
+connection. `done` resets the expiry time, so the timeout measures the gap
+between operations and not the length of one: a statement that runs for longer
+than the timeout keeps its connection. Each `done` ends the one use it was
+returned for, and calling it again does nothing. A holder that keeps a
+connection for as long as it exists discards `done`, and the connection stays in
+use until it is released. In use is a count rather than a lock, so operations
+that overlap on one connection are both let through;
 `mg.pooler.reserved.overlapping_operations` counts them.
 
 Nothing in the pool ends a connection for being in use too long: an operation is
 bounded by its request's cancellation. Two gauges and a log line make a stuck
-operation, or a caller that never called `EndUse()`, visible:
+operation, or a caller that never called its `done`, visible:
 
 | Metric                                  | Type  | Meaning                                                              |
 | --------------------------------------- | ----- | -------------------------------------------------------------------- |
@@ -804,14 +808,15 @@ This design provides:
       ├─ Gets RegularConn from alice's reserved pool
       ├─ Runs the validate callback (BEGIN) on it, retrying on a stale socket
       ├─ Wraps in reserved.Conn with unique ConnID
-      └─ Registers in active map, in use
+      └─ Registers in active map, in use; returns the conn and its done
 3. Executor marks the transaction reason on the reserved conn
-4. Return ConnID to the gateway (in ReservedState); the deferred EndUse marks
+4. Return ConnID to the gateway (in ReservedState); the deferred done marks
    the conn idle and starts its inactivity timeout
    ... gateway sends the session's next queries with the same ConnID ...
-5. Manager.GetReservedConn(connID, "alice") → retrieves connection, in use
+5. Manager.GetReservedConn(connID, "alice") → retrieves connection, in use,
+   and its done
 6. reserved.Query(ctx, "INSERT ...")
-   └─ on return, the deferred EndUse marks the conn idle and restarts the timeout
+   └─ on return, the deferred done marks the conn idle and restarts the timeout
    ... eventually ...
 7. reserved.Commit() → executes COMMIT
 8. reserved.Release(ReleaseCommit, gatewaySessionSettings) once no reservation
@@ -918,10 +923,14 @@ defer mgr.Close()
 adminConn, _ := mgr.GetAdminConn(ctx)
 regularConn, _ := mgr.GetRegularConn(ctx, user, clientKey, serverKey)
 regularConnWithSettings, _ := mgr.GetRegularConnWithSettings(ctx, settings, user, clientKey, serverKey)
-reservedConn, _ := mgr.NewReservedConn(ctx, settings, user, clientKey, serverKey)
+// A reserved connection comes with the done function that ends this use of
+// it: call it when the operation has finished.
+reservedConn, done, _ := mgr.NewReservedConn(ctx, settings, user, clientKey, serverKey)
+defer done()
 
 // Resume a reserved connection by ID
-conn, ok := mgr.GetReservedConn(connID, user)
+conn, done, ok := mgr.GetReservedConn(connID, user)
+defer done()
 ```
 
 The SCRAM keys are consumed only when the call creates the user's pool; later
@@ -954,9 +963,11 @@ type PoolManager interface {
     // Reserved pool operations (per-user). Optional ReservedConnOption
     // values (e.g. WithValidate) are forwarded to the underlying reserved
     // pool to enable stale-socket retry during acquisition.
-    NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (*reserved.Conn, error)
+    // NewReservedConn and GetReservedConn return the connection in use, with
+    // the done function that ends that use.
+    NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (conn *reserved.Conn, done func(), err error)
     NewLogicalReplicationConn(ctx context.Context, user string, clientKey, serverKey []byte) (*reserved.Conn, error)
-    GetReservedConn(connID int64, user string) (*reserved.Conn, bool)
+    GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool)
 
     // Drain (see graceful_drain_design.md)
     AddAdmitted(reservation bool)

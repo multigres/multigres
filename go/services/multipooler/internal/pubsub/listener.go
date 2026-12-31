@@ -273,7 +273,10 @@ func (l *Listener) run(ctx context.Context, requests chan request, stopped chan 
 	connect := func() {
 		releaseConn()
 		var err error
-		conn, err = l.poolManager.NewReservedConn(ctx, nil, l.poolManager.PgUser(), nil, nil)
+		// The done function is discarded on purpose: the listener holds this
+		// connection for as long as it exists, reading notifications from it,
+		// so the connection stays in use until it is released.
+		conn, _, err = l.poolManager.NewReservedConn(ctx, nil, l.poolManager.PgUser(), nil, nil)
 		if err != nil {
 			l.logger.ErrorContext(ctx, "pubsub: failed to acquire reserved connection", "error", err)
 			conn = nil

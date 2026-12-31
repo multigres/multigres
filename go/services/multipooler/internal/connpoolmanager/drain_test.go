@@ -272,11 +272,11 @@ func TestSealPools(t *testing.T) {
 	m.SealPools(sealed)
 	_, err = m.GetRegularConn(ctx, "userA", nil, nil)
 	assert.ErrorIs(t, err, sealed)
-	_, err = m.NewReservedConn(ctx, nil, "userA", nil, nil)
+	_, _, err = m.NewReservedConn(ctx, nil, "userA", nil, nil)
 	assert.ErrorIs(t, err, sealed)
 	_, err = m.GetRegularConn(ctx, "userB", nil, nil)
 	assert.ErrorIs(t, err, sealed, "a user pool created while the pools are sealed starts sealed")
-	_, err = m.NewReservedConn(ctx, nil, "userB", nil, nil)
+	_, _, err = m.NewReservedConn(ctx, nil, "userB", nil, nil)
 	assert.True(t, mterrors.IsErrorCode(err, mterrors.MTF02.ID), "the seal's code survives the pools' wrapping: %v", err)
 
 	m.UnsealPools()
@@ -285,7 +285,7 @@ func TestSealPools(t *testing.T) {
 		require.NoError(t, err, user)
 		conn.Recycle()
 	}
-	rc, err := m.NewReservedConn(ctx, nil, "userA", nil, nil)
+	rc, _, err := m.NewReservedConn(ctx, nil, "userA", nil, nil)
 	require.NoError(t, err)
 	rc.Release(reserved.ReleaseCommit, nil)
 }
