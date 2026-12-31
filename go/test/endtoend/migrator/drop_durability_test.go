@@ -103,10 +103,15 @@ func TestDropWithoutStandbysLeavesTheSourceAlone(t *testing.T) {
 	// the failover below cannot pick one that holds less.
 	tc := targetConn(t, ctx, primary, targetDB)
 	defer tc.Close()
+	// The source's reverse subscription streams from the primary too, so only
+	// the standbys are counted.
 	reached := queryValue(t, ctx, tc, "SELECT pg_current_wal_lsn()::text")
+	caughtUp := fmt.Sprintf(`SELECT count(*) FROM pg_stat_replication
+		WHERE application_name <> 'mt_sub_%d' AND state = 'streaming' AND flush_lsn >= '%s' AND replay_lsn >= '%s'`, id, reached, reached)
 	require.Eventually(t, func() bool {
-		n := queryValue(t, ctx, tc, fmt.Sprintf("SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND flush_lsn >= '%s' AND replay_lsn >= '%s'", reached, reached))
-		return n == strconv.Itoa(len(setup.GetStandbys()))
+		res, err := tc.Query(ctx, caughtUp)
+		return err == nil && len(res) == 1 && len(res[0].Rows) == 1 &&
+			string(res[0].Rows[0].Values[0]) == strconv.Itoa(len(setup.GetStandbys()))
 	}, utils.ScaleTimeout(60*time.Second), 200*time.Millisecond, "the standbys never caught up with the primary")
 	var resume []func()
 	for _, standby := range setup.GetStandbys() {
