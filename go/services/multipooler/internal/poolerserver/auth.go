@@ -121,12 +121,18 @@ func (s *QueryPoolerServer) GetAuthCredentials(ctx context.Context, req *multipo
 				"",
 			)
 		default:
-			// Genuine DB-level failure (SQL error, unexpected result shape,
-			// connection drop mid-query). Tagged db_error so operators can
-			// alert on it without false positives from the user_not_found
+			// Genuine DB-level failure (SQL error, unexpected result shape) vs.
+			// transport or backend-availability failure (Postgres crash, EOF,
+			// connection reset, shutdown SQLSTATE, dial/context failure before
+			// Postgres answered). Both are tagged db_error so operators can
+			// alert on them without false positives from the user_not_found
 			// baseline.
 			errorType = connpoolmanager.CredentialQueryErrorDB
-			return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "failed to get role password: %v", err)
+			var pgDiag *mterrors.PgDiagnostic
+			if errors.Is(err, admin.ErrUnexpectedResultShape) || (errors.As(err, &pgDiag) && !mterrors.IsConnectionError(err)) {
+				return nil, mterrors.Errorf(mtrpcpb.Code_INTERNAL, "failed to get role password: %v", err)
+			}
+			return nil, mterrors.Errorf(mtrpcpb.Code_UNAVAILABLE, "failed to get role password: %v", err)
 		}
 	}
 
