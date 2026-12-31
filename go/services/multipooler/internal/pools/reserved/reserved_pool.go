@@ -24,6 +24,7 @@ import (
 
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connstate"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/admin"
@@ -559,6 +560,17 @@ func (p *Pool) release(rc *Conn, reason ReleaseReason, gatewaySessionSettings ma
 	if reason.preventsReuse() || rc.closeOnRelease.Load() {
 		rc.pooled.Taint()
 	} else if !p.runReleaseCleanups(rc, reason, cleanups) {
+		rc.pooled.Taint()
+	} else if status := rc.pooled.Conn.TxnStatus(); status != protocol.TxnStatusIdle {
+		// Every clean release follows a transaction that ended, so the backend
+		// reports idle. One that does not is still inside a transaction,
+		// whatever the caller concluded from the reply it got (an error on
+		// COMMIT is not proof that the transaction is over): close it, so the
+		// next session does not start inside that transaction.
+		p.logger.Warn("reserved connection released inside a transaction; closing the backend",
+			"conn_id", rc.ConnID(),
+			"reason", reason.String(),
+			"txn_status", string(status))
 		rc.pooled.Taint()
 	} else if p.config.SettingsCache == nil {
 		// A clean release REQUIRES the relabel below: recycling with the stale

@@ -28,6 +28,7 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/fakepgserver"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connstate"
@@ -1181,4 +1182,95 @@ func TestPool_CloseReleasesTheReservationsItDrops(t *testing.T) {
 	require.True(t, rc.IsClosed(), "the dropped reservation's backend is closed")
 	rc.Release(ReleaseError, nil)
 	require.EqualValues(t, 2, releases.Load(), "and not released twice")
+}
+
+// transactionBlockServer returns a fake server that reports the transaction
+// status PostgreSQL reports around a transaction block: in a block after
+// BEGIN, idle after ROLLBACK.
+func transactionBlockServer(t *testing.T) *fakepgserver.Server {
+	t.Helper()
+	server := fakepgserver.New(t)
+	t.Cleanup(server.Close)
+	server.SetNeverFail(true)
+	server.SetTxnStatusAfterQuery("BEGIN", protocol.TxnStatusInBlock)
+	server.SetTxnStatusAfterQuery("ROLLBACK", protocol.TxnStatusIdle)
+	return server
+}
+
+func newRecyclingTestPool(t *testing.T, server *fakepgserver.Server) *Pool {
+	t.Helper()
+	// Clean releases need a SettingsCache, or the release itself closes the
+	// backend.
+	pool := NewPool(context.Background(), &PoolConfig{
+		InactivityTimeout: 5 * time.Second,
+		SettingsCache:     connstate.NewSettingsCache(10),
+		RegularPoolConfig: &regular.PoolConfig{
+			ClientConfig:   server.ClientConfig(),
+			ConnPoolConfig: &connpool.Config{Capacity: 4, MaxIdleCount: 4},
+		},
+	})
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+// A cancel request that reaches the backend after it has read a COMMIT or a
+// ROLLBACK and before it starts the command makes PostgreSQL answer SQLSTATE
+// 57014 and leave the transaction open, failed. The error alone does not say
+// the transaction is over (a COMMIT that fails on a deferred constraint also
+// answers with an error, and that one is over); the transaction status that
+// follows it does. The transaction reason must stay, so that no caller takes
+// the backend for an idle one.
+func TestConclusionCancelledBeforeItRanKeepsTheTransaction(t *testing.T) {
+	conclusions := map[string]func(ctx context.Context, rc *Conn) error{
+		"COMMIT":             func(ctx context.Context, rc *Conn) error { return rc.Commit(ctx) },
+		"COMMIT AND CHAIN":   func(ctx context.Context, rc *Conn) error { return rc.CommitAndChain(ctx) },
+		"ROLLBACK":           func(ctx context.Context, rc *Conn) error { return rc.Rollback(ctx) },
+		"ROLLBACK AND CHAIN": func(ctx context.Context, rc *Conn) error { return rc.RollbackAndChain(ctx) },
+	}
+	for sql, conclude := range conclusions {
+		t.Run(sql, func(t *testing.T) {
+			server := transactionBlockServer(t)
+			server.AddRejectedQuery(sql, mterrors.NewQueryCanceled())
+			server.SetTxnStatusAfterQuery(sql, protocol.TxnStatusFailed)
+			pool := newRecyclingTestPool(t, server)
+
+			ctx := context.Background()
+			rc, _, err := pool.NewConn(ctx, nil)
+			require.NoError(t, err)
+			require.NoError(t, rc.Begin(ctx))
+
+			err = conclude(ctx, rc)
+			require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+			assert.Equal(t, protocol.TxnStatusFailed, rc.TxnStatus())
+			assert.True(t, rc.IsInTransaction(), "PostgreSQL still holds the transaction, so the reservation must too")
+
+			// Whatever a caller makes of the error, a release that would
+			// recycle the backend closes it: the next session must not start
+			// inside this transaction.
+			rc.Release(ReleaseCommit, nil)
+			assert.True(t, rc.IsClosed(), "a backend inside a transaction must be closed, not recycled")
+		})
+	}
+}
+
+// The same commands failing after PostgreSQL ran them (a deferred constraint
+// at COMMIT) end the transaction: PostgreSQL reports idle, the transaction
+// reason goes, and the backend is recycled.
+func TestConclusionThatFailsAfterItRanEndsTheTransaction(t *testing.T) {
+	server := transactionBlockServer(t)
+	server.AddRejectedQuery("COMMIT", mterrors.NewPgError("ERROR", "23503",
+		`insert or update on table "c" violates foreign key constraint`, ""))
+	server.SetTxnStatusAfterQuery("COMMIT", protocol.TxnStatusIdle)
+	pool := newRecyclingTestPool(t, server)
+
+	ctx := context.Background()
+	rc, _, err := pool.NewConn(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, rc.Begin(ctx))
+
+	require.Error(t, rc.Commit(ctx))
+	assert.False(t, rc.IsInTransaction())
+
+	rc.Release(ReleaseCommit, nil)
+	assert.False(t, rc.IsClosed(), "an idle backend is recycled")
 }

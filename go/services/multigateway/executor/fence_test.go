@@ -55,6 +55,8 @@ type fencedExec struct {
 	streamFirst bool
 	// onCall, when set, runs at the start of the i-th execution.
 	onCall func(i int)
+	// onReturn, when set, runs when an execution returns.
+	onReturn func()
 	// planEpochs records, per execution, the plan_epoch its PlanExecInfo
 	// carried for the pooler's target (0 for none).
 	planEpochs []int64
@@ -73,8 +75,11 @@ func (f *fencedExec) run(ctx context.Context, planEpoch int64, callback func(con
 	if i < len(f.errs) {
 		err = f.errs[i]
 	}
-	onCall, streamFirst := f.onCall, f.streamFirst
+	onCall, onReturn, streamFirst := f.onCall, f.onReturn, f.streamFirst
 	f.mu.Unlock()
+	if onReturn != nil {
+		defer onReturn()
+	}
 	if onCall != nil {
 		onCall(i)
 	}
@@ -635,8 +640,9 @@ func TestFence_HonoursTheStatementContext(t *testing.T) {
 
 // A cancel request ends the wait even when the refused attempt routed cancels
 // to a reserved connection, as an attempt of a session holding one outside a
-// transaction does: nothing of the statement runs on that backend during the
-// wait, so a cancel forwarded to it would be lost.
+// transaction does. The execution layer routes a cancel for the length of its
+// request only (ScatterConn.routeCancel): nothing of the statement runs on
+// that backend during the wait, so a cancel forwarded to it would be lost.
 func TestFence_ACancelRequestEndsTheWait(t *testing.T) {
 	exec := newFencedExec(mterrors.MTF02.New())
 	snapshots := newFakeCatalog(true)
@@ -652,6 +658,7 @@ func TestFence_ACancelRequestEndsTheWait(t *testing.T) {
 			return true
 		})
 	}
+	exec.onReturn = func() { conn.ForwardQueryCancel(nil) }
 
 	done := make(chan error, 1)
 	go func() { done <- runSelect(ctx, t, e, conn, noopCallback) }()

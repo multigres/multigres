@@ -49,7 +49,15 @@ these hold:
   - it was reserved with `ReasonUnsafeConnection` (marked when the reason is
     added, even if the statement fails);
 - a release cleanup hook fails (the backend-vpid row cleanup, when
-  `--backend-vpid-tracking-enabled` is set).
+  `--backend-vpid-tracking-enabled` is set);
+- PostgreSQL reports the backend inside a transaction (the status in its last
+  `ReadyForQuery`) on a release that would otherwise be clean. Every clean
+  release follows a transaction that ended, so this is a caller that took an
+  error for the end of a transaction. A `COMMIT` or `ROLLBACK` that fails does
+  not always end one: a cancel request that reaches it before PostgreSQL
+  starts the command fails it with `57014` and leaves the transaction open.
+  `ConcludeTransaction` rolls such a transaction back itself; this check keeps
+  the backend from another session if anything is left of it.
 
 Otherwise the release is **clean** (`ReleaseCommit`, `ReleaseRollback`,
 `ReleasePortalComplete`, `ReleaseAdvisoryUnlock`, `ReleaseUnreserved`,

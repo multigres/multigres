@@ -31,6 +31,7 @@ import (
 	"github.com/multigres/multigres/go/common/fakepgserver"
 	"github.com/multigres/multigres/go/common/mterrors"
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
+	"github.com/multigres/multigres/go/common/pgprotocol/protocol"
 	"github.com/multigres/multigres/go/common/protoutil"
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
@@ -1860,6 +1861,117 @@ func TestConcludeTransaction_CommitConnectionDeathReleases(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, state)
 	assert.True(t, rconn.IsReleased(), "a genuine connection failure must still destroy the reserved connection")
+}
+
+// newCancelledConcludeFixture returns a reserved connection inside a
+// transaction, on a fake server that answers rejected as PostgreSQL answers a
+// COMMIT or ROLLBACK that a cancel request reaches before the command starts:
+// SQLSTATE 57014, and the transaction block left open and failed. As in
+// PostgreSQL, BEGIN enters the block and a plain ROLLBACK leaves it, unless
+// ROLLBACK is the rejected command.
+func newCancelledConcludeFixture(t *testing.T, rejected string) (*fakepgserver.Server, *Executor, *reserved.Conn) {
+	t.Helper()
+	server := fakepgserver.New(t)
+	t.Cleanup(server.Close)
+	server.SetNeverFail(true)
+	server.SetTxnStatusAfterQuery("BEGIN", protocol.TxnStatusInBlock)
+	server.SetTxnStatusAfterQuery("ROLLBACK", protocol.TxnStatusIdle)
+	server.AddRejectedQuery(rejected, mterrors.NewQueryCanceled())
+	server.SetTxnStatusAfterQuery(rejected, protocol.TxnStatusFailed)
+
+	pool := reserved.NewPool(context.Background(), &reserved.PoolConfig{
+		InactivityTimeout: 5 * time.Second,
+		SettingsCache:     connstate.NewSettingsCache(16),
+		RegularPoolConfig: &regular.PoolConfig{
+			ClientConfig:   server.ClientConfig(),
+			ConnPoolConfig: &connpool.Config{Capacity: 2, MaxIdleCount: 2},
+		},
+	})
+	t.Cleanup(pool.Close)
+
+	rconn, _, err := pool.NewConn(context.Background(), nil)
+	require.NoError(t, err)
+	require.NoError(t, rconn.Begin(context.Background()))
+
+	e := NewExecutor(slog.Default(), &stubPoolManager{reservedConn: rconn, reservedConnOK: true},
+		&clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}, false)
+	return server, e, rconn
+}
+
+// A COMMIT that a cancel request reaches before PostgreSQL starts it fails
+// with SQLSTATE 57014 and leaves the transaction open, failed. The gateway
+// tells the client that a failed COMMIT ended the transaction, so the pooler
+// ends it with a ROLLBACK before the backend goes anywhere: the client gets
+// the error, and the backend is idle when it is recycled, or when the session
+// keeps it for another reason.
+func TestConcludeTransaction_CancelledBeforeItRanIsRolledBack(t *testing.T) {
+	cases := map[string]struct {
+		conclusion multipoolerpb.TransactionConclusion
+		chain      bool
+		rejected   string
+	}{
+		"COMMIT":             {multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT, false, "COMMIT"},
+		"COMMIT AND CHAIN":   {multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT, true, "COMMIT AND CHAIN"},
+		"ROLLBACK AND CHAIN": {multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK, true, "ROLLBACK AND CHAIN"},
+	}
+	for name, tc := range cases {
+		for _, keptFor := range []string{"nothing else", "a temporary table"} {
+			t.Run(name+", reserved for "+keptFor, func(t *testing.T) {
+				server, e, rconn := newCancelledConcludeFixture(t, tc.rejected)
+				if keptFor == "a temporary table" {
+					rconn.AddReservationReason(protoutil.ReasonTempTable)
+				}
+
+				_, state, err := e.ConcludeTransaction(
+					context.Background(),
+					protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+					&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+					tc.conclusion, nil, false, tc.chain, map[string]string{},
+				)
+
+				require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "the client gets PostgreSQL's error, got %v", err)
+				assert.Equal(t, 1, server.GetQueryCalledNum("ROLLBACK"), "the pooler rolls the open transaction back")
+				assert.Equal(t, protocol.TxnStatusIdle, rconn.TxnStatus())
+				assert.False(t, rconn.Conn().IsClosed(), "the backend is healthy and idle again")
+				if keptFor == "nothing else" {
+					assert.Nil(t, state)
+					assert.True(t, rconn.IsReleased())
+					return
+				}
+				require.NotNil(t, state, "the temporary tables keep the reservation")
+				assert.Equal(t, protoutil.ReasonTempTable, state.GetReservationReasons(), "only the transaction reason is gone")
+				assert.False(t, rconn.IsReleased())
+			})
+		}
+	}
+}
+
+// When the ROLLBACK itself is what the cancel reaches, the pooler's own
+// ROLLBACK is the same command again. If that one fails too, the backend is
+// still inside the transaction and is closed: it is never recycled to another
+// session, and never left reserved without the transaction reason.
+func TestConcludeTransaction_StillInTransactionAfterRollbackClosesTheBackend(t *testing.T) {
+	for _, keptFor := range []string{"nothing else", "a temporary table"} {
+		t.Run("reserved for "+keptFor, func(t *testing.T) {
+			server, e, rconn := newCancelledConcludeFixture(t, "ROLLBACK")
+			if keptFor == "a temporary table" {
+				rconn.AddReservationReason(protoutil.ReasonTempTable)
+			}
+
+			_, state, err := e.ConcludeTransaction(
+				context.Background(),
+				protoutil.NewTarget("", "tg", "", query.Mode_MODE_UNSPECIFIED),
+				&query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())},
+				multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_ROLLBACK, nil, false, false, map[string]string{},
+			)
+
+			require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "got %v", err)
+			assert.Equal(t, 2, server.GetQueryCalledNum("ROLLBACK"), "the client's ROLLBACK and the pooler's")
+			assert.Nil(t, state, "the session must not keep a backend that is inside a transaction it thinks is over")
+			assert.True(t, rconn.IsReleased())
+			assert.True(t, rconn.Conn().IsClosed(), "a backend inside a transaction must be closed, not recycled")
+		})
+	}
 }
 
 // TestConcludeTransaction_CommitFailsCleanlyReleasesWhenNoOtherReason verifies

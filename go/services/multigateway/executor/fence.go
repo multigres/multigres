@@ -261,11 +261,6 @@ func (e *Executor) runFenced(
 			outcome = fenceOutcomeStreamed
 			return err
 		}
-		// The refused attempt may have routed a cancel request to a reserved
-		// connection (a session can hold one outside a transaction). Nothing
-		// of the statement runs there during the wait, so until the next
-		// attempt a cancel request ends the wait through the context.
-		conn.ForwardQueryCancel(nil)
 		var werr error
 		if mterrors.IsErrorCode(err, mterrors.MTF03.ID) {
 			e.logger.DebugContext(ctx, "statement was planned under an older catalog; waiting for a newer plan_epoch",

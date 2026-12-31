@@ -19,8 +19,11 @@ package pgbouncertests
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -371,7 +374,7 @@ func TestReservedConnectionSurvivesLongOperations(t *testing.T) {
 			require.NoError(t, err)
 			reapedAfterIdle(t, conn)
 		}},
-		{"client that goes away during COPY FROM STDIN leaves no reservation behind", func(t *testing.T, conn *pgx.Conn) {
+		{"client that goes away during COPY FROM STDIN with a cancel request leaves no reservation behind", func(t *testing.T, conn *pgx.Conn) {
 			// The client goes away while PostgreSQL is still running the COPY,
 			// in its slow last step. pgx sends a cancel request for a
 			// connection that breaks under a statement, as libpq-based clients
@@ -414,6 +417,54 @@ func TestReservedConnectionSurvivesLongOperations(t *testing.T) {
 					"the transaction of a client that went away during a COPY must be ended without waiting for the COPY to end (backend state %q, last statement %q)",
 					state, query)
 				time.Sleep(100 * time.Millisecond)
+			}
+		}},
+		{"client that vanishes during COPY FROM STDIN without a cancel request leaves no reservation behind", func(t *testing.T, _ *pgx.Conn) {
+			// The client goes away while PostgreSQL is still running the COPY,
+			// and sends nothing first: no cancel request, as when its host
+			// dies or the network between them does. Nothing asks PostgreSQL to
+			// stop, so the COPY runs to its end. The gateway then finds the
+			// client gone and releases the reservation it still holds: the
+			// transaction is rolled back and the backend goes back to the pool.
+			conn := connectGatewayOnce(t, ctx, gatewayDSN)
+			defer conn.Close(ctx)
+			pid := begin(t, conn)
+			copyDone := make(chan error, 1)
+			go func() { copyDone <- slowCopyIn(conn) }()
+			time.Sleep(time.Second) // the COPY is in its slow last step by now
+			observer := connectGateway(t, ctx, gatewayDSN)
+			defer observer.Close(ctx)
+			var xactStart string
+			require.NoError(t, observer.QueryRow(ctx,
+				"SELECT xact_start::text FROM pg_stat_activity WHERE pid = $1", pid).Scan(&xactStart))
+			require.NoError(t, conn.PgConn().Conn().Close())
+			require.Error(t, <-copyDone)
+
+			// No cancel reached the backend: a second later it is still in
+			// the COPY, which a cancel ends at once.
+			time.Sleep(time.Second)
+			var copying int
+			require.NoError(t, observer.QueryRow(ctx,
+				"SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND xact_start::text = $2 "+
+					"AND state = 'active' AND query LIKE 'COPY long_op_slow_copy%'", pid, xactStart).Scan(&copying))
+			require.Equal(t, 1, copying, "the COPY of a client that sent no cancel request must run on")
+
+			// The transaction is over once the COPY has ended, with its
+			// backend back in the pool or gone.
+			deadline := time.Now().Add(20 * time.Second)
+			for {
+				var open int
+				var state, query string
+				require.NoError(t, observer.QueryRow(ctx,
+					"SELECT count(*), coalesce(max(state), ''), coalesce(max(query), '') FROM pg_stat_activity "+
+						"WHERE pid = $1 AND xact_start::text = $2", pid, xactStart).Scan(&open, &state, &query))
+				if open == 0 {
+					break
+				}
+				require.True(t, time.Now().Before(deadline),
+					"the transaction of a client that vanished during a COPY must end once the COPY has ended (backend state %q, last statement %q)",
+					state, query)
+				time.Sleep(200 * time.Millisecond)
 			}
 		}},
 	}
@@ -485,4 +536,27 @@ func queryBackendPid(t *testing.T, ctx context.Context, conn *pgx.Conn) int {
 	var pid int
 	require.NoError(t, conn.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid))
 	return pid
+}
+
+// connectGatewayOnce connects to the gateway with a client that can make no
+// second connection. pgx sends a cancel request, on a connection of its own,
+// when the connection breaks under a statement; this client cannot, so a test
+// that closes its socket sees what the gateway does for a client that vanishes
+// without a word.
+func connectGatewayOnce(t *testing.T, ctx context.Context, dsn string) *pgx.Conn {
+	t.Helper()
+	config, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	dial := config.DialFunc
+	var connected atomic.Bool
+	config.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if connected.Load() {
+			return nil, errors.New("this client makes one connection only")
+		}
+		return dial(ctx, network, addr)
+	}
+	conn, err := pgx.ConnectConfig(ctx, config)
+	require.NoError(t, err)
+	connected.Store(true)
+	return conn
 }

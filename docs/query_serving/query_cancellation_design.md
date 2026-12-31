@@ -243,10 +243,15 @@ cancel takes another path and the query context is left alone:
    reaches it, with `Conn.ForwardQueryCancel`. For a request on a
    reserved connection that is a function that asks the multipooler
    holding it to cancel; for any other request it is nothing, and a
-   cancel cancels the context as above. The route ends with the
-   query, like the cancel function, and while a fenced statement
-   waits in the gateway to be run again: nothing of it runs on the
-   backend then.
+   cancel cancels the context as above. The route ends when the
+   request returns. A statement that goes on in the gateway after it
+   (a fenced statement waiting to be run again, `CREATE TABLEGROUP`
+   waiting for the new tablegroup after its privilege check) runs
+   nothing on the backend then, and a cancel ends it through the
+   context. The one route that outlives its request is a COPY's: the
+   request that starts a COPY leaves it set, because the backend is
+   in the COPY until the request that ends it (`COPY ... FROM STDIN`
+   waits for the client's data in between).
 2. **Cancel signal:** The cancel handler calls the route, outside the
    connection's cancel mutex. The gateway sends the unary
    `CancelReservedConnection` RPC, naming the reserved connection, to
@@ -279,6 +284,25 @@ The guarantees are PostgreSQL's, and no stronger:
   cancels, or idle, where PostgreSQL ignores it. PostgreSQL behaves
   the same when a cancel request loses the race with the end of its
   statement.
+- **An early cancel can be lost.** The gateway forwards a cancel from
+  the moment it sends the statement's request. If the cancel reaches
+  the backend before the statement does, PostgreSQL finds the backend
+  idle and drops it; the multipooler still answers that it signaled
+  the backend, so the gateway does nothing more, and the statement
+  runs. A cancel sent to PostgreSQL just before a statement is lost
+  the same way. The client can send another.
+- **A cancel can land on `COMMIT` or `ROLLBACK`.** A late cancel can
+  reach the backend after it has read the command and before it
+  starts it. PostgreSQL then answers `57014` and leaves the
+  transaction open and failed, as for any other statement. The
+  gateway reports a failed `COMMIT` or `ROLLBACK` to the client as a
+  transaction that is over, so the multipooler rolls the transaction
+  back itself before the backend is used again, and closes the
+  backend if it is still inside the transaction after that. It reads
+  this from the transaction status PostgreSQL reports with the error,
+  not from the error. The client sees the error and is outside a
+  transaction; against PostgreSQL directly it would still have to
+  send `ROLLBACK`.
 - **`COPY ... FROM STDIN` waiting for data.** PostgreSQL does not act
   on a cancel while it waits for the client's next `CopyData`: it
   raises the cancel when the next row arrives, and drops it if the
@@ -294,6 +318,21 @@ name yet, so its cancel cancels the context. Nothing is lost: that
 connection holds no savepoint before its first statement, and the
 client's only move after the cancel is to end the transaction. A
 reservation the session holds on another target is not touched.
+
+A cancel that arrives while the statement is between requests, or
+before its first one, also cancels the context. A statement or portal
+execution that then finds its context ended before it sends its
+request on a reserved connection does not send it: it returns the
+cancel error and the session keeps the reservation, on which nothing
+ran. The other requests (`COMMIT`, `ROLLBACK`, `DISCARD TEMP`, the
+steps of a COPY) are sent as before, fail without the multipooler's
+answer, and the session drops the reservation, as it did before
+cancels were forwarded.
+
+`DISCARD TEMP` on a reserved connection is cancelled like any other
+statement, but the multipooler closes the backend after any error on
+it, so the session's other state on that backend is lost with it.
+This also predates forwarded cancels.
 
 A client that disconnects is not a cancel request: the gateway
 notices when it next reads from or writes to the client, and releases

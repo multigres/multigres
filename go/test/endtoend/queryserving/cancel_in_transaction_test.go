@@ -395,6 +395,35 @@ func runCancelKeepsTransactionCases(t *testing.T, ctx context.Context, connStr s
 			requireNotInTransaction(t, observer, pid)
 			requireIDs(t, observer, table)
 		}},
+		{"cancel request during a FETCH from a cursor, after a savepoint", func(t *testing.T, conn, observer *pgx.Conn) {
+			// The cursor carries the marker in its name: the statement that
+			// blocks is the FETCH, which names the cursor and not its query.
+			const table = "cancel_tx_cursor"
+			cursor := blockedMarker(table)
+			newTable(t, table)
+			exec(t, conn, "BEGIN")
+			exec(t, conn, "INSERT INTO "+table+" VALUES (1)")
+			pinnedPid := backendPid(t, conn)
+			exec(t, conn, "SAVEPOINT a")
+			exec(t, conn, fmt.Sprintf("DECLARE %s CURSOR FOR SELECT pg_sleep(%d)", cursor, cancelInTxBlockSeconds))
+
+			done := start(t, conn, func() error {
+				_, err := conn.PgConn().Exec(ctx, "FETCH 1 FROM "+cursor).ReadAll()
+				return err
+			})
+			pid := waitForBlocked(t, observer, "FETCH 1 FROM "+cursor, "PgSleep")
+			require.Equal(t, pinnedPid, pid, "the FETCH must run on the transaction's backend")
+			cancel(t, conn)
+			requireCancelled(t, done)
+			requireStopped(t, observer, pid, "FETCH 1 FROM "+cursor)
+
+			requireFailedTransaction(t, conn)
+			exec(t, conn, "ROLLBACK TO SAVEPOINT a")
+			require.Equal(t, pinnedPid, backendPid(t, conn), "the session must keep the transaction's backend")
+			exec(t, conn, "INSERT INTO "+table+" VALUES (3)")
+			require.Equal(t, "COMMIT", exec(t, conn, "COMMIT").String())
+			requireIDs(t, observer, table, 1, 3)
+		}},
 		{"cancel request while a COPY FROM STDIN waits for a lock, after a savepoint", func(t *testing.T, conn, observer *pgx.Conn) {
 			const table, copyTable = "cancel_tx_copy_lock", "cancel_tx_copy_lock_target"
 			newTable(t, table)
