@@ -424,11 +424,14 @@ skips the lookup.
 The home tablegroup is a catalog value,
 `multigres.catalog_state.home_tablegroup_id`, which the snapshot carries. NULL
 is `default`. It is always an active tablegroup with exactly one active shard:
-every catalog write checks that, so no write commits a home that is not, and a
-tablegroup cannot be dropped while it is the home. An import moves the home to
+every catalog write checks that, so no write commits a home that is not. A
+managed tablegroup cannot be dropped while it is the home; dropping a foreign one
+makes `default` the home in the same write. An import moves the home to
 its foreign tablegroup while it runs, so that everything no table places
 reaches the external database, and back to `default` at the cutover
-(`setHomeTableGroupTx` on the catalog primary). Moving it advances
+(`setHomeTableGroupTx` on the catalog primary). An import cancelled before the
+cutover leaves the home at the foreign tablegroup. No statement moves the home by
+itself. Moving it advances
 `plan_epoch`, since every cached plan that routed by the home is stale. The
 column came with catalog format 4, so a binary from before it that becomes the
 primary leaves the catalog alone and the home survives a rollback.

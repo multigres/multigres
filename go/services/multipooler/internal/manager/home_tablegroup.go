@@ -36,8 +36,13 @@ import (
 // The home is an active tablegroup with exactly one active shard. The snapshot
 // check every catalog write passes (validateCatalogWrite) enforces that, so no
 // write commits a home that is not: neither one that moves the home, nor one
-// that changes the tablegroup the home is. A tablegroup cannot be dropped
-// while it is the home (checkNotHomeTableGroup).
+// that changes the tablegroup the home is.
+//
+// An import moves the home to its foreign tablegroup, and only its switch
+// moves it back. A cancelled import leaves it there: the external database
+// keeps serving. Dropping that foreign tablegroup then makes the default
+// tablegroup the home (leaveHomeTableGroupTx). A managed tablegroup cannot be
+// dropped while it is the home (checkNotHomeTableGroup).
 // ============================================================================
 
 const (
@@ -117,20 +122,42 @@ func (pm *MultipoolerManager) setHomeTableGroup(ctx context.Context, tablegroupI
 	})
 }
 
-// checkNotHomeTableGroup refuses, in DropTableGroup's catalog write, to drop
-// the tablegroup name with catalog id id while it is the database's home
-// tablegroup. A tablegroup that passes moves to dropping, which the snapshot
-// check then keeps from becoming the home, so the completion loop's delete
-// (finishDropTableGroup) does not check again; the foreign key of
-// catalog_state.home_tablegroup_id would refuse it.
-func checkNotHomeTableGroup(ctx context.Context, tx executor.InternalTx, name string, id int64) error {
+// isHomeTableGroup reports whether the tablegroup with catalog id id is stored
+// as the home. It is false for the default tablegroup, which is stored as NULL.
+func isHomeTableGroup(ctx context.Context, tx executor.InternalTx, id int64) (bool, error) {
 	res, err := tx.QueryArgs(ctx, selectIsHomeTableGroupSQL, id)
 	if err != nil {
-		return mterrors.Wrap(err, "failed to read the home tablegroup")
+		return false, mterrors.Wrap(err, "failed to read the home tablegroup")
 	}
-	if len(res.Rows) > 0 {
+	return len(res.Rows) > 0, nil
+}
+
+// checkNotHomeTableGroup refuses, in DropTableGroup's catalog write, to drop
+// the managed tablegroup name with catalog id id while it is the database's
+// home tablegroup. A tablegroup that passes moves to dropping, which the
+// snapshot check then keeps from becoming the home, so the completion loop's
+// delete (finishDropTableGroup) does not check again; the foreign key of
+// catalog_state.home_tablegroup_id would refuse it.
+func checkNotHomeTableGroup(ctx context.Context, tx executor.InternalTx, name string, id int64) error {
+	home, err := isHomeTableGroup(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if home {
 		return mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION,
 			"tablegroup %q is the database's home tablegroup and cannot be dropped", name)
 	}
 	return nil
+}
+
+// leaveHomeTableGroupTx makes the default tablegroup the home if the
+// tablegroup with catalog id id is, in the catalog write that drops the
+// foreign tablegroup id. It returns what the move changes in a snapshot, as
+// setHomeTableGroupTx does; nothing when the home is another tablegroup.
+func leaveHomeTableGroupTx(ctx context.Context, tx executor.InternalTx, id int64) (catalogChange, error) {
+	home, err := isHomeTableGroup(ctx, tx, id)
+	if err != nil || !home {
+		return catalogNoSnapshotChange, err
+	}
+	return setHomeTableGroupTx(ctx, tx, 0)
 }

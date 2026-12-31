@@ -331,7 +331,7 @@ func TestImportSetup_ChecksTheTablesAgain(t *testing.T) {
 		tc.log = tc.log[:0]
 		change(tc)
 		drained := 0
-		tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+		tc.catalog.fenceTarget = func() error { drained++; return nil }
 		_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: p.ID}, DirectionImport, ActivateOptions{})
 		return tc, drained, err
 	}

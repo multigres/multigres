@@ -75,21 +75,6 @@ type Coordinator struct {
 	// May be nil, in which case EXPORT is unavailable.
 	targetConnInfo func(database string) (string, error)
 
-	// drainForImport forces this pooler to non-serving and blocks until the
-	// graceful drain completes, so the IMPORT setup never drops target tables or
-	// starts streaming while clients can still write to the target. It is the
-	// synchronous serving barrier the async ~5s postgres-monitor gate cannot
-	// guarantee on its own. May be nil, in which case the barrier is skipped.
-	drainForImport func(ctx context.Context) error
-
-	// releaseForExport flips this pooler to SERVING synchronously the moment the
-	// IMPORT->EXPORT cutover commits the EXPORTING phase, rather than waiting for
-	// the async ~5s postgres-monitor tick to observe it. Prompt serving-on is what
-	// lets the gateway's failover buffer replay the queries it held during the
-	// cutover inside its bounded window, instead of them timing out and being
-	// refused. May be nil, in which case the flip is left to the monitor tick.
-	releaseForExport func(ctx context.Context) error
-
 	now func() time.Time
 
 	// mu serializes state transitions so concurrent operator calls on the same
@@ -106,12 +91,8 @@ type Coordinator struct {
 // the tableGroupShards field).
 // targetConnInfo builds the target-reachable conninfo used for the EXPORT-side
 // reverse subscription; pass nil if EXPORT is not supported in this deployment.
-// drainForImport is the synchronous serving barrier run before IMPORT setup
-// touches the target (see the drainForImport field); pass nil to skip it.
-// releaseForExport is the synchronous serving flip run when the EXPORT cutover
-// commits (see the releaseForExport field); pass nil to leave it to the monitor.
 // catalog is the catalog side of an import (see ImportCatalog).
-func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, catalog ImportCatalog, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error), drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
+func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, catalog ImportCatalog, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error)) *Coordinator {
 	return &Coordinator{
 		store:            NewStore(qs),
 		catalog:          catalog,
@@ -122,8 +103,6 @@ func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, catal
 		logger:           logger,
 		tableGroupShards: tableGroupShards,
 		targetConnInfo:   targetConnInfo,
-		drainForImport:   drainForImport,
-		releaseForExport: releaseForExport,
 		now:              time.Now,
 	}
 }
@@ -617,9 +596,8 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Only one migration at a time is supported: the serving gate
-	// (refreshMigrationHold) counts migration rows by phase, not by migration id,
-	// so a second concurrent migration would make that count ambiguous. c.mu
+	// Only one migration at a time is supported: an import takes
+	// the default tablegroup's fence and the database's home for itself. c.mu
 	// serializes creates on the primary, so this check-then-insert cannot race
 	// another create in this coordinator. A FAILED migration still counts — its
 	// row must be explicitly dropped first.
@@ -756,16 +734,13 @@ func (c *Coordinator) runSetup(ctx context.Context, m *Migration) error {
 		return err
 	}
 
-	// Serving barrier: make this pooler non-serving and drain in-flight writes
-	// BEFORE the schema copy or streaming, so a client cannot land a write that
-	// the initial COPY then silently discards. The phase already left CREATED, so the ~5s monitor
-	// would eventually hold serving — but setup usually finishes within one tick,
-	// so hold it synchronously here. Runs after the read-only Validate, so a source
-	// that fails validation never drains the shard needlessly.
-	if c.drainForImport != nil {
-		if err := c.drainForImport(ctx); err != nil {
-			return fmt.Errorf("drain to non-serving before import setup: %w", err)
-		}
+	// Close the target to application work, and drain what it admitted, before
+	// the schema copy or streaming, so no client write lands in a table the
+	// copy creates. The import has held the fence since it was created; this
+	// waits until the target has acknowledged it. It runs after the read-only
+	// checks above, so a source that fails them never waits for a drain.
+	if err := c.catalog.FenceImportTarget(ctx, m.OperationID); err != nil {
+		return fmt.Errorf("fence the target before import setup: %w", err)
 	}
 
 	if err := c.advancePhase(ctx, m, PhaseSchemaCopy); err != nil {
@@ -1016,8 +991,8 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 		if err != nil {
 			// The drain did not complete (e.g. the subscriber never reached lag
 			// zero and the deadline fired). Roll the phase back to its streaming
-			// state so the migration is not stranded in COMPLETING — which the
-			// serving gate treats as non-serving and the shard never recovers from.
+			// state so the migration is not stranded in COMPLETING, which only
+			// the recovery's teardown leaves.
 			// The restore runs on a context detached from the request deadline: the
 			// most common drain failure IS the deadline firing, and the rollback must
 			// still land then (a reconcile-poller heal is the crash-only backstop, not
@@ -1367,13 +1342,13 @@ func (c *Coordinator) drainCurrent(ctx context.Context, m *Migration, dir Direct
 	// EXPORT: the target is the publisher. Its GUC is not flipped (it would
 	// interfere with the pooler); the operator stops application writes.
 	//
-	// On a DEACTIVATE (EXPORT->IMPORT) this barrier runs AFTER drainForImport has
-	// flipped the target pooler to non-serving. It waits for the reverse
+	// On a DEACTIVATE (EXPORT->IMPORT) this barrier runs AFTER the import's
+	// fence has closed the target to application work. It waits for the reverse
 	// subscription — whose walsender streams the target's WAL to the source over
 	// the gateway replication tunnel — to confirm past the captured LSN, so the
 	// source has consumed every target write before the reverse link is torn down
 	// and the target re-imports with copy_data=false. That requires the reverse
-	// tunnel to survive the serving drain: the pooler exempts logical-replication
+	// tunnel to survive the fence's drain: the pooler exempts logical-replication
 	// streaming tunnels from the drain force-close and counter, because a
 	// read-only walsender cannot diverge the subscriber. Without that exemption
 	// the drain severed the tunnel and this poll blocked forever.
@@ -1931,19 +1906,15 @@ func (c *Coordinator) failSwitch(ctx context.Context, m *Migration, target Direc
 // the barrier already held), and switchTo skips objects it has already created,
 // so re-running converges. Caller holds c.mu; m.Phase is switchingPhase(target).
 func (c *Coordinator) applySwitch(ctx context.Context, m *Migration, target Direction) (*Projection, error) {
-	// Switching to IMPORT makes the target a subscriber, so it must stop serving
-	// client writes before it starts applying replicated changes — otherwise a stray
-	// client write on the target-as-subscriber would diverge, the symmetric hazard to
-	// the source side. Drain the pooler to non-serving synchronously now rather than
-	// waiting for the async monitor tick to observe the IMPORTING phase. This is the
-	// mirror of the EXPORT cutover's synchronous releaseForExport, and cannot deadlock:
-	// the migrator's target-side ops run through the admin InternalQueryService, which
-	// bypasses the serving gate. Idempotent, so safe on a crash-resumed switch. A nil
-	// hook skips it, leaving the flip to the monitor.
-	if target == DirectionImport && c.drainForImport != nil {
-		if err := c.drainForImport(ctx); err != nil {
+	// Switching to IMPORT makes the target a subscriber, so it must stop
+	// admitting client writes before it applies replicated changes: a stray
+	// write there would diverge. The fence cannot deadlock the switch, whose
+	// own statements on the target bypass it. Idempotent, so safe on a
+	// crash-resumed switch.
+	if target == DirectionImport {
+		if err := c.catalog.FenceImportTarget(ctx, m.OperationID); err != nil {
 			c.fail(ctx, m, err)
-			return nil, fmt.Errorf("drain to non-serving before deactivate switch: %w", err)
+			return nil, fmt.Errorf("fence the target before deactivate switch: %w", err)
 		}
 	}
 	live, err := c.currentLinkLive(ctx, m)
@@ -2002,20 +1973,6 @@ func (c *Coordinator) applySwitch(ctx context.Context, m *Migration, target Dire
 	m.Phase = streamingPhase(target)
 	if err := c.store.Update(ctx, m); err != nil {
 		return nil, err
-	}
-	// EXPORT: flip this pooler to SERVING synchronously now that EXPORTING is
-	// committed, instead of waiting for the async ~5s postgres-monitor tick to
-	// observe the phase. Prompt serving-on is what lets the gateway's failover
-	// buffer replay the queries it held during the cutover inside its bounded
-	// window; a slow flip risks the buffer timing out and refusing those queries.
-	// It also unblocks the reverse subscription below, which the source can only
-	// attach once the target serves. A nil hook leaves the flip to the monitor.
-	if target == DirectionExport && c.releaseForExport != nil {
-		if err := c.releaseForExport(ctx); err != nil {
-			// Do not fail the migration: EXPORTING is already committed and the monitor
-			// tick will reconcile serving on its own; log and continue.
-			c.logger.WarnContext(ctx, "synchronous serving flip failed; falling back to monitor tick", "id", m.ID, "error", err)
-		}
 	}
 	// EXPORT: establish the reverse subscription now that the phase is EXPORTING,
 	// so the gateway (which serves only at EXPORTING) will accept the source's
@@ -2749,9 +2706,7 @@ func (c *Coordinator) reconcileStep(ctx context.Context, m *Migration) (bool, er
 		// Crash recovery: a drop committed COMPLETING but did not finish (the
 		// primary restarted mid-teardown, or a drain failed after the phase was
 		// persisted and the phase-restore did not land). Finish the teardown from
-		// the persisted direction and remove the row, so the serving gate — which
-		// counts any non-EXPORTING migration and would otherwise hold this shard
-		// non-serving forever — is released.
+		// the persisted direction and remove the row.
 		c.teardown(ctx, m, m.effectiveDirection())
 		c.journal(ctx, m, JournalEventDrop, "")
 		return true, c.store.Delete(ctx, m.ID)

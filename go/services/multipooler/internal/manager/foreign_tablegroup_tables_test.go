@@ -657,6 +657,7 @@ func TestDropForeignTableGroup_WithMembersHintsAtDropAllTables(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expectLock()
 	env.dropLookupOn("src", []any{testTableGroupID, tableGroupStateActive})
+	env.expectUnused("")
 	env.expectTableCount(3)
 
 	_, err := env.pm.DropForeignTableGroup(t.Context(), &multipoolermanagerdatapb.DropForeignTableGroupRequest{Name: "v2-src"})

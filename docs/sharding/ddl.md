@@ -108,6 +108,15 @@ The tables stay members of the foreign tablegroup until the import's cutover.
 `CREATE MIGRATION` moves none, and neither does cancelling the migration
 (`DROP MIGRATION ... FORCE`).
 
+`CREATE MIGRATION` makes the foreign tablegroup the database's home
+tablegroup, so the external database serves the statements sent to the gateway
+while the import runs. It is refused while the default tablegroup has tables of
+its own. Cancelling the migration leaves the foreign tablegroup the
+home, so the external database keeps serving everything it served before. From
+there, `CREATE MIGRATION` can import the same tablegroup again; an import from
+another one is refused. `DROP FOREIGN TABLEGROUP` makes the default tablegroup
+the home.
+
 Ending an import never drops, truncates or changes the external database's
 tables. `DROP MIGRATION` removes only the publication and slot the import
 added there; the data stays until the operator removes it.
@@ -123,6 +132,10 @@ connection and tablegroup statements. The checks are best effort. A gateway sees
 the import only once its catalog snapshot has caught up with `CREATE MIGRATION`,
 and it does not see a schema or role change made inside a function, a procedure
 or a `DO` block.
+
+After a cancelled import, schema changes run on the external database again.
+Role changes stay refused while the foreign tablegroup is the home, because
+clients still log in against the default tablegroup.
 
 A tablegroup name is a lowercase DNS label: letters, digits and hyphens,
 starting and ending with a letter or digit, at most 25 characters. The name is
@@ -169,7 +182,8 @@ dependencies, using PostgreSQL dependency semantics; the gateway rejects it
 with `feature_not_supported`. A foreign tablegroup with tables is not empty:
 `DROP FOREIGN TABLEGROUP` refuses it with `object_not_in_prerequisite_state`
 and a hint to run `ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES` first, which
-leaves the external database's tables where they are. All applicable privilege and protected-object
+leaves the external database's tables where they are. It also refuses one that a
+migration uses, with `object_in_use`. All applicable privilege and protected-object
 checks must pass before execution. Dropping a tablegroup that is still being
 created cancels the creation and, like any drop, returns once the name is
 free again.

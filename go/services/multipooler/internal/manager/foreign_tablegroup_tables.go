@@ -596,8 +596,8 @@ func queryStrings(ctx context.Context, query func(context.Context, string, ...an
 	return out, nil
 }
 
-// checkTableGroupUnused refuses a membership change while an unfinished
-// operation uses the tablegroup. An import moves the members it was created
+// checkTableGroupUnused refuses a membership change, or a drop, while an
+// unfinished operation uses the foreign tablegroup. An import moves the members it was created
 // with; changing them underneath it would leave tables it never copied.
 func checkTableGroupUnused(ctx context.Context, tx executor.InternalTx, name string, id int64) error {
 	res, err := tx.QueryArgs(ctx, selectTableGroupOperationSQL, id)
@@ -709,7 +709,7 @@ func connectionUseDeniedError(name, callerRole string) error {
 // tablegroup.
 func inUseError(message string) error {
 	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectInUse, message, "")
-	diag.Detail = "A foreign tablegroup's tables cannot change while a migration uses them."
+	diag.Detail = "A foreign tablegroup cannot be dropped, and its tables cannot change, while a migration uses it."
 	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
 }
 

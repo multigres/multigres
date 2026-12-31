@@ -27,7 +27,6 @@ import (
 func TestServingHoldNaming(t *testing.T) {
 	holds := []ServingHold{
 		HoldSuspectedDivergence,
-		HoldMigrationImport,
 		HoldPostgresRestart,
 		HoldPlannedFailover,
 	}

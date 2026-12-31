@@ -65,8 +65,8 @@ type QueryPoolerServer struct {
 	servingStatus clustermetadatapb.PoolerServingStatus
 
 	// hold is what is keeping this pooler from serving, from OnStateChange.
-	// servingStatus cannot say: a divergence hold, an importing migration and a
-	// restarting postgres all land on DRAINING, and so does a planned failover,
+	// servingStatus cannot say: a divergence hold and a restarting postgres
+	// both land on DRAINING, and so does a planned failover,
 	// which has no hold at all. It is what notServingReasonLocked tells a
 	// refused client. Guarded by mu.
 	hold servingstate.ServingHold
@@ -102,12 +102,6 @@ type QueryPoolerServer struct {
 	// notServingSeal is the not-serving drain's hold on the pool seal. A
 	// not-serving drain that failed keeps it until the pooler serves again.
 	notServingSeal bool
-	// notServingDrainIncomplete is set when the last not-serving drain did
-	// not drain the pooler: it failed, or its context ended first. It is
-	// cleared by a not-serving drain that succeeds, and when the pooler
-	// serves again. EnsureDrained drains again while it is set. Guarded by
-	// mu.
-	notServingDrainIncomplete bool
 
 	// killOnDrainTimeout is whether a drain that runs out of time terminates
 	// the backends still lent. It is false for an unmanaged pooler, whose
@@ -236,8 +230,7 @@ func (s *QueryPoolerServer) ReplicationMetrics() *replication.Metrics {
 // and the work left is ended. The transition completes whatever the drain's
 // outcome: a pooler that is not serving refuses new work anyway. A drain that
 // could not end the work left is logged and counted, not returned, and keeps
-// the pools sealed until the pooler serves again. A caller that needs the
-// pooler drained before it goes on (the IMPORT hold) asks EnsureDrained.
+// the pools sealed until the pooler serves again.
 func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstate.State) error {
 	routingRole := state.Routing.Role
 	servingStatus := state.ServingStatus
@@ -270,7 +263,6 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 		s.servingStatus = servingStatus
 		s.hold = state.Hold
 		s.drainPhase = drainNone
-		s.notServingDrainIncomplete = false
 		s.notifyStateChangedLocked()
 		s.mu.Unlock()
 		// A not-serving drain that failed kept the pools sealed until now.
@@ -297,9 +289,17 @@ func (s *QueryPoolerServer) OnStateChange(ctx context.Context, state servingstat
 	s.hold = state.Hold
 	s.mu.Unlock()
 
-	// Built from the status being moved to, which s.servingStatus only reaches
-	// once the drain below has finished.
-	_ = s.runNotServingDrain(ctx, fromRole, notServingRefusal(servingStatus, state.Hold))
+	// runDrain logs and counts a drain that fails; the transition completes.
+	// The refusal is built from the status being moved to, which s.servingStatus
+	// only reaches once the drain has finished.
+	_ = s.runDrain(ctx, drainSpec{
+		reason:  drainReasonFailover,
+		role:    fromRole,
+		timeout: s.gracePeriod,
+		phase:   &s.drainPhase,
+		seal:    &s.notServingSeal,
+		refusal: notServingRefusal(servingStatus, state.Hold),
+	})
 
 	// Complete the transition. The routing role is set here (after drain) so that
 	// in-flight requests saw the old role throughout the drain phase.
@@ -337,50 +337,6 @@ func notServingRefusal(status clustermetadatapb.PoolerServingStatus, hold servin
 // Caller must hold s.mu.
 func (s *QueryPoolerServer) notServingLocked() error {
 	return notServingRefusal(s.servingStatus, s.hold)
-}
-
-// EnsureDrained returns nil once the pooler, not serving, is drained: nothing
-// admitted before its not-serving drain still runs or can start. If that drain
-// did not drain the pooler (it could not end the work left, or its context
-// ended first), EnsureDrained runs it again, refusing everything from the
-// start, and returns its error if it still does not drain: ErrDrainIncomplete,
-// or ctx's. A pooler that is serving, or whose drain succeeded, returns nil at
-// once. The IMPORT hold calls it after draining the pooler,
-// before it touches target tables. Serialized with OnStateChange by the
-// manager's action lock.
-func (s *QueryPoolerServer) EnsureDrained(ctx context.Context) error {
-	if s.poolManager == nil {
-		return nil
-	}
-	s.mu.Lock()
-	drained := !s.notServingDrainIncomplete || s.servingStatus == clustermetadatapb.PoolerServingStatus_SERVING
-	role := s.routingRole
-	refusal := s.notServingLocked()
-	s.mu.Unlock()
-	if drained {
-		return nil
-	}
-	// A pooler that is not serving refuses everything new whatever its drain
-	// phase, so the drain's phase moves nothing here.
-	return s.runNotServingDrain(ctx, role, refusal)
-}
-
-// runNotServingDrain runs the not-serving drain, recorded with role, refusing
-// what it drains with refusal, and records whether it drained the pooler
-// (notServingDrainIncomplete).
-func (s *QueryPoolerServer) runNotServingDrain(ctx context.Context, role servingstate.RoutingRole, refusal error) error {
-	err := s.runDrain(ctx, drainSpec{
-		reason:  drainReasonFailover,
-		role:    role,
-		timeout: s.gracePeriod,
-		phase:   &s.drainPhase,
-		seal:    &s.notServingSeal,
-		refusal: refusal,
-	})
-	s.mu.Lock()
-	s.notServingDrainIncomplete = err != nil
-	s.mu.Unlock()
-	return err
 }
 
 // StartRequest checks whether a request should be admitted, based on its

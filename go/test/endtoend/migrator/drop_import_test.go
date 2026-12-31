@@ -75,9 +75,8 @@ func TestGracefulDropOfImportingMigration(t *testing.T) {
 		return err == nil && resp.GetStatus().GetCaughtUp()
 	}, 60*time.Second, 500*time.Millisecond, "IMPORT must catch up")
 
-	// A caught-up IMPORTING migration holds serving (the shard is a migration target).
-	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_DRAINING,
-		"an IMPORTING target must not serve")
+	// An IMPORTING migration fences its target, whose pooler keeps serving.
+	requireTargetFence(t, setup, "FENCED", "an IMPORTING target must be fenced")
 
 	// Graceful (non-force) drop: this drains the IMPORT link to lag zero (source
 	// read-only, source slot confirmed, target sequences advanced) and tears down
@@ -87,11 +86,12 @@ func TestGracefulDropOfImportingMigration(t *testing.T) {
 	_, err = mt.DropMigration(dropCtx, &migratorpb.DropMigrationRequest{Ref: idRef(id)})
 	require.NoError(t, err, "graceful drop of a caught-up IMPORTING migration must complete")
 
-	// The migration is gone and serving is restored (the gate releases).
+	// The migration is gone and its fence is lifted.
 	_, err = mt.GetMigration(ctx, &migratorpb.GetMigrationRequest{Ref: idRef(id)})
 	require.Error(t, err, "the dropped migration must no longer resolve")
 	requireServingStatus(t, ctx, grpcPort, clustermetadatapb.PoolerServingStatus_SERVING,
-		"after a graceful drop the shard serves again")
+		"after a graceful drop the shard serves")
+	requireTargetFence(t, setup, "", "a graceful drop must lift the fence")
 
 	// Correct IMPORT-direction teardown on the surviving (target) side: the target
 	// subscription is dropped. The source side is intentionally left quiesced — the

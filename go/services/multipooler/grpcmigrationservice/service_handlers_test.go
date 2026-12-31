@@ -61,9 +61,7 @@ func newTestService(t *testing.T) (*migrationService, *mock.QueryService) {
 	qs := mock.NewQueryService()
 	coord := migration.NewCoordinator(qs, slog.New(slog.DiscardHandler), fakeImportCatalog{},
 		func(context.Context, string) ([]string, error) { return []string{constants.DefaultShard}, nil },
-		func(string) (string, error) { return "host=target dbname=app", nil },
-		func(context.Context) error { return nil },
-		func(context.Context) error { return nil })
+		func(string) (string, error) { return "host=target dbname=app", nil })
 	return &migrationService{manager: &fakeCoordinatorProvider{coord: coord}}, qs
 }
 
@@ -78,6 +76,8 @@ func (fakeImportCatalog) ResolveImportSource(context.Context, string) (migration
 func (fakeImportCatalog) CreateImport(ctx context.Context, _, _ string, _, _ int64, _ []string, write func(context.Context, executor.InternalTx) error) error {
 	return write(ctx, nil)
 }
+
+func (fakeImportCatalog) FenceImportTarget(context.Context, string) error { return nil }
 
 func (fakeImportCatalog) CancelImport(ctx context.Context, _, _ string, write func(context.Context, executor.InternalTx) error) error {
 	return write(ctx, nil)

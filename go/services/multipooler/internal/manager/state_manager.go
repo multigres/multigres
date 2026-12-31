@@ -479,27 +479,6 @@ func (ssm *StateManager) Mutate(ctx context.Context, fn func(s *servingStateMuta
 	return nil
 }
 
-// ForceMigrationHold synchronously drains this pooler to DRAINING for an
-// active migration IMPORT, blocking until in-flight writes finish, so
-// IMPORT setup can touch target tables without waiting for the monitor's
-// next tick. It only applies the hold; releasing it is left to the
-// monitor. Requires the action lock.
-func (ssm *StateManager) ForceMigrationHold(ctx context.Context) error {
-	return ssm.ReconcileMigrationHold(ctx, true)
-}
-
-// ReconcileMigrationHold synchronously applies or releases the migration
-// serving hold: hold=true drains to DRAINING for IMPORT, hold=false
-// restores SERVING for the EXPORT cutover. Used instead of waiting for the
-// monitor's tick so the EXPORT release is prompt enough for the gateway's
-// failover buffer to replay held queries in time. DISABLED is never
-// auto-reconciled. Requires the action lock.
-func (ssm *StateManager) ReconcileMigrationHold(ctx context.Context, hold bool) error {
-	return ssm.Mutate(ctx, func(s *servingStateMutation) {
-		s.applyHold(observedHold(false, hold))
-	})
-}
-
 // hasDrift reports whether the effective state last fanned out to components is
 // stale relative to freshly-observed inputs — postgres recovery (pgMode)
 // and the live consensus snapshot, from which the routing role is derived, plus
@@ -510,18 +489,15 @@ func (ssm *StateManager) ReconcileMigrationHold(ctx context.Context, hold bool) 
 // role from the same inputs, so a drift can never be detected but not corrected.
 //
 // DRAINING normally reports drift so reconciliation completes it to SERVING.
-// While a hold is active, from suspected divergence or an active IMPORT
-// migration, DRAINING is the desired state and only role drift is
-// reconciled. This lets the monitor proceed to rewind, or keeps the
-// migration target from serving a half-copied dataset until it switches
-// to EXPORT.
-func (ssm *StateManager) hasDrift(pgMode pgmode.Mode, suspectedDivergence, migrationHold bool) bool {
+// While a suspected divergence holds the pooler, DRAINING is the desired state
+// and only role drift is reconciled, which lets the monitor proceed to rewind.
+func (ssm *StateManager) hasDrift(pgMode pgmode.Mode, suspectedDivergence bool) bool {
 	ssm.mu.Lock()
 	defer ssm.mu.Unlock()
 	if ssm.lastFannedOut == nil {
 		return true
 	}
-	hold := observedHold(suspectedDivergence, migrationHold)
+	hold := observedHold(suspectedDivergence)
 	observed := servingstate.State{
 		Routing:       ssm.deriveRoutingState(pgMode, ssm.consensusStatus()),
 		ServingStatus: reconciledServingStatus(ssm.record.ServingStatus(), hold),
@@ -533,9 +509,9 @@ func (ssm *StateManager) hasDrift(pgMode pgmode.Mode, suspectedDivergence, migra
 	return !sameFanout(*ssm.lastFannedOut, observed)
 }
 
-// reconciledServingStatus applies a serving hold: a suspected divergence, an
-// active IMPORT migration on this shard, a restarting postgres. Any hold forces
-// SERVING to DRAINING; HoldNone completes a transient DRAINING back to SERVING.
+// reconciledServingStatus applies a serving hold: a suspected divergence, a
+// restarting postgres, a planned failover. Any hold forces SERVING to DRAINING;
+// HoldNone completes a transient DRAINING back to SERVING.
 // DISABLED is sticky and never auto-reconciled here.
 //
 // Prefer servingStateMutation.applyHold, which also records which hold it was.
@@ -550,29 +526,22 @@ func reconciledServingStatus(status clustermetadatapb.PoolerServingStatus, hold 
 	return status
 }
 
-// observedHold names the hold the monitor's fresh observations imply. Divergence
-// outranks an importing migration: it is the one that needs a rewind, and the
-// one whose absence from an error message has misled an investigation before.
-func observedHold(suspectedDivergence, migrationHold bool) servingstate.ServingHold {
-	switch {
-	case suspectedDivergence:
+// observedHold names the hold the monitor's fresh observations imply.
+func observedHold(suspectedDivergence bool) servingstate.ServingHold {
+	if suspectedDivergence {
 		return servingstate.HoldSuspectedDivergence
-	case migrationHold:
-		return servingstate.HoldMigrationImport
-	default:
-		return servingstate.HoldNone
 	}
+	return servingstate.HoldNone
 }
 
 // fixDrift re-applies the effective state from a freshly-observed recovery flag
-// and live consensus snapshot. A hold, suspected divergence or an active
-// IMPORT migration on this shard, forces SERVING to DRAINING; with no hold a
-// transient DRAINING state completes to SERVING. DISABLED remains unchanged.
-// Requires the action lock (asserted by Mutate).
-func (ssm *StateManager) fixDrift(ctx context.Context, pgMode pgmode.Mode, suspectedDivergence, migrationHold bool) error {
+// and live consensus snapshot. A suspected divergence forces SERVING to
+// DRAINING; without one a transient DRAINING state completes to SERVING.
+// DISABLED remains unchanged. Requires the action lock (asserted by Mutate).
+func (ssm *StateManager) fixDrift(ctx context.Context, pgMode pgmode.Mode, suspectedDivergence bool) error {
 	return ssm.Mutate(ctx, func(s *servingStateMutation) {
 		s.PostgresMode = pgMode
-		s.applyHold(observedHold(suspectedDivergence, migrationHold))
+		s.applyHold(observedHold(suspectedDivergence))
 	})
 }
 

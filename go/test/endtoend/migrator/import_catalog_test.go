@@ -73,6 +73,15 @@ func tablegroupMembers(t *testing.T, ctx context.Context, admin *pgx.Conn, table
 	return out
 }
 
+// homeTableGroup returns the name of the database's home tablegroup.
+func homeTableGroup(t *testing.T, ctx context.Context, admin *pgx.Conn) string {
+	t.Helper()
+	var name string
+	require.NoError(t, admin.QueryRow(ctx, `SELECT coalesce(g.name, 'default') FROM multigres.catalog_state s
+		LEFT JOIN multigres.tablegroup g ON g.tablegroup_id = s.home_tablegroup_id`).Scan(&name))
+	return name
+}
+
 func routingVersion(t *testing.T, ctx context.Context, admin *pgx.Conn) int64 {
 	t.Helper()
 	var v int64
@@ -84,9 +93,10 @@ func routingVersion(t *testing.T, ctx context.Context, admin *pgx.Conn) int64 {
 // migration and its import operation are created together, and the tables
 // stay members of the source; an import is refused what it cannot do yet,
 // and tables that no longer match the external database; DROP ... FORCE
-// cancels the operation with the migration and moves no table; and the
-// source is dropped only after ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES
-// deregisters its tables.
+// cancels the operation with the migration, moves no table and leaves the
+// source the home, from where it can be imported again; and the source is
+// dropped only after ALTER FOREIGN TABLEGROUP ... DROP ALL TABLES deregisters
+// its tables, which makes default the home.
 func TestImportCatalogOperation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator e2e in short mode")
@@ -175,6 +185,7 @@ func TestImportCatalogOperation(t *testing.T) {
 	require.ElementsMatch(t, []string{"public.extra", "public.items", "public.orders"}, keys(members),
 		"the tables stay members of the source until the cutover")
 	require.Empty(t, tablegroupMembers(t, ctx, admin, "default"))
+	require.Equal(t, source, homeTableGroup(t, ctx, admin), "the source serves while the import runs")
 	var listed []string
 	require.NoError(t, admin.QueryRow(ctx, `SELECT array_agg(schema_name || '.' || table_name ORDER BY 1)
 		FROM multigres.migration_tables WHERE migration_id = $1`, mig.GetId()).Scan(&listed))
@@ -198,6 +209,7 @@ func TestImportCatalogOperation(t *testing.T) {
 	require.Equal(t, "failed", got.state)
 	require.NotEmpty(t, got.lastError)
 	require.Equal(t, members, tablegroupMembers(t, ctx, admin, source), "cancelling moves no table")
+	require.Equal(t, source, homeTableGroup(t, ctx, admin), "the source keeps serving")
 
 	// The source can be imported again once the first import is cancelled.
 	again, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
@@ -208,6 +220,7 @@ func TestImportCatalogOperation(t *testing.T) {
 	_, err = mt.DropMigration(ctx, &migratorpb.DropMigrationRequest{Ref: idRef(again.GetMigration().GetId()), Force: true})
 	require.NoError(t, err)
 	require.Equal(t, members, tablegroupMembers(t, ctx, admin, source))
+	require.Equal(t, source, homeTableGroup(t, ctx, admin))
 
 	// The tables must still match the external database: a table created or
 	// dropped there since ADD TABLES IN SCHEMA refuses the import, naming it,
@@ -258,6 +271,7 @@ func TestImportCatalogOperation(t *testing.T) {
 	var state string
 	require.NoError(t, admin.QueryRow(ctx, `SELECT state FROM multigres.tablegroup WHERE name = $1`, source).Scan(&state))
 	require.Equal(t, "dropping", state)
+	require.Equal(t, "default", homeTableGroup(t, ctx, admin), "dropping the home makes default the home")
 }
 
 func keys(m map[string]int64) []string {

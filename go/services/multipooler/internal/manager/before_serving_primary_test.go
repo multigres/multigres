@@ -185,7 +185,7 @@ func TestBeforeServingPrimary_FailureBlocksUntilFixDriftSucceeds(t *testing.T) {
 	// Serving as a replica first, as a pooler that opened in recovery.
 	require.NoError(t, ssm.Mutate(ctx, mutateTo(pgmode.InRecovery, clustermetadatapb.PoolerServingStatus_SERVING)))
 	require.Equal(t, 1, comp.callCount)
-	require.False(t, ssm.hasDrift(pgmode.InRecovery, false, false))
+	require.False(t, ssm.hasDrift(pgmode.InRecovery, false))
 
 	// Promotion: postgres is out of recovery, the hook fails.
 	h.setErr(errors.New("catalog lock timeout"))
@@ -200,24 +200,24 @@ func TestBeforeServingPrimary_FailureBlocksUntilFixDriftSucceeds(t *testing.T) {
 	assert.Equal(t, clustermetadatapb.PoolerType_REPLICA, r.Type())
 	assert.Equal(t, clustermetadatapb.RoutingRole_ROUTING_ROLE_REPLICA, ssm.RoutingRole())
 	// The monitor still sees the drift, which is what makes it retry.
-	assert.True(t, ssm.hasDrift(pgmode.Primary, false, false))
+	assert.True(t, ssm.hasDrift(pgmode.Primary, false))
 
 	// The monitor retries every tick, and each retry fails the same way.
 	for range 3 {
-		require.Error(t, ssm.fixDrift(ctx, pgmode.Primary, false, false))
+		require.Error(t, ssm.fixDrift(ctx, pgmode.Primary, false))
 	}
 	assert.Equal(t, 1, comp.callCount)
 	assert.Equal(t, 4, h.calls())
 
 	// The hook succeeds: the next drift fix completes the transition.
 	h.setErr(nil)
-	require.True(t, ssm.hasDrift(pgmode.Primary, false, false))
-	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, false, false))
+	require.True(t, ssm.hasDrift(pgmode.Primary, false))
+	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, false))
 	assert.Equal(t, 2, comp.callCount)
 	assert.Equal(t, servingstate.RoutingRolePrimary, comp.lastRole)
 	assert.Equal(t, clustermetadatapb.PoolerServingStatus_SERVING, comp.lastStatus)
 	assert.Equal(t, clustermetadatapb.PoolerType_PRIMARY, r.Type())
-	assert.False(t, ssm.hasDrift(pgmode.Primary, false, false))
+	assert.False(t, ssm.hasDrift(pgmode.Primary, false))
 	assert.Equal(t, 5, h.calls())
 }
 
@@ -233,17 +233,17 @@ func TestBeforeServingPrimary_HoldReleaseRetries(t *testing.T) {
 	ctx := newActionLockedCtx(t)
 
 	require.NoError(t, ssm.Mutate(ctx, mutateTo(pgmode.Primary, clustermetadatapb.PoolerServingStatus_SERVING)))
-	require.NoError(t, ssm.ForceMigrationHold(ctx))
+	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, true))
 	require.Equal(t, clustermetadatapb.PoolerServingStatus_DRAINING, r.ServingStatus())
 
 	h.setErr(errors.New("boom"))
-	require.Error(t, ssm.ReconcileMigrationHold(ctx, false))
+	require.Error(t, ssm.fixDrift(ctx, pgmode.Primary, false))
 	assert.Equal(t, clustermetadatapb.PoolerServingStatus_DRAINING, r.ServingStatus())
 	assert.Equal(t, clustermetadatapb.PoolerServingStatus_DRAINING, comp.lastStatus)
-	assert.True(t, ssm.hasDrift(pgmode.Primary, false, false))
+	assert.True(t, ssm.hasDrift(pgmode.Primary, false))
 
 	h.setErr(nil)
-	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, false, false))
+	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, false))
 	assert.Equal(t, clustermetadatapb.PoolerServingStatus_SERVING, r.ServingStatus())
 	assert.Equal(t, 3, h.calls())
 }
@@ -309,9 +309,9 @@ func TestBeforeServingPrimary_RoutingChangeDuringHookRetries(t *testing.T) {
 	assert.Contains(t, err.Error(), "routing state changed while preparing to serve")
 	assert.Equal(t, 1, comp.callCount, "nothing fans out")
 	assert.Equal(t, clustermetadatapb.PoolerType_REPLICA, r.Type())
-	assert.True(t, ssm.hasDrift(pgmode.Primary, false, false))
+	assert.True(t, ssm.hasDrift(pgmode.Primary, false))
 
-	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, false, false))
+	require.NoError(t, ssm.fixDrift(ctx, pgmode.Primary, false))
 	assert.Equal(t, []int64{1, 2}, rules, "the retry prepares for the new rule")
 	assert.Equal(t, servingstate.RoutingRolePrimary, comp.lastRole)
 	assert.Equal(t, int64(2), r.RoutingState().GetRule().GetCoordinatorTerm())
@@ -880,23 +880,18 @@ func checkContendedMigrationUpgrade(t *testing.T, pm *MultipoolerManager, coord 
 	lock()
 	var logs syncBuffer
 	pm.logger = slog.New(slog.NewTextHandler(&logs, nil))
-	monitor, _ := newTestManagerWithMock(t, "commerce", constants.DefaultShard)
-	monitor.qsc = &sessionController{qs: &sessionQueryService{conn: connect()}}
 	// Keep the original reader open across ticks. The helper's one-second
 	// lock timeout should fire before the outer attempt deadline.
 	for i := 1; i <= schemaFailureAlertEvery; i++ {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 		done := make(chan error, 1)
 		go func() { done <- pm.ensureMigrationSchema(attempt, coord) }()
-		monitor.migrationImportHold.Store(int32(migrationHoldUnknown))
-		require.NoError(t, monitor.refreshMigrationHold(ctx))
 		err := <-done
 		cancel()
 		diag := &mterrors.PgDiagnostic{}
 		require.ErrorAs(t, err, &diag)
 		require.Equal(t, "55P03", diag.Code, "lock_not_available")
 		require.False(t, pm.migrationSchemaEnsured)
-		require.Equal(t, int32(migrationHoldNotHeld), monitor.migrationImportHold.Load())
 		require.Equal(t, i/schemaFailureAlertEvery, strings.Count(logs.String(), "level=ERROR"))
 	}
 	require.Contains(t, logs.String(), "attempts=3")

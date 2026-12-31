@@ -59,12 +59,6 @@ func TestNotServingRefusalNamesTheHold(t *testing.T) {
 			want:   servingstate.HoldSuspectedDivergence.Reason(),
 		},
 		{
-			name:   "import hold names the migration",
-			status: clustermetadatapb.PoolerServingStatus_DRAINING,
-			hold:   servingstate.HoldMigrationImport,
-			want:   servingstate.HoldMigrationImport.Reason(),
-		},
-		{
 			name:   "restart hold names postgres",
 			status: clustermetadatapb.PoolerServingStatus_DRAINING,
 			hold:   servingstate.HoldPostgresRestart,
@@ -94,7 +88,7 @@ func TestNotServingRefusalNamesTheHold(t *testing.T) {
 			// is what restores serving, whatever drained it first.
 			name:   "disabled outranks a hold left over from before the close",
 			status: clustermetadatapb.PoolerServingStatus_DISABLED,
-			hold:   servingstate.HoldMigrationImport,
+			hold:   servingstate.HoldPostgresRestart,
 			want:   "the pooler is disabled",
 		},
 	}
@@ -122,7 +116,6 @@ func TestNotServingRefusalKeepsTheCode(t *testing.T) {
 	for _, hold := range []servingstate.ServingHold{
 		servingstate.HoldNone,
 		servingstate.HoldSuspectedDivergence,
-		servingstate.HoldMigrationImport,
 		servingstate.HoldPostgresRestart,
 		servingstate.HoldPlannedFailover,
 	} {
@@ -222,7 +215,7 @@ func TestHoldChangeUpdatesTheReasonInPlace(t *testing.T) {
 	require.NoError(t, pooler.OnStateChange(ctx, servingstate.State{
 		Routing:       servingstate.RoutingState{Role: servingstate.RoutingRoleReplica},
 		ServingStatus: clustermetadatapb.PoolerServingStatus_DRAINING,
-		Hold:          servingstate.HoldMigrationImport,
+		Hold:          servingstate.HoldPostgresRestart,
 	}))
 	drained := mock.drainWaitCount()
 	require.Positive(t, drained, "the transition into DRAINING must drain")
@@ -241,7 +234,7 @@ func TestHoldChangeUpdatesTheReasonInPlace(t *testing.T) {
 	msg := refusalMessage(t, err)
 	assert.Contains(t, msg, servingstate.HoldSuspectedDivergence.Reason(),
 		"the new hold must still reach a refused client")
-	assert.NotContains(t, msg, servingstate.HoldMigrationImport.Reason(),
+	assert.NotContains(t, msg, servingstate.HoldPostgresRestart.Reason(),
 		"the replaced hold must stop explaining refusals")
 }
 

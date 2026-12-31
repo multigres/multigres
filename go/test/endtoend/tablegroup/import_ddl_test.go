@@ -75,7 +75,17 @@ func TestSchemaChangesRefusedDuringImport(t *testing.T) {
 	assert.Contains(t, pgErr.Detail, operation)
 
 	require.NoError(t, gw.exec(t, "INSERT INTO orders VALUES (1)"), "data changes go on")
+	_ = requirePgCode(t, gw.exec(t, "DROP TABLE orders"), "55000")
 	require.NoError(t, gw.exec(t, "CREATE TEMP TABLE scratch (id int)"), "temporary objects last only for the session")
+	require.NoError(t, gw.exec(t, "DROP TABLE scratch"), "and can be dropped")
+	require.NoError(t, gw.exec(t, "CREATE TEMP TABLE scratch (id int)"))
+	require.NoError(t, gw.conn.PgConn().ExecParams(t.Context(), "DROP TABLE scratch", nil, nil, nil, nil).Read().Err, "in the extended protocol too")
+	require.NoError(t, gw.exec(t, "CREATE TEMP TABLE scratch (id int)"))
+	_ = requirePgCode(t, gw.exec(t, "DROP TABLE orders"), "42P01")
+	pgErr = requirePgCode(t, gw.exec(t, "DROP TABLE IF EXISTS scratch"), "55000")
+	assert.Contains(t, pgErr.Hint, "pg_temp")
+	require.NoError(t, gw.exec(t, "DROP TABLE IF EXISTS pg_temp.scratch"))
+	require.NoError(t, gw.exec(t, "SELECT count(*) FROM orders"), "a permanent table is not dropped")
 
 	execCatalogTx(t, catalog,
 		fmt.Sprintf(`UPDATE multigres.operation SET state = 'failed' WHERE operation_id = '%s'`, operation),

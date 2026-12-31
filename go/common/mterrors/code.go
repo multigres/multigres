@@ -314,8 +314,8 @@ var (
 
 	// MTF01 is returned by multipooler when it refuses a new request because it
 	// is not serving. A planned failover is only one of the reasons: a
-	// suspected-divergence hold, an importing migration, a restarting postgres
-	// and a disabled pooler all refuse through this same code. Build it with
+	// suspected-divergence hold, a restarting postgres and a disabled pooler
+	// all refuse through this same code. Build it with
 	// NewNotServing so the message names which one, rather than leaving the
 	// reader to assume a failover. The gateway's classifyError uses the code,
 	// not the message, to trigger failover buffering for PRIMARY queries. Only
@@ -373,8 +373,7 @@ var (
 
 // NewNotServing builds the MTF01 a multipooler query gate returns when it
 // refuses a new request, with reason naming what is refusing it: a planned
-// failover, a suspected-divergence hold, an importing migration, a restarting
-// postgres. An empty reason leaves the bare message.
+// failover, a suspected-divergence hold, a restarting postgres. An empty reason leaves the bare message.
 //
 // The reason is for people reading logs and errors; nothing parses it, and the
 // code alone decides whether the gateway buffers and retries. It exists because

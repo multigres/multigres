@@ -100,18 +100,6 @@ func TestUnmanagedPoolerCannotServeTheDefaultTablegroup(t *testing.T) {
 	require.ErrorContains(t, err, "default tablegroup")
 }
 
-// TestUnmanagedPoolerIsNeverHeldForAMigration: an unmanaged pooler's database is external, so it
-// never reads migration state from it and is never held, whatever the hold was before.
-func TestUnmanagedPoolerIsNeverHeldForAMigration(t *testing.T) {
-	pm := newUnmanagedTestManager(t)
-	pm.migrationImportHold.Store(int32(migrationHoldHeld))
-
-	require.NoError(t, pm.refreshMigrationHold(t.Context()))
-
-	require.Equal(t, migrationHoldNotHeld, migrationHoldState(pm.migrationImportHold.Load()))
-	require.False(t, pm.migrationServingHold())
-}
-
 // TestTheExternalBackendIsRequiredExactlyForAnUnmanagedPooler: the mode says which kind of
 // pooler this is, and the backend follows from it.
 func TestTheExternalBackendIsRequiredExactlyForAnUnmanagedPooler(t *testing.T) {

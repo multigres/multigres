@@ -28,10 +28,8 @@ import (
 	"github.com/multigres/multigres/go/common/shardingcatalog"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	shardingcatalogpb "github.com/multigres/multigres/go/pb/shardingcatalog"
-	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 	"github.com/multigres/multigres/go/tools/pgutil"
-	"github.com/multigres/multigres/go/tools/retry"
 	"github.com/multigres/multigres/go/tools/telemetry"
 )
 
@@ -161,7 +159,7 @@ func (pm *MultipoolerManager) migrationCoordinator() *migration.Coordinator {
 		if qs == nil {
 			return nil
 		}
-		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm, pm.tableGroupShards, pm.targetConnInfo, pm.drainForMigrationImport, pm.releaseForMigrationExport)
+		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm, pm.tableGroupShards, pm.targetConnInfo)
 	}
 	return pm.migrationCoord
 }
@@ -250,208 +248,6 @@ func (pm *MultipoolerManager) ensureMigrationSchema(ctx context.Context, coord *
 	pm.migrationSchemaEnsured = true
 	pm.mu.Unlock()
 	return pm.reportMigrationEnsure(ctx, &pm.tenureSchemaFailures, "primary tenure", nil)
-}
-
-// migrationHoldState is the three-state result of resolving the migration
-// serving gate. The zero value, migrationHoldUnknown, is distinct from
-// migrationHoldNotHeld: it means no read against multigres.migration has
-// ever succeeded, as opposed to one having succeeded and found no hold.
-// Nothing durable backs this across a process restart; it is purely an
-// in-memory cache of the last successful read.
-type migrationHoldState int32
-
-const (
-	migrationHoldUnknown migrationHoldState = iota
-	migrationHoldNotHeld
-	migrationHoldHeld
-)
-
-func (s migrationHoldState) String() string {
-	switch s {
-	case migrationHoldUnknown:
-		return "unknown"
-	case migrationHoldNotHeld:
-		return "not_held"
-	case migrationHoldHeld:
-		return "held"
-	default:
-		return "invalid"
-	}
-}
-
-// migrationHoldResolveTimeout/BaseWait/MaxWait bound the few quick, local
-// retries resolveMigrationHoldBeforeServing makes to resolve
-// migrationImportHold out of migrationHoldUnknown before openLocked publishes
-// the pooler's first serving status. Deliberately tiny (low single-digit
-// milliseconds total): the query is against the pooler's own admin
-// connection, not a remote round trip, so this only needs to ride out one
-// transient hiccup (e.g. the connection pool settling right after
-// openConnectionsLocked), not a sustained outage. A larger bound here taxes
-// every reopen in the unit test suite, not just real startups, since the
-// mock query service's generic "no pattern matched" error for an unmocked
-// query looks exactly like a transient failure and is retried the same way.
-const (
-	migrationHoldResolveTimeout  = 10 * time.Millisecond
-	migrationHoldResolveBaseWait = 1 * time.Millisecond
-	migrationHoldResolveMaxWait  = 4 * time.Millisecond
-)
-
-// migrationServingHold reports whether this pooler must withhold client
-// serving because an active migration on this shard is confirmed still in
-// the IMPORT direction. migrationHoldUnknown reads as false, the same as
-// migrationHoldNotHeld: this is the general, every-tick check, so it must
-// not regress ordinary bootstrap by holding a pooler that simply has not
-// resolved the gate yet. The narrower startup case — a restart that lands
-// mid-IMPORT before any read has succeeded — gets a few quick extra chances
-// to resolve first, via resolveMigrationHoldBeforeServing, not here. It is
-// the migration half of the serving gate, OR-combined with the divergence
-// hold in the state-manager drift check. Read cheaply as an atomic so it can
-// run under the monitor tick.
-func (pm *MultipoolerManager) migrationServingHold() bool {
-	return migrationHoldState(pm.migrationImportHold.Load()) == migrationHoldHeld
-}
-
-// refreshMigrationHold recomputes the migration serving gate from the
-// replicated multigres.migration table and stores it in migrationImportHold.
-// It runs on every postgres-monitor tick, on the primary and standbys alike,
-// since the table is physically replicated, so the gate holds across the
-// whole shard and survives failover. Serving is held as soon as a migration
-// exists in any phase other than EXPORTING, including CREATED and FAILED;
-// only an EXPORTING migration serves. A missing table clears the hold. Any
-// other read failure leaves the hold at its last known value instead of
-// resolving it, since we can't tell a genuinely-held migration from an
-// unreadable table without a successful read, and clearing on an ambiguous
-// failure could let a DRAINING pooler reconcile back to SERVING
-// mid-migration. It is a single count over a tiny table and never touches
-// the state-manager lock.
-func (pm *MultipoolerManager) refreshMigrationHold(ctx context.Context) error {
-	if pm.IsUnmanaged() {
-		// An unmanaged pooler's database is external: no migration state of ours lives
-		// there, so nothing holds it, and it is never queried for that state.
-		pm.migrationImportHold.Store(int32(migrationHoldNotHeld))
-		return nil
-	}
-	qs := pm.internalQueryService()
-	if qs == nil {
-		// Connection pools not yet open at startup, or otherwise unavailable: the
-		// same ambiguous-read-failure case the docstring above describes. Leave the
-		// hold at its last known value rather than resolving it.
-		return errors.New("migration hold: query service unavailable")
-	}
-	res, err := qs.QueryAdmin(ctx,
-		"SELECT count(*) FROM multigres.migration WHERE migration_phase != 'EXPORTING'")
-	if err != nil {
-		if mterrors.ExtractSQLSTATE(err) == mterrors.PgSSUndefinedTable {
-			// multigres.migration absent: the migrator has never been used on this
-			// shard, the common case for most poolers.
-			pm.migrationImportHold.Store(int32(migrationHoldNotHeld))
-			return nil
-		}
-		return fmt.Errorf("read migration hold: %w", err)
-	}
-	var n int64
-	if err := executor.ScanSingleRow(res, &n); err != nil {
-		// A decode failure here is the same kind of ambiguous read failure the
-		// docstring above describes for QueryAdmin itself: leave the hold at
-		// its last known value rather than resolving it.
-		return fmt.Errorf("read migration hold: %w", err)
-	}
-	if n > 0 {
-		pm.migrationImportHold.Store(int32(migrationHoldHeld))
-	} else {
-		pm.migrationImportHold.Store(int32(migrationHoldNotHeld))
-	}
-	return nil
-}
-
-// resolveMigrationHoldBeforeServing makes a few quick, local attempts to
-// resolve migrationImportHold out of migrationHoldUnknown before openLocked
-// publishes this pooler's first serving status. Without this, a pooler
-// restarting while genuinely mid-IMPORT whose very first refreshMigrationHold
-// read happens to fail transiently would briefly serve a half-copied target,
-// since migrationServingHold treats an unresolved gate the same as a
-// confirmed-clear one. The few near-immediate retries give that one read a
-// real second chance to land before that first publish; if it still has not
-// resolved once the (tiny) bound expires, this falls through to the same
-// not-held behavior as an unresolved gate anywhere else — no worse than
-// before this existed.
-//
-// Does not retry at all when there is no query service: that is not a
-// transient query failure to ride out, it means connections are not open
-// yet (or never will be, e.g. in a test harness with no pool configured), so
-// retrying within this bound would just busy-wait. The next postgres-monitor
-// tick resolves it once connections are up, same as before this existed.
-func (pm *MultipoolerManager) resolveMigrationHoldBeforeServing(ctx context.Context) {
-	if pm.internalQueryService() == nil {
-		_ = pm.refreshMigrationHold(ctx)
-		return
-	}
-	timeoutCtx, cancel := context.WithTimeout(ctx, migrationHoldResolveTimeout)
-	defer cancel()
-	r := retry.New(migrationHoldResolveBaseWait, migrationHoldResolveMaxWait)
-	for _, err := range r.Attempts(timeoutCtx) {
-		if err != nil {
-			return
-		}
-		_ = pm.refreshMigrationHold(timeoutCtx)
-		if migrationHoldState(pm.migrationImportHold.Load()) != migrationHoldUnknown {
-			return
-		}
-		if pm.internalQueryService() == nil {
-			return
-		}
-	}
-}
-
-// drainForMigrationImport is the synchronous serving barrier the migration
-// coordinator runs before an IMPORT setup drops target tables or starts
-// streaming. It sets the import hold and reconciles serving inline, draining
-// in-flight writes and leaving the pooler DRAINING, instead of waiting for the
-// asynchronous ~5s postgres-monitor tick to observe the phase, which setup
-// usually outruns. Injected into the coordinator via NewCoordinator.
-//
-// The hold atomic is set first so the monitor's drift check keeps the pooler
-// DRAINING once ForceMigrationHold puts it there; otherwise a monitor tick
-// landing before refreshMigrationHold re-reads the table could reconcile
-// DRAINING back to SERVING. refreshMigrationHold then keeps it true on every
-// tick because the phase has left CREATED.
-func (pm *MultipoolerManager) drainForMigrationImport(ctx context.Context) error {
-	pm.migrationImportHold.Store(int32(migrationHoldHeld))
-	lockCtx, err := pm.actionLock.Acquire(ctx, "MigrationImportDrain")
-	if err != nil {
-		return err
-	}
-	defer pm.actionLock.Release(lockCtx)
-	if err := pm.stateManager.ForceMigrationHold(lockCtx); err != nil {
-		return err
-	}
-	// The drain must have ended every write admitted before it: a failed
-	// drain is retried here, and its error fails the barrier, so the
-	// coordinator retries before touching target tables.
-	return pm.qsc.EnsureDrained(lockCtx)
-}
-
-// releaseForMigrationExport is the synchronous serving flip the migration
-// coordinator runs the moment the IMPORT->EXPORT cutover commits the EXPORTING
-// phase. It recomputes the import hold from the now-EXPORTING migration table,
-// so a second still-importing migration on the shard keeps the hold, and
-// reconciles serving inline, completing the transient DRAINING back to
-// SERVING instead of waiting for the ~5s postgres-monitor tick. Prompt
-// serving-on lets the gateway's failover buffer replay the queries it held
-// during the cutover within its window. Injected into the coordinator via
-// NewCoordinator; symmetric to drainForMigrationImport.
-func (pm *MultipoolerManager) releaseForMigrationExport(ctx context.Context) error {
-	// Recompute from the table rather than blindly clearing: another migration on
-	// this shard may still be importing and must keep the hold.
-	if err := pm.refreshMigrationHold(ctx); err != nil {
-		return err
-	}
-	lockCtx, err := pm.actionLock.Acquire(ctx, "MigrationExportRelease")
-	if err != nil {
-		return err
-	}
-	defer pm.actionLock.Release(lockCtx)
-	return pm.stateManager.ReconcileMigrationHold(lockCtx, pm.migrationServingHold())
 }
 
 // errMigrationCoordinatorNotReady means the query service is not up yet, so

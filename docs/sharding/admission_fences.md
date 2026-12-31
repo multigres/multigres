@@ -44,7 +44,8 @@ admission gate and the gateway's wait for a fence to lift. Each row records the
 routing version, so gateways see the fences change together in one snapshot,
 and a write it refuses writes none, so a failure never leaves part of a list
 fenced. A reshard fences its target shards and the source shards they split
-in one call; an import fences `default` and its source tablegroup in one call.
+in one call; an import fences only
+`default`, in the catalog write that creates it (`CreateImport`).
 
 `FenceScopes` returns only once every shard in its scopes is drained, in
 three steps, and holds no catalog lock between them:

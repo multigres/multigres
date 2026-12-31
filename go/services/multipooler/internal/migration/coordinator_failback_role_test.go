@@ -163,7 +163,6 @@ func TestTeardown_ContinuesPastAFailedRoleDrop(t *testing.T) {
 // to IMPORT that fails to drop the subscription leaves the role alone.
 func TestDeactivate_KeepsTheRoleWhenTheSubscriptionDropFails(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{Phase: PhaseExporting})
 	tc.src.subExists = true
 	tc.src.dropSubErr = errors.New("connection reset")
@@ -178,7 +177,6 @@ func TestDeactivate_KeepsTheRoleWhenTheSubscriptionDropFails(t *testing.T) {
 // writes back to the source.
 func TestDeactivate_DropsFailbackApplyRoleBestEffort(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{Phase: PhaseExporting})
 	tc.src.subExists = true
 	tc.src.dropRoleErr = errors.New("role owns objects in another database")

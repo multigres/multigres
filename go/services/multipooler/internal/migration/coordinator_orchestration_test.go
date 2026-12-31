@@ -900,7 +900,6 @@ func TestDrainCurrent_HardQuiesceStepFailures(t *testing.T) {
 // restore the already-restored state again.
 func TestDeactivate_ClearsQuiesceAppliedAfterRestore(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{
 		Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceApplied: true,
 		PublicHadConnect: true, QuiesceRolesHadConnect: map[string]bool{"app": true},
@@ -926,7 +925,6 @@ func TestDeactivate_ClearsQuiesceAppliedAfterRestore(t *testing.T) {
 // FAILED, and the failure must be journaled so a still-fenced role is visible.
 func TestDeactivate_GrantConnectFailureRollsForward(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, QuiesceApplied: true})
 	tc.src.subExists = true
 	tc.src.grantConnectErr = errors.New("role \"app\" does not exist")
@@ -1079,7 +1077,6 @@ func TestActivate_SwitchFailureAfterTheDrainUnfencesTheSource(t *testing.T) {
 // path instead of running the un-fence.
 func TestDeactivate_SwitchFailureDoesNotUnfence(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{
 		Phase: PhaseExporting, QuiesceRoles: []string{"app"}, QuiesceApplied: true,
 		QuiesceRolesHadConnect: map[string]bool{"app": true},
@@ -1158,7 +1155,6 @@ func TestDeactivate_LegacyExportPreservesSourceACL(t *testing.T) {
 // write cannot collide with an already-migrated sequence value.
 func TestDeactivate_GrantConnectAfterForwardSubscriptionExists(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
 	tc.src.subExists = true
 
@@ -1180,7 +1176,7 @@ func TestDeactivate_GrantConnectAfterForwardSubscriptionExists(t *testing.T) {
 func TestDeactivate_DrainsTargetAndRestoresConnect(t *testing.T) {
 	tc := newTestCoord(t)
 	drained := 0
-	tc.c.drainForImport = func(context.Context) error { drained++; return nil }
+	tc.catalog.fenceTarget = func() error { drained++; return nil }
 	m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}})
 	tc.src.subExists = true
 
@@ -1200,7 +1196,6 @@ func TestDeactivate_DrainsTargetAndRestoresConnect(t *testing.T) {
 func TestDeactivate_GrantConnectRestoresPublicOnlyWhenItHadConnect(t *testing.T) {
 	t.Run("PUBLIC never had CONNECT: not restored", func(t *testing.T) {
 		tc := newTestCoord(t)
-		tc.c.drainForImport = func(context.Context) error { return nil }
 		m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, PublicHadConnect: false})
 		tc.src.subExists = true
 
@@ -1212,7 +1207,6 @@ func TestDeactivate_GrantConnectRestoresPublicOnlyWhenItHadConnect(t *testing.T)
 
 	t.Run("PUBLIC had CONNECT: restored", func(t *testing.T) {
 		tc := newTestCoord(t)
-		tc.c.drainForImport = func(context.Context) error { return nil }
 		m := tc.seed(&Migration{Phase: PhaseExporting, QuiesceApplied: true, QuiesceRoles: []string{"app"}, QuiesceRolesHadConnect: map[string]bool{"app": true}, PublicHadConnect: true})
 		tc.src.subExists = true
 
@@ -1229,7 +1223,6 @@ func TestDeactivate_GrantConnectRestoresPublicOnlyWhenItHadConnect(t *testing.T)
 // would silently discard an operator-set custom limit.
 func TestDeactivate_GrantConnectRestoresOriginalConnLimits(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{
 		QuiesceApplied:        true,
 		Phase:                 PhaseExporting,
@@ -1253,7 +1246,6 @@ func TestDeactivate_GrantConnectRestoresOriginalConnLimits(t *testing.T) {
 // to GrantConnect.
 func TestDeactivate_GrantConnectOnlyRestoresRolesThatHadConnect(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return nil }
 	m := tc.seed(&Migration{
 		QuiesceApplied:         true,
 		Phase:                  PhaseExporting,
@@ -1270,7 +1262,7 @@ func TestDeactivate_GrantConnectOnlyRestoresRolesThatHadConnect(t *testing.T) {
 
 func TestDeactivate_DrainForImportErrorAborts(t *testing.T) {
 	tc := newTestCoord(t)
-	tc.c.drainForImport = func(context.Context) error { return errors.New("still serving") }
+	tc.catalog.fenceTarget = func() error { return errors.New("still serving") }
 	m := tc.seed(&Migration{Phase: PhaseExporting})
 	tc.src.subExists = true
 

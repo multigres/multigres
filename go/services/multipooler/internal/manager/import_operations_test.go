@@ -48,8 +48,11 @@ func importSourceResults() map[string]*sqltypes.Result {
 			[][]any{{2, "active", testImportConnectionID, "v2conn"}}),
 		selectImportSourceShardsSQL: mock.MakeQueryResult([]string{"shard_name", "state"},
 			[][]any{{"0-inf", "active"}}),
-		selectTableGroupIDSQL:       mock.MakeQueryResult([]string{"tablegroup_id"}, [][]any{{1}}),
-		selectImportSourceTablesSQL: importSourceTablesResult("public.orders"),
+		selectTableGroupIDSQL:             mock.MakeQueryResult([]string{"tablegroup_id"}, [][]any{{1}}),
+		selectImportSourceTablesSQL:       importSourceTablesResult("public.orders"),
+		selectDefaultApplicationTablesSQL: mock.MakeQueryResult([]string{"format"}, nil),
+		selectTableGroupNameSQL:           mock.MakeQueryResult([]string{"name"}, [][]any{{"srctg"}}),
+		setHomeTableGroupSQL:              mock.MakeQueryResult([]string{"?column?"}, [][]any{{1}}),
 	}
 }
 
@@ -75,7 +78,7 @@ func importSourceTablesResult(tables ...string) *sqltypes.Result {
 }
 
 // importReads are the statements an import creation reads with.
-var importReads = []string{selectImportSourceSQL, selectImportSourceShardsSQL, selectTableGroupIDSQL, selectTableGroupOperationSQL, selectImportSourceTablesSQL}
+var importReads = []string{selectImportSourceSQL, selectImportSourceShardsSQL, selectTableGroupIDSQL, selectTableGroupOperationSQL, selectImportSourceTablesSQL, selectTableGroupNameSQL, snapshotHomeQuery, selectDefaultApplicationTablesSQL}
 
 // importWrites returns the statements tx recorded, without the reads.
 func importWrites(tx *fakeCatalogTx) []fakeCatalogCall {
@@ -94,12 +97,15 @@ func testImportCreation() importCreation {
 
 func TestCreateImportOperation(t *testing.T) {
 	tx := &fakeCatalogTx{results: importSourceResults()}
-	change, err := createImportOperation(context.Background(), tx, testImportCreation())
+	change, err := createImportOperation(context.Background(), tx, 6, testImportCreation())
 	require.NoError(t, err)
-	assert.Equal(t, catalogRoutingChange, change, "a snapshot holds the unfinished imports")
+	assert.Equal(t, catalogInvalidatesPlans, change, "the home moved, so cached plans are stale")
 
 	writes := importWrites(tx)
-	require.Len(t, writes, 1, "the operation is the only write: the tables stay members of the source")
+	require.Len(t, writes, 3, "the tables stay members of the source")
+	assert.Equal(t, fakeCatalogCall{sql: insertFenceSQL, args: []any{importOp, int64(1), (*int64)(nil), fenceStateFencing, int64(6)}}, writes[1],
+		"the operation fences the default tablegroup")
+	assert.Equal(t, fakeCatalogCall{sql: setHomeTableGroupSQL, args: []any{int64(2)}}, writes[2], "the source becomes the home")
 	assert.Equal(t, insertImportOperationSQL, writes[0].sql)
 	assert.Equal(t, []any{importOp, importOperationKind, importStatePreparing}, writes[0].args[:3])
 	var request importOperationRequest
@@ -114,6 +120,20 @@ func TestCreateImportOperation(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []any{int64(2), int64(1)}, checked, "no other operation may use the source or default")
+}
+
+// A cancelled import leaves its source the home, and the source can be
+// imported again: the home is where it must be, so no cached plan is stale.
+func TestCreateImportOperation_TheSourceIsAlreadyTheHome(t *testing.T) {
+	results := importSourceResults()
+	results[snapshotHomeQuery] = mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{2}})
+	results[setHomeTableGroupSQL] = mock.MakeQueryResult([]string{"?column?"}, nil)
+	tx := &fakeCatalogTx{results: results}
+	change, err := createImportOperation(context.Background(), tx, 6, testImportCreation())
+	require.NoError(t, err)
+	assert.Equal(t, catalogRoutingChange, change)
+	assert.Contains(t, importWrites(tx), fakeCatalogCall{sql: insertFenceSQL, args: []any{importOp, int64(1), (*int64)(nil), fenceStateFencing, int64(6)}},
+		"the default tablegroup is fenced again")
 }
 
 func TestCreateImportOperation_RefusesChangedTables(t *testing.T) {
@@ -133,7 +153,7 @@ func TestCreateImportOperation_RefusesChangedTables(t *testing.T) {
 			tx := &fakeCatalogTx{results: results}
 			c := testImportCreation()
 			c.tables = tt.tables
-			_, err := createImportOperation(context.Background(), tx, c)
+			_, err := createImportOperation(context.Background(), tx, 6, c)
 			require.Error(t, err)
 			assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 			var diag *mterrors.PgDiagnostic
@@ -150,7 +170,7 @@ func TestCreateImportOperation_CanonicalOperationID(t *testing.T) {
 	tx := &fakeCatalogTx{results: importSourceResults()}
 	c := testImportCreation()
 	c.operationID = "urn:uuid:" + importOp
-	_, err := createImportOperation(context.Background(), tx, c)
+	_, err := createImportOperation(context.Background(), tx, 6, c)
 	require.NoError(t, err)
 	for _, w := range importWrites(tx) {
 		if w.sql == insertImportOperationSQL {
@@ -268,6 +288,24 @@ func TestCreateImportOperation_Refused(t *testing.T) {
 			sqlstate: mterrors.PgSSObjectInUse,
 			contains: "the default tablegroup is in use by unfinished drop_tablegroup operation " + otherOp,
 		},
+		{
+			name: "another tablegroup is the home",
+			mutate: func(r map[string]*sqltypes.Result, _ *importCreation) {
+				r[snapshotHomeQuery] = mock.MakeQueryResult([]string{"home_tablegroup_id"}, [][]any{{3}})
+			},
+			code:     mtrpcpb.Code_FAILED_PRECONDITION,
+			sqlstate: mterrors.PgSSObjectNotInPrerequisiteState,
+			contains: "another tablegroup is the database's home tablegroup",
+		},
+		{
+			name: "default has tables",
+			mutate: func(r map[string]*sqltypes.Result, _ *importCreation) {
+				r[selectDefaultApplicationTablesSQL] = mock.MakeQueryResult([]string{"format"}, [][]any{{"app.a"}, {"app.b"}})
+			},
+			code:     mtrpcpb.Code_FAILED_PRECONDITION,
+			sqlstate: mterrors.PgSSObjectNotInPrerequisiteState,
+			contains: "the default tablegroup already has tables",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -281,7 +319,7 @@ func TestCreateImportOperation_Refused(t *testing.T) {
 			if tt.usedBy != 0 {
 				tx = operationUsing{fakeCatalogTx: fake, id: tt.usedBy}
 			}
-			_, err := createImportOperation(context.Background(), tx, c)
+			_, err := createImportOperation(context.Background(), tx, 6, c)
 			require.Error(t, err)
 			assert.Equal(t, tt.code, mterrors.Code(err), "error: %v", err)
 			assert.Contains(t, err.Error(), tt.contains)
@@ -307,11 +345,11 @@ func TestCancelImportOperation(t *testing.T) {
 	tx := &fakeCatalogTx{results: cancelResults(importOperationKind, importStatePreparing)}
 	change, err := cancelImportOperation(context.Background(), tx, importOp, "cancelled by DROP MIGRATION FORCE")
 	require.NoError(t, err)
-	assert.Equal(t, catalogRoutingChange, change, "the fences are in the snapshot")
+	assert.Equal(t, catalogRoutingChange, change, "the home does not move, so no cached plan is stale")
 	assert.Equal(t, []fakeCatalogCall{
 		{sql: deleteOperationFencesSQL, args: []any{importOp}},
 		{sql: failImportOperationSQL, args: []any{importOp, opStateFailed, "cancelled by DROP MIGRATION FORCE"}},
-	}, importWrites(tx), "the fences go, and the operation ends failed")
+	}, importWrites(tx), "the fences go, the operation ends failed, and the source stays the home")
 }
 
 func TestCancelImportOperation_States(t *testing.T) {
@@ -360,7 +398,7 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		env.expectCatalogWrite(results)
 		env.expect("^"+regexp.QuoteMeta(selectTableGroupOperationSQL)+"$", []string{"operation_id", "kind"}, nil)
 		env.expect("^"+regexp.QuoteMeta(insertImportOperationSQL)+"$", nil, nil)
-		env.expect("SET routing_version = routing_version \\+ 1 RETURNING", []string{"routing_version", "plan_epoch"}, [][]any{{int64(6), int64(2)}})
+		env.expect("^"+regexp.QuoteMeta(advanceBothVersionsSQL)+"$", []string{"routing_version", "plan_epoch"}, [][]any{{int64(6), int64(3)}})
 	}
 
 	t.Run("commits together", func(t *testing.T) {
@@ -376,7 +414,8 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 		assert.True(t, ran)
 		assert.Equal(t, "COMMIT", env.queries[len(env.queries)-1])
 		assert.NotEmpty(t, env.queriesMatching("SET routing_version = routing_version"),
-			"routing_version advances: a snapshot holds the unfinished imports")
+			"the versions advance: a snapshot holds the unfinished imports and the home")
+		assert.Len(t, env.queriesMatching("INSERT INTO multigres.admission_fence "), 1, "the default tablegroup is fenced in the same write")
 	})
 	t.Run("the caller's failure rolls back", func(t *testing.T) {
 		env := newCatalogTestEnv(t)
@@ -401,6 +440,19 @@ func TestCreateImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	})
 }
 
+// Once the import's fence is FENCED, its target is closed: nothing is written
+// or waited for, whatever version the fence was raised at.
+func TestFenceImportTarget_AlreadyFenced(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	results := shardingCatalogResults()
+	results[selectFencesSQL] = fenceResult([]any{int64(9), importOp, int64(1), nil, fenceStateFenced, int64(4)})
+	env.expectCatalogWrite(results)
+
+	require.NoError(t, env.pm.FenceImportTarget(t.Context(), importOp))
+	assert.Empty(t, env.queriesMatching("INSERT INTO multigres.admission_fence "))
+	assert.Empty(t, env.queriesMatching("SET routing_version = routing_version"))
+}
+
 func TestCancelImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	results := cancelResults(importOperationKind, importStatePreparing)
@@ -409,7 +461,7 @@ func TestCancelImport_RunsTheCallersWriteInTheCatalogWrite(t *testing.T) {
 	env.expectCatalogWrite(results)
 	env.expect("^"+regexp.QuoteMeta(deleteOperationFencesSQL)+"$", nil, nil)
 	env.expect("^"+regexp.QuoteMeta(failImportOperationSQL)+"$", nil, nil)
-	env.expect("SET routing_version = routing_version \\+ 1 RETURNING", []string{"routing_version", "plan_epoch"}, [][]any{{int64(6), int64(2)}})
+	env.expectAdvance(6)
 
 	var ran bool
 	err := env.pm.CancelImport(t.Context(), importOp, "cancelled", func(context.Context, executor.InternalTx) error {
