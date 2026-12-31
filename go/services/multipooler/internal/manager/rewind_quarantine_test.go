@@ -161,8 +161,14 @@ func TestMonitor_SuccessfulRewindResetsFailureStreak(t *testing.T) {
 
 	client.pgRewindError = nil
 	pm.consensusMgr.ResetRewindBackoff()
-	_, err := pm.monitorPostgresIteration(t.Context())
-	require.NoError(t, err)
+	// A tick may be spent reconciling serving state before the one that rewinds.
+	for range 3 {
+		_, err := pm.monitorPostgresIteration(t.Context())
+		require.NoError(t, err)
+		if !pm.consensusMgr.SuspectedDivergence() {
+			break
+		}
+	}
 
 	require.False(t, pm.consensusMgr.SuspectedDivergence(), "the rewind must have succeeded")
 	assert.Zero(t, pm.unrecoverableFailedAttempts)
