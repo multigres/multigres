@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -105,6 +106,12 @@ type ServEnv struct {
 	listeningURL url.URL
 	readyMu      sync.RWMutex
 	readyChecks  []func() error
+
+	// state is how far Start got, and httpListener the listener it bound;
+	// both are guarded by mu and exist so Stop can unwind a partial Start.
+	// See run.go.
+	state        runState
+	httpListener net.Listener
 
 	mux          *http.ServeMux
 	onCloseHooks event.Hooks
