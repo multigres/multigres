@@ -786,6 +786,11 @@ func TestRuleStorePG_WritesRequireTheExpectedRow(t *testing.T) {
 			pos, err := rs.ObservePosition(ctx)
 			require.NoError(t, err)
 			assert.Equal(t, int64(4), pos.GetPosition().GetProposal().GetRuleNumber().GetCoordinatorTerm(), "still undecided")
+			history, err := rs.queryRuleHistory(ctx, 1)
+			require.NoError(t, err)
+			require.Len(t, history, 1)
+			require.Equal(t, tt.number.GetCoordinatorTerm(), history[0].CoordinatorTerm)
+			assert.False(t, history[0].Decided, "the history must not say that it was decided")
 		})
 	}
 }

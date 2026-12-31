@@ -471,9 +471,10 @@ func (t *ruleTables) writeDecision(
 		    RETURNING current_rule.*
 		  ),
 		  history_updated AS (
+		    -- FROM updated, because postgres runs this even if the row above didn't match.
 		    UPDATE multigres.rule_history
 		    SET decided = true
-		    FROM params
+		    FROM updated, params
 		    WHERE rule_history.coordinator_term = params.expected_term
 		      AND rule_history.leader_subterm   = params.expected_subterm
 		    RETURNING coordinator_term
