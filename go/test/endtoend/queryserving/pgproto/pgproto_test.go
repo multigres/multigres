@@ -94,6 +94,13 @@ func TestPgProtoConformance(t *testing.T) {
 	builder := pgbuilder.New(t)
 	t.Cleanup(builder.Cleanup)
 
+	// The patches are shared by every PostgreSQL version, so only the default
+	// one may rewrite them.
+	if version := pgbuilder.PgVersion(); getPatchMode() == suiteutil.PatchModeGenerate && version != pgbuilder.DefaultPostgresVersion {
+		t.Fatalf("%s=%s needs PostgreSQL %s, not %s: every version is checked against the same patches",
+			PatchModeEnv, suiteutil.PatchModeGenerate, pgbuilder.DefaultPostgresVersion, version)
+	}
+
 	t.Logf("Phase 1: ensuring PostgreSQL source...")
 	if err := builder.EnsureSource(t, buildCtx); err != nil {
 		t.Fatalf("EnsureSource: %v", err)

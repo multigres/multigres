@@ -42,9 +42,10 @@ const (
 	// Keep in sync with docs/building.md.
 	RequiredPostgresMajor = 17
 
-	// TestPostgresMajorEnvVar names a test-only hook. When set, the local
-	// provisioner requires this PostgreSQL major instead of
-	// RequiredPostgresMajor, so CI can run the endtoend tests against a
-	// major that isn't supported yet. It is not meant for users.
-	TestPostgresMajorEnvVar = "MULTIGRES_TEST_POSTGRES_MAJOR"
+	// TestPostgresVersionEnvVar names a test-only hook that holds a PostgreSQL
+	// version such as "18.7". When set, the local provisioner requires its
+	// major instead of RequiredPostgresMajor, and go/test/endtoend/pgbuilder
+	// builds that version from source, so CI can run the endtoend tests
+	// against a major that isn't supported yet. It is not meant for users.
+	TestPostgresVersionEnvVar = "MULTIGRES_TEST_POSTGRES_VERSION"
 )

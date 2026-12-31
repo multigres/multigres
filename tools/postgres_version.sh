@@ -22,7 +22,7 @@
 # for the pinned PostgreSQL minor of each major, used by:
 #   - .github/scripts/setup-test-environment.sh (apt packages for CI jobs)
 #   - Dockerfile.cluster, docker-compose.yml, Dockerfile.pgctld (base image)
-#   - go/test/endtoend/pgbuilder (PostgresVersion, the git tag built from source)
+#   - go/test/endtoend/pgbuilder (DefaultPostgresVersion, built from source)
 # Dockerfiles and Go constants cannot read this file, so
 # go/test/endtoend/pgbuilder/version_test.go fails when any of them drift from it.
 #
@@ -46,9 +46,10 @@ POSTGRES_17_APT_VERSION="17.12-1.pgdg24.04+1"
 # Official postgres Docker image, pinned by its multi-arch index digest.
 POSTGRES_17_IMAGE="postgres:17.12@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49"
 
-# PostgreSQL 18, for the non-blocking PG18 jobs of the integration test matrix
-# (setup-test-environment.sh, when POSTGRES_MAJOR=18) and of the compose smoke
-# test (docker-compose-ci.yml). Nothing uses it by default.
+# PostgreSQL 18, for the non-blocking PG18 jobs of the integration tests, the
+# source-built suites and the compose smoke test. setup-test-environment.sh and
+# docker-compose-ci.yml read these when POSTGRES_MAJOR=18, and pass the version
+# on as MULTIGRES_TEST_POSTGRES_VERSION. Nothing uses it by default.
 POSTGRES_18_VERSION="18.7"
 POSTGRES_18_APT_VERSION="18.7-1.pgdg24.04+5"
 POSTGRES_18_IMAGE="postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"

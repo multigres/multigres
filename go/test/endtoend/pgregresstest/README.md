@@ -95,6 +95,22 @@ The core suite always uses a freshly initialized `postgres` database with
 record stable catalog-name, missing-database, and directly dependent output as
 accepted divergences.
 
+### PostgreSQL version
+
+The suites build PostgreSQL 17.12 unless `MULTIGRES_TEST_POSTGRES_VERSION` names
+another released version:
+
+```bash
+MULTIGRES_TEST_POSTGRES_VERSION=18.7 make pgregress
+```
+
+CI also runs them on PostgreSQL 18, without failing the workflow. A major with
+no `testdata/pg<major>/` directory uses the closest older one, so PostgreSQL 18
+is checked against the PostgreSQL 17 patches for now. Regenerating patches is
+refused there, because it would rewrite the PostgreSQL 17 patches; copy the
+directory first. `ExternalExtension.ByMajor` changes an extension's pin or test
+list for one major.
+
 ### Regenerating Patches (must run on Linux)
 
 The patches under `testdata/pg17/patches/` record multigres-specific divergences

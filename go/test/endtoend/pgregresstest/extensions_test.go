@@ -21,6 +21,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/constants"
 )
 
 // TestExternalSpecs_Coherent guards the catalog/spec invariants so a config
@@ -52,6 +54,52 @@ func TestExternalSpecs_Coherent(t *testing.T) {
 			"%s: exactly one of Tag and Commit must be set (tag=%q commit=%q)",
 			name, spec.Tag, spec.Commit)
 	}
+}
+
+// TestExternalSpec_ByMajor checks that specs follow the PostgreSQL major under
+// test, and that majors without an entry keep the default values.
+func TestExternalSpec_ByMajor(t *testing.T) {
+	for _, tc := range []struct{ version, pgauditTag, plpgsqlCheckTest string }{
+		{"", "17.1", "plpgsql_check_active-17"},
+		{"17.12", "17.1", "plpgsql_check_active-17"},
+		{"18.7", "18.1", "plpgsql_check_active-18"},
+	} {
+		t.Run("version="+tc.version, func(t *testing.T) {
+			t.Setenv(constants.TestPostgresVersionEnvVar, tc.version)
+
+			spec, ok := externalSpec("pgaudit")
+			require.True(t, ok)
+			assert.Equal(t, tc.pgauditTag, spec.Tag)
+
+			spec, ok = externalSpec("plpgsql_check")
+			require.True(t, ok)
+			assert.Contains(t, spec.RegressTests, tc.plpgsqlCheckTest)
+			assert.Equal(t, "v2.9.1", spec.Tag, "fields the major doesn't override keep their value")
+		})
+	}
+}
+
+// TestMajorTestdataDir checks that a major without its own testdata uses the
+// closest older major's.
+func TestMajorTestdataDir(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "pg17"), 0o755))
+	assert.Equal(t, "pg17", majorTestdataDir(root, "17"))
+	assert.Equal(t, "pg17", majorTestdataDir(root, "19"))
+
+	require.NoError(t, os.Mkdir(filepath.Join(root, "pg18"), 0o755))
+	assert.Equal(t, "pg17", majorTestdataDir(root, "17"))
+	assert.Equal(t, "pg18", majorTestdataDir(root, "18"))
+	assert.Equal(t, "pg18", majorTestdataDir(root, "19"))
+}
+
+// TestCheckPatchModeAllowed checks that patches are never regenerated into
+// another major's directory.
+func TestCheckPatchModeAllowed(t *testing.T) {
+	assert.NoError(t, checkPatchModeAllowed(PatchModeVerify, "18", "pg17"))
+	assert.NoError(t, checkPatchModeAllowed(PatchModeGenerate, "17", "pg17"))
+	assert.NoError(t, checkPatchModeAllowed(PatchModeGenerate, "18", "pg18"))
+	assert.ErrorContains(t, checkPatchModeAllowed(PatchModeGenerate, "18", "pg17"), "testdata/pg17")
 }
 
 // TestExternalBuildList_OrdersHypopgBeforeIndexAdvisor mirrors the pgtap/

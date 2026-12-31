@@ -29,15 +29,25 @@ jobs:
   test-pgregress:
     # Runs against Multigres and, under the topology switch, against a single
     # Minigres process; the Multigres entry keeps the original check name.
-    name: ${{ matrix.topology == 'minigres' && 'Run PostgreSQL compatibility tests (Minigres)' || 'Run PostgreSQL compatibility tests' }}
+    # Each runs once per PostgreSQL major; jobs on majors other than 17 have a
+    # suffix such as "(pg18)".
+    name: >-
+      Run PostgreSQL compatibility tests${{
+      matrix.topology == 'minigres' && ' (Minigres)' || '' }}${{
+      matrix.postgres != '17' && format(' (pg{0})', matrix.postgres) || '' }}
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'Run Extended Query Serving Tests') ||
       contains(github.event.pull_request.labels.*.name, 'Run all Query Serving Tests')
+    # Only PostgreSQL 17 is supported. The jobs on newer majors show their
+    # failures but don't fail the workflow, so they never block a merge or
+    # raise an alert.
+    continue-on-error: ${{ matrix.postgres != '17' }}
     strategy:
       fail-fast: false
       matrix:
         topology: [multigres, minigres]
+        postgres: ["17", "18"]
     runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-24.04' }}
     # contents: write is needed to push the live badge endpoints to the
     # gh-pages branch (see "Publish badge endpoints to GitHub Pages"). The push
@@ -66,6 +76,8 @@ jobs:
           go-version-file: go.mod
 
       - name: Set up test environment
+        env:
+          POSTGRES_MAJOR: ${{ matrix.postgres }}
         run: .github/scripts/setup-test-environment.sh
 
       # The ubuntu-24.04 runner image ships the PGDG apt repository
@@ -126,7 +138,9 @@ jobs:
       # the repo sits above the 10 GB cache limit, so a baseline that is read
       # once every few days was evicted before the next run could compare
       # against it, and regressions went unreported. A branch cannot be evicted.
+      # Only PostgreSQL 17 publishes results, so only it has a baseline.
       - name: Fetch baseline results from GitHub Pages
+        if: ${{ matrix.postgres == '17' }}
         env:
           BASELINE_URL: https://raw.githubusercontent.com/${{ github.repository }}/gh-pages/${{ env.PAGES_DIR }}/results.json
         run: |
@@ -180,7 +194,7 @@ jobs:
 
       - name: Detect regressions
         id: regressions
-        if: ${{ !cancelled() && steps.results.outputs.path != '' }}
+        if: ${{ !cancelled() && matrix.postgres == '17' && steps.results.outputs.path != '' }}
         env:
           RESULTS_PATH: ${{ steps.results.outputs.path }}
         run: |
@@ -204,7 +218,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: postgres-compatibility-results${{ matrix.topology == 'minigres' && '-minigres' || '' }}
+          name: postgres-compatibility-results${{ matrix.topology == 'minigres' && '-minigres' || '' }}${{ matrix.postgres != '17' && format('-pg{0}', matrix.postgres) || '' }}
           path: /tmp/multigres_pg_cache/results/**/*
           if-no-files-found: warn
 
@@ -214,10 +228,12 @@ jobs:
       # every badge that points at it — no markdown edits needed. keep_files:
       # true preserves anything else already on gh-pages. Only runs on
       # scheduled/manual runs (not PR-label runs) using the built-in
-      # GITHUB_TOKEN, so PR runs never become the baseline.
+      # GITHUB_TOKEN, so PR runs never become the baseline. Only PostgreSQL 17
+      # publishes: the badges report the supported major.
       - name: Publish badge endpoints to GitHub Pages
         if: >-
           !cancelled() &&
+          matrix.postgres == '17' &&
           github.repository == 'multigres/multigres' &&
           steps.results.outputs.badges != '' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -239,7 +255,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ failure() }}
         with:
-          name: pgregress-cluster-logs${{ matrix.topology == 'minigres' && '-minigres' || '' }}
+          name: pgregress-cluster-logs${{ matrix.topology == 'minigres' && '-minigres' || '' }}${{ matrix.postgres != '17' && format('-pg{0}', matrix.postgres) || '' }}
           path: |
             /tmp/shardsetup_test_*/**/*.log
             /tmp/minigres_test_*/**/*.log
@@ -249,6 +265,7 @@ jobs:
       - name: Notify Slack on regression
         if: >-
           !cancelled() &&
+          matrix.postgres == '17' &&
           steps.regressions.outputs.found == 'true' &&
           github.event_name == 'schedule'
         env:
@@ -281,6 +298,7 @@ jobs:
       - name: Notify Slack weekly summary
         if: >-
           !cancelled() &&
+          matrix.postgres == '17' &&
           (github.event.schedule == '0 3 * * 1' || github.event_name == 'workflow_dispatch') &&
           steps.results.outputs.path != ''
         env:
@@ -350,6 +368,7 @@ jobs:
       - name: Notify Slack on test infrastructure failure
         if: >-
           !cancelled() &&
+          matrix.postgres == '17' &&
           steps.results.outputs.path == '' &&
           github.event_name == 'schedule'
         env:

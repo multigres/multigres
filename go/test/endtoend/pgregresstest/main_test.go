@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -28,19 +27,10 @@ import (
 	"github.com/multigres/multigres/go/test/endtoend/suiteutil"
 )
 
-// testdataConfPath returns the absolute path to a postgresql.conf snippet under
-// this package's testdata/pg<major>/<parts...>. Resolved via runtime.Caller so
-// the path is correct regardless of the test's working directory at run time.
-func testdataConfPath(parts ...string) string {
-	_, file, _, _ := runtime.Caller(0)
-	pkgDir := filepath.Dir(file)
-	return filepath.Join(append([]string{pkgDir, "testdata", "pg17"}, parts...)...)
-}
-
 // regressionOverridesConfPath returns the snippet that forces lc_* GUCs to 'C'
 // on each pgctld so locale-sensitive expected outputs reproduce upstream.
 func regressionOverridesConfPath() string {
-	return testdataConfPath("regression_overrides.conf")
+	return testdataPath("regression_overrides.conf")
 }
 
 // externalServerConfPaths returns the postgresql.conf snippets the external
@@ -70,7 +60,7 @@ func externalServerConfPaths() []string {
 		if ext.ServerConfigFile == "" {
 			continue
 		}
-		paths = append(paths, testdataConfPath("external", ext.ServerConfigFile))
+		paths = append(paths, testdataPath("external", ext.ServerConfigFile))
 	}
 	if p := generatedVaultGetKeyConfPath(); p != "" {
 		paths = append(paths, p)

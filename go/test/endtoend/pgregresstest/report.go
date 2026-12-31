@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/multigres/multigres/go/test/endtoend/pgbuilder"
 	"github.com/multigres/multigres/go/test/endtoend/suiteutil"
 )
 
@@ -73,7 +74,7 @@ func (pb *PostgresBuilder) WriteMarkdownSummary(t *testing.T, suites []SuiteResu
 	}
 	sb.WriteString("\n\n")
 
-	fmt.Fprintf(&sb, "**PostgreSQL Version:** `%s`\n", PostgresVersion)
+	fmt.Fprintf(&sb, "**PostgreSQL Version:** `%s`\n", pgbuilder.PostgresVersion())
 	fmt.Fprintf(&sb, "**Timestamp:** %s\n\n", time.Now().UTC().Format(time.RFC3339))
 
 	// Build an absolute URL prefix for patch links when running in CI.

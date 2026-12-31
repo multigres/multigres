@@ -39,10 +39,6 @@ const (
 	// PostgresGitRepo is the official PostgreSQL git repository.
 	PostgresGitRepo = "https://github.com/postgres/postgres"
 
-	// PostgresVersion is the git tag to checkout. It must match POSTGRES_17_VERSION
-	// in tools/postgres_version.sh; version_test.go checks.
-	PostgresVersion = "REL_17_12"
-
 	// PostgresCacheDir is the default cache directory for PostgreSQL source and builds.
 	PostgresCacheDir = "/tmp/multigres_pg_cache"
 )
@@ -52,7 +48,8 @@ const (
 // callers either invoke the built binaries directly or compose Builder with
 // higher-level helpers (see Standalone in this package).
 type Builder struct {
-	// SourceDir is the shared source checkout, reused across runs.
+	// SourceDir is the shared source checkout of the selected PostgreSQL
+	// version, reused across runs. Each version has its own.
 	SourceDir string
 	// BuildDir is the per-invocation build directory.
 	BuildDir string
@@ -74,7 +71,8 @@ type Builder struct {
 }
 
 // New returns a Builder with unique per-invocation build and install directories
-// rooted at $MULTIGRES_PG_CACHE_DIR (or /tmp/multigres_pg_cache when unset).
+// rooted at $MULTIGRES_PG_CACHE_DIR (or /tmp/multigres_pg_cache when unset),
+// for the PostgreSQL version that constants.TestPostgresVersionEnvVar selects.
 // Multiple concurrent callers get distinct build/install trees but share the
 // source checkout.
 func New(t *testing.T) *Builder {
@@ -89,7 +87,7 @@ func New(t *testing.T) *Builder {
 	buildRoot := filepath.Join(cacheDir, "builds", timestamp)
 
 	return &Builder{
-		SourceDir:   filepath.Join(cacheDir, "source", "postgres"),
+		SourceDir:   filepath.Join(cacheDir, "source", PostgresVersion(), "postgres"),
 		BuildDir:    filepath.Join(buildRoot, "build"),
 		InstallDir:  filepath.Join(buildRoot, "install"),
 		ExternalDir: filepath.Join(buildRoot, "external"),
@@ -128,13 +126,14 @@ func CheckBuildDependencies(t *testing.T) error {
 func (b *Builder) EnsureSource(t *testing.T, ctx context.Context) error {
 	t.Helper()
 
+	version := PostgresVersion()
 	if _, err := os.Stat(b.SourceDir); err == nil {
 		t.Logf("Found cached PostgreSQL source at %s, verifying version...", b.SourceDir)
 
 		cmd := executil.Command(ctx, "git", "-C", b.SourceDir, "describe", "--tags", "--exact-match")
 		output, err := cmd.Output()
-		if err == nil && strings.TrimSpace(string(output)) == PostgresVersion {
-			t.Logf("Using cached PostgreSQL source (version %s)", PostgresVersion)
+		if err == nil && strings.TrimSpace(string(output)) == version {
+			t.Logf("Using cached PostgreSQL source (version %s)", version)
 			return nil
 		}
 
@@ -148,10 +147,10 @@ func (b *Builder) EnsureSource(t *testing.T, ctx context.Context) error {
 		return fmt.Errorf("failed to create cache directory: %w", err)
 	}
 
-	t.Logf("Cloning PostgreSQL %s from %s...", PostgresVersion, PostgresGitRepo)
+	t.Logf("Cloning PostgreSQL %s from %s...", version, PostgresGitRepo)
 	cmd := executil.Command(ctx, "git", "clone",
 		"--depth=1",
-		"--branch", PostgresVersion,
+		"--branch", version,
 		PostgresGitRepo,
 		b.SourceDir)
 
@@ -162,7 +161,7 @@ func (b *Builder) EnsureSource(t *testing.T, ctx context.Context) error {
 		return fmt.Errorf("failed to clone PostgreSQL: %w (stderr: %s)", err, stderr.String())
 	}
 
-	t.Logf("Successfully cloned PostgreSQL %s", PostgresVersion)
+	t.Logf("Successfully cloned PostgreSQL %s", version)
 	return nil
 }
 
@@ -303,21 +302,6 @@ type ExtensionBuildSpec struct {
 	// (currently BuildSystem=="postgis"). They are appended after the required
 	// --with-pgconfig argument.
 	ConfigureArgs []string
-}
-
-// PgVersion returns the PostgreSQL major.minor version ("17.12") derived from
-// PostgresVersion, as the server reports it in server_version.
-func PgVersion() string {
-	return strings.ReplaceAll(strings.TrimPrefix(PostgresVersion, "REL_"), "_", ".")
-}
-
-// PgMajorVersion returns the PostgreSQL major version as a string ("17"),
-// derived from PostgresVersion (e.g. "REL_17_12"). pgrx uses it to form the
-// per-version feature/init flag ("pg17").
-func PgMajorVersion() string {
-	v := strings.TrimPrefix(PostgresVersion, "REL_")
-	major, _, _ := strings.Cut(v, "_")
-	return major
 }
 
 // InstallExternalExtension clones an external extension's repo at a pinned tag
@@ -534,11 +518,20 @@ func (b *Builder) installPgrxExtension(t *testing.T, ctx context.Context, spec E
 		return err
 	}
 
+	// pgrx keeps the pg_config path of every major it was given in its home
+	// directory, and fails to build when any of them is gone. Installs are
+	// removed after each run, so give the run its own home: a run on one major
+	// would otherwise break the next run on another.
+	pgrxHome := filepath.Join(b.ExternalDir, ".pgrx")
+	if err := os.MkdirAll(pgrxHome, 0o755); err != nil {
+		return fmt.Errorf("create pgrx home: %w", err)
+	}
+
 	// Register our from-source PostgreSQL with pgrx. Passing the pg_config path
 	// (rather than "download") makes init adopt the existing install instead of
 	// fetching and building its own, so it is fast and uses the exact server ABI.
 	t.Logf("Registering PostgreSQL with pgrx (cargo pgrx init --%s %s)...", features[0], pgConfig)
-	initCmd := withCargoNetworkRetries(executil.Command(ctx, "cargo", "pgrx", "init", "--"+features[0], pgConfig))
+	initCmd := withCargoNetworkRetries(executil.Command(ctx, "cargo", "pgrx", "init", "--"+features[0], pgConfig)).AddEnv("PGRX_HOME=" + pgrxHome)
 	initCmd.Stdout = os.Stdout
 	initCmd.Stderr = os.Stderr
 	if err := initCmd.Run(); err != nil {
@@ -554,7 +547,7 @@ func (b *Builder) installPgrxExtension(t *testing.T, ctx context.Context, spec E
 		"--release",
 		"--no-default-features",
 		"--features", featureList,
-		"--pg-config", pgConfig)).SetDir(buildDir)
+		"--pg-config", pgConfig)).AddEnv("PGRX_HOME=" + pgrxHome).SetDir(buildDir)
 	installCmd.Stdout = os.Stdout
 	installCmd.Stderr = os.Stderr
 	if err := installCmd.Run(); err != nil {

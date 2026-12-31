@@ -58,9 +58,9 @@ services:
       # the host env like the knob above; empty = none.
       MULTIGRES_PG_EXTRA_CONF: "${MULTIGRES_PG_EXTRA_CONF:-}"
       # Test-only: `multigres cluster start` refuses PostgreSQL majors other
-      # than the supported one (17). CI sets this to the major of the base
-      # image when it smoke-tests a newer one, such as 18. Empty = 17.
-      MULTIGRES_TEST_POSTGRES_MAJOR: "${MULTIGRES_TEST_POSTGRES_MAJOR:-}"
+      # than the supported one (17). CI sets this to the version of the
+      # base image, such as 18.7, to smoke-test a newer one. Empty = 17.
+      MULTIGRES_TEST_POSTGRES_VERSION: "${MULTIGRES_TEST_POSTGRES_VERSION:-}"
     ports:
       - "15432:15432" # zone1 multigateway — PostgreSQL wire protocol
       - "15100:15100" # multigateway HTTP (status/metrics)

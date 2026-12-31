@@ -40,14 +40,6 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// Re-export pgbuilder constants so existing callers and scripts that reference
-// pgregresstest.PostgresVersion / PostgresGitRepo keep working unchanged.
-const (
-	PostgresGitRepo  = pgbuilder.PostgresGitRepo
-	PostgresVersion  = pgbuilder.PostgresVersion
-	PostgresCacheDir = pgbuilder.PostgresCacheDir
-)
-
 // PostgresBuilder wraps pgbuilder.Builder with regression/isolation-suite
 // specific helpers (run tests, parse TAP output, render reports).
 //
@@ -266,11 +258,11 @@ func ExternalModules() []ExternalExtension {
 		}
 	}
 	for name := range want {
-		spec, ok := externalSpecs[name]
+		spec, ok := externalSpec(name)
 		if !ok || spec.TestRunner != "postgis-alias" {
 			continue
 		}
-		if postgis, ok := externalSpecs["postgis"]; ok {
+		if postgis, ok := externalSpec("postgis"); ok {
 			add(postgis)
 		}
 	}
@@ -394,9 +386,9 @@ func (pb *PostgresBuilder) RunExternalTests(t *testing.T, ctx context.Context, e
 		// rejected under the enforcing default and recorded as a divergence; the
 		// seed just lets the helper's callers resolve. See ExternalExtension.PreseedFile.
 		if ext.PreseedFile != "" {
-			seed, ok := externalPreseeds[ext.PreseedFile]
-			if !ok {
-				return merged, fmt.Errorf("external/%s: unknown PreseedFile %q (add it to externalPreseeds)", ext.Name, ext.PreseedFile)
+			seed, err := readTestdata("external", ext.PreseedFile)
+			if err != nil {
+				return merged, fmt.Errorf("external/%s: read PreseedFile: %w", ext.Name, err)
 			}
 			if err := execViaGatewayUnsafeConnection(ctx, multigatewayPort, password, seed); err != nil {
 				t.Logf("external/%s: warning: preseed %q failed: %v", ext.Name, ext.PreseedFile, err)
@@ -747,6 +739,10 @@ func (pb *PostgresBuilder) runPostGISTests(t *testing.T, ctx context.Context, ex
 	// Write the per-test helper preseed where the patched run_test.pl can psql it
 	// directly onto the primary before each test. See patchPostGISRunnerDatabase.
 	preseedPath := filepath.Join(tmpDir, "mg_postgis_preseed.sql")
+	postgisPreseedSQL, err := readTestdata("external", "postgis_preseed.sql")
+	if err != nil {
+		return testResultsFromSynthetic(synthetic), fmt.Errorf("read postgis preseed: %w", err)
+	}
 	if err := os.WriteFile(preseedPath, []byte(postgisPreseedSQL), 0o644); err != nil {
 		return testResultsFromSynthetic(synthetic), fmt.Errorf("write postgis preseed: %w", err)
 	}
@@ -1510,19 +1506,30 @@ func (pb *PostgresBuilder) ParseTestResults(output string) (*TestResults, error)
 	return results, nil
 }
 
+// testdataRoot returns the absolute path to this package's testdata directory,
+// whatever the test's working directory is.
+func testdataRoot() string {
+	_, file, _, _ := runtime.Caller(0)
+	return filepath.Join(filepath.Dir(file), "testdata")
+}
+
+// testdataPath returns the absolute path to a file or directory in the testdata
+// of the PostgreSQL major under test (testdata/pg<major>/<parts...>).
+func testdataPath(parts ...string) string {
+	return filepath.Join(append([]string{testdataRoot(), pgMajorDir()}, parts...)...)
+}
+
 // PatchesDir returns the absolute path to the per-test patch directory for
-// the PostgreSQL major version this builder is pinned to. Patches live under
+// the PostgreSQL major version under test. Patches live under
 // testdata/pg<major>/patches/ next to this file.
 func PatchesDir() string {
-	_, file, _, _ := runtime.Caller(0)
-	pkgDir := filepath.Dir(file)
-	return filepath.Join(pkgDir, "testdata", pgMajorDir(), "patches")
+	return testdataPath("patches")
 }
 
 // ExpectedVariantsDir contains compact patches that derive additional valid
 // pg_regress expected .out files from PostgreSQL's canonical output.
 func ExpectedVariantsDir() string {
-	return filepath.Join(filepath.Dir(PatchesDir()), "expected_variants")
+	return testdataPath("expected_variants")
 }
 
 // PrepareExpectedVariants materializes numbered pg_regress alternatives such
@@ -1556,17 +1563,40 @@ func (pb *PostgresBuilder) PrepareExpectedVariants(ctx context.Context) error {
 	return nil
 }
 
-// pgMajorDir returns the directory name under testdata/ that holds patches for
-// the PostgreSQL version this test targets. Pinned to pg17 today; add a case
-// when PostgresVersion advances.
+// pgMajorDir returns the directory name under testdata/ that holds patches and
+// server config for the PostgreSQL major under test.
 func pgMajorDir() string {
-	// "REL_17_12" → "pg17"
-	if strings.HasPrefix(PostgresVersion, "REL_17") {
-		return "pg17"
+	return majorTestdataDir(testdataRoot(), pgbuilder.PgMajorVersion())
+}
+
+// majorTestdataDir returns "pg<major>" when root has that directory, and
+// otherwise the directory of the closest older major. A new major therefore
+// starts from its predecessor's testdata, and gets its own directory once the
+// two are known to differ.
+func majorTestdataDir(root, major string) string {
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		panic(fmt.Sprintf("PostgreSQL major %q is not a number", major))
 	}
-	// Unknown version: fall back to pg17 and let the test fail if patches
-	// are missing.
-	return "pg17"
+	for ; n > 0; n-- {
+		dir := fmt.Sprintf("pg%d", n)
+		if info, err := os.Stat(filepath.Join(root, dir)); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	panic(fmt.Sprintf("%s has no testdata for PostgreSQL %s or older", root, major))
+}
+
+// checkPatchModeAllowed refuses to regenerate patches for a major that borrows
+// an older major's testdata: that would rewrite, and delete, the older major's
+// patches to fit the newer one's output.
+func checkPatchModeAllowed(mode PatchMode, major, testdataDir string) error {
+	if mode == PatchModeGenerate && testdataDir != "pg"+major {
+		return fmt.Errorf("%s=%s on PostgreSQL %s would overwrite testdata/%s; "+
+			"copy it to testdata/pg%s first",
+			PatchModeEnv, PatchModeGenerate, major, testdataDir, major)
+	}
+	return nil
 }
 
 // findRepoRoot walks up from this source file until it finds a directory

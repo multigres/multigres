@@ -24,6 +24,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/multigres/multigres/go/common/constants"
 )
 
 // repoRoot is the repository root relative to this package's directory, which
@@ -87,8 +89,8 @@ func TestPostgresVersionPinsAgree(t *testing.T) {
 	major := vars["POSTGRES_DEFAULT_MAJOR"]
 	require.Contains(t, majors, major, "POSTGRES_DEFAULT_MAJOR must name a pinned major")
 	version := vars["POSTGRES_"+major+"_VERSION"]
-	assert.Equal(t, version, PgVersion(),
-		"pgbuilder.PostgresVersion must be the git tag for POSTGRES_%s_VERSION", major)
+	assert.Equal(t, version, DefaultPostgresVersion,
+		"pgbuilder.DefaultPostgresVersion must be POSTGRES_%s_VERSION", major)
 
 	imageKey := "POSTGRES_" + major + "_IMAGE"
 	image := vars[imageKey]
@@ -108,4 +110,21 @@ func TestPostgresVersionPinsAgree(t *testing.T) {
 		assert.True(t, strings.Contains(string(data), tc.want),
 			"%s must contain %q (%s from tools/postgres_version.sh)", tc.file, tc.want, imageKey)
 	}
+}
+
+// TestPostgresVersion_FollowsEnvVar checks that the environment selects the
+// version built, and that each version has its own source checkout, so
+// switching versions never re-clones or mixes them.
+func TestPostgresVersion_FollowsEnvVar(t *testing.T) {
+	t.Setenv("MULTIGRES_PG_CACHE_DIR", t.TempDir())
+
+	t.Setenv(constants.TestPostgresVersionEnvVar, "")
+	assert.Equal(t, DefaultPostgresVersion, PgVersion())
+	defaultSource := New(t).SourceDir
+
+	t.Setenv(constants.TestPostgresVersionEnvVar, "18.7")
+	assert.Equal(t, "18.7", PgVersion())
+	assert.Equal(t, "18", PgMajorVersion())
+	assert.Equal(t, "REL_18_7", PostgresVersion())
+	assert.NotEqual(t, defaultSource, New(t).SourceDir)
 }

@@ -16,41 +16,30 @@ package pgregresstest
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
+	"os"
 	"testing"
 )
 
-// regressPreseedSQL holds the helper-function definitions installed before the
-// regression suite. The path is pinned to pg17, matching pgMajorDir(); add a
-// sibling embed when a new major is introduced.
+// readTestdata reads a file from the testdata of the PostgreSQL major under test.
 //
-//go:embed testdata/pg17/regress_preseed.sql
-var regressPreseedSQL string
-
-// postgisPreseedSQL holds the PostGIS core test-helper functions re-seeded
-// before each PostGIS test (the patched run_test.pl runs it via psql on a gateway
-// unsafe connection — see MG_POSTGIS_PRESEED_CONNINFO). PostGIS test files
-// CREATE OR REPLACE their own helpers — which the enforcing gateway rejects — and
-// DROP them at the end, so they must be re-seeded per test. Extracted from
-// postgis 3.6.3 test sources.
+// The SQL files it reads hold test-helper functions that the enforcing gateway
+// rejects by design (a dynamic EXECUTE in the body) but which a suite then
+// depends on, so the harness seeds them through a gateway unsafe connection:
 //
-//go:embed testdata/pg17/external/postgis_preseed.sql
-var postgisPreseedSQL string
-
-// hypopgPreseedSQL holds the do_explain helper installed before the hypopg
-// pg_regress suite. See hypopg_preseed.sql and externalPreseeds.
-//
-//go:embed testdata/pg17/external/hypopg_preseed.sql
-var hypopgPreseedSQL string
-
-// externalPreseeds maps an ExternalExtension.PreseedFile name to the embedded
-// SQL run through a gateway unsafe connection before that extension's suite. Add
-// an embed var and an entry here for each extension whose test helpers the
-// enforcing gateway rejects by design (a dynamic EXECUTE in a helper body) but
-// which the suite then depends on. Keyed by the PreseedFile value in the spec.
-var externalPreseeds = map[string]string{
-	"hypopg_preseed.sql": hypopgPreseedSQL,
+//   - regress_preseed.sql, before the core regression suite (see
+//     preseedRegressHelpers).
+//   - external/<ExternalExtension.PreseedFile>, before that extension's suite.
+//   - external/postgis_preseed.sql, before each PostGIS test, by the patched
+//     run_test.pl (see MG_POSTGIS_PRESEED_CONNINFO). PostGIS test files DROP
+//     their helpers at the end, so they must be re-seeded per test. Extracted
+//     from postgis 3.6.3 test sources.
+func readTestdata(parts ...string) (string, error) {
+	data, err := os.ReadFile(testdataPath(parts...))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 // preseedRegressHelpers installs a small set of benign scaffolding helper
@@ -77,6 +66,10 @@ var externalPreseeds = map[string]string{
 // backend sees the helper.
 func (pb *PostgresBuilder) preseedRegressHelpers(t *testing.T, ctx context.Context, gatewayPort int, password string) error {
 	t.Helper()
+	regressPreseedSQL, err := readTestdata("regress_preseed.sql")
+	if err != nil {
+		return fmt.Errorf("read preseed: %w", err)
+	}
 	if err := execViaGatewayUnsafeConnection(ctx, gatewayPort, password, regressPreseedSQL); err != nil {
 		return fmt.Errorf("exec preseed: %w", err)
 	}

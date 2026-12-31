@@ -108,8 +108,8 @@ docker compose up --build
 - `MULTIGRES_POSTGRES_IMAGE` — base image (default: `POSTGRES_17_IMAGE` from
   `tools/postgres_version.sh`, the official `postgres:17` image pinned by
   digest). A base on a major other than 17 also needs
-  `MULTIGRES_TEST_POSTGRES_MAJOR` set to that major, since only 17 is
-  supported.
+  `MULTIGRES_TEST_POSTGRES_VERSION` set to its version (such as `18.7`),
+  since only 17 is supported.
 - `MULTIGRES_PROVISION_PG_PACKAGES` — `true` (default) installs the dependencies
   via apt; set `false` when the base already provides them (required for a
   non-Debian base, where apt won't work).

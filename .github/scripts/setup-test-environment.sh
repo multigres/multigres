@@ -45,7 +45,8 @@ fi
 
 # Install PostgreSQL and pgBackRest from PGDG.
 # Ubuntu 24.04's default `postgresql` metapackage is PG 16, so the major comes
-# from PGDG. `multigres cluster start` rejects majors other than 17.
+# from PGDG. `multigres cluster start` rejects majors other than 17, unless
+# MULTIGRES_TEST_POSTGRES_VERSION (set below) names another.
 #
 # The PostgreSQL minor is pinned so a PGDG upload can't change what the tests
 # run against. PGDG's main repository only serves the newest minor, so add
@@ -116,6 +117,8 @@ etcd --version
 
 # Set environment variables for tests
 echo "PGCONNECT_TIMEOUT=5" >>"$GITHUB_ENV"
+# The version the local provisioner accepts and the source-built suites build.
+echo "MULTIGRES_TEST_POSTGRES_VERSION=${PG_PIN_VERSION}" >>"$GITHUB_ENV"
 
 echo "==========================================="
 echo "Test environment setup complete"

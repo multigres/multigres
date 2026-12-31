@@ -32,11 +32,23 @@ permissions: {}
 
 jobs:
   test-pgeval-differential:
-    name: Run expression engine differential tests
+    # Runs once per PostgreSQL major. The PostgreSQL 17 job keeps the original
+    # check name; the others have a suffix such as "(pg18)".
+    name: >-
+      Run expression engine differential tests${{
+      matrix.postgres != '17' && format(' (pg{0})', matrix.postgres) || '' }}
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'Run Extended Query Serving Tests') ||
       contains(github.event.pull_request.labels.*.name, 'Run all Query Serving Tests')
+    # Only PostgreSQL 17 is supported. The jobs on newer majors show their
+    # failures but don't fail the workflow, so they never block a merge or
+    # raise an alert.
+    continue-on-error: ${{ matrix.postgres != '17' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -55,6 +67,8 @@ jobs:
           go-version-file: go.mod
 
       - name: Set up test environment
+        env:
+          POSTGRES_MAJOR: ${{ matrix.postgres }}
         run: .github/scripts/setup-test-environment.sh
 
       - name: Install build dependencies
@@ -92,7 +106,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: pgeval-differential-results
+          name: pgeval-differential-results${{ matrix.postgres != '17' && format('-pg{0}', matrix.postgres) || '' }}
           path: pgeval-differential-results.jsonl
           retention-days: 14
 
@@ -100,6 +114,8 @@ jobs:
         uses: dorny/test-reporter@a43b3a5f7366b97d083190328d2c652e1a8b6aa2 # v3.0.0
         if: ${{ !cancelled() }}
         with:
-          name: Expression Engine Differential Tests
+          name: >-
+            Expression Engine Differential Tests${{
+            matrix.postgres != '17' && format(' (pg{0})', matrix.postgres) || '' }}
           path: pgeval-differential-results.jsonl
           reporter: golang-json

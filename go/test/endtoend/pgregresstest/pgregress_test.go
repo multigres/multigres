@@ -34,7 +34,7 @@ import (
 // multigres cluster.
 //
 // This test performs the following steps:
-// 1. Checks out PostgreSQL source code (pgbuilder.PostgresVersion) from GitHub
+// 1. Checks out PostgreSQL source code (pgbuilder.PostgresVersion()) from GitHub
 // 2. Builds PostgreSQL using ./configure and make
 // 3. Builds isolation test tools and the libpq_pipeline program (only when their suites will run)
 // 4. Prepends the built PostgreSQL bin directory to PATH
@@ -92,6 +92,10 @@ func TestPostgreSQLRegression(t *testing.T) {
 		if missing := CheckExternalSpecs(); len(missing) > 0 {
 			t.Fatalf("external extensions marked covered but missing a build spec: %v", missing)
 		}
+	}
+
+	if err := checkPatchModeAllowed(GetPatchMode(), pgbuilder.PgMajorVersion(), pgMajorDir()); err != nil {
+		t.Fatal(err)
 	}
 
 	// Check build dependencies first (before doing anything expensive)
@@ -492,8 +496,10 @@ func TestPostgreSQLRegression(t *testing.T) {
 				Results: results,
 			})
 
-			if err != nil && results.TotalTests == 0 {
-				t.Fatalf("External test harness failed to execute: %v", err)
+			// RunExternalTests stops at a harness error, so the extensions after
+			// it never ran, even when earlier ones have results.
+			if err != nil {
+				t.Fatalf("External test harness stopped early: %v", err)
 			}
 		})
 	}

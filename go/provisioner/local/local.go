@@ -355,16 +355,17 @@ func (p *localProvisioner) checkPgBackrestVersionFromOutput(versionStr string) e
 var postgresVersionRe = regexp.MustCompile(`(?m)^postgres\s+\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?`)
 
 // requiredPostgresMajor returns the PostgreSQL major the local provisioner
-// requires: constants.RequiredPostgresMajor, or the major named by the
-// test-only constants.TestPostgresMajorEnvVar when it is set.
+// requires: constants.RequiredPostgresMajor, or the major of the version in the
+// test-only constants.TestPostgresVersionEnvVar when it is set.
 func requiredPostgresMajor() (int, error) {
-	v, ok := os.LookupEnv(constants.TestPostgresMajorEnvVar)
-	if !ok || v == "" {
+	v := os.Getenv(constants.TestPostgresVersionEnvVar)
+	if v == "" {
 		return constants.RequiredPostgresMajor, nil
 	}
-	major, err := strconv.Atoi(v)
+	majorPart, _, _ := strings.Cut(v, ".")
+	major, err := strconv.Atoi(majorPart)
 	if err != nil || major <= 0 {
-		return 0, fmt.Errorf("%s must be a PostgreSQL major version number, got %q", constants.TestPostgresMajorEnvVar, v)
+		return 0, fmt.Errorf("%s must be a PostgreSQL version such as 18.7, got %q", constants.TestPostgresVersionEnvVar, v)
 	}
 	return major, nil
 }
