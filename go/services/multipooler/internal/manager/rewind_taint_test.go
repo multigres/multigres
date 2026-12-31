@@ -30,6 +30,7 @@ import (
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
+	"github.com/multigres/multigres/go/services/multipooler/internal/manager/autoconf"
 )
 
 // newAgedDataDir creates a data directory whose every entry has a modification
@@ -41,7 +42,7 @@ func newAgedDataDir(t *testing.T) string {
 	for _, d := range []string{"base/1", "global", "pg_wal"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, d), 0o700))
 	}
-	for _, f := range []string{"base/1/16384", "global/pg_control", "pg_wal/000000010000000000000001", autoConfFileName} {
+	for _, f := range []string{"base/1/16384", "global/pg_control", "pg_wal/000000010000000000000001", autoconf.FileName} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600))
 	}
 	ageTree(t, dir)
@@ -70,7 +71,7 @@ func TestFirstModifiedSince(t *testing.T) {
 
 	scan := func(t *testing.T, dir string) string {
 		t.Helper()
-		got, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoConfFileName))
+		got, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoconf.FileName))
 		require.NoError(t, err)
 		return got
 	}
@@ -81,7 +82,7 @@ func TestFirstModifiedSince(t *testing.T) {
 
 	t.Run("a missing root is an error, not proof that nothing changed", func(t *testing.T) {
 		gone := filepath.Join(t.TempDir(), "gone")
-		_, err := firstModifiedSince(gone, ref, filepath.Join(gone, autoConfFileName))
+		_, err := firstModifiedSince(gone, ref, filepath.Join(gone, autoconf.FileName))
 		require.Error(t, err)
 	})
 
@@ -91,7 +92,7 @@ func TestFirstModifiedSince(t *testing.T) {
 		require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "dangling")))
 		old := time.Now().Add(-time.Hour)
 		require.NoError(t, os.Chtimes(dir, old, old))
-		_, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoConfFileName))
+		_, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoconf.FileName))
 		require.Error(t, err)
 	})
 
@@ -107,7 +108,7 @@ func TestFirstModifiedSince(t *testing.T) {
 		}
 		old := time.Now().Add(-time.Hour)
 		require.NoError(t, os.Chtimes(dir, old, old))
-		_, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoConfFileName))
+		_, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoconf.FileName))
 		require.Error(t, err)
 	})
 
@@ -139,7 +140,7 @@ func TestFirstModifiedSince(t *testing.T) {
 
 	t.Run("the pooler's own postgresql.auto.conf edits are ignored", func(t *testing.T) {
 		dir := newAgedDataDir(t)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, autoConfFileName), []byte("restore_command = 'x'\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, autoconf.FileName), []byte("restore_command = 'x'\n"), 0o600))
 		assert.Empty(t, scan(t, dir))
 	})
 
@@ -166,7 +167,7 @@ func TestFirstModifiedSince(t *testing.T) {
 		if _, err := os.ReadDir(locked); err == nil {
 			t.Skip("directory permissions are not enforced for this user")
 		}
-		_, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoConfFileName))
+		_, err := firstModifiedSince(dir, ref, filepath.Join(dir, autoconf.FileName))
 		require.Error(t, err)
 	})
 

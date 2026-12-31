@@ -17,8 +17,6 @@ package manager
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -30,16 +28,15 @@ import (
 
 	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/mterrors"
-	"github.com/multigres/multigres/go/common/parser/ast"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/actionlock"
+	"github.com/multigres/multigres/go/services/multipooler/internal/manager/autoconf"
 	"github.com/multigres/multigres/go/services/multipooler/internal/manager/consensus"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pgmode"
-	"github.com/multigres/multigres/go/tools/fileutil"
 	"github.com/multigres/multigres/go/tools/pgutil"
 )
 
@@ -1147,7 +1144,7 @@ func (pm *MultipoolerManager) restartAsStandbyLocked(
 			pm.logger.WarnContext(ctx, "writing primary_conninfo without passfile (pgpassPath not set yet); standby cannot authenticate to primary until reconciled",
 				"host", sourceHost, "port", sourcePort)
 		}
-		if err := pm.setAutoConfSetting(ctx, "primary_conninfo", buildPrimaryConnInfo(expected)); err != nil {
+		if err := pm.autoConf().Set(ctx, "primary_conninfo", buildPrimaryConnInfo(expected)); err != nil {
 			pm.logger.ErrorContext(ctx, "failed to write primary_conninfo to postgresql.auto.conf before standby start; a standby that cannot reach consistency will stay held until reconciled",
 				"error", err)
 		}
@@ -1339,16 +1336,13 @@ func (pm *MultipoolerManager) prepareRewindRestoreSource(ctx context.Context) []
 		pm.logger.InfoContext(ctx, "no backup config; running pg_rewind without --restore-target-wal", "reason", err.Error())
 		return nil
 	}
-	if err := pm.setAutoConfSetting(ctx, "restore_command", restoreCommand); err != nil {
+	if err := pm.autoConf().Set(ctx, "restore_command", restoreCommand); err != nil {
 		pm.logger.WarnContext(ctx, "failed to set restore_command for pg_rewind; running without --restore-target-wal", "error", err)
 		return nil
 	}
 	return []string{"--restore-target-wal"}
 }
 
-// fixPgBackRestPaths fixes the pgbackrest paths in postgresql.auto.conf
-// After pg_rewind, the restore_command and archive_command may have paths from another pooler
-// This function updates them to point to the current pooler's directories
 // dropRestoreCommandFromAutoConf removes any restore_command entry from
 // postgresql.auto.conf by editing the file directly. Used after pg_rewind, which
 // overwrites the target's postgresql.auto.conf with the source's copy — and the
@@ -1359,151 +1353,17 @@ func (pm *MultipoolerManager) prepareRewindRestoreSource(ctx context.Context) []
 // required here because postgres is stopped at this point in restartAsStandbyLocked.
 func (pm *MultipoolerManager) dropRestoreCommandFromAutoConf(ctx context.Context) error {
 	// The standby must stream only from the leader, never replay from the archive.
-	return pm.dropAutoConfSettings(ctx, "restore_command")
+	return pm.autoConf().Drop(ctx, "restore_command")
 }
 
-// editAutoConf reads postgresql.auto.conf, applies transform, and replaces it
-// durably, preserving owner, group and mode, only when the transform reports a
-// change. Call it only while postgres is stopped: unlike ALTER SYSTEM, the
-// file edit is not coordinated with the running server.
-func (pm *MultipoolerManager) editAutoConf(ctx context.Context, transform func(content string) (string, bool)) error {
-	return pm.editAutoConfWith(ctx, fileutil.AtomicReplaceFile, transform)
+// autoConf returns an editor for this pooler's postgresql.auto.conf.
+func (pm *MultipoolerManager) autoConf() autoconf.File {
+	return autoconf.New(postgresDataDir(), pm.logger)
 }
 
-func (pm *MultipoolerManager) editAutoConfWith(ctx context.Context, write func(string, []byte) error, transform func(content string) (string, bool)) error {
-	autoConfPath := filepath.Join(postgresDataDir(), "postgresql.auto.conf")
-
-	info, err := os.Lstat(autoConfPath)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to stat postgresql.auto.conf")
-	}
-	if !info.Mode().IsRegular() {
-		return mterrors.New(mtrpcpb.Code_FAILED_PRECONDITION, "postgresql.auto.conf is not a regular file")
-	}
-	content, err := os.ReadFile(autoConfPath)
-	if err != nil {
-		return mterrors.Wrap(err, "failed to read postgresql.auto.conf")
-	}
-
-	updated, changed := transform(string(content))
-	if !changed {
-		return nil
-	}
-
-	pm.logger.InfoContext(ctx, "rewriting postgresql.auto.conf", "file", autoConfPath)
-	if err := write(autoConfPath, []byte(updated)); err != nil {
-		return mterrors.Wrap(err, "failed to write postgresql.auto.conf")
-	}
-	return nil
-}
-
-// autoConfLineSets reports whether an auto.conf line sets the named setting,
-// matching the name at a token boundary so e.g. "primary_conninfo" does not
-// also match "primary_conninfo_extra".
-func autoConfLineSets(line, name string) bool {
-	key, _ := splitAutoConfSetting(line)
-	return strings.EqualFold(key, name)
-}
-
-// PostgreSQL setting names are case-insensitive and the '=' is optional.
-// Split only the name; command paths, arguments and quotes keep their case.
-func splitAutoConfSetting(line string) (name, value string) {
-	line = strings.TrimSpace(line)
-	i := strings.IndexAny(line, " \t=")
-	if i < 0 {
-		return line, ""
-	}
-	return line[:i], strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[i:]), "="))
-}
-
-// dropAutoConfSettings removes every postgresql.auto.conf line that sets one of
-// the named settings. postgresql.auto.conf holds one "name = 'value'" ALTER
-// SYSTEM entry per line, so a line-oriented filter is sufficient. No-op when none
-// are present.
-func (pm *MultipoolerManager) dropAutoConfSettings(ctx context.Context, names ...string) error {
-	return pm.editAutoConf(ctx, func(content string) (string, bool) {
-		lines := strings.Split(content, "\n")
-		kept := lines[:0]
-		dropped := false
-		for _, line := range lines {
-			match := false
-			for _, name := range names {
-				if autoConfLineSets(line, name) {
-					match = true
-					break
-				}
-			}
-			if match {
-				dropped = true
-				continue
-			}
-			kept = append(kept, line)
-		}
-		return strings.Join(kept, "\n"), dropped
-	})
-}
-
-// autoConfNameRe matches a valid GUC name: an identifier, optionally qualified
-// with one dot (the extension/custom-GUC form). Anything else — spaces, '=',
-// quotes, line breaks — would corrupt the line-oriented auto.conf format.
-var autoConfNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
-
-// setAutoConfSetting writes a "name = 'value'" entry into postgresql.auto.conf,
-// replacing an existing entry for name in place (dropping any duplicates —
-// postgres reads the last occurrence, so stray duplicates must not survive a
-// set) or appending one when absent. Idempotent: no write when the entry
-// already matches. Like dropAutoConfSettings it edits the file directly, so it
-// is safe while postgres is stopped — which is its whole reason to exist:
-// ALTER SYSTEM needs a postgres that can accept connections, and the paths
-// that need this helper run exactly when postgres can't.
-//
-// An invalid name or an unquotable value (embedded line break) is rejected
-// rather than written: either would indicate a bug in the caller, and writing
-// it would corrupt the config file postgres reads at startup.
-func (pm *MultipoolerManager) setAutoConfSetting(ctx context.Context, name, value string) error {
-	if !autoConfNameRe.MatchString(name) {
-		return mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT,
-			fmt.Sprintf("invalid configuration parameter name %q", name))
-	}
-	quoted, err := ast.QuoteConfValue(value)
-	if err != nil {
-		return mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, err.Error())
-	}
-	entry := name + " = " + quoted
-	return pm.editAutoConf(ctx, func(content string) (string, bool) {
-		lines := strings.Split(content, "\n")
-		out := make([]string, 0, len(lines)+1)
-		replaced := false
-		changed := false
-		for _, line := range lines {
-			if !autoConfLineSets(line, name) {
-				out = append(out, line)
-				continue
-			}
-			if replaced {
-				// Duplicate entry: drop it (last-occurrence-wins would otherwise
-				// override the entry written above).
-				changed = true
-				continue
-			}
-			replaced = true
-			out = append(out, entry)
-			if strings.TrimSpace(line) != strings.TrimSpace(entry) {
-				changed = true
-			}
-		}
-		if !replaced {
-			// Append, keeping the file newline-terminated like ALTER SYSTEM does.
-			for len(out) > 0 && out[len(out)-1] == "" {
-				out = out[:len(out)-1]
-			}
-			out = append(out, entry, "")
-			changed = true
-		}
-		return strings.Join(out, "\n"), changed
-	})
-}
-
+// fixPgBackRestPaths fixes the pgbackrest paths in postgresql.auto.conf
+// After pg_rewind, the restore_command and archive_command may have paths from another pooler
+// This function updates them to point to the current pooler's directories
 func (pm *MultipoolerManager) fixPgBackRestPaths(ctx context.Context) error {
 	pm.mu.Lock()
 	poolerDir := pm.record.PoolerDir()
@@ -1520,7 +1380,7 @@ func (pm *MultipoolerManager) fixPgBackRestPaths(ctx context.Context) error {
 	// go up two levels for the base and match /base/pooler-<anything>/data.
 	baseDir := filepath.Dir(filepath.Dir(poolerDir))
 	re := regexp.MustCompile(regexp.QuoteMeta(baseDir) + `/pooler-[^/]+/data`)
-	return pm.editAutoConf(ctx, func(content string) (string, bool) {
+	return pm.autoConf().Edit(ctx, func(content string) (string, bool) {
 		updated := re.ReplaceAllString(content, poolerDir)
 		return updated, updated != content
 	})
