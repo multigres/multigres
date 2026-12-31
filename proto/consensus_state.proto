@@ -117,6 +117,11 @@ message LsnPosition {
 // ConsensusPromises is the on-disk format for a multipooler's consensus
 // promises. It is not used on the wire elsewhere — ConsensusStatus surfaces
 // term_revocation and recruit_blocked_until as separate top-level fields.
+//
+// It is stored as JSON and read ignoring unknown keys, so never rename a field
+// or enum value in it or in any message it contains: a pooler would read an
+// older file as if the promise were absent. Adding fields is safe.
+// TestPromisesFile_ReadsFrozenFormat guards this.
 message ConsensusPromises {
   TermRevocation term_revocation = 1;
   LsnPosition recruit_blocked_until = 2;
