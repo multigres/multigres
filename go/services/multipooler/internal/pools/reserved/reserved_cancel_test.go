@@ -434,13 +434,19 @@ func TestCancelRunning_NeverReachesAReusedBackend(t *testing.T) {
 				delete(fresh, pid)
 				mu.Unlock()
 
+				// The release waits for a cancel to be on its way, so that the
+				// two do race: released at once, the connection is gone before
+				// any cancel looks for it.
 				var cancels sync.WaitGroup
+				cancelling := make(chan struct{}, 3)
 				for range 3 {
 					cancels.Go(func() {
+						cancelling <- struct{}{}
 						_, err := pool.CancelRunning(ctx, rc.ConnID())
 						assert.NoError(t, err)
 					})
 				}
+				<-cancelling
 				rc.Release(ReleaseCommit, nil)
 				cancels.Wait()
 			}
