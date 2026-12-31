@@ -260,7 +260,7 @@ func withRewritingMigration(t *testing.T, change catalogChange) {
 }
 
 // TestEnsureCatalogSchema_LocksCatalogStateFirst pins the lock order shared
-// with writeCatalog: the catalog_state row is locked before any statement
+// with catalogStore.write: the catalog_state row is locked before any statement
 // that locks another catalog table, such as the DDL of a migration or the
 // convergence.
 func TestEnsureCatalogSchema_LocksCatalogStateFirst(t *testing.T) {

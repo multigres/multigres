@@ -309,7 +309,7 @@ func TestHomeTableGroup_EveryStatementIsChecked(t *testing.T) {
 
 // TestHomeTableGroup_AgainstPostgres runs the home tablegroup's statements
 // against a real postgres holding the catalog as the ensure creates it: the
-// move through writeCatalog, with its snapshot check, the versions it
+// move through catalogStore.write, with its snapshot check, the versions it
 // advances, and the foreign key that keeps the home's row.
 func TestHomeTableGroup_AgainstPostgres(t *testing.T) {
 	connect := startTestPostgres(t)

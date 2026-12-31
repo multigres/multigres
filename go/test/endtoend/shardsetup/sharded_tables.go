@@ -117,11 +117,11 @@ func (s *ShardSetup) RegisterShardedTable(t *testing.T, tableGroup, schema, tabl
 // writes the sharding catalog directly.
 //
 // THIS IS A STAND-IN for table and shard-key DDL, which does not exist yet.
-// It bypasses the catalog primary's writeCatalog and writes the catalog tables
+// It bypasses the catalog primary's catalogStore.write and writes the catalog tables
 // over a superuser connection to the catalog primary's postgres, following the
-// rules writeCatalog enforces: lock the catalog_state row first, write the
+// rules catalogStore.write enforces: lock the catalog_state row first, write the
 // rows, advance routing_version and plan_epoch once, all in one transaction;
-// then check the served snapshot. Unlike writeCatalog, it validates only after
+// then check the served snapshot. Unlike catalogStore.write, it validates only after
 // committing (see "Stand-ins to remove" in the package doc for what that
 // means for a shared setup). Replace it with the DDL once that exists (see "Stand-ins to remove" in the
 // package doc).

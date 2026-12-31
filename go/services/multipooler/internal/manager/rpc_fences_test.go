@@ -90,7 +90,7 @@ func TestCheckCatalogCaller(t *testing.T) {
 // A pooler whose routing role is still PRIMARY but whose postgres is already
 // in recovery, as during a demotion, answers UNAVAILABLE, like any other
 // pooler that is not the catalog primary, so the caller retries on the new
-// primary rather than treating it as a refused change. writeCatalog answers
+// primary rather than treating it as a refused change. catalogStore.write answers
 // the same if the demotion lands after this check (TestWriteCatalog).
 func TestFenceRPCs_DemotedMidRequestIsUnavailable(t *testing.T) {
 	env := newCatalogTestEnv(t)

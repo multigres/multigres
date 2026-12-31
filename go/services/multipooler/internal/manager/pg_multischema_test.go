@@ -138,6 +138,8 @@ func newTestManagerWithMock(t *testing.T, tableGroup, shard string) (*Multipoole
 		),
 	}
 
+	pm.shutdownCtx = t.Context()
+	holdOwnCatalogDurably(pm)
 	return pm, mockQueryService
 }
 

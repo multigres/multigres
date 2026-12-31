@@ -63,7 +63,7 @@ RETURNING 1`
 )
 
 // setHomeTableGroupTx makes the tablegroup with catalog id tablegroupID the
-// database's home tablegroup, in the caller's catalog write (writeCatalog),
+// database's home tablegroup, in the caller's catalog write (catalogStore.write),
 // which holds the catalog_state row lock. 0, like the default tablegroup's own
 // id, moves the home back to the default tablegroup. A tablegroup that does
 // not exist is refused with NOT_FOUND.
@@ -75,7 +75,7 @@ RETURNING 1`
 // writes more in the same transaction reports the strongest of its changes.
 //
 // It does not check that the tablegroup can be the home (active, with exactly
-// one active shard): writeCatalog's snapshot check refuses the write that
+// one active shard): catalogStore.write's snapshot check refuses the write that
 // reports the change.
 func setHomeTableGroupTx(ctx context.Context, tx executor.InternalTx, tablegroupID int64) (catalogChange, error) {
 	if tablegroupID != 0 {
@@ -112,7 +112,7 @@ func setHomeTableGroupTx(ctx context.Context, tx executor.InternalTx, tablegroup
 // its own catalog write, with setHomeTableGroupTx. It is the entry point the
 // tests drive.
 func (pm *MultipoolerManager) setHomeTableGroup(ctx context.Context, tablegroupID int64) (catalogVersions, error) {
-	return pm.writeCatalog(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
+	return pm.catalog.write(ctx, func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {
 		return setHomeTableGroupTx(ctx, tx, tablegroupID)
 	})
 }

@@ -237,7 +237,7 @@ func TestAdmissionFences_RPCs(t *testing.T) {
 
 // TestAdmissionFences_WritersSerialize races two catalog writers on the
 // routing version against a real catalog: two operations raise fences on
-// disjoint scopes, both based on the same routing version. writeCatalog
+// disjoint scopes, both based on the same routing version. catalogStore.write
 // takes the catalog_state row lock first, so they run one after the other:
 // exactly one commits, and the other then finds the version it advanced and
 // fails, writing nothing.

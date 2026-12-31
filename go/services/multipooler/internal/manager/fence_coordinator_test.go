@@ -973,14 +973,14 @@ func TestFenceScopes_ReadPrimaryCheck(t *testing.T) {
 }
 
 // lostCatalogPrimary is the error the catalog's primary check returns once
-// this pooler observes it is no longer the catalog primary, as writeCatalog
+// this pooler observes it is no longer the catalog primary, as catalogStore.write
 // and readFenceProgress code it.
 func lostCatalogPrimary() error {
 	return mterrors.WithCode(&roleMismatchError{message: "the PostgreSQL instance is in standby mode"}, mtrpcpb.Code_UNAVAILABLE)
 }
 
 // guardrailTimeout is the error of a primary check whose pg_is_in_recovery
-// query timed out: no role was observed. writeCatalog codes it UNAVAILABLE
+// query timed out: no role was observed. catalogStore.write codes it UNAVAILABLE
 // all the same.
 func guardrailTimeout() error {
 	return mterrors.WithCode(mterrors.Wrap(context.DeadlineExceeded, "failed to check recovery status"), mtrpcpb.Code_UNAVAILABLE)
@@ -1092,7 +1092,7 @@ func TestFenceScopes_DrainTimeoutValidated(t *testing.T) {
 
 // FenceScopes through the catalog: the raise inserts FENCING, the ack read
 // finds every shard acked, and the commit marks the fence FENCED, each write
-// under writeCatalog.
+// under catalogStore.write.
 func TestFenceScopes_ThroughTheCatalog(t *testing.T) {
 	env := newCatalogTestEnv(t)
 	env.expect("^SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY$", nil, nil)

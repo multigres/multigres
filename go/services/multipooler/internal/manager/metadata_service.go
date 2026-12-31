@@ -59,9 +59,17 @@ func (pm *MultipoolerManager) tableGroupConnection(ctx context.Context, tablegro
 	if tablegroupID <= 0 {
 		return nil, mterrors.New(mtrpcpb.Code_INVALID_ARGUMENT, "tablegroup id is required")
 	}
+	generation := pm.catalog.beginRead()
 	conn, found, err := newConnectionStore(pm).TableGroupConnection(ctx, tablegroupID)
 	if err != nil {
 		return nil, mterrors.Wrap(err, "read tablegroup connection")
+	}
+	// The caller opens sessions on what this returns; like every catalog read
+	// that leaves this pooler, it is answered only once it is durable.
+	waitCtx, cancel := context.WithTimeout(ctx, tableGroupOpTimeout)
+	defer cancel()
+	if _, err := pm.catalog.awaitDurable(waitCtx, generation); err != nil {
+		return nil, err
 	}
 	if !found {
 		return nil, mterrors.Errorf(mtrpcpb.Code_NOT_FOUND, "tablegroup %d not found", tablegroupID)

@@ -40,7 +40,7 @@ admission gate and the gateway's wait for a fence to lift. Each row records the
 
 `FenceScopes` raises an operation's fences on a list of scopes and
 `UnfenceScopes` lifts them. Every catalog write either makes goes through
-`writeCatalog` and is all or nothing: every fence it writes takes the same
+`catalogStore.write` and is all or nothing: every fence it writes takes the same
 routing version, so gateways see the fences change together in one snapshot,
 and a write it refuses writes none, so a failure never leaves part of a list
 fenced. A reshard fences its target shards and the source shards they split
