@@ -62,6 +62,8 @@ func TestAnalyzeStatementTableGroupDDL(t *testing.T) {
 		"DROP FOREIGN TABLEGROUP srctg",
 		"DROP TABLEGROUP commerce",
 		"DROP TABLEGROUP IF EXISTS commerce",
+		"ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA public",
+		"ALTER FOREIGN TABLEGROUP srctg DROP ALL TABLES",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := analyzeStatement(parseOne(t, sql), false, false)
@@ -76,6 +78,7 @@ func TestAnalyzeStatementTableGroupDDL(t *testing.T) {
 		"CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC SELECT 1; DROP TABLEGROUP g; END",
 		"CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN ALTER TABLEGROUP g RENAME TO h; END $$",
 		"DO $$ BEGIN CREATE TABLEGROUP g; END $$",
+		"DO $$ BEGIN ALTER FOREIGN TABLEGROUP g ADD TABLES IN SCHEMA public; END $$",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := analyzeStatement(parseOne(t, sql), false, false)
@@ -118,6 +121,10 @@ func (nopTableGroupAdmin) DropForeignTableGroup(context.Context, string, *multip
 	return nil, nil
 }
 
+func (nopTableGroupAdmin) AlterForeignTableGroupTables(context.Context, string, *multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest) (*multipoolermanagerdatapb.AlterForeignTableGroupTablesResponse, error) {
+	return nil, nil
+}
+
 func (nopTableGroupAdmin) GetOperation(context.Context, string, string) (*multipoolermanagerdatapb.Operation, error) {
 	return nil, nil
 }
@@ -151,8 +158,36 @@ func TestPlanTableGroupDDL(t *testing.T) {
 		})
 	}
 
+	for sql, want := range map[string]string{
+		"ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA public":          "ForeignTableGroupTables(srctg ADD TABLES IN SCHEMA public)",
+		"ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA public, \"App\"": "ForeignTableGroupTables(srctg ADD TABLES IN SCHEMA public, App)",
+		"ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA app, app":        "ForeignTableGroupTables(srctg ADD TABLES IN SCHEMA app, app)",
+		"ALTER FOREIGN TABLEGROUP srctg DROP ALL TABLES":                      "ForeignTableGroupTables(srctg DROP ALL TABLES)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			plan, err := planTableGroupSQL(t, nopTableGroupAdmin{}, sql)
+			require.NoError(t, err)
+			require.IsType(t, &engine.ForeignTableGroupTables{}, plan.Primitive)
+			assert.Equal(t, want, plan.Primitive.String())
+			assert.Equal(t, engine.PlanTypeTableGroupDDL, plan.Type)
+		})
+	}
+	t.Run("only ADD TABLES IN SCHEMA and DROP ALL TABLES are supported", func(t *testing.T) {
+		for sql, want := range map[string]string{
+			"ALTER FOREIGN TABLEGROUP srctg ADD ALL TABLES":                       "ADD ALL TABLES is not supported; use ADD TABLES IN SCHEMA",
+			"ALTER FOREIGN TABLEGROUP srctg ADD TABLE public.orders":              "ADD TABLE is not supported; use ADD TABLES IN SCHEMA",
+			"ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA public, TABLE t": "ADD TABLE is not supported; use ADD TABLES IN SCHEMA",
+			"ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA CURRENT_SCHEMA":  "CURRENT_SCHEMA is not supported; name the schema",
+			"ALTER FOREIGN TABLEGROUP srctg DROP TABLE orders, items":             "use DROP ALL TABLES",
+			"ALTER FOREIGN TABLEGROUP srctg DROP TABLES IN SCHEMA public":         "use DROP ALL TABLES",
+		} {
+			_, err := planTableGroupSQL(t, nopTableGroupAdmin{}, sql)
+			requireFeatureNotSupported(t, err, want)
+		}
+	})
+
 	t.Run("disabled without an admin", func(t *testing.T) {
-		for _, sql := range []string{"CREATE TABLEGROUP commerce", "DROP TABLEGROUP IF EXISTS commerce"} {
+		for _, sql := range []string{"CREATE TABLEGROUP commerce", "DROP TABLEGROUP IF EXISTS commerce", "ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA public"} {
 			_, err := planTableGroupSQL(t, nil, sql)
 			requireFeatureNotSupported(t, err, "tablegroup DDL is not enabled on this cluster")
 		}
@@ -160,6 +195,14 @@ func TestPlanTableGroupDDL(t *testing.T) {
 	t.Run("CASCADE is refused", func(t *testing.T) {
 		_, err := planTableGroupSQL(t, nopTableGroupAdmin{}, "DROP TABLEGROUP commerce CASCADE")
 		requireFeatureNotSupported(t, err, "CASCADE is not supported")
+		var diag *mterrors.PgDiagnostic
+		require.ErrorAs(t, err, &diag)
+		assert.Empty(t, diag.Hint)
+
+		_, err = planTableGroupSQL(t, nopTableGroupAdmin{}, `DROP FOREIGN TABLEGROUP "v2-src" CASCADE`)
+		requireFeatureNotSupported(t, err, "CASCADE is not supported")
+		require.ErrorAs(t, err, &diag)
+		assert.Equal(t, `Run ALTER FOREIGN TABLEGROUP "v2-src" DROP ALL TABLES first; the external database's tables are not touched.`, diag.Hint)
 	})
 	t.Run("other DROP statements still route to postgres", func(t *testing.T) {
 		plan, err := planTableGroupSQL(t, nopTableGroupAdmin{}, "DROP TABLE tablegroup")

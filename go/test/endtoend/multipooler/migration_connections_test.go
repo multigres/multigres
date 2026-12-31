@@ -93,12 +93,13 @@ func TestCatalogSchema_CompletesWithoutAMigrationTable(t *testing.T) {
 	requireCurrentCatalog(t, primaryDB)
 
 	// No migrator tables, and no connections table either: the ensure creates the latter again.
-	// multigres.foreign_tablegroup references connections, so it goes first; the ensure creates
-	// it again after the connections table.
+	// multigres.foreign_tablegroup references connections, and foreign_tablegroup_selector
+	// references foreign_tablegroup, so they go first; the ensure creates them again after the
+	// connections table.
 	_, err := primaryDB.Exec(`
 DROP VIEW IF EXISTS multigres.stat_migration;
 DROP TABLE IF EXISTS multigres.migration_journal, multigres.migration_tables, multigres.migration;
-DROP TABLE multigres.foreign_tablegroup;
+DROP TABLE multigres.foreign_tablegroup_selector, multigres.foreign_tablegroup;
 DROP TABLE multigres.connections;`)
 	require.NoError(t, err)
 	forgetCatalogDefinition(t, primaryDB)
@@ -108,9 +109,10 @@ DROP TABLE multigres.connections;`)
 		var exists bool
 		return primaryDB.QueryRow(`SELECT to_regclass('multigres.connections') IS NOT NULL`).Scan(&exists) == nil && exists
 	}, 30*time.Second, 200*time.Millisecond, "the catalog ensure should complete with no migration table")
-	// The same ensure created multigres.foreign_tablegroup again.
+	// The same ensure created multigres.foreign_tablegroup and its selectors again.
 	require.Eventually(t, func() bool {
 		var exists bool
-		return primaryDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL`).Scan(&exists) == nil && exists
-	}, 30*time.Second, 200*time.Millisecond, "the catalog ensure should create multigres.foreign_tablegroup again")
+		return primaryDB.QueryRow(`SELECT to_regclass('multigres.foreign_tablegroup') IS NOT NULL
+			AND to_regclass('multigres.foreign_tablegroup_selector') IS NOT NULL`).Scan(&exists) == nil && exists
+	}, 30*time.Second, 200*time.Millisecond, "the catalog ensure should create multigres.foreign_tablegroup and foreign_tablegroup_selector again")
 }

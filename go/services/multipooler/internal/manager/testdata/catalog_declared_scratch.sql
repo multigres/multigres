@@ -26,6 +26,8 @@ CREATE TABLE scratch.foreign_tablegroup (tablegroup_id BIGINT PRIMARY KEY REFERE
 
 CREATE TABLE scratch.shard_primary (shard_id BIGINT PRIMARY KEY REFERENCES scratch.shard(shard_id) ON DELETE CASCADE, coordinator_term BIGINT NOT NULL, leader_subterm BIGINT NOT NULL, pooler_id TEXT NOT NULL, registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
 
+CREATE TABLE scratch.foreign_tablegroup_selector (selector_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tablegroup_id BIGINT NOT NULL REFERENCES scratch.foreign_tablegroup(tablegroup_id) ON DELETE CASCADE, kind TEXT NOT NULL, schema_name TEXT, table_name TEXT, CONSTRAINT foreign_tablegroup_selector_table_in_schema CHECK (table_name IS NULL OR schema_name IS NOT NULL), CONSTRAINT foreign_tablegroup_selector_unique UNIQUE NULLS NOT DISTINCT (tablegroup_id, kind, schema_name, table_name));
+
 CREATE VIEW scratch.operations AS SELECT operation_id, kind, state, CAST((request ->> 'tablegroup_id') AS BIGINT) AS tablegroup_id, request ->> 'name' AS tablegroup_name, request -> 'shards' AS shards, cancel_requested, last_error, created_at, updated_at FROM scratch.operation;
 
 CREATE FUNCTION scratch.cancel_operation (UUID) RETURNS BOOLEAN LANGUAGE plpgsql AS $$

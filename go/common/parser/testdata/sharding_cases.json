@@ -61,6 +61,41 @@
     "error": "syntax error at or near \"CONNECTION\""
   },
   {
+    "comment": "ALTER FOREIGN TABLEGROUP ADD ALL TABLES",
+    "query": "ALTER FOREIGN TABLEGROUP srctg ADD ALL TABLES"
+  },
+  {
+    "comment": "ALTER FOREIGN TABLEGROUP DROP ALL TABLES",
+    "query": "ALTER FOREIGN TABLEGROUP srctg DROP ALL TABLES"
+  },
+  {
+    "comment": "ALTER FOREIGN TABLEGROUP ADD TABLES IN SCHEMA",
+    "query": "ALTER FOREIGN TABLEGROUP srctg ADD TABLES IN SCHEMA public, app"
+  },
+  {
+    "comment": "ALTER FOREIGN TABLEGROUP DROP TABLE, with a bare continuation name",
+    "query": "ALTER FOREIGN TABLEGROUP srctg DROP TABLE public.orders, items"
+  },
+  {
+    "comment": "ALTER FOREIGN TABLEGROUP with a quoted name",
+    "query": "ALTER FOREIGN TABLEGROUP \"Src\" ADD ALL TABLES"
+  },
+  {
+    "comment": "ALTER FOREIGN TABLEGROUP needs a table list",
+    "query": "ALTER FOREIGN TABLEGROUP srctg ADD",
+    "error": "syntax error"
+  },
+  {
+    "comment": "ALL needs TABLES",
+    "query": "ALTER FOREIGN TABLEGROUP srctg DROP ALL",
+    "error": "syntax error"
+  },
+  {
+    "comment": "ALTER TABLEGROUP has no table forms",
+    "query": "ALTER TABLEGROUP commerce ADD ALL TABLES",
+    "error": "syntax error at or near \"ADD\""
+  },
+  {
     "comment": "ALTER TABLEGROUP RENAME",
     "query": "ALTER TABLEGROUP commerce RENAME TO shop"
   },
