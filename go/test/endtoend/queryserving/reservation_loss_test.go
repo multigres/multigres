@@ -184,6 +184,89 @@ func TestReservationLoss_HoldCursorClosedInRolledBackTransaction(t *testing.T) {
 	}
 }
 
+// TestReservationLoss_HoldCursorClosedByFailedCommit: a COMMIT that fails rolls
+// its transaction back, and PostgreSQL closes the WITH HOLD cursors declared in
+// it. The multipooler must drop their pins, or the session's backend stays
+// reserved for a cursor that no longer exists; when that reservation is lost
+// (it is reaped once it has been idle for the inactivity timeout), the gateway
+// ends the session for losing a cursor the client never had after the COMMIT.
+//
+// A COMMIT ends as a rollback when a cancel request stops it while it stores the
+// rows of an unread WITH HOLD cursor, and when it fails on a deferred
+// constraint. Either way the session must not be left holding the backend the
+// transaction ran on. The test takes that backend away, which is what the
+// timeout would do, and the session must go on.
+func TestReservationLoss_HoldCursorClosedByFailedCommit(t *testing.T) {
+	skipIfNoRealPostgres(t)
+	setup := getSharedSetup(t)
+	ctx := utils.WithTimeout(t, 5*time.Minute)
+
+	for _, tc := range []struct {
+		name string
+		// failCommit declares the cursor rl_hold in the open transaction and
+		// runs a COMMIT that ends as a rollback.
+		failCommit func(t *testing.T, a *pgx.Conn, pid int)
+	}{
+		{"cancelled_while_storing_the_cursor", func(t *testing.T, a *pgx.Conn, pid int) {
+			utils.RequirePgxExec(t, ctx, a, "DECLARE rl_hold CURSOR WITH HOLD FOR SELECT pg_sleep(60)")
+			commitDone := make(chan error, 1)
+			go func() { commitDone <- utils.PgxExec(ctx, a, "COMMIT") }()
+
+			observer := openReservationLossConn(t, ctx, setup, pgx.QueryExecModeSimpleProtocol)
+			require.Eventually(t, func() bool {
+				var storing int
+				err := observer.QueryRow(ctx, fmt.Sprintf(
+					"SELECT count(*) FROM pg_stat_activity WHERE pid = %d AND state = 'active' AND wait_event = 'PgSleep' AND query = 'COMMIT'",
+					pid)).Scan(&storing)
+				return err == nil && storing == 1
+			}, 15*time.Second, 100*time.Millisecond, "the COMMIT never got to storing the cursor's rows")
+
+			require.NoError(t, a.PgConn().CancelRequest(ctx))
+			select {
+			case err := <-commitDone:
+				_ = utils.RequirePgError(t, err, "57014")
+			case <-time.After(30 * time.Second):
+				t.Fatal("the cancelled COMMIT never returned to the client")
+			}
+		}},
+		{"deferred_constraint", func(t *testing.T, a *pgx.Conn, _ int) {
+			utils.RequirePgxExec(t, ctx, a, "DECLARE rl_hold CURSOR WITH HOLD FOR SELECT g FROM generate_series(1, 3) g")
+			utils.RequirePgxExec(t, ctx, a, "INSERT INTO rl_deferred VALUES (1), (1)")
+			_ = utils.RequirePgError(t, utils.PgxExec(ctx, a, "COMMIT"), "23505")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := openReservationLossConn(t, ctx, setup, pgx.QueryExecModeSimpleProtocol)
+			utils.RequirePgxExec(t, ctx, a, "DROP TABLE IF EXISTS rl_deferred")
+			utils.RequirePgxExec(t, ctx, a, "CREATE TABLE rl_deferred (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)")
+			t.Cleanup(func() {
+				dropper := openReservationLossConn(t, ctx, setup, pgx.QueryExecModeSimpleProtocol)
+				_, _ = dropper.Exec(context.Background(), "DROP TABLE IF EXISTS rl_deferred")
+			})
+
+			utils.RequirePgxExec(t, ctx, a, "BEGIN")
+			pid := pgxBackendPID(t, ctx, a)
+			tc.failCommit(t, a, pid)
+
+			// The transaction is over and its cursor is closed.
+			_ = utils.RequirePgError(t, utils.PgxExec(ctx, a, "FETCH 1 FROM rl_hold"), "34000")
+
+			// Nothing ties the session to the transaction's backend any more,
+			// so losing it costs the session nothing. The pooler may hand the
+			// session that dead backend once before it notices; what it must
+			// not do is end the session.
+			terminateBackend(t, ctx, setup, pid)
+			if err := utils.PgxExec(ctx, a, "SELECT 1"); err != nil {
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, err, &pgErr)
+				require.NotEqual(t, "FATAL", pgErr.Severity, "the session must not end for a cursor its failed COMMIT closed: %+v", pgErr)
+			}
+			require.False(t, a.IsClosed(), "the session must stay open")
+			utils.RequirePgxExec(t, ctx, a, "SELECT 1")
+		})
+	}
+}
+
 // requireSuspendedPortal binds sql, which must return more than one row, to
 // portal and executes it for one row, so the portal suspends and stays open for
 // the rest of the transaction.

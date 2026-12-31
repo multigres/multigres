@@ -424,6 +424,43 @@ func runCancelKeepsTransactionCases(t *testing.T, ctx context.Context, connStr s
 			require.Equal(t, "COMMIT", exec(t, conn, "COMMIT").String())
 			requireIDs(t, observer, table, 1, 3)
 		}},
+		{"cancel request while COMMIT stores the rows of a WITH HOLD cursor", func(t *testing.T, conn, observer *pgx.Conn) {
+			// COMMIT runs the query of an unread WITH HOLD cursor to its end,
+			// to keep the rows after the transaction. That is where this
+			// COMMIT blocks, and where the cancel request stops it: the
+			// transaction is rolled back and the cursor is closed with it.
+			const table, cursor = "cancel_tx_hold_commit", "cancel_tx_hold_commit_cursor"
+			newTable(t, table)
+			exec(t, conn, "BEGIN")
+			exec(t, conn, "INSERT INTO "+table+" VALUES (1)")
+			pinnedPid := backendPid(t, conn)
+			exec(t, conn, fmt.Sprintf("DECLARE %s CURSOR WITH HOLD FOR SELECT pg_sleep(%d)", cursor, cancelInTxBlockSeconds))
+
+			done := start(t, conn, func() error {
+				_, err := conn.PgConn().Exec(ctx, "COMMIT").ReadAll()
+				return err
+			})
+			pid := waitForBlocked(t, observer, "COMMIT", "PgSleep")
+			require.Equal(t, pinnedPid, pid, "the COMMIT must run on the transaction's backend")
+			cancel(t, conn)
+			requireCancelled(t, done)
+
+			// The transaction is over, not failed: nothing of it is left, on
+			// the backend or in the session.
+			requireNotInTransaction(t, observer, pid)
+			exec(t, conn, "SELECT 1")
+			requireIDs(t, observer, table)
+			_, err := conn.Exec(ctx, "FETCH 1 FROM "+cursor)
+			var pgErr *pgconn.PgError
+			require.ErrorAs(t, err, &pgErr)
+			require.Equal(t, "34000", pgErr.Code, "the rollback must have closed the cursor, got: %v", err)
+
+			// The session goes on, and can open another transaction.
+			exec(t, conn, "BEGIN")
+			exec(t, conn, "INSERT INTO "+table+" VALUES (2)")
+			require.Equal(t, "COMMIT", exec(t, conn, "COMMIT").String())
+			requireIDs(t, observer, table, 2)
+		}},
 		{"cancel request while a COPY FROM STDIN waits for a lock, after a savepoint", func(t *testing.T, conn, observer *pgx.Conn) {
 			const table, copyTable = "cancel_tx_copy_lock", "cancel_tx_copy_lock_target"
 			newTable(t, table)

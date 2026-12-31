@@ -1067,8 +1067,8 @@ func (sc *ScatterConn) ConcludeTransaction(
 				updates = append(updates, shardUpdate{target: ss.Target, reservedState: reservedState})
 			} else {
 				updates = append(updates, shardUpdate{target: ss.Target, clear: true})
-				if lostOnError != 0 {
-					lost, lostCause = lost|lostOnError, err
+				if lostNow := lostWithRolledBackTransaction(lostOnError, err, state); lostNow != 0 {
+					lost, lostCause = lost|lostNow, err
 				}
 			}
 			// Plain ROLLBACK on a destroyed connection is graceful recovery — don't

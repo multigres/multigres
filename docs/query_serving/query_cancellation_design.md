@@ -303,6 +303,17 @@ The guarantees are PostgreSQL's, and no stronger:
   not from the error. The client sees the error and is outside a
   transaction; against PostgreSQL directly it would still have to
   send `ROLLBACK`.
+- **A cancel can stop a `COMMIT` that is running.** `COMMIT` does real
+  work for an unread `WITH HOLD` cursor: PostgreSQL runs the cursor's
+  query to its end to keep the rows. A cancel during that work ends
+  the `COMMIT` with `57014`, rolls the transaction back and closes
+  the cursor, and the backend is idle. The gateway names the
+  `WITH HOLD` cursors declared in the transaction on every `COMMIT`,
+  and the multipooler drops their pins when the `COMMIT` ended as a
+  rollback, as it does after a `ROLLBACK`. Without that the backend
+  would stay reserved for a cursor that no longer exists, and the
+  gateway would end the session when that reservation timed out. The
+  same holds for a `COMMIT` that fails on a deferred constraint.
 - **`COPY ... FROM STDIN` waiting for data.** PostgreSQL does not act
   on a cancel while it waits for the client's next `CopyData`: it
   raises the cancel when the next row arrives, and drops it if the

@@ -194,6 +194,13 @@ any `WITH HOLD` cursor open.
 A reservation that disappears **without** an error was released on purpose
 (`COMMIT`, an advisory unlock, a closed cursor) and loses nothing.
 
+One release comes **with** an error and still loses nothing: a `COMMIT` that
+PostgreSQL answers with an error (a deferred constraint, a cancel request)
+rolled the transaction back, and the pooler gives the backend up if nothing
+else holds it. The `WITH HOLD` cursors declared in that transaction were
+closed by the rollback, so they are not counted. A `WITH HOLD` cursor from
+before the transaction survives a rollback, and losing the backend loses it.
+
 ## Operational notes
 
 - Sessions that hold a reservation and then idle (a temp table, a session

@@ -2268,14 +2268,16 @@ type ConcludeTransactionRequest struct {
 	// conclusion specifies whether to COMMIT or ROLLBACK the transaction
 	Conclusion TransactionConclusion `protobuf:"varint,4,opt,name=conclusion,proto3,enum=multipoolerservice.TransactionConclusion" json:"conclusion,omitempty"`
 	// release_portal_names lists `DECLARE … WITH HOLD` cursor names that
-	// PostgreSQL would close as part of this ROLLBACK — typically the
-	// cursors declared inside the explicit transaction block. Used so the
+	// PostgreSQL closes when this transaction is rolled back — the cursors
+	// declared inside the explicit transaction block. Used so the
 	// multipooler unpins exactly those portals (matching PG's behavior)
 	// instead of dropping every pin via ReleaseAllPortals.
 	//
-	// Honored only when conclusion == ROLLBACK and release_all_portals is
-	// false. Ignored on COMMIT (PG keeps every WITH HOLD cursor across
-	// COMMIT, so no pin should be released).
+	// On ROLLBACK, honored when release_all_portals is false. On COMMIT,
+	// honored only when the COMMIT ends as a rollback (it fails on a
+	// deferred constraint, or a cancel request stops it): PG then closes
+	// these cursors as a ROLLBACK would. A COMMIT that succeeds ignores the
+	// list, because PG keeps every WITH HOLD cursor across it.
 	ReleasePortalNames []string `protobuf:"bytes,5,rep,name=release_portal_names,json=releasePortalNames,proto3" json:"release_portal_names,omitempty"`
 	// release_all_portals, when true on a ROLLBACK conclusion, asks the
 	// multipooler to drop every portal pin on the reserved connection

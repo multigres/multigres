@@ -229,6 +229,56 @@ func TestScatterConn_ConcludeTransaction_ReservationLost(t *testing.T) {
 	}
 }
 
+// A COMMIT that PostgreSQL answers with an error rolled the transaction back
+// and closed the WITH HOLD cursors declared in it. The pooler drops their pins
+// and gives the backend up when nothing else holds it: nothing the client still
+// has was lost, so the session goes on. A cursor from before the transaction
+// survives a rollback, so losing the backend loses it; and an error that is
+// not PostgreSQL's answer to the COMMIT says nothing about the outcome.
+func TestScatterConn_ConcludeTransaction_CommitRolledBackWithHoldCursors(t *testing.T) {
+	canceled := mterrors.NewQueryCanceled()
+	tests := []struct {
+		name       string
+		olderOpen  bool
+		err        error
+		wantEnded  bool
+		wantErrMsg string
+	}{
+		{"cursor declared in the transaction, PostgreSQL error", false, canceled, false, ""},
+		{"cursor from before the transaction, PostgreSQL error", true, canceled, true, "portal"},
+		{"cursor declared in the transaction, reservation terminated", false, mterrors.NewReservedConnectionTerminated(42), true, "portal"},
+		{"cursor declared in the transaction, backend gone", false, mterrors.NewPgError("FATAL", "57P01", "terminating connection due to administrator command", ""), true, ""},
+		{"cursor declared in the transaction, no answer", false, context.DeadlineExceeded, true, "portal"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := &mockGateway{concludeTransactionErr: tt.err} // nil reserved state: the pooler gave the backend up
+			sc := NewScatterConn(gw, slog.Default())
+			conn, state := newLossSession(protoutil.ReasonTransaction | protoutil.ReasonPortal)
+			if tt.olderOpen {
+				state.AddOpenHoldCursor("before_txn")
+			}
+			state.BeginTransaction()
+			state.AddOpenHoldCursor("in_txn")
+
+			err := sc.ConcludeTransaction(context.Background(), conn, state,
+				multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT, []string{"in_txn"}, false, false,
+				func(context.Context, *sqltypes.Result) error { return nil })
+
+			require.Nil(t, state.GetMatchingShardState(lossTarget))
+			if !tt.wantEnded {
+				requireNotFatal(t, err)
+				require.True(t, mterrors.IsErrorCode(err, mterrors.PgSSQueryCanceled), "the client gets PostgreSQL's error, got %v", err)
+				return
+			}
+			require.True(t, mterrors.IsFatal(err), "got %v", err)
+			if tt.wantErrMsg != "" {
+				requireSessionEnded(t, err, tt.wantErrMsg)
+			}
+		})
+	}
+}
+
 func TestScatterConn_ConcludeTransaction_PoolerLookupFailedLosesState(t *testing.T) {
 	gw := &mockGateway{queryServiceByIDErr: mterrors.NewReservedConnectionTerminated(42)}
 	sc := NewScatterConn(gw, slog.Default())

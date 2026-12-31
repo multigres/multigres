@@ -712,6 +712,40 @@ func TestTransactionPrimitive_PrepareTransaction_BackendRollbackTagRollsBackGate
 	require.Equal(t, 0, state.SavepointDepth())
 }
 
+// Every COMMIT names the WITH HOLD cursors declared in its transaction, so the
+// multipooler can drop their pins if the COMMIT ends as a rollback. Cursors
+// from before the transaction survive a rollback and are not named.
+func TestTransactionPrimitive_Commit_NamesHoldCursorsDeclaredInTransaction(t *testing.T) {
+	for name, commitErr := range map[string]error{
+		"COMMIT succeeds":           nil,
+		"COMMIT ends as a rollback": mterrors.NewQueryCanceled(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			mockExec := &txMockIExecute{concludeTransactionErr: commitErr}
+			conn := newTxTestConn()
+			state := newTestReservedState("tg1", conn)
+			state.AddOpenHoldCursor("pre_existing")
+			state.BeginTransaction()
+			state.AddOpenHoldCursor("declared_in_txn")
+
+			tp := NewTransactionPrimitive(ast.TRANS_STMT_COMMIT, "", false, "COMMIT", "tg1", nil)
+			err := tp.StreamExecute(context.Background(), mockExec, conn, state, nil, PlanExecInfo{},
+				func(context.Context, *sqltypes.Result) error { return nil })
+
+			require.Equal(t, multipoolerpb.TransactionConclusion_TRANSACTION_CONCLUSION_COMMIT, mockExec.concludeTransactionConclusion)
+			require.Equal(t, []string{"declared_in_txn"}, mockExec.concludeTransactionReleasePortalNames)
+			require.True(t, state.HasOpenHoldCursor("pre_existing"))
+			if commitErr == nil {
+				require.NoError(t, err)
+				require.True(t, state.HasOpenHoldCursor("declared_in_txn"), "a COMMIT that succeeds keeps the cursor")
+				return
+			}
+			require.ErrorIs(t, err, commitErr)
+			require.False(t, state.HasOpenHoldCursor("declared_in_txn"), "the rollback closed the cursor")
+		})
+	}
+}
+
 func TestTransactionPrimitive_PrepareTransaction_FailureRollsBackGatewayStateAndReleasesReservation(t *testing.T) {
 	prepareErr := errors.New("prepared transactions are disabled")
 	mockExec := &txMockIExecute{streamExecuteErr: prepareErr}

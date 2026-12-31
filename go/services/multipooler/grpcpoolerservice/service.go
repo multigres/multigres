@@ -681,9 +681,10 @@ func (s *poolerService) ConcludeTransaction(ctx context.Context, req *multipoole
 	executor := s.pooler.QueryService()
 
 	// Conclude the transaction. Forward the per-txn portal-release diff so the
-	// executor can drop exactly the cursor pins PG closed for this ROLLBACK
-	// (or fall back to ReleaseAllPortals when release_all_portals is true,
-	// e.g. for older gateways that don't compute the diff).
+	// executor can drop exactly the cursor pins PG closed for this ROLLBACK,
+	// or for a COMMIT that ended as one (or fall back to ReleaseAllPortals
+	// when release_all_portals is true on a ROLLBACK, e.g. for older gateways
+	// that don't compute the diff).
 	var rollbackSessionSettings map[string]string
 	if snap := req.GetRollbackSessionSettings(); snap != nil {
 		rollbackSessionSettings = snap.GetVars()
