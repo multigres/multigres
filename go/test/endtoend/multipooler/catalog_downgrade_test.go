@@ -54,7 +54,7 @@ func explainOnFailure(t *testing.T, step *string) {
 				"pull request's base, so this change leaves a binary unable to serve as the catalog shard's primary "+
 				"on the catalog the other binary left: a rollback, or a failover during a rolling upgrade, would take "+
 				"the catalog shard down. Find the ensure error in that pooler's multipooler.log. A change of shape the "+
-				"older binary cannot undo needs a numbered migration in catalogMigrations, which bumps the catalog "+
+				"older binary cannot undo needs a numbered migration in schemaMigrations, which bumps the catalog "+
 				"format so that older binaries leave the catalog alone (see the guide at the top of "+
 				"pg_catalog_declared.sql).", *step)
 		}

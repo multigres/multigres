@@ -8,29 +8,46 @@ changes the catalog: how it is kept current, how to change it, what happens
 when binaries of different versions share it, and which tests guard it.
 
 The code is in `go/services/multipooler/internal/manager`:
-`pg_catalog_declared.sql` (the declaration), `pg_catalog_schema.go` (the
-ensure, migrations and seed) and `go/common/schemadiff` (the convergence).
+`pg_catalog_declared.sql` (the declaration), `shard_schema.go` (the ensure and
+the migrations), `pg_catalog_schema.go` (the convergence call, the seed and
+`fillConnInfo`) and `go/common/schemadiff` (the convergence).
 
 ## How the catalog is kept current
 
-Every time a pooler on the catalog shard becomes the serving primary, it
-ensures the catalog before it serves (`ensureSidecarSchemas`,
-`ensureCatalogShard`). Bootstrap runs the same ensure.
+Every shard has a `multigres` schema. One function, `ensureShardSchema`, keeps
+all of it current, with the same code on every shard: every time a pooler
+becomes the serving primary, it ensures the schema before it serves. Bootstrap
+runs the same ensure. The catalog is the part of that schema only the catalog
+shard has, and the steps below marked _catalog shard_ run only there.
 
-**The fast path.** `multigres.catalog_state` holds the catalog's
-`format_version` and the `definition_hash` of the binary that last completed a
-full ensure. If the format is this binary's latest and the hash is this
-binary's `catalogDefinitionHash`, the pooler skips the ensure entirely: no
+**The fast path.** `multigres.sidecar_state`, a row on every shard, holds the
+shard's `format_version` and the `definition_hash` of the binary that last
+completed a full ensure. If the format is this binary's latest and the hash is
+this binary's `schemaDefinitionHash`, the pooler skips the ensure entirely: no
 transaction, no locks, no write. If the format is newer than this binary knows,
-it leaves the catalog untouched and serves. Otherwise it runs the full ensure.
+it leaves the schema untouched and serves. Otherwise it runs the full ensure.
 
-**The full ensure** is one transaction (`ensureCatalogSchema`):
+On the catalog shard, `multigres.catalog_state` holds the same format and hash
+a second time, and the fast path needs both rows to match. Binaries from
+before `sidecar_state` read and write only `catalog_state`: one of them that
+becomes the primary converges the catalog to its own declaration and records
+its own hash there, and that row is what shows it. A newer format in either
+row leaves the schema untouched.
 
-1. Take the advisory lock, set a 1s `lock_timeout`, and lock the
-   `catalog_state` row.
-2. Run the `statements` of each migration the catalog lacks, in order.
-3. Converge the `multigres` schema to `pg_catalog_declared.sql`
-   (`schemadiff.Converge`):
+**The full ensure** first runs the sidecar helpers, which each read before
+they write: the `shard_ref` type (which renames a legacy `shard_key` type the
+catalog's `shard_key` table would collide with), `backend_vpid`, and the
+heartbeat table's newer columns. Then it runs one transaction
+(`ensureSchemaTransaction`):
+
+1. Take the advisory lock and set a 1s `lock_timeout`. _Catalog shard:_ lock
+   the `catalog_state` row. Read the format: the one `sidecar_state` records,
+   and on the catalog shard the lower of that and `catalog_state`'s, or
+   `catalog_state`'s alone where there is no `sidecar_state` yet.
+2. Run the `statements` of each migration the shard lacks and that applies to
+   it, in order.
+3. _Catalog shard:_ converge the `multigres` schema to
+   `pg_catalog_declared.sql` (`schemadiff.Converge`):
    - run the declaration into a scratch schema, `multigres_declared`, under a
      savepoint, introspect it, and roll back to the savepoint;
    - introspect the live schema, diff it against the declaration, and apply
@@ -42,40 +59,55 @@ it leaves the catalog untouched and serves. Otherwise it runs the full ensure.
    such as the migrator's tables. On a catalog that already matches, the diff
    is empty and no DDL runs.
 
-4. Run `catalogSeed`, the idempotent inserts of the catalog's initial rows.
-5. Run the `postStatements` of each migration the catalog lacked, in order.
-6. Run `fillConnInfo`, then record the latest format.
-7. Advance the routing snapshot's versions if an applied migration declared a
-   `change`, and commit.
+4. _Catalog shard:_ run `catalogSeed`, the idempotent inserts of the catalog's
+   initial rows.
+5. Run the `postStatements` of each migration the shard lacked and that
+   applies to it, in order.
+6. _Catalog shard:_ run `fillConnInfo`.
+7. Record the latest format in `sidecar_state`, and on the catalog shard in
+   `catalog_state` too. A record only raises a format.
+8. _Catalog shard:_ advance the routing snapshot's versions if an applied
+   migration declared a `change`. Commit.
 
-Then it ensures the migrator's schema, and records its definition hash.
+Then, on the catalog shard, it ensures the migrator's schema. Last, it records
+its definition hash, in both rows on the catalog shard.
 
-Any failure rolls the whole transaction back, and the pooler does not serve as
-the primary until a later attempt succeeds. Every attempt is counted in
-`mg_pooler_serving_primary_sidecar_ensure_total`, with `status="failure"` for
-a failed one.
+Any failure in the transaction rolls all of it back, no hash is recorded, and
+the pooler does not serve as the primary until a later attempt succeeds. Every
+attempt is counted in `mg_pooler_serving_primary_sidecar_ensure_total`, with
+`status="failure"` for a failed one.
 
 ## The parts and what each is for
 
-| Part                           | Holds                                                                                                      | Changed by                               |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| `pg_catalog_declared.sql`      | The shape of every catalog table, view and function, as plain DDL                                          | Editing it                               |
-| `catalogMigrations`            | Renames, drops of whole tables, views and functions, and changes to rows (backfills, conversions, deletes) | Appending a numbered entry               |
-| `catalogSeed`                  | The rows every catalog starts with                                                                         | Appending an idempotent insert           |
-| `catalog_state.format_version` | How many migrations the catalog has applied                                                                | Appending a migration; never set by hand |
-| `catalogDefinitionHash`        | Whether a binary would apply exactly what was last applied                                                 | Computed from the SQL above              |
-| `catalogEnsureRevision`        | The Go steps of the ensure, which no SQL text shows                                                        | Bumping it when those steps change       |
+| Part                                              | Holds                                                                                                      | Changed by                               |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `pg_catalog_declared.sql`                         | The shape of every catalog table, view and function, as plain DDL                                          | Editing it                               |
+| `sidecar_declared.sql`                            | The shape of what every shard has in the `multigres` schema, as plain DDL                                  | Editing it, with the Go code it mirrors  |
+| `schemaMigrations`                                | Renames, drops of whole tables, views and functions, and changes to rows (backfills, conversions, deletes) | Appending a numbered entry               |
+| `catalogSeed`                                     | The rows every catalog starts with                                                                         | Appending an idempotent insert           |
+| `sidecar_state.format_version`                    | How many migrations the shard is past                                                                      | Appending a migration; never set by hand |
+| `schemaDefinitionHash`                            | Whether a binary would apply exactly what was last applied                                                 | Computed from the SQL above              |
+| `schemaEnsureRevision`                            | The Go steps of the ensure, which no SQL text shows                                                        | Bumping it when those steps change       |
+| `catalog_state.format_version`, `definition_hash` | The catalog shard's copy of the format and hash, for binaries from before `sidecar_state`                  | The ensure, with `sidecar_state`         |
 
 **The format** has three jobs: each migration runs once, in order; a binary
-leaves alone a catalog at a format newer than it knows; and the fast path
-applies only at the latest format.
+leaves alone a schema at a format newer than it knows; and the fast path
+applies only at the latest format. There is one list of migrations and one
+format for every shard. Each migration has a scope, `everyShard` or
+`catalogShardOnly`. A shard runs the statements of the migrations that apply
+to it and moves its format past the others too, so a format means the same
+migrations on every shard: a fresh shard that is not the catalog shard records
+the latest format having run none of the catalog's migrations.
 
-**The definition hash** covers `catalogEnsureRevision`, the latest format,
-every migration's SQL, the declaration, the seed and the migrator's schema. A
-change to any of them makes every catalog run one full ensure. A change to the
-ensure's Go code (`fillConnInfo`, the convergence, the order of the steps)
-changes none of them, so it must bump `catalogEnsureRevision`, or catalogs that
-recorded the old hash never run the new code.
+**The definition hash** covers `schemaEnsureRevision`, the latest format,
+every migration's SQL and scope, the shard's declaration (the sidecar's, plus
+the catalog's on the catalog shard) and, on the catalog shard, the seed and
+the migrator's schema. The catalog shard and the other shards therefore have
+two different hashes. A change to anything a hash covers makes every shard of
+that kind run one full ensure. A change to the ensure's Go code (the sidecar
+helpers, `fillConnInfo`, the convergence, the order of the steps) changes none
+of them, so it must bump `schemaEnsureRevision`, or shards that recorded the
+old hash never run the new code.
 
 ## How to change the catalog
 
@@ -104,8 +136,9 @@ recorded the old hash never run the new code.
    catalogs would get it. `TestCatalogSchema_Golden` fails on such an edit.
 3. **A change the diff would make by losing data, or would not make at all,**
    also needs a migration,
-   appended to `catalogMigrations` in the same pull request as the edit of
-   the declaration. Appending it bumps the format.
+   appended to `schemaMigrations` in the same pull request as the edit of
+   the declaration, with scope `catalogShardOnly`. Appending it bumps the
+   format of every shard.
    - **A rename:** the diff would drop the old column and add an empty new
      one. Put the `ALTER ... RENAME` in the migration's `statements`, which run
      before the convergence, so the diff finds the new name in place. They run
@@ -178,7 +211,7 @@ binaries from before its removal read it to load the catalog.
 | Test                                                                                            | Where                                             | Guards                                                                                                                                                                                        |
 | ----------------------------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TestCatalogSchema_Golden`                                                                      | manager unit tests                                | No `catalogSeed` entry is edited or removed without a new migration                                                                                                                           |
-| `TestEnsureCatalogSchema_*`                                                                     | manager unit tests                                | The ensure's order, locking and error handling; the real-PostgreSQL ones also check an up-to-date ensure writes nothing                                                                       |
+| `TestEnsureSchemaTransaction_*`                                                                 | manager unit tests                                | The ensure's order, locking and error handling; the real-PostgreSQL ones also check an up-to-date ensure writes nothing                                                                       |
 | `TestCatalogHistory_*`                                                                          | `go/test/endtoend/schemadiff`                     | Every frozen past shape of the catalog diffs to every other                                                                                                                                   |
 | `TestCatalogDeclaration_*`                                                                      | `go/test/endtoend/schemadiff`                     | Every past shape, an empty schema and catalogs a newer binary extended converge to the declaration; the migrator's schema is kept; the scratch schema depends on nothing in `multigres`       |
 | `TestCatalogDeclaration_BreakingChangesAreListed`                                               | `go/test/endtoend/schemadiff`                     | Converging a frozen past shape, or anything the declaration has declared since (`ever_declared.sql`), to the declaration drops or retypes nothing that `catalogBreakingChanges` does not list |
@@ -238,6 +271,6 @@ The directory must be an absolute path.
 - Renames and row changes come with a migration in the same pull request, and
   the migration's statements are no-ops on a fresh shard.
 - Seed rows are only appended.
-- A change to the ensure's Go steps bumps `catalogEnsureRevision`.
+- A change to the ensure's Go steps bumps `schemaEnsureRevision`.
 - The `schemadiff` end-to-end tests pass, and the upgrade and downgrade tests
   pass against your branch's base.

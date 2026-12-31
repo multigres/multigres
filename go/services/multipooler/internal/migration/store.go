@@ -80,7 +80,7 @@ func NewStore(qs executor.InternalQueryService) *Store {
 // migration_tables is created after migration (it references it).
 //
 // The connections table is not created here: it is a catalog table (see
-// ensureCatalogSchema in the manager package) and exists on the catalog shard
+// ensureSchemaTransaction in the manager package) and exists on the catalog shard
 // only. Where it exists, EnsureSchema adds the foreign key from
 // migration.connection_id into it (AddConnectionForeignKeySQL) and creates the
 // stat_migration view, which joins it. Where it does not, EnsureSchema creates

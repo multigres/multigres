@@ -22,8 +22,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,6 +327,8 @@ func addCatalogUpgradeFromFormat1(m *mock.QueryService, record func(string)) {
 		mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
 	m.AddQueryPatternWithCallback("^SELECT format_version FROM multigres.catalog_state FOR UPDATE$",
 		mock.MakeQueryResult([]string{"format_version"}, [][]any{{1}}), record)
+	m.AddQueryPatternWithCallback(sidecarStatePresentPattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 	m.AddQueryPatternWithCallback("SET routing_version",
 		mock.MakeQueryResult([]string{"routing_version", "plan_epoch"}, [][]any{{int64(5), int64(0)}}), record)
 	m.AddQueryPatternWithCallback(connectionsProbePattern,
@@ -376,12 +376,13 @@ func TestBeforeServingPrimary_RealEnsureThroughMutate(t *testing.T) {
 	assert.Equal(t, servingstate.RoutingRolePrimary, comp.lastRole)
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, queries, catalogMigrations[1].postStatements[0], "the full ensure ran")
-	assert.Equal(t, recordCatalogDefinitionSQL, queries[len(queries)-1], "the hash is recorded last")
+	assert.Contains(t, queries, schemaMigrations[1].postStatements[0], "the full ensure ran")
+	assert.Equal(t, []string{recordSidecarDefinitionSQL, recordCatalogDefinitionSQL, heartbeat.GrantProbeReadSQL}, queries[len(queries)-3:],
+		"the hash is recorded once the full ensure completed, and the probe grant follows")
 }
 
 // TestBeforeServingPrimary_UnmanagedSkips checks that an unmanaged pooler,
-// whose postgres is external, runs no sidecar ensure.
+// whose postgres is external, runs no schema ensure.
 func TestBeforeServingPrimary_UnmanagedSkips(t *testing.T) {
 	pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
 	pm.record = newRecordFromProto(&clustermetadatapb.Multipooler{
@@ -400,96 +401,6 @@ func TestBeforeServingPrimary_UnmanagedSkips(t *testing.T) {
 		ServingStatus: clustermetadatapb.PoolerServingStatus_SERVING,
 	}))
 	assert.False(t, ran, "an unmanaged pooler must not touch the external postgres")
-}
-
-// TestEnsureSidecarSchemas_FastPath checks which catalog states skip the full
-// ensure. A mock without a pattern for a query fails it, so where only the
-// reads are registered, a passing ensure proves it wrote nothing.
-func TestEnsureSidecarSchemas_FastPath(t *testing.T) {
-	definition := func(format int, hash any) *sqltypes.Result {
-		return mock.MakeQueryResult([]string{"format_version", "definition_hash"}, [][]any{{format, hash}})
-	}
-
-	t.Run("matching format and hash only reads", func(t *testing.T) {
-		pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
-		addSidecarsInPlace(m)
-		require.NoError(t, pm.ensureSidecarSchemas(t.Context(), nil))
-	})
-
-	t.Run("newer format is left untouched", func(t *testing.T) {
-		pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
-		m.AddQueryPatternOnce(catalogDefinitionReadPattern, definition(latestCatalogFormat()+1, "a newer binary's hash"))
-		addSidecarsInPlace(m)
-		require.NoError(t, pm.ensureSidecarSchemas(t.Context(), nil))
-		assert.NoError(t, m.ExpectationsWereMet())
-	})
-
-	for _, tt := range []struct {
-		name string
-		read func(m *mock.QueryService)
-	}{
-		{name: "different hash", read: func(m *mock.QueryService) {
-			m.AddQueryPatternOnce(catalogDefinitionReadPattern, definition(latestCatalogFormat(), "another binary's hash"))
-		}},
-		{name: "no hash yet", read: func(m *mock.QueryService) {
-			m.AddQueryPatternOnce(catalogDefinitionReadPattern, definition(latestCatalogFormat(), nil))
-		}},
-		{name: "older format", read: func(m *mock.QueryService) {
-			m.AddQueryPatternOnce(catalogDefinitionReadPattern, definition(latestCatalogFormat()-1, catalogDefinitionHash))
-		}},
-		{name: "no catalog_state", read: addCatalogDefinitionMissing},
-	} {
-		t.Run(tt.name+" runs the full ensure", func(t *testing.T) {
-			pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
-			tt.read(m)
-			var queries []string
-			addSidecarsInPlace(m)
-			m.AddQueryPatternWithCallback(catalogStatePresentPattern,
-				mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), nil)
-			m.AddQueryPatternWithCallback("^SELECT format_version FROM multigres.catalog_state FOR UPDATE$",
-				mock.MakeQueryResult([]string{"format_version"}, [][]any{{latestCatalogFormat()}}), nil)
-			m.AddQueryPatternWithCallback(connectionsProbePattern,
-				mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), nil)
-			m.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), func(q string) { queries = append(queries, q) })
-
-			require.NoError(t, pm.ensureSidecarSchemas(t.Context(), nil))
-			require.NoError(t, m.ExpectationsWereMet())
-			assert.Contains(t, queries, "SELECT pg_advisory_xact_lock($1)")
-			assert.Contains(t, queries, convergeCatalogStubSQL, "the catalog converged")
-			assert.Equal(t, recordCatalogDefinitionSQL, queries[len(queries)-1], "the hash is recorded last")
-		})
-	}
-
-	t.Run("a failed full ensure records no hash", func(t *testing.T) {
-		pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
-		addCatalogDefinitionMissing(m)
-		addSidecarsInPlace(m)
-		m.AddQueryPatternOnceWithError("pg_advisory_xact_lock", errors.New("lock timeout"))
-		var wrote bool
-		m.AddQueryPatternWithCallback(catalogDefinitionWritePattern, mock.MakeQueryResult(nil, nil), func(string) { wrote = true })
-
-		require.Error(t, pm.ensureSidecarSchemas(t.Context(), nil))
-		assert.False(t, wrote)
-	})
-}
-
-// TestCatalogDefinitionHash_CoversTheEnsure checks that the hash changes with
-// each list it covers, so a binary that applies something new never mistakes
-// a catalog for current.
-func TestCatalogDefinitionHash_CoversTheEnsure(t *testing.T) {
-	assert.Regexp(t, regexp.MustCompile(`^[0-9a-f]{64}$`), catalogDefinitionHash)
-	savedSeed := catalogSeed
-	catalogSeed = append(slices.Clone(savedSeed), "SELECT 1")
-	changed := computeCatalogDefinitionHash()
-	catalogSeed = savedSeed
-	assert.NotEqual(t, catalogDefinitionHash, changed, "the seed")
-
-	savedDeclaration := catalogDeclaration
-	catalogDeclaration += "\nCREATE TABLE multigres.t (id bigint);\n"
-	changed = computeCatalogDefinitionHash()
-	catalogDeclaration = savedDeclaration
-	assert.NotEqual(t, catalogDefinitionHash, changed, "the declaration")
-	assert.Equal(t, catalogDefinitionHash, computeCatalogDefinitionHash())
 }
 
 // ----------------------------------------------------------------------------
@@ -651,7 +562,7 @@ type sessionController struct {
 
 func (c *sessionController) InternalQueryService() executor.InternalQueryService { return c.qs }
 
-// TestEnsureSidecarSchemas_UpToDateAssignsNoTransactionID proves, against a
+// TestEnsureShardSchema_UpToDateAssignsNoTransactionID proves, against a
 // real postgres, that the ensure a transition to serving primary runs writes
 // nothing on a shard that is already up to date: run inside the test's own
 // transaction, it leaves pg_current_xact_id_if_assigned() NULL. A transaction
@@ -660,7 +571,7 @@ func (c *sessionController) InternalQueryService() executor.InternalQueryService
 // this checks the whole ensure at once rather than statement by statement. The
 // same measurement after clearing the recorded hash shows an id, so it is not
 // vacuous.
-func TestEnsureSidecarSchemas_UpToDateAssignsNoTransactionID(t *testing.T) {
+func TestEnsureShardSchema_UpToDateAssignsNoTransactionID(t *testing.T) {
 	connect := startTestPostgres(t)
 	ctx := t.Context()
 
@@ -689,50 +600,63 @@ func TestEnsureSidecarSchemas_UpToDateAssignsNoTransactionID(t *testing.T) {
 
 			// The first ensure creates everything, for real.
 			pm.qsc = &sessionController{qs: setup}
-			require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+			require.NoError(t, pm.ensureShardSchema(ctx, nil))
 
-			observe := func() (assigned bool) {
+			observe := func() bool {
 				t.Helper()
-				conn := connect()
-				_, err := conn.Query(ctx, "BEGIN")
-				require.NoError(t, err)
-				pm.qsc = &sessionController{qs: &sessionQueryService{conn: conn, observed: true}}
-				require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
-				res, err := conn.Query(ctx, "SELECT pg_current_xact_id_if_assigned() IS NOT NULL")
-				require.NoError(t, err)
-				_, err = conn.Query(ctx, "ROLLBACK")
-				require.NoError(t, err)
-				require.Len(t, res, 1)
-				require.Len(t, res[0].Rows, 1)
-				return string(res[0].Rows[0].Values[0]) == "t"
+				return ensureAssignsTransactionID(t, pm, connect)
 			}
 
 			for range 3 {
 				assert.False(t, observe(), "an up-to-date ensure must not assign a transaction id")
 			}
 
-			// Control: the same measurement sees the write of a full ensure.
-			// Off the catalog shard, an out-of-place backend_vpid is the write.
-			if tt.tableGroup == constants.DefaultTableGroup {
-				_, err := setup.Query(ctx, "UPDATE multigres.catalog_state SET definition_hash = NULL")
-				require.NoError(t, err)
-			} else {
-				_, err := setup.Query(ctx, "ALTER TABLE multigres.backend_vpid RESET (autovacuum_vacuum_threshold)")
-				require.NoError(t, err)
+			// repair runs a real ensure: an observed one runs in a rolled-back
+			// transaction, so the shard stays out of date after it.
+			repair := func() {
+				t.Helper()
+				pm.qsc = &sessionController{qs: setup}
+				require.NoError(t, pm.ensureShardSchema(ctx, nil))
+				assert.False(t, observe())
 			}
+			exec := func(stmt string) {
+				t.Helper()
+				_, err := setup.Query(ctx, stmt)
+				require.NoError(t, err, stmt)
+			}
+
+			// Control: the same measurement sees the write of a full sidecar
+			// ensure, which records the hash.
+			exec("UPDATE multigres.sidecar_state SET definition_hash = NULL")
 			assert.True(t, observe(), "the control ensure must assign a transaction id")
-			// It ran in a rolled-back transaction, so the shard is still out of
-			// date until a real ensure repairs it.
-			pm.qsc = &sessionController{qs: setup}
-			require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
-			assert.False(t, observe())
+			repair()
+
+			// Control: the same measurement sees the write of a full ensure.
+			if tt.tableGroup == constants.DefaultTableGroup {
+				exec("UPDATE multigres.catalog_state SET definition_hash = NULL")
+				assert.True(t, observe(), "the control ensure must assign a transaction id")
+				repair()
+				return
+			}
+			// Off the catalog shard, an out-of-place backend_vpid is the write.
+			// A shard whose sidecar_state is current is not looked at, so the
+			// full ensure is what puts it back in place.
+			exec("ALTER TABLE multigres.backend_vpid RESET (autovacuum_vacuum_threshold)")
+			assert.False(t, observe(), "a current sidecar_state skips the sidecar steps")
+			exec("UPDATE multigres.sidecar_state SET definition_hash = NULL")
+			assert.True(t, observe(), "the control ensure must assign a transaction id")
+			repair()
+			res, err := setup.Query(ctx, backendVpidInPlaceSQL)
+			require.NoError(t, err)
+			require.Len(t, res.Rows, 1)
+			assert.Equal(t, "t", string(res.Rows[0].Values[0]), "the full ensure puts backend_vpid back in place")
 		})
 	}
 }
 
 // A stale hash alone must not require locks that conflict with migration writes
 // or a reader of stat_migration (which also reads multigres.connections).
-func TestEnsureSidecarSchemas_StaleCatalogHash(t *testing.T) {
+func TestEnsureShardSchema_StaleCatalogHash(t *testing.T) {
 	connect := startTestPostgres(t)
 	ctx := t.Context()
 	qs := &sessionQueryService{conn: connect()}
@@ -757,7 +681,7 @@ func TestEnsureSidecarSchemas_StaleCatalogHash(t *testing.T) {
 		WHERE c.oid = 'multigres.stat_migration'::regclass AND a.grantee = 0 AND a.privilege_type = 'SELECT')`
 
 	exec("CREATE SCHEMA multigres; SET lock_timeout = '1s'")
-	require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+	require.NoError(t, pm.ensureShardSchema(ctx, nil))
 	originalDefinition := read(definition)
 	originalACLXmin := read(aclXmin)
 
@@ -768,8 +692,8 @@ func TestEnsureSidecarSchemas_StaleCatalogHash(t *testing.T) {
 		LOCK TABLE multigres.migration_journal IN ROW EXCLUSIVE MODE`))
 	reader := &sessionQueryService{conn: connect()}
 	require.NoError(t, reader.QueryMultiStatement(ctx, "BEGIN; SELECT 1 FROM multigres.stat_migration"))
-	require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
-	require.Equal(t, catalogDefinitionHash, read(recordedHash))
+	require.NoError(t, pm.ensureShardSchema(ctx, nil))
+	require.Equal(t, catalogShardDefinitionHash, read(recordedHash))
 	require.Equal(t, originalDefinition, read(definition))
 	require.Equal(t, originalACLXmin, read(aclXmin), "the existing PUBLIC grant must not rewrite pg_class")
 	require.NoError(t, reader.QueryMultiStatement(ctx, "ROLLBACK"))
@@ -784,10 +708,10 @@ func TestEnsureSidecarSchemas_StaleCatalogHash(t *testing.T) {
 	exec("REVOKE SELECT ON multigres.stat_migration FROM PUBLIC")
 	require.Equal(t, "f", read(publicSelect))
 	exec(stale)
-	require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+	require.NoError(t, pm.ensureShardSchema(ctx, nil))
 	require.Equal(t, originalDefinition, read(definition))
 	require.Equal(t, "t", read(publicSelect))
-	require.Equal(t, catalogDefinitionHash, read(recordedHash))
+	require.Equal(t, catalogShardDefinitionHash, read(recordedHash))
 }
 
 // An old primary already has the table, so editing CREATE TABLE cannot fix it.
@@ -807,7 +731,7 @@ func TestMigrationSchemaUpgradeFrom54f188a5(t *testing.T) {
 	_, err = store.List(ctx)
 	require.ErrorContains(t, err, "column m.quiesce_roles does not exist")
 	for range 2 {
-		require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+		require.NoError(t, pm.ensureShardSchema(ctx, nil))
 	}
 	m, err := store.Get(ctx, 7)
 	require.NoError(t, err)
@@ -845,7 +769,7 @@ func TestMigrationSchemaEquivalence(t *testing.T) {
 				} else {
 					require.NoError(t, qs.QueryMultiStatement(ctx, "CREATE SCHEMA multigres"))
 				}
-				require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+				require.NoError(t, pm.ensureShardSchema(ctx, nil))
 				if !pm.isCatalogShard() {
 					coord := pm.migrationCoordinator()
 					if old {

@@ -1,6 +1,6 @@
 # Golden copy of catalogSeed (pg_catalog_schema.go), checked by
 # TestCatalogSchema_Golden. Appending entries is fine; editing or removing one
-# needs a new numbered migration in catalogMigrations. Rewrite with
+# needs a new numbered migration in schemaMigrations. Rewrite with
 # CATALOG_SCHEMA_REWRITE=1.
 format 4
 == seed

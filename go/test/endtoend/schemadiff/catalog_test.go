@@ -85,7 +85,7 @@ const catalogScratch = "multigres_declared"
 const migrationSchemaPath = "../../../services/multipooler/internal/migration/testdata/migration_schema.golden"
 
 // catalogFormat1SQL is the statement of catalog format 1
-// (catalogMigrations), which a full ensure runs on the legacy catalog before
+// (schemaMigrations), which a full ensure runs on the legacy catalog before
 // the convergence.
 const catalogFormat1SQL = "DROP TABLE IF EXISTS multigres.shard, multigres.tablegroup_table, multigres.tablegroup"
 

@@ -32,6 +32,7 @@ import (
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/schemadiff"
+	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/tools/telemetry"
 
@@ -40,11 +41,45 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-// catalogStatePresentPattern matches readCatalogFormat's existence probe.
-const catalogStatePresentPattern = `to_regclass\('multigres\.catalog_state'\)`
+// catalogStatePresentPattern and sidecarStatePresentPattern match
+// readStateFormat's existence probe of each state table.
+const (
+	catalogStatePresentPattern = `to_regclass\('multigres\.catalog_state'\)`
+	sidecarStatePresentPattern = `to_regclass\('multigres\.sidecar_state'\)`
+)
 
-// catalogFormatWritePattern matches ensureCatalogSchema's format_version write.
+// catalogFormatWritePattern matches ensureSchemaTransaction's format_version
+// write to catalog_state.
 const catalogFormatWritePattern = "UPDATE multigres.catalog_state SET format_version"
+
+// ensureSchemaTransactionErr runs ensureSchemaTransaction and returns its
+// error.
+func ensureSchemaTransactionErr(pm *MultipoolerManager, ctx context.Context, rule *clustermetadatapb.RuleNumber) error {
+	_, err := pm.ensureSchemaTransaction(ctx, rule)
+	return err
+}
+
+// addSidecarStateAbsent registers readStateFormat's probe finding no
+// sidecar_state, once, as on a shard no binary with that table has ensured.
+func addSidecarStateAbsent(m *mock.QueryService) {
+	m.AddQueryPatternOnce(sidecarStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
+}
+
+// addSidecarStateCreated registers, each once, what ensureSchemaTransaction
+// does to a shard that has no sidecar_state before it applies a migration:
+// it creates the table and inserts its row.
+func addSidecarStateCreated(m *mock.QueryService) {
+	m.AddQueryPatternOnce(sidecarStateCreatePattern, mock.MakeQueryResult(nil, nil))
+	m.AddQueryPatternOnce(exactPattern(seedSidecarStateSQL), mock.MakeQueryResult(nil, nil))
+}
+
+// addSidecarStateRecord registers, each once, everything
+// ensureSchemaTransaction writes to sidecar_state on a shard that had none:
+// the table, its row and the format.
+func addSidecarStateRecord(m *mock.QueryService) {
+	addSidecarStateCreated(m)
+	m.AddQueryPatternOnce(sidecarFormatWritePattern, mock.MakeQueryResult(nil, nil))
+}
 
 // exactPattern matches stmt and nothing else.
 func exactPattern(stmt string) string {
@@ -57,7 +92,7 @@ func addCatalogConverge(m *mock.QueryService) {
 }
 
 // addCatalogEnsureTail registers the convergence, catalogSeed, the read of the connections without
-// a conninfo and the format_version write, which ensureCatalogSchema runs on every call that is
+// a conninfo and the format_version write, which ensureSchemaTransaction runs on every call that is
 // not at a newer format.
 func addCatalogEnsureTail(m *mock.QueryService) {
 	addCatalogConverge(m)
@@ -65,28 +100,30 @@ func addCatalogEnsureTail(m *mock.QueryService) {
 		m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 	}
 	m.AddQueryPatternOnce(exactPattern(selectUnfilledConnectionsSQL), mock.MakeQueryResult(nil, nil))
+	addSidecarStateRecord(m)
 	m.AddQueryPatternOnce(catalogFormatWritePattern, mock.MakeQueryResult(nil, nil))
 }
 
-// catalogLockTimeoutSQL is the lock timeout ensureCatalogSchema sets after
+// catalogLockTimeoutSQL is the lock timeout ensureSchemaTransaction sets after
 // taking the advisory lock.
 const catalogLockTimeoutSQL = "SET LOCAL lock_timeout = '" + catalogSchemaLockTimeout + "'"
 
-// addCatalogLock registers ensureCatalogSchema's advisory lock and the lock
+// addCatalogLock registers ensureSchemaTransaction's advisory lock and the lock
 // timeout it sets right after.
 func addCatalogLock(m *mock.QueryService) {
 	m.AddQueryPatternOnce("pg_advisory_xact_lock", mock.MakeQueryResult(nil, nil))
 	m.AddQueryPatternOnce(exactPattern(catalogLockTimeoutSQL), mock.MakeQueryResult(nil, nil))
 }
 
-// addFreshCatalogEnsure registers the queries ensureCatalogSchema runs against
+// addFreshCatalogEnsure registers the queries ensureSchemaTransaction runs against
 // a catalog shard with no catalog_state (fresh or legacy): the lock, the
 // existence probe, every migration statement, the convergence, catalogSeed
 // and the format_version write.
 func addFreshCatalogEnsure(m *mock.QueryService) {
 	addCatalogLock(m)
 	m.AddQueryPatternOnce(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
-	for _, mig := range catalogMigrations {
+	addSidecarStateAbsent(m)
+	for _, mig := range schemaMigrations {
 		for _, stmt := range slices.Concat(mig.statements, mig.postStatements) {
 			m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 		}
@@ -101,9 +138,10 @@ func addExistingCatalogState(m *mock.QueryService, format int) {
 	m.AddQueryPatternOnce(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}))
 	m.AddQueryPatternOnce("SELECT format_version FROM multigres.catalog_state",
 		mock.MakeQueryResult([]string{"format_version"}, [][]any{{format}}))
+	addSidecarStateAbsent(m)
 }
 
-// recordCatalogEnsure runs ensureCatalogSchema with every query succeeding and
+// recordCatalogEnsure runs ensureSchemaTransaction with every query succeeding and
 // returns the queries it ran, in order. exists and format answer the format
 // read.
 func recordCatalogEnsure(t *testing.T, exists bool, format int) []string {
@@ -116,42 +154,48 @@ func recordCatalogEnsure(t *testing.T, exists bool, format int) []string {
 		mock.MakeQueryResult([]string{"exists"}, [][]any{{exists}}), record)
 	m.AddQueryPatternWithCallback("^SELECT format_version FROM multigres.catalog_state FOR UPDATE$",
 		mock.MakeQueryResult([]string{"format_version"}, [][]any{{format}}), record)
+	m.AddQueryPatternWithCallback(sidecarStatePresentPattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 	m.AddQueryPatternWithCallback("SET routing_version",
 		mock.MakeQueryResult([]string{"routing_version", "plan_epoch"}, [][]any{{int64(1), int64(0)}}), record)
 	m.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), record)
 
-	require.NoError(t, pm.ensureCatalogSchema(context.Background(), nil))
+	require.NoError(t, ensureSchemaTransactionErr(pm, context.Background(), nil))
 	return queries
 }
 
-// catalogEnsureTail is the statement sequence ensureCatalogSchema ends with
+// catalogEnsureTail is the statement sequence ensureSchemaTransaction ends with
 // whenever it is not at a newer format, from the convergence on, for a
 // catalog upgraded from format from: the postStatements of the formats it
 // applies come after the convergence and catalogSeed.
 func catalogEnsureTail(from int) []string {
 	tail := []string{convergeCatalogStubSQL}
 	tail = append(tail, catalogSeed...)
-	for _, mig := range catalogMigrations[from:] {
+	for _, mig := range schemaMigrations[from:] {
 		tail = append(tail, mig.postStatements...)
 	}
 	tail = append(tail, selectUnfilledConnectionsSQL)
-	return append(tail, "UPDATE multigres.catalog_state SET format_version = $1 WHERE format_version IS DISTINCT FROM $1", "COMMIT")
+	return append(tail, recordSidecarFormatSQL, recordCatalogFormatSQL, "COMMIT")
 }
 
 func TestCatalogMigrations_OrderedAndContiguous(t *testing.T) {
-	require.NotEmpty(t, catalogMigrations)
-	for i, m := range catalogMigrations {
-		assert.Equal(t, i+1, m.version, "catalogMigrations[%d] must upgrade to format %d", i, i+1)
+	require.NotEmpty(t, schemaMigrations)
+	for i, m := range schemaMigrations {
+		assert.Equal(t, i+1, m.version, "schemaMigrations[%d] must upgrade to format %d", i, i+1)
 		assert.NotEmpty(t, slices.Concat(m.statements, m.postStatements), "format %d migration has no statements", m.version)
 	}
-	assert.Equal(t, len(catalogMigrations), latestCatalogFormat())
+	assert.Equal(t, len(schemaMigrations), latestSchemaFormat())
 }
 
-func TestEnsureCatalogSchema_FreshAppliesMigrationsThenConvergesAndSeeds(t *testing.T) {
+func TestEnsureSchemaTransaction_FreshAppliesMigrationsThenConvergesAndSeeds(t *testing.T) {
 	queries := recordCatalogEnsure(t, false, 0)
 
-	want := []string{"BEGIN", "SELECT pg_advisory_xact_lock($1)", catalogLockTimeoutSQL, "SELECT to_regclass('multigres.catalog_state') IS NOT NULL"}
-	for _, mig := range catalogMigrations {
+	want := []string{
+		"BEGIN", "SELECT pg_advisory_xact_lock($1)", catalogLockTimeoutSQL,
+		"SELECT to_regclass('multigres.catalog_state') IS NOT NULL",
+		"SELECT to_regclass('multigres.sidecar_state') IS NOT NULL", createSidecarStateSQL, seedSidecarStateSQL,
+	}
+	for _, mig := range schemaMigrations {
 		want = append(want, mig.statements...)
 	}
 	want = append(want, catalogEnsureTail(0)...)
@@ -161,13 +205,13 @@ func TestEnsureCatalogSchema_FreshAppliesMigrationsThenConvergesAndSeeds(t *test
 // A migration's statements run before the convergence, and its
 // postStatements after the convergence and catalogSeed, in format order, and
 // only for the formats the catalog is missing.
-func TestEnsureCatalogSchema_PostStatementsRunAfterConvergenceAndSeed(t *testing.T) {
-	saved := catalogMigrations
-	catalogMigrations = append(slices.Clone(saved),
-		catalogMigration{version: len(saved) + 1, statements: []string{"SELECT 'pre a'"}, postStatements: []string{"SELECT 'post a'"}},
-		catalogMigration{version: len(saved) + 2, postStatements: []string{"SELECT 'post b'"}},
+func TestEnsureSchemaTransaction_PostStatementsRunAfterConvergenceAndSeed(t *testing.T) {
+	saved := schemaMigrations
+	schemaMigrations = append(slices.Clone(saved),
+		schemaMigration{version: len(saved) + 1, statements: []string{"SELECT 'pre a'"}, postStatements: []string{"SELECT 'post a'"}},
+		schemaMigration{version: len(saved) + 2, postStatements: []string{"SELECT 'post b'"}},
 	)
-	t.Cleanup(func() { catalogMigrations = saved })
+	t.Cleanup(func() { schemaMigrations = saved })
 
 	queries := recordCatalogEnsure(t, true, len(saved))
 	pre, postA, postB := slices.Index(queries, "SELECT 'pre a'"), slices.Index(queries, "SELECT 'post a'"), slices.Index(queries, "SELECT 'post b'")
@@ -186,7 +230,7 @@ func TestEnsureCatalogSchema_PostStatementsRunAfterConvergenceAndSeed(t *testing
 	}
 
 	// At the latest format no migration runs, in either phase.
-	queries = recordCatalogEnsure(t, true, latestCatalogFormat())
+	queries = recordCatalogEnsure(t, true, latestSchemaFormat())
 	assert.NotContains(t, queries, "SELECT 'post a'")
 	assert.NotContains(t, queries, "SELECT 'post b'")
 }
@@ -194,7 +238,7 @@ func TestEnsureCatalogSchema_PostStatementsRunAfterConvergenceAndSeed(t *testing
 // Format 2 deletes the fences finished operations left, as plain SQL after
 // the convergence has created admission_fence.
 func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
-	m := catalogMigrations[1]
+	m := schemaMigrations[1]
 	require.Equal(t, 2, m.version)
 	assert.Empty(t, m.statements, "nothing runs before the tables")
 	require.Len(t, m.postStatements, 1)
@@ -213,15 +257,15 @@ func TestCatalogFormat2_DeletesFencesOfFinishedOperations(t *testing.T) {
 // longer has it.
 func TestCatalogMigrations_KeepRoutingRule(t *testing.T) {
 	assert.NotContains(t, catalogDeclaration, "routing_rule")
-	for _, m := range catalogMigrations {
+	for _, m := range schemaMigrations {
 		for _, stmt := range slices.Concat(m.statements, m.postStatements) {
 			assert.NotContains(t, stmt, "routing_rule", "format %d", m.version)
 		}
 	}
 }
 
-func TestEnsureCatalogSchema_AtLatestConvergesAndSeeds(t *testing.T) {
-	queries := recordCatalogEnsure(t, true, latestCatalogFormat())
+func TestEnsureSchemaTransaction_AtLatestConvergesAndSeeds(t *testing.T) {
+	queries := recordCatalogEnsure(t, true, latestSchemaFormat())
 
 	// No migration runs, but the convergence and catalogSeed do, so an
 	// existing catalog picks up what was added since it was created.
@@ -229,8 +273,9 @@ func TestEnsureCatalogSchema_AtLatestConvergesAndSeeds(t *testing.T) {
 		"BEGIN", "SELECT pg_advisory_xact_lock($1)", catalogLockTimeoutSQL,
 		"SELECT to_regclass('multigres.catalog_state') IS NOT NULL",
 		"SELECT format_version FROM multigres.catalog_state FOR UPDATE",
+		"SELECT to_regclass('multigres.sidecar_state') IS NOT NULL", createSidecarStateSQL, seedSidecarStateSQL,
 	}
-	want = append(want, catalogEnsureTail(latestCatalogFormat())...)
+	want = append(want, catalogEnsureTail(latestSchemaFormat())...)
 	assert.Equal(t, want, queries)
 	assert.Empty(t, queriesContaining(queries, "SET routing_version"), "a routine open advances nothing")
 }
@@ -250,29 +295,29 @@ func queriesContaining(queries []string, substr string) []string {
 // declares change, for the length of the test.
 func withRewritingMigration(t *testing.T, change catalogChange) {
 	t.Helper()
-	saved := catalogMigrations
-	catalogMigrations = append(slices.Clone(saved), catalogMigration{
+	saved := schemaMigrations
+	schemaMigrations = append(slices.Clone(saved), schemaMigration{
 		version:    len(saved) + 1,
 		statements: []string{"UPDATE multigres.shard SET state = state"},
 		change:     change,
 	})
-	t.Cleanup(func() { catalogMigrations = saved })
+	t.Cleanup(func() { schemaMigrations = saved })
 }
 
-// TestEnsureCatalogSchema_LocksCatalogStateFirst pins the lock order shared
+// TestEnsureSchemaTransaction_LocksCatalogStateFirst pins the lock order shared
 // with catalogStore.write: the catalog_state row is locked before any statement
 // that locks another catalog table, such as the DDL of a migration or the
 // convergence.
-func TestEnsureCatalogSchema_LocksCatalogStateFirst(t *testing.T) {
+func TestEnsureSchemaTransaction_LocksCatalogStateFirst(t *testing.T) {
 	withRewritingMigration(t, catalogNoSnapshotChange)
-	queries := recordCatalogEnsure(t, true, latestCatalogFormat()-1)
+	queries := recordCatalogEnsure(t, true, latestSchemaFormat()-1)
 	lock := slices.Index(queries, "SELECT format_version FROM multigres.catalog_state FOR UPDATE")
 	require.GreaterOrEqual(t, lock, 0, "the format read locks catalog_state")
 	assert.Less(t, lock, slices.Index(queries, "UPDATE multigres.shard SET state = state"), "before a migration")
 	assert.Less(t, lock, slices.Index(queries, convergeCatalogStubSQL), "before the convergence")
 }
 
-func TestEnsureCatalogSchema_MigrationAdvancesWhatItDeclares(t *testing.T) {
+func TestEnsureSchemaTransaction_MigrationAdvancesWhatItDeclares(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change catalogChange
@@ -288,7 +333,7 @@ func TestEnsureCatalogSchema_MigrationAdvancesWhatItDeclares(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withRewritingMigration(t, tc.change)
-			queries := recordCatalogEnsure(t, true, latestCatalogFormat()-1)
+			queries := recordCatalogEnsure(t, true, latestSchemaFormat()-1)
 			assert.Equal(t, tc.want, queriesContaining(queries, "SET routing_version"))
 			if tc.want != nil {
 				assert.Less(t, slices.Index(queries, tc.want[0]), slices.Index(queries, "COMMIT"), "advanced in the same transaction")
@@ -300,28 +345,28 @@ func TestEnsureCatalogSchema_MigrationAdvancesWhatItDeclares(t *testing.T) {
 // A fresh or legacy catalog has no catalog_state, so no gateway can hold a
 // snapshot of it: even a migration that declares a routing change advances
 // nothing, and a fresh catalog starts at version 0.
-func TestEnsureCatalogSchema_FreshCatalogAdvancesNothing(t *testing.T) {
+func TestEnsureSchemaTransaction_FreshCatalogAdvancesNothing(t *testing.T) {
 	withRewritingMigration(t, catalogRoutingChange)
 	queries := recordCatalogEnsure(t, false, 0)
 	assert.Empty(t, queriesContaining(queries, "SET routing_version"))
 }
 
-func TestEnsureCatalogSchema_NewerFormatLeftAlone(t *testing.T) {
+func TestEnsureSchemaTransaction_NewerFormatLeftAlone(t *testing.T) {
 	pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
-	addExistingCatalogState(m, latestCatalogFormat()+1)
+	addExistingCatalogState(m, latestSchemaFormat()+1)
 
 	// Any query beyond the lock and the format read (migrations, the
 	// convergence, catalogSeed, the format write) has no pattern and would
 	// fail.
-	require.NoError(t, pm.ensureCatalogSchema(context.Background(), nil))
+	require.NoError(t, ensureSchemaTransactionErr(pm, context.Background(), nil))
 	assert.NoError(t, m.ExpectationsWereMet())
 }
 
 func TestCatalogFormat1_DropsLegacyTablesOnly(t *testing.T) {
 	// Format 1 only drops the legacy tables; the convergence creates the
 	// current ones under the same names after it runs.
-	require.Len(t, catalogMigrations[0].statements, 1)
-	stmt := catalogMigrations[0].statements[0]
+	require.Len(t, schemaMigrations[0].statements, 1)
+	stmt := schemaMigrations[0].statements[0]
 	assert.True(t, strings.HasPrefix(stmt, "DROP TABLE IF EXISTS"), "format 1 statement: %s", stmt)
 	for _, table := range []string{"multigres.shard", "multigres.tablegroup_table", "multigres.tablegroup"} {
 		assert.Contains(t, stmt, table)
@@ -356,7 +401,7 @@ func (g catalogGolden) String() string {
 	var b strings.Builder
 	b.WriteString(`# Golden copy of catalogSeed (pg_catalog_schema.go), checked by
 # TestCatalogSchema_Golden. Appending entries is fine; editing or removing one
-# needs a new numbered migration in catalogMigrations. Rewrite with
+# needs a new numbered migration in schemaMigrations. Rewrite with
 # CATALOG_SCHEMA_REWRITE=1.
 `)
 	fmt.Fprintf(&b, "%s%d\n", goldenFormatPrefix, g.format)
@@ -419,7 +464,7 @@ func firstChangedEntry(golden, current []string) int {
 // CATALOG_SCHEMA_REWRITE=1. The shape of the catalog is checked by the
 // catalog tests in go/test/endtoend/schemadiff instead.
 func TestCatalogSchema_Golden(t *testing.T) {
-	current := catalogGolden{format: latestCatalogFormat(), seed: catalogSeed}
+	current := catalogGolden{format: latestSchemaFormat(), seed: catalogSeed}
 
 	data, err := os.ReadFile(catalogGoldenPath)
 	if err != nil && !os.IsNotExist(err) {
@@ -432,7 +477,7 @@ func TestCatalogSchema_Golden(t *testing.T) {
 			t.Fatalf("catalogSeed[%d] was edited or removed without a new catalog migration.\n"+
 				"Existing catalogs already ran it and will never re-run an edit, so they would keep the old rows.\n"+
 				"Leave the entry as it was and append the change instead, or add a numbered migration to\n"+
-				"catalogMigrations that converts existing catalogs, then rewrite %s with CATALOG_SCHEMA_REWRITE=1.\n"+
+				"schemaMigrations that converts existing catalogs, then rewrite %s with CATALOG_SCHEMA_REWRITE=1.\n"+
 				"golden entry:\n%s", i, catalogGoldenPath, golden.seed[i])
 		}
 	}
@@ -449,7 +494,7 @@ func TestCatalogSchema_Golden(t *testing.T) {
 	t.Fatalf("%s is out of date with catalogSeed; rewrite it with CATALOG_SCHEMA_REWRITE=1", catalogGoldenPath)
 }
 
-func TestEnsureCatalogSchema_Errors(t *testing.T) {
+func TestEnsureSchemaTransaction_Errors(t *testing.T) {
 	tests := []struct {
 		name          string
 		setupMock     func(m *mock.QueryService)
@@ -460,7 +505,7 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			setupMock: func(m *mock.QueryService) {
 				m.AddQueryPatternOnceWithError("pg_advisory_xact_lock", errors.New("canceling statement"))
 			},
-			errorContains: "failed to lock catalog schema",
+			errorContains: "failed to lock the shard schema",
 		},
 		{
 			name: "lock timeout fails",
@@ -468,7 +513,7 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 				m.AddQueryPatternOnce("pg_advisory_xact_lock", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnceWithError(exactPattern(catalogLockTimeoutSQL), errors.New("connection reset"))
 			},
-			errorContains: "failed to set the catalog schema lock timeout",
+			errorContains: "failed to set the shard schema lock timeout",
 		},
 		{
 			name: "format read fails",
@@ -484,14 +529,17 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			setupMock: func(m *mock.QueryService) {
 				addCatalogLock(m)
 				m.AddQueryPatternOnce(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
+				addSidecarStateAbsent(m)
+				addSidecarStateCreated(m)
 				m.AddQueryPatternOnceWithError("^DROP TABLE IF EXISTS", errors.New("permission denied"))
 			},
-			errorContains: "failed to apply catalog format 1 migration",
+			errorContains: "failed to apply schema format 1 migration",
 		},
 		{
 			name: "the convergence fails",
 			setupMock: func(m *mock.QueryService) {
-				addExistingCatalogState(m, latestCatalogFormat())
+				addExistingCatalogState(m, latestSchemaFormat())
+				addSidecarStateCreated(m)
 				m.AddQueryPatternOnceWithError(exactPattern(convergeCatalogStubSQL), errors.New("permission denied"))
 			},
 			errorContains: "failed to converge the catalog to its declaration",
@@ -499,7 +547,8 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 		{
 			name: "seed statement fails",
 			setupMock: func(m *mock.QueryService) {
-				addExistingCatalogState(m, latestCatalogFormat())
+				addExistingCatalogState(m, latestSchemaFormat())
+				addSidecarStateCreated(m)
 				addCatalogConverge(m)
 				m.AddQueryPatternOnceWithError(exactPattern(catalogSeed[0]), errors.New("permission denied"))
 			},
@@ -509,7 +558,8 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			name: "a data migration fails",
 			setupMock: func(m *mock.QueryService) {
 				addExistingCatalogState(m, 1)
-				for _, mig := range catalogMigrations[2:] {
+				addSidecarStateCreated(m)
+				for _, mig := range schemaMigrations[2:] {
 					for _, stmt := range mig.statements {
 						m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 					}
@@ -518,14 +568,15 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 				for _, stmt := range catalogSeed {
 					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 				}
-				m.AddQueryPatternOnceWithError(exactPattern(catalogMigrations[1].postStatements[0]), errors.New("permission denied"))
+				m.AddQueryPatternOnceWithError(exactPattern(schemaMigrations[1].postStatements[0]), errors.New("permission denied"))
 			},
-			errorContains: "failed to apply catalog format 2 data migration",
+			errorContains: "failed to apply schema format 2 data migration",
 		},
 		{
 			name: "the connections without a conninfo cannot be listed",
 			setupMock: func(m *mock.QueryService) {
-				addExistingCatalogState(m, latestCatalogFormat())
+				addExistingCatalogState(m, latestSchemaFormat())
+				addSidecarStateCreated(m)
 				addCatalogConverge(m)
 				for _, stmt := range catalogSeed {
 					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
@@ -537,7 +588,8 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 		{
 			name: "a conninfo cannot be stored",
 			setupMock: func(m *mock.QueryService) {
-				addExistingCatalogState(m, latestCatalogFormat())
+				addExistingCatalogState(m, latestSchemaFormat())
+				addSidecarStateCreated(m)
 				addCatalogConverge(m)
 				for _, stmt := range catalogSeed {
 					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
@@ -551,12 +603,14 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 		{
 			name: "format write fails",
 			setupMock: func(m *mock.QueryService) {
-				addExistingCatalogState(m, latestCatalogFormat())
+				addExistingCatalogState(m, latestSchemaFormat())
+				addSidecarStateCreated(m)
 				addCatalogConverge(m)
 				for _, stmt := range catalogSeed {
 					m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
 				}
 				m.AddQueryPatternOnce(exactPattern(selectUnfilledConnectionsSQL), mock.MakeQueryResult(nil, nil))
+				m.AddQueryPatternOnce(sidecarFormatWritePattern, mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnceWithError(catalogFormatWritePattern, errors.New("permission denied"))
 			},
 			errorContains: "failed to record catalog format version",
@@ -569,7 +623,7 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 			committed := false
 			m.AddQueryPatternWithCallback("^COMMIT$", mock.MakeQueryResult(nil, nil), func(string) { committed = true })
 
-			err := pm.ensureCatalogSchema(context.Background(), nil)
+			err := ensureSchemaTransactionErr(pm, context.Background(), nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.errorContains)
 			assert.False(t, committed, "a failed ensure must not commit")
@@ -581,7 +635,7 @@ func TestEnsureCatalogSchema_Errors(t *testing.T) {
 // legacyDSN is what a connection created before the conninfo column holds: a dsn, and a password.
 const legacyDSN = "host=db.example.com port=5433 dbname=app user=alice password='s3 cret' sslmode=require"
 
-// fillConnInfoRun runs ensureCatalogSchema on a catalog that has the given connections without a
+// fillConnInfoRun runs ensureSchemaTransaction on a catalog that has the given connections without a
 // conninfo, and returns the log it wrote and the connections it stored a conninfo for.
 func fillConnInfoRun(t *testing.T, rows [][]any) (log string, stored int) {
 	t.Helper()
@@ -589,7 +643,7 @@ func fillConnInfoRun(t *testing.T, rows [][]any) (log string, stored int) {
 	var buf bytes.Buffer
 	pm.logger = slog.New(slog.NewTextHandler(&buf, nil))
 
-	addExistingCatalogState(m, latestCatalogFormat())
+	addExistingCatalogState(m, latestSchemaFormat())
 	addCatalogConverge(m)
 	for _, stmt := range catalogSeed {
 		m.AddQueryPatternOnce(exactPattern(stmt), mock.MakeQueryResult(nil, nil))
@@ -597,9 +651,10 @@ func fillConnInfoRun(t *testing.T, rows [][]any) (log string, stored int) {
 	m.AddQueryPatternOnce(exactPattern(selectUnfilledConnectionsSQL),
 		mock.MakeQueryResult([]string{"connection_id", "name", "dsn"}, rows))
 	m.AddQueryPatternWithCallback(exactPattern(fillConnInfoSQL), mock.MakeQueryResult(nil, nil), func(string) { stored++ })
+	addSidecarStateRecord(m)
 	m.AddQueryPatternOnce(catalogFormatWritePattern, mock.MakeQueryResult(nil, nil))
 
-	require.NoError(t, pm.ensureCatalogSchema(context.Background(), nil))
+	require.NoError(t, ensureSchemaTransactionErr(pm, context.Background(), nil))
 	require.NoError(t, m.ExpectationsWereMet())
 	return buf.String(), stored
 }
@@ -607,7 +662,7 @@ func fillConnInfoRun(t *testing.T, rows [][]any) (log string, stored int) {
 // A connection with a dsn and no conninfo is given one when the catalog is set up; one whose dsn
 // cannot be a connection (no password, a socket host) is left as it is, named in the log, and the
 // log holds nothing of any dsn.
-func TestEnsureCatalogSchema_FillsTheConnInfoOfALegacyConnection(t *testing.T) {
+func TestEnsureSchemaTransaction_FillsTheConnInfoOfALegacyConnection(t *testing.T) {
 	log, stored := fillConnInfoRun(t, [][]any{
 		{int64(1), "legacy", legacyDSN},
 		{int64(2), "no-password", "host=secret-host.example.com dbname=app user=alice sslmode=require"},
@@ -625,7 +680,7 @@ func TestEnsureCatalogSchema_FillsTheConnInfoOfALegacyConnection(t *testing.T) {
 }
 
 // Setup that finds nothing to convert writes nothing and says nothing.
-func TestEnsureCatalogSchema_FillsNothingWhenEveryConnectionHasAConnInfo(t *testing.T) {
+func TestEnsureSchemaTransaction_FillsNothingWhenEveryConnectionHasAConnInfo(t *testing.T) {
 	log, stored := fillConnInfoRun(t, nil)
 	assert.Zero(t, stored)
 	assert.Empty(t, log)
@@ -654,7 +709,7 @@ func TestLegacyConnInfoIsWhatCreateConnectionStores(t *testing.T) {
 // A committed ensure warns about the statements its convergence applied that
 // drop or retype what the catalog had, and counts them; one that does not
 // commit does neither.
-func TestEnsureCatalogSchema_ReportsBreakingChanges(t *testing.T) {
+func TestEnsureSchemaTransaction_ReportsBreakingChanges(t *testing.T) {
 	const drop = "ALTER TABLE operation DROP COLUMN note"
 	withStubChanges(t, []schemadiff.Change{
 		{Object: "operation", SQL: drop, Breaking: true},
@@ -681,13 +736,14 @@ func TestEnsureCatalogSchema_ReportsBreakingChanges(t *testing.T) {
 
 			m.AddQueryPatternWithCallback(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), nil)
 			m.AddQueryPatternWithCallback("^SELECT format_version FROM multigres.catalog_state FOR UPDATE$",
-				mock.MakeQueryResult([]string{"format_version"}, [][]any{{latestCatalogFormat()}}), nil)
+				mock.MakeQueryResult([]string{"format_version"}, [][]any{{latestSchemaFormat()}}), nil)
+			m.AddQueryPatternWithCallback(sidecarStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), nil)
 			if tt.commitErr != nil {
 				m.AddQueryPatternOnceWithError("^COMMIT$", tt.commitErr)
 			}
 			m.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), nil)
 
-			err = pm.ensureCatalogSchema(t.Context(), nil)
+			err = ensureSchemaTransactionErr(pm, t.Context(), nil)
 			if tt.commitErr != nil {
 				require.Error(t, err)
 				assert.NotContains(t, logs.String(), drop)

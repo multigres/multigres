@@ -100,9 +100,9 @@ func TestPromoteForgetsMigrationsReadBeforeTheTenure(t *testing.T) {
 	m.AddQueryPatternOnce(selectMigrationsPattern, &sqltypes.Result{})
 	addTenureMigrationEnsure(m)
 	expectLeaderPromoteMocks(m)
-	// The serving transition after the promotion reads the heartbeat table's columns
-	// before the migration ensure reads its own.
-	m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
+	// The serving transition after the promotion reads the sidecar state, finds it
+	// current, and so reads none of the sidecar tables before the migration ensure
+	// reads its own.
 	addTenureMigrationEnsure(m)
 	// After promotion: the migration has arrived by physical replication.
 	m.AddQueryPatternOnce("SELECT pg_is_in_recovery",

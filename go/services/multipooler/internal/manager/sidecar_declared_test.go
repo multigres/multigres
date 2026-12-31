@@ -30,7 +30,7 @@ const sidecarScratchSchema = "multigres_sidecar_declared"
 
 // missingMigrationNameKey is one of the statements a strict diff returns for
 // a shard other than the catalog shard that createSidecarSchema and
-// ensureSidecarSchemas set up and whose primary has not yet run the migration
+// ensureShardSchema set up and whose primary has not yet run the migration
 // store's ensure, the only code that creates the index and the columns
 // CreateMigrationSQL lacks.
 const missingMigrationNameKey = "CREATE UNIQUE INDEX migration_name_key ON migration USING btree (migration_name) WHERE migration_name IS NOT NULL"
@@ -64,8 +64,8 @@ func sidecarTestManager(t *testing.T, qs *sessionQueryService, tableGroup string
 //     creates the schema and the tables that have existed since the first
 //     release (heartbeat, pgbackrest_repos, the rule tables, the migrator's
 //     tables), with plain CREATE statements that fail on a shard that has
-//     them, and ends by calling ensureSidecarSchemas.
-//   - ensureSidecarSchemas runs on every transition to serving primary. It
+//     them, and ends by calling ensureShardSchema.
+//   - ensureShardSchema runs on every transition to serving primary. It
 //     is idempotent, and creates or upgrades what a shard bootstrapped by an
 //     older release lacks: the shard_ref type, backend_vpid, heartbeat's
 //     newer columns and, on the catalog shard, the catalog and what depends
@@ -76,7 +76,7 @@ func sidecarTestManager(t *testing.T, qs *sessionQueryService, tableGroup string
 func bootstrapSidecar(t *testing.T, pm *MultipoolerManager) {
 	t.Helper()
 	require.NoError(t, pm.createSidecarSchema(t.Context(), testBootstrapPolicy()))
-	require.NoError(t, pm.ensureSidecarSchemas(t.Context(), nil))
+	require.NoError(t, pm.ensureShardSchema(t.Context(), nil))
 }
 
 // sidecarDiff returns the statements of a strict schemadiff.Diff (one that
@@ -159,7 +159,7 @@ func TestSidecarDeclaration_RegularShard(t *testing.T) {
 	// primary tenure.
 	ensureServing := func(t *testing.T, pm *MultipoolerManager) {
 		t.Helper()
-		require.NoError(t, pm.ensureSidecarSchemas(ctx, nil))
+		require.NoError(t, pm.ensureShardSchema(ctx, nil))
 		require.NoError(t, pm.ensureMigrationSchema(ctx, pm.migrationCoordinator()))
 	}
 
@@ -167,7 +167,7 @@ func TestSidecarDeclaration_RegularShard(t *testing.T) {
 		dropSidecar(t, qs)
 		pm := sidecarTestManager(t, qs, "commerce")
 		bootstrapSidecar(t, pm)
-		// createSidecarSchema and ensureSidecarSchemas do not create
+		// createSidecarSchema and ensureShardSchema do not create
 		// migration_name_key off the catalog shard: only the migration
 		// store's ensure does, once per primary tenure.
 		require.Contains(t, strictSidecarDiff(t, qs, shardDeclaration(false)), missingMigrationNameKey)
@@ -179,12 +179,15 @@ func TestSidecarDeclaration_RegularShard(t *testing.T) {
 		dropSidecar(t, qs)
 		pm := sidecarTestManager(t, qs, "commerce")
 		bootstrapSidecar(t, pm)
+		// A shard of that release has no sidecar_state either, so the next
+		// ensure is a full one.
 		exec(t, `DROP TABLE multigres.heartbeat;
 			CREATE TABLE multigres.heartbeat (
 				shard_id BYTEA PRIMARY KEY,
 				leader_id TEXT NOT NULL,
 				ts BIGINT NOT NULL
-			)`)
+			);
+			DROP TABLE multigres.sidecar_state`)
 		require.Subset(t, strictSidecarDiff(t, qs, shardDeclaration(false)), []string{
 			"ALTER TABLE heartbeat ADD COLUMN quorum_commit_lsn pg_lsn",
 			"ALTER TABLE heartbeat ADD COLUMN quorum_commit_ts timestamp with time zone",
@@ -197,7 +200,9 @@ func TestSidecarDeclaration_RegularShard(t *testing.T) {
 		dropSidecar(t, qs)
 		pm := sidecarTestManager(t, qs, "commerce")
 		bootstrapSidecar(t, pm)
-		exec(t, "ALTER TYPE multigres.shard_ref RENAME TO shard_key")
+		// A shard of that release has no sidecar_state either, so the next
+		// ensure is a full one.
+		exec(t, "ALTER TYPE multigres.shard_ref RENAME TO shard_key; DROP TABLE multigres.sidecar_state")
 		// The diff cannot make this change: it would have to drop a type.
 		_, err := sidecarDiff(t, qs, shardDeclaration(false))
 		require.ErrorContains(t, err, "type shard_key, which the target schema does not have, would have to be dropped")

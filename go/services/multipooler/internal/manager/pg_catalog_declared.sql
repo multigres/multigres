@@ -1,8 +1,9 @@
 -- The sharding catalog (tablegroups, shards, tables, shard indexes and keys,
 -- operations, named connections, admission fences and their acks), declared
 -- as plain DDL. It lives in the multigres schema on the catalog shard only.
--- Every full ensure (ensureCatalogSchema in pg_catalog_schema.go) converges
--- that schema to this script with schemadiff.Converge: it runs the script,
+-- Every full ensure of the catalog shard (ensureSchemaTransaction in
+-- shard_schema.go) converges that schema to this script with
+-- schemadiff.Converge: it runs the script,
 -- requalified, into a scratch schema, diffs the live catalog against what it
 -- declares there, and applies the diff. The diff keeps what the schema has
 -- beyond the catalog, such as the migrator's tables.
@@ -21,10 +22,17 @@
 --      (pg_catalog_schema.go). Never edit an existing one: deployed catalogs
 --      have already run it.
 --   3. A change the diff would make by losing data, or would not make at
---      all, also needs a migration, appended to catalogMigrations
---      (pg_catalog_schema.go), in the same change as the edit of this file.
---      Appending it bumps the catalog's format, which also makes older
---      binaries leave the catalog alone.
+--      all, also needs a migration, appended to schemaMigrations
+--      (shard_schema.go), in the same change as the edit of this file. That
+--      list is the one list of migrations of the multigres schema of every
+--      shard. A migration says which shards its statements run on: scope
+--      catalogShardOnly for a change to the catalog, everyShard for a change
+--      to what sidecar_declared.sql declares. Appending one bumps the format
+--      of every shard, including the shards its statements do not run on,
+--      which also makes older binaries leave the schema of every shard
+--      alone. The format and the definition hash cover the multigres schema
+--      of every shard, so any edit of this file, of sidecar_declared.sql or
+--      of that list makes every shard run one full ensure.
 --        - A rename, which the diff would make as a drop and an add: the
 --          ALTER ... RENAME goes in its statements, which run before the
 --          convergence, so the diff then finds the new name in place. On a
@@ -38,7 +46,8 @@
 --          against the current tables. On a fresh shard they must find
 --          nothing to do.
 --        - A migration that rewrites the rows a routing snapshot holds also
---          sets change, so gateways refetch their snapshot.
+--          sets change, so gateways refetch their snapshot. Only a
+--          catalogShardOnly migration may: no other shard has those rows.
 --
 -- Statements come in dependency order, so they run, in order, into an empty
 -- schema. The order also fixes the names PostgreSQL gives unnamed
@@ -54,10 +63,12 @@ CREATE TABLE multigres.tablegroup (
 	created_at    timestamptz NOT NULL DEFAULT now()
 );
 
--- The catalog's format (catalogMigrations), the versions of the routing
+-- The shard's format (schemaMigrations), the versions of the routing
 -- snapshot (routing_snapshot.go), and definition_hash: the
--- catalogDefinitionHash of the binary that last completed a full ensure,
--- NULL until one has. home_tablegroup_id is the database's home tablegroup
+-- schemaDefinitionHash of the binary that last completed a full ensure,
+-- NULL until one has. multigres.sidecar_state records the format and the
+-- hash on every shard; they are kept here too for the binaries that read no
+-- sidecar_state (see ensureShardSchema). home_tablegroup_id is the database's home tablegroup
 -- (home_tablegroup.go): the one that serves a statement that names no table,
 -- and every table the catalog does not place. NULL is the default tablegroup.
 CREATE TABLE multigres.catalog_state (

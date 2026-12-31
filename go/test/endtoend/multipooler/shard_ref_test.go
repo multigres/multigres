@@ -150,10 +150,13 @@ func TestShardRef_UpgradeFromLegacyShardKeyType(t *testing.T) {
 	// the migration store's composite named multigres.shard_key. Renaming the
 	// bootstrap-created shard_ref back retypes migration.migration_target to
 	// the legacy type, exactly as such a cluster has it. A probe table with a
-	// row of the legacy type checks data survives the rename.
+	// row of the legacy type checks data survives the rename. Such a cluster
+	// has no multigres.sidecar_state, so the next ensure of the sidecar is a
+	// full one, which is the one that renames the type.
 	_, err := primaryDB.Exec(`BEGIN;
 DROP TABLE multigres.shard_key_column, multigres.shard_key;
 ALTER TYPE multigres.shard_ref RENAME TO shard_key;
+DROP TABLE multigres.sidecar_state;
 CREATE TABLE public.shard_ref_upgrade_probe (target multigres.shard_key);
 INSERT INTO public.shard_ref_upgrade_probe VALUES (ROW('postgres', 'commerce', '0-80')::multigres.shard_key);
 COMMIT`)
@@ -163,7 +166,7 @@ COMMIT`)
 	require.Empty(t, multigresTypeKind(t, primaryDB, "shard_ref"))
 	require.Equal(t, "multigres.shard_key", columnType(t, primaryDB, "multigres.migration", "migration_target"))
 
-	// Reopening the primary pooler runs ensureSidecarSchemas, which renames the
+	// Reopening the primary pooler runs ensureShardSchema, which renames the
 	// legacy type before the catalog ensure recreates the shard_key tables.
 	restartMultipooler(t, primary)
 	require.Eventually(t, func() bool {

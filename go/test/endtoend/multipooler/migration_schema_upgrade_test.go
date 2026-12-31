@@ -120,7 +120,7 @@ func TestMigrationTable_UpgradeFromBeforeQuiesceColumns(t *testing.T) {
 	forgetCatalogDefinition(t, primaryDB)
 	require.Zero(t, countMigrationUpgradeColumns(migrationColumns(t, primaryDB)))
 
-	// Reopening the primary pooler runs ensureSidecarSchemas, whose migration
+	// Reopening the primary pooler runs ensureShardSchema, whose migration
 	// store ensure adds the missing columns.
 	restartMultipooler(t, primary)
 	require.Eventually(t, func() bool {

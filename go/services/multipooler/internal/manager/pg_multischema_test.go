@@ -146,7 +146,7 @@ func newTestManagerWithMock(t *testing.T, tableGroup, shard string) (*Multipoole
 // addShardRefEnsure registers the queries shardref.Ensure runs on a shard with
 // neither the legacy multigres.shard_key composite nor multigres.shard_ref.
 // They are not consumed, since createSidecarSchema ensures shard_ref twice
-// (createMigrationTable and ensureSidecarSchemas); the mock reports the type
+// (createMigrationTable and ensureShardSchema); the mock reports the type
 // as absent both times.
 func addShardRefEnsure(m *mock.QueryService, record func(string)) {
 	m.AddQueryPatternWithCallback(regexp.QuoteMeta(shardref.CheckLegacyTypeSQL),
@@ -190,7 +190,7 @@ func addTenureMigrationEnsure(m *mock.QueryService) {
 }
 
 // addCatalogMigrationEnsure registers the migration store's EnsureSchema that
-// ensureSidecarSchemas runs on the catalog shard after the catalog
+// ensureShardSchema runs on the catalog shard after the catalog
 // (ensureCatalogMigrationSchema), with multigres.connections present. A
 // non-nil fkErr fails the foreign key statement, and the ensure stops there.
 func addCatalogMigrationEnsure(m *mock.QueryService, fkErr error) {
@@ -213,14 +213,14 @@ func addCatalogMigrationEnsure(m *mock.QueryService, fkErr error) {
 	m.AddQueryPatternOnce(regexp.QuoteMeta(migration.GrantStatMigrationSQL), mock.MakeQueryResult(nil, nil))
 }
 
-// catalogDefinitionReadPattern matches the read ensureCatalogShard's fast path
+// catalogDefinitionReadPattern matches the read ensureShardSchema's fast path
 // makes, and catalogDefinitionWritePattern the hash write after a full ensure.
 var (
 	catalogDefinitionReadPattern  = exactPattern(catalogDefinitionSQL)
 	catalogDefinitionWritePattern = exactPattern(recordCatalogDefinitionSQL)
 )
 
-// addCatalogFullEnsure registers what ensureCatalogShard runs around a full
+// addCatalogFullEnsure registers what ensureShardSchema runs around a full
 // ensure of a catalog with no catalog_state: the fast path's read failing on
 // the missing table, then the hash write. The catalog and migration schema
 // statements are registered separately (addFreshCatalogEnsure,
@@ -247,20 +247,75 @@ func addBackendVpidMissing(m *mock.QueryService) {
 	m.AddQueryPatternOnce(backendVpidCheckPattern, mock.MakeQueryResult([]string{"coalesce"}, nil))
 }
 
+// The patterns of sidecar_state: the read of schemaStateCurrent, and the
+// creation of the table, the format write and the hash write of a full
+// ensure.
+var (
+	sidecarStateReadPattern       = exactPattern(sidecarStateSQL)
+	sidecarStateCreatePattern     = exactPattern(createSidecarStateSQL)
+	sidecarFormatWritePattern     = exactPattern(recordSidecarFormatSQL)
+	sidecarDefinitionWritePattern = exactPattern(recordSidecarDefinitionSQL)
+)
+
+// sidecarStateResult is the read of a state row finding one with format and
+// hash (nil for no hash).
+func sidecarStateResult(format int, hash any) *sqltypes.Result {
+	return mock.MakeQueryResult([]string{"format_version", "definition_hash"}, [][]any{{format, hash}})
+}
+
+// addSidecarStateMissing registers schemaStateCurrent's read failing, once,
+// because sidecar_state does not exist.
+func addSidecarStateMissing(m *mock.QueryService) {
+	m.AddQueryPatternOnceWithError(sidecarStateReadPattern,
+		mterrors.NewPgError("ERROR", mterrors.PgSSUndefinedTable, `relation "multigres.sidecar_state" does not exist`, ""))
+}
+
+// addSidecarFullEnsure registers what ensureShardSchema runs around a full
+// ensure of a shard with no sidecar_state, each once: the read of
+// schemaStateCurrent failing on the missing table, then the hash write. The
+// sidecar helpers and the transaction are registered separately.
+func addSidecarFullEnsure(m *mock.QueryService) {
+	addSidecarStateMissing(m)
+	m.AddQueryPatternOnce(sidecarDefinitionWritePattern, mock.MakeQueryResult(nil, nil))
+}
+
+// addOtherShardSchemaTransaction registers what ensureSchemaTransaction runs
+// on a shard other than the catalog shard that has no sidecar_state, each
+// once: the lock, the probe, and the creation and format write of
+// sidecar_state. No schemaMigration applies to such a shard.
+func addOtherShardSchemaTransaction(m *mock.QueryService) {
+	addCatalogLock(m)
+	addSidecarStateAbsent(m)
+	addSidecarStateRecord(m)
+}
+
 // addSidecarsInPlace registers, without consuming them, the reads the
-// serving-primary hook's ensure makes on a catalog shard whose sidecar
-// schemas are all in place, so a transition to serving primary writes
-// nothing. A pattern a test registered before it takes precedence.
+// serving-primary hook's ensure makes on a catalog shard whose schema is
+// current, so a transition to serving primary writes nothing: the two state
+// rows and the probe grant. It also registers the reads of the sidecar
+// helpers finding everything in place, which the ensure makes when a test
+// registers another state first: a pattern a test registered before it takes
+// precedence.
 func addSidecarsInPlace(m *mock.QueryService) {
-	m.AddQueryPattern(regexp.QuoteMeta(shardref.CheckLegacyTypeSQL),
-		mock.MakeQueryResult([]string{"legacy", "current"}, [][]any{{false, true}}))
-	m.AddQueryPattern(regexp.QuoteMeta(shardref.CheckTypeSQL),
-		mock.MakeQueryResult([]string{"typtype", "relkind"}, [][]any{{"c", "c"}}))
-	m.AddQueryPattern(backendVpidCheckPattern, mock.MakeQueryResult([]string{"coalesce"}, [][]any{{true}}))
-	m.AddQueryPattern(heartbeatColumnsPattern, heartbeatColumnsInPlace())
-	m.AddQueryPattern(probeGrantPattern, mock.MakeQueryResult(nil, nil))
-	m.AddQueryPattern(catalogDefinitionReadPattern,
-		mock.MakeQueryResult([]string{"format_version", "definition_hash"}, [][]any{{latestCatalogFormat(), catalogDefinitionHash}}))
+	m.AddQueryPattern(sidecarStateReadPattern, sidecarStateResult(latestSchemaFormat(), catalogShardDefinitionHash))
+	addSidecarReadsInPlace(m, nil)
+}
+
+// addSidecarReadsInPlace registers, without consuming them, the reads
+// ensureShardSchema makes on a catalog shard besides the read of
+// sidecar_state, each finding what it looks for in place: those of the
+// sidecar helpers, the probe grant and catalog_state. record, when not nil,
+// is called with each one that runs.
+func addSidecarReadsInPlace(m *mock.QueryService, record func(string)) {
+	m.AddQueryPatternWithCallback(regexp.QuoteMeta(shardref.CheckLegacyTypeSQL),
+		mock.MakeQueryResult([]string{"legacy", "current"}, [][]any{{false, true}}), record)
+	m.AddQueryPatternWithCallback(regexp.QuoteMeta(shardref.CheckTypeSQL),
+		mock.MakeQueryResult([]string{"typtype", "relkind"}, [][]any{{"c", "c"}}), record)
+	m.AddQueryPatternWithCallback(backendVpidCheckPattern, mock.MakeQueryResult([]string{"coalesce"}, [][]any{{true}}), record)
+	m.AddQueryPatternWithCallback(heartbeatColumnsPattern, heartbeatColumnsInPlace(), record)
+	m.AddQueryPatternWithCallback(probeGrantPattern, mock.MakeQueryResult(nil, nil), record)
+	m.AddQueryPatternWithCallback(catalogDefinitionReadPattern,
+		mock.MakeQueryResult([]string{"format_version", "definition_hash"}, [][]any{{latestSchemaFormat(), catalogShardDefinitionHash}}), record)
 }
 
 // heartbeatColumnsPattern matches upgradeHeartbeatTable's read of the table's columns.
@@ -288,6 +343,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 			tableGroup: constants.DefaultTableGroup,
 			setupMock: func(m *mock.QueryService) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
+				addSidecarFullEnsure(m)
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
@@ -379,6 +435,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 			tableGroup: constants.DefaultTableGroup,
 			setupMock: func(m *mock.QueryService) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
+				addSidecarStateMissing(m)
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.current_rule", mock.MakeQueryResult(nil, nil))
@@ -389,24 +446,25 @@ func TestCreateSidecarSchema(t *testing.T) {
 				addBackendVpidMissing(m)
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
-				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 				addCatalogDefinitionMissing(m)
 				addCatalogLock(m)
 				m.AddQueryPatternOnce(catalogStatePresentPattern, mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}))
+				addSidecarStateAbsent(m)
+				addSidecarStateCreated(m)
 				m.AddQueryPatternOnceWithError("^DROP TABLE IF EXISTS multigres.shard", errors.New("drop failed"))
 			},
 			expectError:   true,
-			errorContains: "failed to apply catalog format 1 migration",
+			errorContains: "failed to apply schema format 1 migration",
 		},
 		{
 			name:       "migration schema ensure fails",
 			tableGroup: constants.DefaultTableGroup,
 			setupMock: func(m *mock.QueryService) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
+				addSidecarStateMissing(m)
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
-				m.AddQueryPatternOnce(probeGrantPattern, mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE IF NOT EXISTS multigres.pgbackrest_repos", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE TABLE multigres.current_rule", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("INSERT INTO multigres.current_rule", mock.MakeQueryResult(nil, nil))
@@ -426,6 +484,8 @@ func TestCreateSidecarSchema(t *testing.T) {
 			tableGroup: "commerce",
 			setupMock: func(m *mock.QueryService) {
 				m.AddQueryPatternOnce("CREATE SCHEMA multigres", mock.MakeQueryResult(nil, nil))
+				addSidecarFullEnsure(m)
+				addOtherShardSchemaTransaction(m)
 				m.AddQueryPatternOnce("CREATE TABLE multigres.heartbeat", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce("CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid", mock.MakeQueryResult(nil, nil))
 				m.AddQueryPatternOnce(heartbeatColumnsPattern, heartbeatColumnsInPlace())
@@ -467,7 +527,7 @@ func TestCreateSidecarSchema(t *testing.T) {
 // TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard verifies that every
 // shard gets the shard-local sidecar tables, but only the catalog shard
 // (default/0-inf) runs the catalog schema ensure and then the migrator's schema
-// that depends on it, both as part of ensureSidecarSchemas, after every other
+// that depends on it, both as part of ensureShardSchema, after every other
 // bootstrap step.
 func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 	shardLocal := []string{
@@ -479,7 +539,7 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 		"CREATE TABLE multigres.rule_history",
 		"CREATE UNLOGGED TABLE IF NOT EXISTS multigres.backend_vpid",
 	}
-	catalogRef := regexp.MustCompile(`multigres\.(catalog_state|tablegroup|tablegroup_table|shard|shard_index|shard_key|shard_key_column|operation)\b|pg_advisory_xact_lock`)
+	catalogRef := regexp.MustCompile(`multigres\.(catalog_state|tablegroup|tablegroup_table|shard|shard_index|shard_key|shard_key_column|operation)\b|converge the catalog`)
 
 	tests := []struct {
 		name        string
@@ -501,6 +561,8 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 			addCatalogDefinitionMissing(mockQueryService)
 			mockQueryService.AddQueryPatternWithCallback(catalogStatePresentPattern,
 				mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
+			mockQueryService.AddQueryPatternWithCallback(sidecarStatePresentPattern,
+				mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 			mockQueryService.AddQueryPatternWithCallback(connectionsProbePattern,
 				mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
 			mockQueryService.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), record)
@@ -513,15 +575,15 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 			for _, want := range shardLocal {
 				assert.GreaterOrEqual(t, indexOf(want), 0, "expected shard-local statement %q", want)
 			}
-			// backend_vpid (ensureSidecarSchemas) runs after every other
+			// backend_vpid (ensureShardSchema) runs after every other
 			// bootstrap step.
 			vpid := indexOf("multigres.backend_vpid")
 			for _, want := range shardLocal[:len(shardLocal)-1] {
-				assert.Less(t, indexOf(want), vpid, "ensureSidecarSchemas must run after %q", want)
+				assert.Less(t, indexOf(want), vpid, "ensureShardSchema must run after %q", want)
 			}
 
 			grant := indexOf(probeGrantPattern)
-			assert.Greater(t, grant, vpid, "the probe grant must run as part of ensureSidecarSchemas")
+			assert.Greater(t, grant, vpid, "the probe grant must run as part of ensureShardSchema")
 			assert.Greater(t, grant, indexOf("CREATE TABLE multigres.heartbeat"), "the probe grant needs the heartbeat table")
 
 			firstCatalog := slices.IndexFunc(queries, catalogRef.MatchString)
@@ -533,11 +595,11 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 				assert.Equal(t, -1, view, "non-catalog shard must not create stat_migration")
 				return
 			}
-			// The catalog ensure runs inside ensureSidecarSchemas, after
+			// The catalog ensure runs inside ensureShardSchema, after
 			// backend_vpid, and applies the format 1 migration, converges the
 			// catalog and inserts the seed rows.
-			assert.Greater(t, firstCatalog, vpid, "catalog ensure must run as part of ensureSidecarSchemas")
-			for _, stmt := range slices.Concat(catalogMigrations[0].statements, []string{convergeCatalogStubSQL}, catalogSeed) {
+			assert.Greater(t, firstCatalog, vpid, "catalog ensure must run as part of ensureShardSchema")
+			for _, stmt := range slices.Concat(schemaMigrations[0].statements, []string{convergeCatalogStubSQL}, catalogSeed) {
 				assert.Contains(t, queries, stmt)
 			}
 			// The migrator's foreign key into multigres.connections and its
@@ -547,10 +609,11 @@ func TestCreateSidecarSchema_CatalogTablesOnlyOnCatalogShard(t *testing.T) {
 			require.GreaterOrEqual(t, commit, 0, "catalog ensure must commit")
 			assert.Greater(t, fkey, commit, "foreign key must be added after the catalog: %v", queries)
 			assert.Greater(t, view, fkey, "stat_migration must be created after the foreign key: %v", queries)
-			// The definition hash is recorded last, once everything it covers
-			// is in place.
-			assert.Contains(t, queries[len(queries)-2], migration.GrantStatMigrationSQL)
-			assert.Equal(t, recordCatalogDefinitionSQL, queries[len(queries)-1])
+			// The definition hash is recorded in both rows once everything
+			// it covers is in place, and the probe grant follows.
+			assert.Contains(t, queries[len(queries)-4], migration.GrantStatMigrationSQL)
+			assert.Equal(t, []string{recordSidecarDefinitionSQL, recordCatalogDefinitionSQL}, queries[len(queries)-3:len(queries)-1])
+			assert.Equal(t, grant, len(queries)-1)
 		})
 	}
 }
@@ -580,16 +643,21 @@ func TestCreateBackendVpidTableDDL(t *testing.T) {
 
 // A heartbeat table that cannot be upgraded fails the ensure, which keeps the pooler from
 // serving as the primary, and stops the steps after it.
-func TestEnsureSidecarSchemas_HeartbeatUpgradeFailureBlocks(t *testing.T) {
+func TestEnsureShardSchema_HeartbeatUpgradeFailureBlocks(t *testing.T) {
 	pm, m := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
+	// Another binary's hash, so the full ensure runs.
+	m.AddQueryPatternOnce(sidecarStateReadPattern, sidecarStateResult(latestSchemaFormat(), "another binary's hash"))
 	m.AddQueryPatternOnceWithError(heartbeatColumnsPattern, errors.New("connection reset"))
 	addSidecarsInPlace(m)
+	var recorded bool
+	m.AddQueryPatternWithCallback(sidecarDefinitionWritePattern, mock.MakeQueryResult(nil, nil), func(string) { recorded = true })
 
-	err := pm.ensureSidecarSchemas(t.Context(), nil)
+	err := pm.ensureShardSchema(t.Context(), nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to upgrade the heartbeat table")
 	assert.Contains(t, err.Error(), "connection reset")
+	assert.False(t, recorded, "a failed sidecar step records no state")
 	assert.NoError(t, m.ExpectationsWereMet())
 }
 
@@ -606,7 +674,7 @@ func TestUpgradeHeartbeatTableWithoutQueryService(t *testing.T) {
 
 // A failed probe grant must not stop the rest of the ensure. The catalog shard
 // has steps after the grant, so it shows whether they still ran.
-func TestEnsureSidecarSchemas_ProbeGrantFailureDoesNotBlock(t *testing.T) {
+func TestEnsureShardSchema_ProbeGrantFailureDoesNotBlock(t *testing.T) {
 	pm, mockQueryService := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
 
 	var queries []string
@@ -616,14 +684,16 @@ func TestEnsureSidecarSchemas_ProbeGrantFailureDoesNotBlock(t *testing.T) {
 	mockQueryService.AddQueryPatternOnceWithError(probeGrantPattern, errors.New("grant failed"))
 	mockQueryService.AddQueryPatternWithCallback(catalogStatePresentPattern,
 		mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
+	mockQueryService.AddQueryPatternWithCallback(sidecarStatePresentPattern,
+		mock.MakeQueryResult([]string{"exists"}, [][]any{{false}}), record)
 	mockQueryService.AddQueryPatternWithCallback(connectionsProbePattern,
 		mock.MakeQueryResult([]string{"exists"}, [][]any{{true}}), record)
 	mockQueryService.AddQueryPatternWithCallback(".*", mock.MakeQueryResult(nil, nil), record)
 
-	require.NoError(t, pm.ensureSidecarSchemas(context.Background(), nil))
+	require.NoError(t, pm.ensureShardSchema(context.Background(), nil))
 	require.NoError(t, mockQueryService.ExpectationsWereMet(), "the grant should have been attempted")
-	assert.True(t, slices.ContainsFunc(queries, func(q string) bool { return strings.Contains(q, migration.GrantStatMigrationSQL) }),
-		"the catalog ensure should run after a failed grant")
+	assert.Equal(t, recordCatalogDefinitionSQL, queries[len(queries)-1],
+		"the full ensure completed, and recorded its hash, before the grant that failed")
 }
 
 // TestCreateBackendVpidTable_WritesOnlyWhenNotInPlace checks that
