@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	commonconsensus "github.com/multigres/multigres/go/common/consensus"
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	multiorchdatapb "github.com/multigres/multigres/go/pb/multiorchdata"
@@ -161,7 +162,11 @@ func QuorumCommitStale(quorumCommitTs *timestamppb.Timestamp, now time.Time, sta
 
 // DefaultQuorumCommitStaleAfter is the staleness threshold used by both the
 // analyzer's AvailabilityPolicy and AppointLeaderAction's live recheck.
-const DefaultQuorumCommitStaleAfter = 20 * time.Second
+//
+// The value lives in go/common/consensus because it is a cross-service
+// contract: the multigateway failover buffer has to outlive it. See
+// issue #1734.
+const DefaultQuorumCommitStaleAfter = commonconsensus.DefaultQuorumCommitStaleAfter
 
 // withRecruitedAvailability returns healthByID with each pooler's availability
 // status replaced by the one its Recruit response reported, keyed the same way.

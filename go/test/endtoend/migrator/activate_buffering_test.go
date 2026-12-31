@@ -58,8 +58,8 @@ func TestActivateBuffersClientQueriesAcrossCutover(t *testing.T) {
 		t,
 		shardsetup.WithMultipoolerCount(2),
 		// The client reaches the shard through the gateway; its failover buffer
-		// (buffer-enabled, buffer-window 10s, max-failover-duration 20s) is what holds
-		// queries across the cutover.
+		// (buffer-enabled, buffer-window 10s, max-failover-duration 20s, set by
+		// WithMultigatewayBuffering) is what holds queries across the cutover.
 		shardsetup.WithMultigatewayBuffering(),
 		// EXPORT makes the Multigres target the logical publisher (wal_level=logical +
 		// non-temporary reverse slot), matching targetConnInfo's guardrail.

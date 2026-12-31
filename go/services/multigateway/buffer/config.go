@@ -43,7 +43,14 @@ func NewConfig(reg *viperutil.Registry) *Config {
 			EnvVars:  []string{"MT_BUFFER_ENABLED"},
 		}),
 		Window: viperutil.Configure(reg, "buffer-window", viperutil.Options[time.Duration]{
-			Default:  10 * time.Second,
+			// The window has to outlive the time multiorch needs to detect
+			// that the primary is gone, otherwise the buffer expires while
+			// multiorch is still deciding and every held query is evicted
+			// with MTB02. The backstop that detects an unplanned primary
+			// loss (LeaderQuorumWritesStalled) fires after
+			// commonconsensus.DefaultQuorumCommitStaleAfter, so the window
+			// is sized with margin above it. See issue #1734.
+			Default:  30 * time.Second,
 			FlagName: "buffer-window",
 			Dynamic:  false,
 			EnvVars:  []string{"MT_BUFFER_WINDOW"},
@@ -55,7 +62,14 @@ func NewConfig(reg *viperutil.Registry) *Config {
 			EnvVars:  []string{"MT_BUFFER_SIZE"},
 		}),
 		MaxFailoverDuration: viperutil.Configure(reg, "buffer-max-failover-duration", viperutil.Options[time.Duration]{
-			Default:  20 * time.Second,
+			// This is the hard upper bound on how long the gateway keeps
+			// buffering while a shard has no primary. It has to outlive
+			// multiorch's primary-loss detection backstop
+			// (commonconsensus.DefaultQuorumCommitStaleAfter), otherwise
+			// the buffer gives up at the same moment multiorch detects
+			// the loss, and the drained queries fail against a shard that
+			// still has no primary. See issue #1734.
+			Default:  40 * time.Second,
 			FlagName: "buffer-max-failover-duration",
 			Dynamic:  false,
 			EnvVars:  []string{"MT_BUFFER_MAX_FAILOVER_DURATION"},
