@@ -95,31 +95,32 @@ func TestProxyProtocolParsing(t *testing.T) {
 	}{
 		{"IPv4", v4, "127.0.0.1/32", "192.0.2.10:45678", false /* wantError */},
 		{"IPv6", v6, "127.0.0.1/32", "[2001:db8::1]:45678", false /* wantError */},
-		{"unrestricted IPv4", v4, "", "192.0.2.10:45678", false /* wantError */},
-		{"unrestricted IPv6", v6, "", "[2001:db8::1]:45678", false /* wantError */},
+		{"no trusted CIDRs IPv4", v4, "", "", true /* wantError */},
+		{"no trusted CIDRs IPv6", v6, "", "", true /* wantError */},
+		{"no trusted CIDRs LOCAL", proxyTestHeader(proxyproto.LOCAL, proxyproto.UNSPEC, nil), "", "", true /* wantError */},
 		{"TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), byte(proxyproto.PP2_TYPE_NOOP), 0, 2, 1, 2)), "127.0.0.1/32", "192.0.2.10:45678", false /* wantError */},
-		{"empty TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(0)...)), "", "192.0.2.10:45678", false /* wantError */},
-		{"multiple TLVs", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(2)...), proxyTestTLV(3)...)), "", "192.0.2.10:45678", false /* wantError */},
-		{"maximum payload", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(4096-12-3)...)), "", "192.0.2.10:45678", false /* wantError */},
-		{"oversized payload", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(4097-12-3)...)), "", "", true /* wantError */},
+		{"empty TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(0)...)), "127.0.0.1/32", "192.0.2.10:45678", false /* wantError */},
+		{"multiple TLVs", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(2)...), proxyTestTLV(3)...)), "127.0.0.1/32", "192.0.2.10:45678", false /* wantError */},
+		{"maximum payload", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(4096-12-3)...)), "127.0.0.1/32", "192.0.2.10:45678", false /* wantError */},
+		{"oversized payload", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), proxyTestTLV(4097-12-3)...)), "127.0.0.1/32", "", true /* wantError */},
 		{"headerless", nil, "127.0.0.1/32", "127.0.0.1:1234", false /* wantError */},
 		{"unrestricted headerless", nil, "", "127.0.0.1:1234", false /* wantError */},
 		{"headerless outside CIDRs", nil, "192.0.2.0/24", "127.0.0.1:1234", false /* wantError */},
 		{"untrusted", v4, "192.0.2.0/24", "", true /* wantError */},
 		{"LOCAL", proxyTestHeader(proxyproto.LOCAL, proxyproto.UNSPEC, nil), "127.0.0.1/32", "127.0.0.1:1234", false /* wantError */},
-		{"LOCAL payload", proxyTestHeader(proxyproto.LOCAL, proxyproto.UNSPEC, []byte{1, 2, 3}), "", "127.0.0.1:1234", false /* wantError */},
-		{"LOCAL address", proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), "", "127.0.0.1:1234", false /* wantError */},
-		{"LOCAL empty address", proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, nil), "", "127.0.0.1:1234", false /* wantError */},
-		{"LOCAL undefined family", proxyTestHeader(proxyproto.LOCAL, proxyTestUndefinedFamily, []byte{1, 2, 3}), "", "", true /* wantError */},
+		{"LOCAL payload", proxyTestHeader(proxyproto.LOCAL, proxyproto.UNSPEC, []byte{1, 2, 3}), "127.0.0.1/32", "127.0.0.1:1234", false /* wantError */},
+		{"LOCAL address", proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), "127.0.0.1/32", "127.0.0.1:1234", false /* wantError */},
+		{"LOCAL empty address", proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, nil), "127.0.0.1/32", "127.0.0.1:1234", false /* wantError */},
+		{"LOCAL undefined family", proxyTestHeader(proxyproto.LOCAL, proxyTestUndefinedFamily, []byte{1, 2, 3}), "127.0.0.1/32", "", true /* wantError */},
 		{"UNSPEC", proxyTestHeader(proxyproto.PROXY, proxyproto.UNSPEC, nil), "127.0.0.1/32", "", true /* wantError */},
-		{"version", proxyTestHeader(proxyTestInvalidVersion, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), "", "", true /* wantError */},
-		{"command", proxyTestHeader(proxyTestInvalidCommand, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), "", "", true /* wantError */},
-		{"UDP", proxyTestHeader(proxyproto.PROXY, proxyproto.UDPv4, proxyTestAddress(false /* ipv6 */)), "", "", true /* wantError */},
-		{"UNIX", proxyTestHeader(proxyproto.PROXY, proxyproto.UnixStream, make([]byte, 216)), "", "", true /* wantError */},
-		{"short address", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, []byte{1}), "", "", true /* wantError */},
-		{"short TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), byte(proxyproto.PP2_TYPE_ALPN))), "", "", true /* wantError */},
-		{"long TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), byte(proxyproto.PP2_TYPE_ALPN), 0, 8)), "", "", true /* wantError */},
-		{"signature", []byte("\rxxxxxxxxxxxxxxx"), "", "", true /* wantError */},
+		{"version", proxyTestHeader(proxyTestInvalidVersion, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), "127.0.0.1/32", "", true /* wantError */},
+		{"command", proxyTestHeader(proxyTestInvalidCommand, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), "127.0.0.1/32", "", true /* wantError */},
+		{"UDP", proxyTestHeader(proxyproto.PROXY, proxyproto.UDPv4, proxyTestAddress(false /* ipv6 */)), "127.0.0.1/32", "", true /* wantError */},
+		{"UNIX", proxyTestHeader(proxyproto.PROXY, proxyproto.UnixStream, make([]byte, 216)), "127.0.0.1/32", "", true /* wantError */},
+		{"short address", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, []byte{1}), "127.0.0.1/32", "", true /* wantError */},
+		{"short TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), byte(proxyproto.PP2_TYPE_ALPN))), "127.0.0.1/32", "", true /* wantError */},
+		{"long TLV", proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), byte(proxyproto.PP2_TYPE_ALPN), 0, 8)), "127.0.0.1/32", "", true /* wantError */},
+		{"signature", []byte("\rxxxxxxxxxxxxxxx"), "127.0.0.1/32", "", true /* wantError */},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, fragmented := range []bool{false, true} {
@@ -184,16 +185,20 @@ func TestProxyProtocolStartupErrors(t *testing.T) {
 			proxyCIDR: "192.0.2.0/24", wantCode: mtrpcpb.Code_PERMISSION_DENIED,
 		},
 		{
+			name: "no trusted CIDRs", reader: bytes.NewReader(proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */))),
+			wantCode: mtrpcpb.Code_PERMISSION_DENIED,
+		},
+		{
 			name: "unsupported transport", reader: bytes.NewReader(proxyTestHeader(proxyproto.PROXY, proxyproto.UDPv4, proxyTestAddress(false /* ipv6 */))),
-			wantCode: mtrpcpb.Code_INVALID_ARGUMENT,
+			proxyCIDR: "127.0.0.1/32", wantCode: mtrpcpb.Code_INVALID_ARGUMENT,
 		},
 		{
 			name: "library header error", reader: bytes.NewReader(proxyTestHeader(proxyTestInvalidVersion, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */))),
-			wantCode: mtrpcpb.Code_UNKNOWN, wantCause: proxyproto.ErrUnsupportedProtocolVersionAndCommand,
+			proxyCIDR: "127.0.0.1/32", wantCode: mtrpcpb.Code_UNKNOWN, wantCause: proxyproto.ErrUnsupportedProtocolVersionAndCommand,
 		},
 		{
 			name: "library TLV error", reader: bytes.NewReader(proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, append(proxyTestAddress(false /* ipv6 */), byte(proxyproto.PP2_TYPE_ALPN)))),
-			wantCode: mtrpcpb.Code_UNKNOWN, wantCause: proxyproto.ErrTruncatedTLV,
+			proxyCIDR: "127.0.0.1/32", wantCode: mtrpcpb.Code_UNKNOWN, wantCause: proxyproto.ErrTruncatedTLV,
 		},
 		{
 			name: "disconnect", reader: iotest.ErrReader(io.EOF),
@@ -227,25 +232,24 @@ func TestProxyProtocolTLSOffload(t *testing.T) {
 	v4 := proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */))
 	v6 := proxyTestHeader(proxyproto.PROXY, proxyproto.TCPv6, proxyTestAddress(true /* ipv6 */))
 	for _, tt := range []struct {
-		name                            string
-		offload, classic, restrictProxy bool
-		header                          []byte
-		alpn                            []string
-		success                         bool
+		name             string
+		offload, classic bool
+		header           []byte
+		alpn             []string
+		success          bool
 	}{
-		{"offloaded with CIDRs", true /* offload */, false /* classic */, true /* restrictProxy */, v4, nil, true /* success */},
-		{"offloaded without CIDRs", true /* offload */, false /* classic */, false /* restrictProxy */, v4, nil, true /* success */},
-		{"offloaded IPv6", true /* offload */, false /* classic */, false /* restrictProxy */, v6, nil, true /* success */},
-		{"offloaded ALPN", true /* offload */, false /* classic */, false /* restrictProxy */, v4, []string{protocol.ALPNProtocol}, true /* success */},
-		{"offload disabled", false /* offload */, false /* classic */, false /* restrictProxy */, v4, nil, false /* success */},
-		{"direct no header", true /* offload */, false /* classic */, false /* restrictProxy */, nil, nil, false /* success */},
-		{"direct ALPN", true /* offload */, false /* classic */, false /* restrictProxy */, nil, []string{protocol.ALPNProtocol}, true /* success */},
-		{"classic direct", true /* offload */, true /* classic */, false /* restrictProxy */, nil, nil, true /* success */},
-		{"classic proxied", true /* offload */, true /* classic */, false /* restrictProxy */, v4, nil, true /* success */},
-		{"wrong negotiated ALPN", true /* offload */, false /* classic */, false /* restrictProxy */, v4, []string{"h2"}, false /* success */},
-		{"LOCAL requires ALPN", true /* offload */, false /* classic */, false /* restrictProxy */, proxyTestHeader(proxyproto.LOCAL, proxyproto.UNSPEC, nil), nil, false /* success */},
-		{"LOCAL address requires ALPN", true /* offload */, false /* classic */, false /* restrictProxy */, proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), nil, false /* success */},
-		{"LOCAL ALPN", true /* offload */, false /* classic */, false /* restrictProxy */, proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), []string{protocol.ALPNProtocol}, true /* success */},
+		{"offloaded", true /* offload */, false /* classic */, v4, nil, true /* success */},
+		{"offloaded IPv6", true /* offload */, false /* classic */, v6, nil, true /* success */},
+		{"offloaded ALPN", true /* offload */, false /* classic */, v4, []string{protocol.ALPNProtocol}, true /* success */},
+		{"offload disabled", false /* offload */, false /* classic */, v4, nil, false /* success */},
+		{"direct no header", true /* offload */, false /* classic */, nil, nil, false /* success */},
+		{"direct ALPN", true /* offload */, false /* classic */, nil, []string{protocol.ALPNProtocol}, true /* success */},
+		{"classic direct", true /* offload */, true /* classic */, nil, nil, true /* success */},
+		{"classic proxied", true /* offload */, true /* classic */, v4, nil, true /* success */},
+		{"wrong negotiated ALPN", true /* offload */, false /* classic */, v4, []string{"h2"}, false /* success */},
+		{"LOCAL requires ALPN", true /* offload */, false /* classic */, proxyTestHeader(proxyproto.LOCAL, proxyproto.UNSPEC, nil), nil, false /* success */},
+		{"LOCAL address requires ALPN", true /* offload */, false /* classic */, proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), nil, false /* success */},
+		{"LOCAL ALPN", true /* offload */, false /* classic */, proxyTestHeader(proxyproto.LOCAL, proxyproto.TCPv4, proxyTestAddress(false /* ipv6 */)), []string{protocol.ALPNProtocol}, true /* success */},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tlsConfig, ca := generateTestTLSConfig(t)
@@ -254,9 +258,7 @@ func TestProxyProtocolTLSOffload(t *testing.T) {
 			ln, errCh := startDirectTLSServer(t, tlsConfig, func(c *Conn) {
 				serverConn = c
 				c.listener.tlsOffload = tt.offload
-				if tt.restrictProxy {
-					c.listener.trustedProxyCIDRs = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
-				}
+				c.listener.trustedProxyCIDRs = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
 			})
 			raw, err := net.Dial("tcp", ln.Addr().String())
 			require.NoError(t, err)
@@ -300,6 +302,10 @@ func TestProxyProtocolTrustedPeers(t *testing.T) {
 		allowed []string
 		denied  []string
 	}{
+		{
+			name:   "no CIDRs",
+			denied: []string{"127.0.0.1", "::1", "192.0.2.10", "2001:db8::1"},
+		},
 		{
 			name:    "IPv4 prefix",
 			cidrs:   []string{"192.0.2.0/24"},
@@ -371,6 +377,7 @@ func TestProxyProtocolConfiguration(t *testing.T) {
 		{TLSOffload: true},
 		{TLSOffload: true, TLSConfig: &tls.Config{}, TrustedProxyCIDRs: []string{"invalid"}},
 		{TLSOffload: true, TrustedProxyCIDRs: []string{"127.0.0.1/32"}},
+		{TLSOffload: true, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
 	} {
 		cfg.Handler = &mockHandler{}
 		cfg.CredentialProvider = newMockCredentialProvider("postgres")
@@ -380,7 +387,7 @@ func TestProxyProtocolConfiguration(t *testing.T) {
 	l, err := NewListener(ListenerConfig{
 		Address: "127.0.0.1:0", Handler: &mockHandler{},
 		CredentialProvider: newMockCredentialProvider("postgres"),
-		TLSOffload:         true, TLSConfig: &tls.Config{},
+		TLSOffload:         true, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TrustedProxyCIDRs: []string{"127.0.0.1/32"},
 	})
 	require.NoError(t, err)
 	require.NoError(t, l.Close())

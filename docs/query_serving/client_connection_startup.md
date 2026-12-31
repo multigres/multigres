@@ -26,7 +26,8 @@ Related documents:
    is set before anything is read. It covers every step below and is cleared
    once authentication completes.
 2. **PROXY v2 header** (`maybeHandleProxyProtocol`), if the first byte matches
-   the PROXY v2 signature.
+   the PROXY v2 signature. The header is accepted only from a peer in
+   `--pg-trusted-proxy-cidrs`; with no CIDRs configured it is rejected.
 3. **Direct TLS** (`maybeHandleDirectTLS`). A connection that opens with a TLS
    ClientHello is upgraded before any startup packet is read. Direct TLS
    requires the `postgresql` ALPN protocol unless TLS offload applies. If TLS
