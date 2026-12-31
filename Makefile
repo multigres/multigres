@@ -154,6 +154,11 @@ pgcatalog: ## Generate the builtin PostgreSQL catalog tables.
 
 ##@ Build
 
+# Build tags for test-only code, set in debug and coverage builds; release
+# builds leave them out. faultinject lets end-to-end tests inject faults (see
+# go/common/faultinject; without the tag its calls compile away).
+TEST_BUILD_TAGS := faultinject
+
 # Regenerate golden files: tests using go/tools/testgolden rewrite them instead
 # of comparing. Review the diff before committing.
 update-golden: ## Regenerate golden test files (review the diff afterwards).
@@ -162,7 +167,7 @@ update-golden: ## Regenerate golden test files (review the diff afterwards).
 # Build Go binaries only (debug, with symbols)
 build: ## Build Go binaries (debug, with symbols).
 	mkdir -p $(BIN_DIR)
-	go build -o $(BIN_DIR)/ $(CMD_PACKAGES)
+	go build -tags "$(TEST_BUILD_TAGS)" -o $(BIN_DIR)/ $(CMD_PACKAGES)
 ifneq ($(filter pgctld,$(CMDS)),)
 	./tools/install-wal-commands.sh $(BIN_DIR)
 endif
@@ -170,7 +175,7 @@ endif
 # Build Go binaries with coverage
 build-coverage:
 	mkdir -p $(BIN_DIR)/cov
-	go build -cover -covermode=atomic -coverpkg=./... -o $(BIN_DIR)/cov/ $(CMD_PACKAGES)
+	go build -tags "$(TEST_BUILD_TAGS)" -cover -covermode=atomic -coverpkg=./... -o $(BIN_DIR)/cov/ $(CMD_PACKAGES)
 ifneq ($(filter pgctld,$(CMDS)),)
 	./tools/install-wal-commands.sh $(BIN_DIR)/cov
 endif
