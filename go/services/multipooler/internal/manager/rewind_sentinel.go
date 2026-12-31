@@ -29,6 +29,7 @@ import (
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
+	"github.com/multigres/multigres/go/services/multipooler/internal/manager/autoconf"
 )
 
 // rewind_sentinel.go implements a durable, on-disk marker for an in-progress
@@ -178,10 +179,6 @@ func (pm *MultipoolerManager) rewindTainted() sentinel {
 
 // rewindTaintedReason is the quarantine reason for a tainted data directory.
 const rewindTaintedReason = "pg_rewind modified the data directory and did not complete; the data directory is unusable and the node must be replaced"
-
-// autoConfFileName is excluded from the modification scan: the pooler edits it
-// itself while a rewind is in progress (temporary restore_command).
-const autoConfFileName = "postgresql.auto.conf"
 
 // firstModifiedSince walks the tree under root, following a symlink at any level
 // (pg_wal is commonly a symlink to a separate volume), and returns the path of
@@ -357,9 +354,11 @@ func (pm *MultipoolerManager) settleRewindAttempt(ctx context.Context) (tainted 
 		keepAttempt = true
 	} else if info, statErr := os.Stat(attempt.path); statErr != nil {
 		pm.logger.ErrorContext(ctx, "cannot read the rewind attempt marker; treating the data directory as modified", "error", statErr)
-	} else if path, scanErr := firstModifiedSince(postgresDataDir(), info.ModTime(), filepath.Join(postgresDataDir(), autoConfFileName)); scanErr != nil {
+	} else if path, scanErr := firstModifiedSince(postgresDataDir(), info.ModTime(), filepath.Join(postgresDataDir(), autoconf.FileName)); scanErr != nil {
 		pm.logger.ErrorContext(ctx, "cannot scan the data directory after pg_rewind; treating it as modified", "error", scanErr)
 	} else {
+		// postgresql.auto.conf is excluded from the scan: the pooler edits it itself
+		// while a rewind is in progress (temporary restore_command).
 		modified, evidence = path != "", path
 	}
 

@@ -1870,7 +1870,7 @@ func (pm *MultipoolerManager) startPostgres(ctx context.Context) error {
 		if err := pm.dropRestoreCommandFromAutoConf(ctx); err != nil {
 			return fmt.Errorf("MonitorPostgres: failed to clear restore_command before held start: %w", err)
 		}
-		if err := pm.dropAutoConfSettings(ctx, "primary_conninfo"); err != nil {
+		if err := pm.autoConf().Drop(ctx, "primary_conninfo"); err != nil {
 			pm.logger.ErrorContext(ctx, "MonitorPostgres: failed to clear primary_conninfo before held start", "error", err) //nolint:sloglint // message intentionally starts with an operation name or proper noun
 		}
 	}

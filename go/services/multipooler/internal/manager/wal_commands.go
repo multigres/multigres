@@ -30,6 +30,7 @@ import (
 	"github.com/multigres/multigres/go/common/backup"
 	"github.com/multigres/multigres/go/common/parser/ast"
 	pgctldpb "github.com/multigres/multigres/go/pb/pgctldservice"
+	"github.com/multigres/multigres/go/services/multipooler/internal/manager/autoconf"
 	backupengine "github.com/multigres/multigres/go/services/multipooler/internal/manager/backup"
 	"github.com/multigres/multigres/go/tools/fileutil"
 )
@@ -154,12 +155,12 @@ func (pm *MultipoolerManager) migrateStoppedWALCommands(ctx context.Context) err
 		}
 		return fileutil.AtomicReplaceFile(path, contents)
 	}
-	err := pm.editAutoConfWith(ctx, write, func(content string) (string, bool) {
+	err := pm.autoConf().EditWith(ctx, write, func(content string) (string, bool) {
 		lines := strings.Split(content, "\n")
 		changed := false
 		for _, s := range walSettings {
 			for i, line := range lines {
-				key, value := splitAutoConfSetting(line)
+				key, value := autoconf.SplitSetting(line)
 				if !strings.EqualFold(key, s.name) {
 					continue
 				}
@@ -227,7 +228,7 @@ func (pm *MultipoolerManager) walCommandReadiness(ctx context.Context) string {
 	if data == "" || dir == "" {
 		return ""
 	}
-	content, err := readWALInventory(filepath.Join(data, "postgresql.auto.conf"))
+	content, err := readWALInventory(filepath.Join(data, autoconf.FileName))
 	if errors.Is(err, os.ErrNotExist) {
 		return ""
 	}
@@ -236,7 +237,7 @@ func (pm *MultipoolerManager) walCommandReadiness(ctx context.Context) string {
 	}
 	var values [2]string
 	for line := range strings.SplitSeq(string(content), "\n") {
-		key, v := splitAutoConfSetting(line)
+		key, v := autoconf.SplitSetting(line)
 		for i, s := range walSettings {
 			if strings.EqualFold(key, s.name) {
 				values[i] = v
