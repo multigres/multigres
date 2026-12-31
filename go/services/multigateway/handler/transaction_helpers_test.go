@@ -42,6 +42,10 @@ type trackingMockExecutor struct {
 	errOnCallIndex     int // which call index triggers error (-1 = never)
 	errToReturn        error
 	callCount          int
+	// ctxErrAtCall is the state of the context each call arrived with.
+	ctxErrAtCall []error
+	// beforeCall, when set, runs at the start of each call with its index.
+	beforeCall func(idx int)
 }
 
 func runsWithoutBackend(stmt ast.Stmt) bool {
@@ -64,6 +68,10 @@ func (m *trackingMockExecutor) StreamExecute(
 	callback func(context.Context, *sqltypes.Result) error,
 ) (*ExecuteResult, error) {
 	m.executedStmts = append(m.executedStmts, astStmt)
+	m.ctxErrAtCall = append(m.ctxErrAtCall, ctx.Err())
+	if m.beforeCall != nil {
+		m.beforeCall(m.callCount)
+	}
 	if state != nil {
 		m.pendingBeginAtCall = append(m.pendingBeginAtCall, state.PendingBeginQuery)
 		if state.PendingBeginQuery != "" && !runsWithoutBackend(astStmt) && !ast.IsBeginStatement(astStmt) && !ast.IsCommitStatement(astStmt) && !ast.IsRollbackStatement(astStmt) {
@@ -292,6 +300,39 @@ func TestExecuteWithImplicitTransaction_ErrorInImplicitTx(t *testing.T) {
 	require.Contains(t, err.Error(), "query failed")
 	// BEGIN, SELECT 1, SELECT 2 (fails), auto-ROLLBACK
 	require.Equal(t, []string{"BEGIN", "OTHER", "OTHER", "ROLLBACK"}, stmtDescriptions(mock.executedStmts))
+}
+
+// A cancel request that arrives between two statements of an implicit batch
+// ends the batch's context: no request is on its way to a pooler for the cancel
+// to follow. The next statement is not sent, and the batch fails with the
+// cancellation. The ROLLBACK that ends the implicit transaction must still
+// reach the pooler, so it runs on a context of its own: sent on the ended one
+// it would go nowhere, and the backend would keep the transaction and its locks
+// until the pooler reaped it.
+func TestExecuteWithImplicitTransaction_CancelBetweenStatementsStillRollsBack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock := &trackingMockExecutor{
+		errOnCallIndex: 3, // BEGIN=0, UPDATE=1, UPDATE=2, SELECT=3
+		errToReturn:    context.Canceled,
+		beforeCall: func(idx int) {
+			if idx == 3 {
+				cancel() // the cancel request lands after the second UPDATE returned
+			}
+		},
+	}
+	h := newTestHandler(mock)
+	state := NewMultigatewayConnectionState()
+	conn := newImplicitTxTestConn()
+	const sql = "UPDATE t SET a = 1 WHERE id = 1; UPDATE t SET a = 1 WHERE id = 2; SELECT 1"
+
+	err := h.executeWithImplicitTransaction(ctx, conn, state, sql, parseStmts(t, sql),
+		func(context.Context, *sqltypes.Result) error { return nil })
+
+	require.ErrorIs(t, err, context.Canceled, "the client gets the cancellation")
+	require.Equal(t, []string{"BEGIN", "OTHER", "OTHER", "OTHER", "ROLLBACK"}, stmtDescriptions(mock.executedStmts))
+	require.NoError(t, mock.ctxErrAtCall[4], "the ROLLBACK must run on a context the cancel did not end")
+	require.Equal(t, protocol.TxnStatusIdle, conn.TxnStatus())
 }
 
 func TestExecuteWithImplicitTransaction_ErrorInExplicitTx(t *testing.T) {

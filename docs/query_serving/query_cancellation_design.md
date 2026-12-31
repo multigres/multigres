@@ -340,6 +340,18 @@ steps of a COPY) are sent as before, fail without the multipooler's
 answer, and the session drops the reservation, as it did before
 cancels were forwarded.
 
+One `ROLLBACK` is not the client's and does not run on the
+statement's context: the one the gateway sends itself to end an
+implicit transaction (a multi-statement simple query, or pipelined
+statements up to a `Sync`) after one of its statements failed. When
+the failure is a cancel between two of those statements, the
+context has ended, and a `ROLLBACK` sent with it would never reach
+the multipooler: the gateway would forget the backend with its
+transaction still open, and other sessions would wait on its locks
+until the multipooler reaped it. That `ROLLBACK` runs on a context
+that keeps the caller's identity and drops the cancellation, bounded
+at 5 seconds. The client still gets the cancel error.
+
 `DISCARD TEMP` on a reserved connection is cancelled like any other
 statement, but the multipooler closes the backend after any error on
 it, so the session's other state on that backend is lost with it.

@@ -105,9 +105,9 @@ func (h *MultigatewayHandler) commitImplicitPipelineTxn(ctx context.Context, con
 // state is reset regardless.
 func (h *MultigatewayHandler) rollbackImplicitPipelineTxn(ctx context.Context, conn *server.Conn, state *MultigatewayConnectionState) {
 	rollbackStmt := ast.NewRollbackStmt()
-	stmtCtx, cancel := h.statementTimeoutCtx(ctx, state, rollbackStmt)
+	rollbackCtx, cancel := implicitRollbackCtx(ctx)
 	defer cancel()
-	_, _ = h.executor.StreamExecute(stmtCtx, conn, state, rollbackStmt.SqlString(), rollbackStmt, silentResultCallback)
+	_, _ = h.executor.StreamExecute(rollbackCtx, conn, state, rollbackStmt.SqlString(), rollbackStmt, silentResultCallback)
 	conn.SetTxnStatus(protocol.TxnStatusIdle)
 	state.PendingBeginQuery = ""
 	state.ActiveTransactionBeginQuery = ""
