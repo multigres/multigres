@@ -41,15 +41,16 @@ import (
 // Schema Creation
 // ----------------------------------------------------------------------------
 
-// createSidecarSchema creates the multigres sidecar schema and all its tables.
+// createSidecarSchema creates the multigres schema of a shard at bootstrap.
 //
-// Every shard gets the shard-local tables (heartbeat, pgBackRest repos,
-// consensus rules, the migration coordinator's state, and the
-// ensureSidecarSchemas tables). The catalog shard
-// (see constants.IsCatalogShard) also gets the sharding catalog, created by
-// ensureSidecarSchemas's ensureCatalogSchema step rather than here, so a fresh
-// shard and one bootstrapped by an older binary go through the same upgrade
-// path.
+// It creates the schema itself and the tables that have no ensure of their
+// own: heartbeat, the pgBackRest repositories, the consensus rules and the
+// migration coordinator's state. Its last step, ensureShardSchema, finds no
+// recorded state and so runs the full ensure, which creates the rest
+// (backend_vpid, sidecar_state and, on the catalog shard, the sharding
+// catalog) and records this binary's format and schemaDefinitionHash. A fresh
+// shard and one bootstrapped by an older binary therefore go through the same
+// ensure.
 func (pm *MultipoolerManager) createSidecarSchema(ctx context.Context, policy *clustermetadatapb.DurabilityPolicy) error {
 	pm.logger.InfoContext(ctx, "creating multigres sidecar schema")
 
@@ -69,20 +70,20 @@ func (pm *MultipoolerManager) createSidecarSchema(ctx context.Context, policy *c
 	// shards bootstrapped before this table existed. Every shard gets it, not
 	// just the catalog shard: a migration can target any shard.
 	createFuncs = append(createFuncs, pm.createMigrationTable)
-	// ensureSidecarSchemas goes last, deliberately: it also runs alone
+	// ensureShardSchema goes last, deliberately: it also runs alone
 	// (without the rest of createSidecarSchema) each time a pooler becomes
 	// the serving primary of an already-bootstrapped shard, so nothing
 	// created here may ever depend on a table it creates. Keeping it last
 	// turns a violation of that into an ordering failure here - a step
 	// above it trying to depend on backend_vpid (or a future sidecar
-	// table added here) would fail since ensureSidecarSchemas hasn't run
+	// table added here) would fail since ensureShardSchema hasn't run
 	// yet - rather than a convention someone has to remember.
 	//
 	// It passes no rule: the rule only labels a catalog version publish, and
 	// bootstrap publishes none, since it creates catalog_state at the latest
 	// format.
 	createFuncs = append(createFuncs, func(ctx context.Context) error {
-		return pm.ensureSidecarSchemas(ctx, nil)
+		return pm.ensureShardSchema(ctx, nil)
 	})
 
 	for _, createFunc := range createFuncs {
@@ -101,79 +102,6 @@ func (pm *MultipoolerManager) isCatalogShard() bool {
 	return constants.IsCatalogShard(pm.record.ShardRef().GetTableGroup(), pm.record.ShardRef().GetShard())
 }
 
-// ensureSidecarSchemas idempotently (re-)creates the sidecar tables that a
-// shard bootstrapped by an older pooler version may be missing, because
-// createSidecarSchema only ever runs once, at genuine shard bootstrap. A shard
-// bootstrapped before a given table existed in the code never goes through that
-// path again, so it is never created — even after the pooler binary is upgraded
-// — unless something re-ensures it afterward.
-//
-// Called from two locations:
-//
-//   - createSidecarSchema, so a freshly bootstrapping primary already has every
-//     such table before the first backup.
-//
-//   - beforeServingPrimary, the StateManager hook that runs on every
-//     transition to serving primary (open, resume, promotion, the release of a
-//     serving hold), so a pooler never serves as the primary of a shard that
-//     lacks them. A failure keeps it from serving as the primary until a later
-//     transition succeeds.
-//
-// Every table created here must use CREATE TABLE IF NOT EXISTS (or equivalent):
-// unlike createSidecarSchema's other steps, this one is expected to run
-// repeatedly against an already-initialized schema. Because it gates serving,
-// it must also write nothing when everything is already in place: a write
-// assigns a transaction id, and under synchronous replication its commit
-// waits for a standby. Each step checks before it writes.
-//
-// rule is the consensus rule this pooler is the primary under (see
-// ensureCatalogSchema). It comes from the serving transition that calls this,
-// which has not yet made this pooler the primary in the StateManager.
-//
-// Currently this is the shared multigres.shard_ref type, backend_vpid, the
-// heartbeat table's newer columns and the probe role's read grant on it on every
-// shard, plus, on the catalog shard, the versioned sharding catalog
-// (ensureCatalogSchema, which converges it to its declaration and runs its
-// numbered migrations once) and the migrator's schema that depends on it
-// (ensureCatalogMigrationSchema), both skipped by ensureCatalogShard when
-// catalog_state records that this binary already applied them; add future
-// late-added sidecar tables here as they arise.
-func (pm *MultipoolerManager) ensureSidecarSchemas(ctx context.Context, rule *clustermetadatapb.RuleNumber) error {
-	// shard_ref goes first: ensuring it renames a legacy multigres.shard_key
-	// composite, which must happen before the catalog ensure creates its
-	// multigres.shard_key table on the catalog shard.
-	if err := pm.ensureShardRefType(ctx); err != nil {
-		return err
-	}
-
-	// backend_vpid maps live backend pids to gateway virtual pids.
-	if err := pm.createBackendVpidTable(ctx); err != nil {
-		return err
-	}
-
-	// The heartbeat table is created once at bootstrap, so a shard bootstrapped by an
-	// older release lacks the columns this release's heartbeat queries name. A failure
-	// stops the pooler serving as the primary: it could not write heartbeats.
-	if err := pm.upgradeHeartbeatTable(ctx); err != nil {
-		return err
-	}
-
-	// The probe role can be created after bootstrap, so grant on every
-	// ensure. The probe is optional, so a failure must not stop the steps
-	// below.
-	if err := pm.grantHeartbeatToProbe(ctx); err != nil {
-		pm.logger.WarnContext(ctx, "failed to grant heartbeat read access to the probe role", "error", err)
-	}
-
-	if pm.isCatalogShard() {
-		if err := pm.ensureCatalogShard(ctx, rule); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // beforeServingPrimary is the StateManager's hook for a transition to serving
 // primary (see StateManager.SetBeforeServingPrimary): it ensures the sidecar
 // schemas under the rule the pooler is about to serve as the primary under,
@@ -186,14 +114,14 @@ func (pm *MultipoolerManager) beforeServingPrimary(ctx context.Context, target s
 	if pm.IsUnmanaged() {
 		return nil
 	}
-	err := pm.ensureSidecarSchemas(ctx, target.Routing.Rule)
+	err := pm.ensureShardSchema(ctx, target.Routing.Rule)
 	pm.metrics.recordServingPrimaryEnsure(ctx, err)
 	return err
 }
 
 // ensureCatalogMigrationSchema runs the migration store's EnsureSchema on the
 // catalog shard, which adds the foreign key from multigres.migration into
-// multigres.connections and the stat_migration view. ensureCatalogShard runs
+// multigres.connections and the stat_migration view. ensureShardSchema runs
 // it after the catalog, at bootstrap, which puts both in the first backup the
 // bootstrapping pooler restores from, and on serving transitions whose
 // catalog definition hash differs.
@@ -341,7 +269,7 @@ GRANT SELECT ON TABLE multigres.backend_vpid TO PUBLIC`); err != nil {
 // No PUBLIC grant, so they stay readable only through the admin pool.
 //
 // The migrator's connections are not here: they live in multigres.connections,
-// a catalog table on the catalog shard (see ensureCatalogSchema). The migrator's
+// a catalog table on the catalog shard (see ensureSchemaTransaction). The migrator's
 // own schema ensure adds the foreign key from multigres.migration into it where it
 // exists (see migration.AddConnectionForeignKeySQL); this definition has none.
 // On the catalog shard, ensureCatalogMigrationSchema runs that ensure after the
@@ -350,7 +278,7 @@ func (pm *MultipoolerManager) createMigrationTable(ctx context.Context) error {
 	execCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
-	// migration_target is typed multigres.shard_ref. ensureSidecarSchemas
+	// migration_target is typed multigres.shard_ref. ensureShardSchema
 	// also ensures it, but runs after this step, so ensure it here too.
 	if err := pm.ensureShardRefType(execCtx); err != nil {
 		return err

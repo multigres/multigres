@@ -327,7 +327,7 @@ func TestHomeTableGroup_AgainstPostgres(t *testing.T) {
 	}
 	ensurer, _ := newTestManagerWithMock(t, constants.DefaultTableGroup, constants.DefaultShard)
 	ensurer.qsc = &sessionController{qs: qs}
-	require.NoError(t, ensurer.ensureSidecarSchemas(ctx, nil))
+	require.NoError(t, ensurer.ensureShardSchema(ctx, nil))
 
 	// v2 can be the home; sharded has two active shards and creating is not
 	// active, so neither can.

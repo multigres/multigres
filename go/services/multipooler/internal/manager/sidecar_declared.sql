@@ -1,8 +1,8 @@
 -- The per-shard sidecar: what every shard has in the multigres schema,
--- declared as plain DDL. It is the shard_ref type, the heartbeat table, the
--- pgBackRest repository table, the consensus rule tables, the migrator's
--- tables and backend_vpid. The catalog shard has more: shardDeclaration
--- (sidecar_declared.go) appends the sharding catalog
+-- declared as plain DDL. It is the sidecar_state table, the shard_ref type,
+-- the heartbeat table, the pgBackRest repository table, the consensus rule
+-- tables, the migrator's tables and backend_vpid. The catalog shard has more:
+-- shardDeclaration (sidecar_declared.go) appends the sharding catalog
 -- (pg_catalog_declared.sql) and what depends on it.
 --
 -- Nothing applies this file. Every object in it is created by the Go code
@@ -10,6 +10,10 @@
 -- a strict schemadiff.Diff between a shard that code set up and this file to
 -- be empty. A change to one of those statements is therefore also an edit of
 -- this file.
+--
+-- schemaDefinitionHash (shard_schema.go) covers this file, comments
+-- included. Any change to it changes the hash, so every shard runs one full
+-- ensure, on its next transition to serving primary.
 --
 -- What stays in Go, because schemadiff neither compares nor creates it:
 --
@@ -21,12 +25,26 @@
 --   - The rename of the legacy multigres.shard_key composite type to
 --     shard_ref (shardref.Ensure): a rename diffs as a drop and an add.
 --   - The rows the tables start with: the current_rule row
---     (CreateRuleTables) and the pgbackrest_repos row
---     (insertInitialPgBackRestRepo).
+--     (CreateRuleTables), the pgbackrest_repos row
+--     (insertInitialPgBackRestRepo) and the sidecar_state row
+--     (seedSidecarStateSQL).
 --
 -- Statements come in dependency order, so they run, in order, into an empty
 -- schema. Within a table, the order of the unnamed constraints fixes the
 -- names PostgreSQL gives them, which deployed shards already have: keep it.
+
+-- createSidecarStateSQL (shard_schema.go), which the full ensure runs where
+-- the table is missing. One row, for the shard's whole multigres schema:
+-- format_version, how many schemaMigrations the shard is past, and
+-- definition_hash, the schemaDefinitionHash of the binary that last completed
+-- a full ensure. The row is not declared: that ensure writes it. The catalog
+-- shard also records both in multigres.catalog_state, for the binaries that
+-- read no sidecar_state.
+CREATE TABLE multigres.sidecar_state (
+	singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+	format_version  integer NOT NULL,
+	definition_hash text
+);
 
 -- shardref.CreateTypeSQL. The target of a migration, as
 -- clustermetadata.ShardRef. The attribute order is the one deployed shards

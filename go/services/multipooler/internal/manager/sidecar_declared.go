@@ -51,13 +51,12 @@ var sidecarDeclaration string
 // (migration.ConnectionForeignKeySQL, migration.CreateStatMigrationViewSQL,
 // migration.GrantStatMigrationSQL).
 //
-// TODO: make this script the one thing every shard converges its multigres
-// schema to, in this order, in place of createSidecarSchema,
-// ensureSidecarSchemas and the catalog's own convergence of
+// TODO: converge every shard to this script inside ensureSchemaTransaction,
+// in place of the sidecar helpers ensureShardSchema runs before it, the
+// tables createSidecarSchema creates and the catalog's own convergence of
 // catalogDeclaration. The statements of (3) then move to the end of
 // pg_catalog_declared.sql: that file is no longer run alone, so
-// multigres.migration exists wherever it runs. The catalog's definition hash
-// must then cover sidecar_declared.sql too.
+// multigres.migration exists wherever it runs.
 func shardDeclaration(catalogShard bool) string {
 	if !catalogShard {
 		return sidecarDeclaration

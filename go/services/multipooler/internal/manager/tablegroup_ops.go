@@ -71,7 +71,7 @@ import (
 // already dropping).
 //
 // Only the catalog primary writes these tables, through the admin pool, which
-// is the same single-writer arrangement ensureCatalogSchema relies on. A
+// is the same single-writer arrangement ensureSchemaTransaction relies on. A
 // demoted primary cannot commit because its postgres is read-only, so no
 // further fencing is needed.
 

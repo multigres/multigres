@@ -18,7 +18,7 @@ import _ "embed"
 
 // catalogDeclaration is the catalog as plain DDL, one script of statements
 // in dependency order, which every full ensure converges the catalog to (see
-// pg_catalog_declared.sql and ensureCatalogSchema).
+// pg_catalog_declared.sql and ensureSchemaTransaction).
 //
 //go:embed pg_catalog_declared.sql
 var catalogDeclaration string

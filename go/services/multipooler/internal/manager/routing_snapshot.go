@@ -45,7 +45,7 @@ import (
 // the whole transaction serializes catalog writers, and taking it first in
 // every writer is the lock order: catalog_state, then the other catalog rows,
 // never the other way round. A writer must not begin its own transaction.
-// The one other catalog writer, ensureCatalogSchema, keeps the same lock
+// The one other catalog writer, ensureSchemaTransaction, keeps the same lock
 // order and advances the versions as its migrations declare.
 //
 // The catalog primary also publishes the versions on its health stream (see
@@ -119,7 +119,7 @@ const catalogVersionsQuery = "SELECT routing_version, plan_epoch FROM multigres.
 // catalogChange is what a catalogStore.write writer's change does to the catalog
 // versions. The transaction commits whichever it is; only an error from the
 // writer rolls it back. Values are ordered by strength, so the max of several
-// changes is the change they make together (see ensureCatalogSchema).
+// changes is the change they make together (see ensureSchemaTransaction).
 type catalogChange int
 
 const (
@@ -302,7 +302,7 @@ func (pm *MultipoolerManager) GetShardingCatalog(ctx context.Context, req *multi
 
 // catalogNeverCreated is the NOT_FOUND a catalog read or write answers when
 // the catalog was never created on this primary. A pooler serves as the
-// catalog primary only once its sidecar ensure has created the catalog (see
+// catalog primary only once its schema ensure has created the catalog (see
 // beforeServingPrimary), so this is a primary from before that, or one whose
 // catalog was dropped under it. Every fence lives in the catalog, written
 // under the catalog_state row lock, so none exists, and a pooler reading its

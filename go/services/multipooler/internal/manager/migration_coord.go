@@ -194,7 +194,7 @@ func (pm *MultipoolerManager) reportMigrationEnsure(ctx context.Context, failure
 // ensureMigrationSchema runs EnsureSchema at most once per primary tenure
 // (forgetMigrationState resets it on promotion). The schema is normally
 // created at shard bootstrap and replicated in, and on the catalog shard
-// ensureSidecarSchemas re-ensures it before the pooler serves as the primary
+// ensureShardSchema re-ensures it before the pooler serves as the primary
 // (see ensureCatalogMigrationSchema); this covers the other shards bootstrapped
 // before a table existed. Primary-only, since the caller has already passed
 // primary guardrails.
