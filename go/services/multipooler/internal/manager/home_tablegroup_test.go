@@ -83,7 +83,7 @@ func TestSetHomeTableGroup_MovingAdvancesPlanEpoch(t *testing.T) {
 		selectTableGroupNameSQL,
 		setHomeTableGroupSQL,
 		snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery,
-		snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL,
+		snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL, snapshotOperationsQuery,
 		advanceBothVersionsSQL,
 		"COMMIT",
 	}, env.queries)

@@ -28,7 +28,7 @@ func TestCreateMigrationRefusesAConnectionWithoutAPassword(t *testing.T) {
 	tc := newTestCoord(t)
 	tc.store.conns[defaultConnID].ConnInfo = infoOf("host=attacker.example.com port=5432 user=postgres dbname=app")
 	_, err := tc.c.CreateMigration(context.Background(), CreateParams{
-		ConnectionName: "src", TargetDatabase: "app", Tables: []string{"public.orders"},
+		SourceTableGroup: testSourceTableGroup, TargetDatabase: "app", Tables: []string{"*"},
 	})
 	require.ErrorIs(t, err, ErrInvalidConnection)
 	require.ErrorContains(t, err, "password is required")

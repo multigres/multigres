@@ -330,6 +330,14 @@ func TestNew_Rejects(t *testing.T) {
 		{"two active primary keys", func(t *testing.T, p *pb.Snapshot) {
 			p.ShardKeys[0].State = keyActive
 		}, `table "public"."orders" has two active primary shard keys, 30 and 31`},
+		{"operation without an id", func(t *testing.T, p *pb.Snapshot) {
+			p.Operations = append(p.Operations, &pb.Operation{Kind: "import"})
+		}, "an operation has no id"},
+		{"repeated operation id", func(t *testing.T, p *pb.Snapshot) {
+			p.Operations = append(p.Operations,
+				&pb.Operation{OperationId: testOperation, Kind: "import"},
+				&pb.Operation{OperationId: testOperation, Kind: "import"})
+		}, "operation id " + testOperation + " is repeated"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var p *pb.Snapshot
@@ -343,6 +351,24 @@ func TestNew_Rejects(t *testing.T) {
 			assert.Equal(t, mtrpcpb.Code_INVALID_ARGUMENT, mterrors.Code(err))
 		})
 	}
+}
+
+func TestSnapshot_Operations(t *testing.T) {
+	p := validSnapshot(t)
+	s, err := New(p)
+	require.NoError(t, err)
+	assert.Empty(t, s.Operations(), "a snapshot without imports")
+
+	p.Operations = []*pb.Operation{
+		{OperationId: "b0000000-0000-0000-0000-000000000000", Kind: "import"},
+		{OperationId: "a0000000-0000-0000-0000-000000000000", Kind: "import"},
+	}
+	s, err = New(p)
+	require.NoError(t, err)
+	require.Len(t, s.Operations(), 2)
+	assert.Equal(t, "a0000000-0000-0000-0000-000000000000", s.Operations()[0].ID(), "ordered by id")
+	assert.Equal(t, "b0000000-0000-0000-0000-000000000000", s.Operations()[1].ID())
+	assert.Equal(t, "import", s.Operations()[0].Kind())
 }
 
 func TestNew_DoesNotRetainTheProto(t *testing.T) {

@@ -47,9 +47,9 @@ func (env *tableGroupTestEnv) expectSnapshotRead(routingVersion, planEpoch int64
 
 // expectCatalogRows registers every entity read with a catalog holding the
 // default tablegroup, a sharded commerce tablegroup, a table with a primary
-// shard key, rows in states the snapshot does not know, and an import's
-// fences: one on the whole default tablegroup and one being raised on
-// commerce's 0-80.
+// shard key, rows in states the snapshot does not know, an import's fences:
+// one on the whole default tablegroup and one being raised on commerce's
+// 0-80, and the import itself.
 func (env *tableGroupTestEnv) expectCatalogRows() {
 	env.expect("FROM multigres.tablegroup ORDER BY", []string{"tablegroup_id", "name", "state"}, [][]any{
 		{int64(1), "default", "active"},
@@ -82,6 +82,9 @@ func (env *tableGroupTestEnv) expectCatalogRows() {
 	}, [][]any{
 		{int64(50), importOp, int64(1), nil, "FENCED", int64(7)},
 		{int64(51), importOp, int64(7), int64(2), "FENCING", int64(9)},
+	})
+	env.expect("^"+regexp.QuoteMeta(snapshotOperationsQuery)+"$", []string{"operation_id", "kind"}, [][]any{
+		{importOp, importOperationKind},
 	})
 }
 
@@ -146,6 +149,7 @@ func TestGetShardingCatalog_Full(t *testing.T) {
 			{FenceId: 50, OperationId: importOp, TablegroupId: 1, State: shardingcatalogpb.FenceState_FENCE_STATE_FENCED, Version: 7},
 			{FenceId: 51, OperationId: importOp, TablegroupId: 7, ShardId: proto.Int64(2), State: shardingcatalogpb.FenceState_FENCE_STATE_FENCING, Version: 9},
 		},
+		Operations: []*shardingcatalogpb.Operation{{OperationId: importOp, Kind: importOperationKind}},
 	}
 	assert.True(t, proto.Equal(want, resp.GetSnapshot()), "got %v", resp.GetSnapshot())
 
@@ -551,7 +555,7 @@ func TestWriteCatalog(t *testing.T) {
 			"SELECT routing_version, plan_epoch FROM multigres.catalog_state FOR UPDATE",
 			"INSERT INTO multigres.tablegroup_table VALUES (1)",
 			snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery,
-			snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL,
+			snapshotShardIndicesQuery, snapshotShardKeysQuery, snapshotShardKeyColumnsQuery, selectFencesSQL, snapshotOperationsQuery,
 			"UPDATE multigres.catalog_state SET routing_version = routing_version + 1 RETURNING routing_version, plan_epoch",
 			"COMMIT",
 		}, env.queries)
@@ -630,6 +634,7 @@ func TestWriteCatalog(t *testing.T) {
 			env.expect("FROM multigres."+table+" ORDER BY", nil, nil)
 		}
 		env.expect("^"+regexp.QuoteMeta(selectFencesSQL)+"$", nil, nil)
+		env.expect("^"+regexp.QuoteMeta(snapshotOperationsQuery)+"$", nil, nil)
 		env.expectCommit()
 
 		_, err := env.pm.catalog.write(t.Context(), func(ctx context.Context, tx executor.InternalTx, _ catalogVersions, _ int64) (catalogChange, error) {

@@ -83,6 +83,37 @@ tables belong to the tablegroup (see
 [Foreign tablegroup tables](#foreign-tablegroup-tables)). See
 [tablegroup-operations.md](tablegroup-operations.md).
 
+A foreign tablegroup is the source of an import:
+`CREATE MIGRATION name FROM group_name INTO default` copies the external
+database into the default tablegroup. See
+[the migration SQL interface](../migration/migrator_sql_interface.md#migrations).
+
+A migration imports the foreign tablegroup's tables, the ones
+`ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA` registered, so its `FOR` clause
+can only be `ALL TABLES`. A foreign tablegroup without tables is refused with
+`object_not_in_prerequisite_state` and a hint to add them. `CREATE MIGRATION`
+also resolves the tablegroup's recorded schemas again and compares the result
+with its tables. If the external database has tables the tablegroup lacks, or
+lacks tables the tablegroup has, the migration is refused with
+`object_not_in_prerequisite_state`, naming those tables, and a hint to run
+`DROP ALL TABLES` then `ADD TABLES IN SCHEMA` with the same schemas.
+
+The tables stay members of the foreign tablegroup until the import's cutover.
+`CREATE MIGRATION` moves none, and neither does cancelling the migration
+(`DROP MIGRATION ... FORCE`).
+
+From `CREATE MIGRATION` until `DROP MIGRATION`, the gateway refuses
+statements that change the database's schema, with
+`object_not_in_prerequisite_state`: the import's replication does not carry
+them. It also refuses statements that change roles, because a role must be the
+same on the default tablegroup, where the gateway authenticates clients, and on
+the source, and a role statement reaches only one of them. It still runs
+queries, data changes, temporary objects, `SET ROLE`, and the migration,
+connection and tablegroup statements. The checks are best effort. A gateway sees
+the import only once its catalog snapshot has caught up with `CREATE MIGRATION`,
+and it does not see a schema or role change made inside a function, a procedure
+or a `DO` block.
+
 A tablegroup name is a lowercase DNS label: letters, digits and hyphens,
 starting and ending with a letter or digit, at most 25 characters. The name is
 reused as a Kubernetes resource name, a pooler flag and a backup path, so it is

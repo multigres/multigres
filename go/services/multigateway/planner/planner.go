@@ -68,6 +68,12 @@ type Planner struct {
 	// injected after construction via SetMigrationBackend; when nil the DDL
 	// statements still plan but fail at execution with a clear error.
 	migration *engine.MigrationBackend
+
+	// catalog gives the sharding catalog snapshots that tell the planner a
+	// migration is importing into a database, during which a schema change
+	// is refused (see checkImportDDL). Set via SetShardingCatalog; nil (the
+	// default, and a single pooler's) refuses nothing.
+	catalog CatalogSource
 }
 
 // SetMigrationBackend wires the migration/connection DDL backend into the
@@ -246,6 +252,15 @@ func (p *Planner) Plan(
 	analysis, err := analyzeStatement(stmt, unsafeConnection, p.admitsFailoverSlots())
 	if err != nil {
 		return nil, err
+	}
+
+	// A schema change is refused while a migration imports into the database.
+	// No statement that changes the schema is cached (see isCacheable), so
+	// this runs every time one is executed.
+	if conn != nil {
+		if err := p.checkImportDDL(stmt, conn.Database()); err != nil {
+			return nil, err
+		}
 	}
 
 	// Handle wrapped EXECUTE forms (EXPLAIN EXECUTE / CREATE TABLE AS EXECUTE)

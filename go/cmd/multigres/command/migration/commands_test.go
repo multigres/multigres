@@ -84,7 +84,7 @@ func TestCommandConstruction(t *testing.T) {
 			name:  "create",
 			cmd:   AddCreateMigrationCommand(),
 			use:   "create-migration",
-			flags: []string{"admin-server", "connection", "target-database", "target-table-group", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
+			flags: []string{"admin-server", "from", "target-database", "target-table-group", "name", "tables", "copy-data", "skip-schema-copy", "quiesce-roles"},
 		},
 		{
 			name:     "set-direction",
@@ -325,13 +325,16 @@ func TestCommandSuccessPaths(t *testing.T) {
 			},
 		})
 		out, err := runEOut(AddCreateMigrationCommand(), "--admin-server", addr,
-			"--connection", "src", "--target-database", "db1", "--name", "nightly",
+			"--from", "v2", "--target-database", "db1", "--name", "nightly",
 			"--tables", "public.orders,public.items", "--quiesce-roles", "app,reporting",
 			"--copy-data=false")
 		require.NoError(t, err)
 		assert.Regexp(t, `"id": +"42"`, out)
 		require.NotNil(t, gotReq)
-		assert.Equal(t, "src", gotReq.GetMigration().GetConnectionName())
+		assert.Equal(t, "v2", gotReq.GetMigration().GetSourceTablegroup())
+		assert.Empty(t, gotReq.GetMigration().GetConnectionName())
+		assert.Empty(t, gotReq.GetMigration().GetTarget().GetTableGroup(), "the default target: the migrator reads an empty one as default")
+		assert.Empty(t, gotReq.GetMigration().GetTarget().GetShard(), "a migration takes its shard from its tablegroup")
 		assert.Equal(t, "db1", gotReq.GetMigration().GetTarget().GetDatabase())
 		assert.Equal(t, []string{"app", "reporting"}, gotReq.GetQuiesceRoles())
 		assert.Equal(t, []string{"public.orders", "public.items"}, gotReq.GetMigration().GetObjects().GetTable().GetQualifiedNames())

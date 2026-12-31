@@ -854,6 +854,63 @@ func (x *Fence) GetVersion() int64 {
 	return 0
 }
 
+// Operation is an unfinished operation that moves data into the database's
+// tablegroups and whose start and end change routing, so that both advance
+// routing_version: an import.
+type Operation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// operation_id is the operation's uuid.
+	OperationId string `protobuf:"bytes,1,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	// kind is the operation's kind: "import".
+	Kind          string `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Operation) Reset() {
+	*x = Operation{}
+	mi := &file_shardingcatalog_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Operation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Operation) ProtoMessage() {}
+
+func (x *Operation) ProtoReflect() protoreflect.Message {
+	mi := &file_shardingcatalog_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Operation.ProtoReflect.Descriptor instead.
+func (*Operation) Descriptor() ([]byte, []int) {
+	return file_shardingcatalog_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *Operation) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *Operation) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
 // Snapshot is the whole sharding catalog of one database, read in a single
 // transaction. Entities in every state are included; a reader decides which
 // ones it uses. References between entities are by id.
@@ -879,13 +936,17 @@ type Snapshot struct {
 	// exactly one active shard. The catalog itself stays on the default
 	// tablegroup whatever the home is.
 	HomeTablegroupId int64 `protobuf:"varint,10,opt,name=home_tablegroup_id,json=homeTablegroupId,proto3" json:"home_tablegroup_id,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// operations are the unfinished imports, ordered by operation_id. A gateway
+	// refuses schema changes while there is one: an import's replication does
+	// not carry them.
+	Operations    []*Operation `protobuf:"bytes,11,rep,name=operations,proto3" json:"operations,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Snapshot) Reset() {
 	*x = Snapshot{}
-	mi := &file_shardingcatalog_proto_msgTypes[6]
+	mi := &file_shardingcatalog_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -897,7 +958,7 @@ func (x *Snapshot) String() string {
 func (*Snapshot) ProtoMessage() {}
 
 func (x *Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_shardingcatalog_proto_msgTypes[6]
+	mi := &file_shardingcatalog_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -910,7 +971,7 @@ func (x *Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Snapshot.ProtoReflect.Descriptor instead.
 func (*Snapshot) Descriptor() ([]byte, []int) {
-	return file_shardingcatalog_proto_rawDescGZIP(), []int{6}
+	return file_shardingcatalog_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Snapshot) GetRoutingVersion() int64 {
@@ -976,6 +1037,13 @@ func (x *Snapshot) GetHomeTablegroupId() int64 {
 	return 0
 }
 
+func (x *Snapshot) GetOperations() []*Operation {
+	if x != nil {
+		return x.Operations
+	}
+	return nil
+}
+
 var File_shardingcatalog_proto protoreflect.FileDescriptor
 
 const file_shardingcatalog_proto_rawDesc = "" +
@@ -1022,7 +1090,10 @@ const file_shardingcatalog_proto_rawDesc = "" +
 	"\bshard_id\x18\x04 \x01(\x03H\x00R\ashardId\x88\x01\x01\x121\n" +
 	"\x05state\x18\x05 \x01(\x0e2\x1b.shardingcatalog.FenceStateR\x05state\x12\x18\n" +
 	"\aversion\x18\x06 \x01(\x03R\aversionB\v\n" +
-	"\t_shard_id\"\xe0\x03\n" +
+	"\t_shard_id\"B\n" +
+	"\tOperation\x12!\n" +
+	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\"\x9c\x04\n" +
 	"\bSnapshot\x12'\n" +
 	"\x0frouting_version\x18\x01 \x01(\x03R\x0eroutingVersion\x12\x1d\n" +
 	"\n" +
@@ -1035,7 +1106,10 @@ const file_shardingcatalog_proto_rawDesc = "" +
 	"shard_keys\x18\a \x03(\v2\x19.shardingcatalog.ShardKeyR\tshardKeys\x12.\n" +
 	"\x06fences\x18\t \x03(\v2\x16.shardingcatalog.FenceR\x06fences\x12,\n" +
 	"\x12home_tablegroup_id\x18\n" +
-	" \x01(\x03R\x10homeTablegroupIdJ\x04\b\b\x10\tR\rrouting_rules*\x92\x01\n" +
+	" \x01(\x03R\x10homeTablegroupId\x12:\n" +
+	"\n" +
+	"operations\x18\v \x03(\v2\x1a.shardingcatalog.OperationR\n" +
+	"operationsJ\x04\b\b\x10\tR\rrouting_rules*\x92\x01\n" +
 	"\x0fTableGroupState\x12!\n" +
 	"\x1dTABLE_GROUP_STATE_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aTABLE_GROUP_STATE_CREATING\x10\x01\x12\x1c\n" +
@@ -1080,7 +1154,7 @@ func file_shardingcatalog_proto_rawDescGZIP() []byte {
 }
 
 var file_shardingcatalog_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_shardingcatalog_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_shardingcatalog_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_shardingcatalog_proto_goTypes = []any{
 	(TableGroupState)(0),             // 0: shardingcatalog.TableGroupState
 	(ShardState)(0),                  // 1: shardingcatalog.ShardState
@@ -1094,12 +1168,13 @@ var file_shardingcatalog_proto_goTypes = []any{
 	(*ShardIndex)(nil),               // 9: shardingcatalog.ShardIndex
 	(*ShardKey)(nil),                 // 10: shardingcatalog.ShardKey
 	(*Fence)(nil),                    // 11: shardingcatalog.Fence
-	(*Snapshot)(nil),                 // 12: shardingcatalog.Snapshot
-	(*clustermetadata.KeyRange)(nil), // 13: clustermetadata.KeyRange
+	(*Operation)(nil),                // 12: shardingcatalog.Operation
+	(*Snapshot)(nil),                 // 13: shardingcatalog.Snapshot
+	(*clustermetadata.KeyRange)(nil), // 14: clustermetadata.KeyRange
 }
 var file_shardingcatalog_proto_depIdxs = []int32{
 	0,  // 0: shardingcatalog.TableGroup.state:type_name -> shardingcatalog.TableGroupState
-	13, // 1: shardingcatalog.Shard.key_range:type_name -> clustermetadata.KeyRange
+	14, // 1: shardingcatalog.Shard.key_range:type_name -> clustermetadata.KeyRange
 	1,  // 2: shardingcatalog.Shard.state:type_name -> shardingcatalog.ShardState
 	2,  // 3: shardingcatalog.ShardIndex.state:type_name -> shardingcatalog.ShardIndexState
 	3,  // 4: shardingcatalog.ShardKey.role:type_name -> shardingcatalog.ShardKeyRole
@@ -1111,11 +1186,12 @@ var file_shardingcatalog_proto_depIdxs = []int32{
 	9,  // 10: shardingcatalog.Snapshot.shard_indices:type_name -> shardingcatalog.ShardIndex
 	10, // 11: shardingcatalog.Snapshot.shard_keys:type_name -> shardingcatalog.ShardKey
 	11, // 12: shardingcatalog.Snapshot.fences:type_name -> shardingcatalog.Fence
-	13, // [13:13] is the sub-list for method output_type
-	13, // [13:13] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	12, // 13: shardingcatalog.Snapshot.operations:type_name -> shardingcatalog.Operation
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_shardingcatalog_proto_init() }
@@ -1130,7 +1206,7 @@ func file_shardingcatalog_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_shardingcatalog_proto_rawDesc), len(file_shardingcatalog_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   7,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

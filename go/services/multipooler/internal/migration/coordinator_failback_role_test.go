@@ -392,7 +392,7 @@ func TestCreateMigration_WarnsAboutTablesExportWillRefuse(t *testing.T) {
 			tc.src.failbackOwnerErr = &failbackTablesRefusedError{msg: "cannot apply to tables that force row-level security: public.orders"}
 
 			_, err := tc.c.CreateMigration(context.Background(), CreateParams{
-				ConnectionName: "src", TargetDatabase: "app", Tables: []string{"public.orders"},
+				SourceTableGroup: testSourceTableGroup, TargetDatabase: "app", Tables: []string{"*"},
 			})
 
 			require.NoError(t, err, "a warning, not a refusal")

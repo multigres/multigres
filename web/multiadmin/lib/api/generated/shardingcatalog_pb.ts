@@ -654,6 +654,57 @@ export class Fence extends Message<Fence> {
 }
 
 /**
+ * Operation is an unfinished operation that moves data into the database's
+ * tablegroups and whose start and end change routing, so that both advance
+ * routing_version: an import.
+ *
+ * @generated from message shardingcatalog.Operation
+ */
+export class Operation extends Message<Operation> {
+  /**
+   * operation_id is the operation's uuid.
+   *
+   * @generated from field: string operation_id = 1;
+   */
+  operationId = "";
+
+  /**
+   * kind is the operation's kind: "import".
+   *
+   * @generated from field: string kind = 2;
+   */
+  kind = "";
+
+  constructor(data?: PartialMessage<Operation>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "shardingcatalog.Operation";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "operation_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "kind", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Operation {
+    return new Operation().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): Operation {
+    return new Operation().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): Operation {
+    return new Operation().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: Operation | PlainMessage<Operation> | undefined, b: Operation | PlainMessage<Operation> | undefined): boolean {
+    return proto3.util.equals(Operation, a, b);
+  }
+}
+
+/**
  * Snapshot is the whole sharding catalog of one database, read in a single
  * transaction. Entities in every state are included; a reader decides which
  * ones it uses. References between entities are by id.
@@ -720,6 +771,15 @@ export class Snapshot extends Message<Snapshot> {
    */
   homeTablegroupId = protoInt64.zero;
 
+  /**
+   * operations are the unfinished imports, ordered by operation_id. A gateway
+   * refuses schema changes while there is one: an import's replication does
+   * not carry them.
+   *
+   * @generated from field: repeated shardingcatalog.Operation operations = 11;
+   */
+  operations: Operation[] = [];
+
   constructor(data?: PartialMessage<Snapshot>) {
     super();
     proto3.util.initPartial(data, this);
@@ -737,6 +797,7 @@ export class Snapshot extends Message<Snapshot> {
     { no: 7, name: "shard_keys", kind: "message", T: ShardKey, repeated: true },
     { no: 9, name: "fences", kind: "message", T: Fence, repeated: true },
     { no: 10, name: "home_tablegroup_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 11, name: "operations", kind: "message", T: Operation, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Snapshot {

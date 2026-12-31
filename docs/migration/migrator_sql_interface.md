@@ -75,12 +75,14 @@ SHOW CONNECTIONS;
 
 ## Migrations
 
-The table-selection clause takes inspiration from `CREATE PUBLICATION` and the `CONNECTION` reference from `CREATE FOREIGN TABLE`, but the grammar is defined independently here.
+A migration moves tables `FROM` one tablegroup `INTO` another, or reshards a tablegroup `INTO` new shards of its own. An external database is a foreign tablegroup (`CREATE FOREIGN TABLEGROUP name CONNECTION connection`, see [the tablegroup DDL](../sharding/ddl.md)), so a migration names tablegroups, never a connection: importing an external database is a migration `FROM` its foreign tablegroup. The table-selection clause takes inspiration from `CREATE PUBLICATION`, but the grammar is defined independently here.
 
 ```text
 CREATE MIGRATION [ IF NOT EXISTS ] migration_name
-    CONNECTION connection_name
-    { FOR ALL TABLES | FOR migration_object [, ... ] }
+    FROM source_tablegroup [ SHARDS ( 'range' [, ... ] ) ]
+    INTO { target_tablegroup [ SHARDS ( 'range' [, ... ] ) ]
+         | SHARDS ( 'range' [, ... ] ) }
+    [ FOR { ALL TABLES | migration_object [, ... ] } ]
     [ WITH ( migration_option [ = value ] [, ... ] ) ]
 
 ALTER MIGRATION [ IF EXISTS ] migration_name action
@@ -118,7 +120,9 @@ field OP constant
 - `size`/`constant` is an integer or a string: a bare integer is exact bytes, a string is parsed the same way, optionally carrying a byte unit.
   - Both binary `KiB`/`MiB`/`GiB`/ `TiB` and decimal `KB`/`MB`/`GB`/`TB`/`B` units are supported
 - `option` can be `wait_timeout [ = string ]`
-- `migration_name` and `connection_name` are Postgres identifiers.
+- `migration_name`, `source_tablegroup` and `target_tablegroup` are Postgres identifiers; `default` names the default tablegroup.
+- `INTO SHARDS (…)` reshards the source tablegroup in place; `SHARDS (…)` after a tablegroup limits the migration to those of its shards.
+- `FOR` defaults to `ALL TABLES`.
 - `table_name` is a table name optionally schema-qualified (`[ schema_name . ] table_name`)
 - `ONLY` restricts it to just that table (no inheritance children) and a trailing `*` includes descendants (the default)
 - `column_name` is a column of that table
@@ -131,7 +135,14 @@ field OP constant
 - A `FOR TABLE` entry may carry a projected column list and a row filter.
 - A `FOR TABLES IN SCHEMA` entry may not carry a projected column list nor a row filter.
 - An unqualified `table_name` resolves through the source `search_path`; qualify it (e.g. `FOR TABLE sales.orders, public.customers`) to select across schemas.
-- There is no explicit target clause — the migration lands in the database/cluster the client is connected to through the gateway.
+- **What runs today.** The grammar takes every form above; the gateway runs one of them, a foreign tablegroup's tables imported into the default tablegroup, `CREATE MIGRATION name FROM source INTO default [ FOR ALL TABLES ] [ WITH (…) ]`, and refuses every other form with a typed `feature_not_supported` error (SQLSTATE `0A000`): a target other than `default`, `INTO SHARDS`, any `SHARDS` list, and a `FOR` list other than `ALL TABLES`. The source must be an active foreign tablegroup: a tablegroup that does not exist is `undefined_object` (`42704`), a managed one is `feature_not_supported`, and a foreign one that is not active yet (its pooler does not serve) is `object_not_in_prerequisite_state` (`55000`).
+- **Traffic during an import.** An import creates, with the migration and in one catalog transaction, its catalog operation (kind `import`). It does not change where the gateway sends traffic: every statement goes to the default tablegroup, whose poolers serve no client traffic while a migration exists that is not `EXPORTING`. Serving the source through the gateway while the import runs is still to come, so applications stay on the source until then. The import is refused while another unfinished operation acts on the source or on the default tablegroup.
+- **The tables are the source's members.** A migration from a foreign tablegroup takes the tables `ALTER FOREIGN TABLEGROUP … ADD TABLES IN SCHEMA` registered: `FOR ALL TABLES` means them. A foreign tablegroup without tables is refused with `object_not_in_prerequisite_state` (`55000`) and a hint to add them. `CREATE MIGRATION` resolves the tablegroup's recorded schemas again and compares the result with its tables. If the external database has tables the tablegroup lacks, or lacks tables the tablegroup has, the migration is refused with `object_not_in_prerequisite_state`, naming the tables, and a hint to run `DROP ALL TABLES` then `ADD TABLES IN SCHEMA` with the same schemas. A second `CREATE MIGRATION` while one exists is refused because a migration already exists.
+- **The tables stay in the source until the cutover.** `CREATE MIGRATION` moves no table: the tables stay members of the source in `multigres.tablegroup_table` until the import's cutover. They are the one list the migration stores, copies and publishes. The catalog transaction checks that the source's members are still that list, and refuses the migration with `object_not_in_prerequisite_state` and a hint to run `CREATE MIGRATION` again if they changed. While the import exists, `ALTER FOREIGN TABLEGROUP` on the source is refused, because the import's operation uses it. `DROP MIGRATION … FORCE` moves no table either.
+- **No schema changes during an import.** From `CREATE MIGRATION` until `DROP MIGRATION`, the gateway refuses statements that change the database's schema with `object_not_in_prerequisite_state` (`55000`): the import's replication does not carry them. The migration and connection statements still run (see [the tablegroup DDL](../sharding/ddl.md)).
+- **No role changes during an import.** In the same window, the gateway also refuses statements that create, change, rename or drop a role, or change its memberships or settings, with `object_not_in_prerequisite_state` (`55000`). A role must be the same on the default tablegroup, where the gateway authenticates clients, and on the source, where the source's pooler connects as each client's role. A role statement would reach only one of them. `SET ROLE` still runs. A change made on the source directly is not caught.
+- **Deprecated: `CREATE MIGRATION … CONNECTION`.** `CREATE MIGRATION [ IF NOT EXISTS ] name CONNECTION connection_name FOR { ALL TABLES | migration_object [, …] } [ WITH (…) ]` still creates a migration from a connection into the gateway's target, with the tables its `FOR` list names, resolved as before. It has no catalog operation, and it returns a `NOTICE` (`deprecated_feature`, `01P01`) pointing at `CREATE FOREIGN TABLEGROUP`, `ALTER FOREIGN TABLEGROUP … ADD TABLES IN SCHEMA` and `CREATE MIGRATION … FROM … INTO …`.
+- **Not yet: switching and completing an import.** Switching an import to its target is still to come. Until then `ALTER MIGRATION … PHASE EXPORT` on an import is refused with `feature_not_supported`, and `DROP MIGRATION` without `FORCE` with `object_not_in_prerequisite_state`. `PHASE IMPORT` (the copy) runs, and `DROP MIGRATION … FORCE` cancels the import: the migration and its operation (which ends `failed`) go together.
 - The lifecycle operations are `ALTER MIGRATION` subcommands, not standalone verbs.
 - `ALTER MIGRATION … PHASE { IMPORT | EXPORT }` sets the replication direction.
   - The first call on a `CREATED` migration (`PHASE IMPORT`) runs the full pipeline and sets the phase to `IMPORTING`
@@ -147,25 +158,22 @@ field OP constant
 ### Examples
 
 ```sql
--- an explicit set of tables
-CREATE MIGRATION orders_move CONNECTION onprem FOR TABLE orders, customers;
+-- wrap the external database as a foreign tablegroup
+CREATE CONNECTION v2 OPTIONS (host 'v2.example.com', dbname 'app', user 'migrator', password '...', sslmode 'verify-full');
+CREATE FOREIGN TABLEGROUP v2 CONNECTION v2;
 
--- a column list plus a row filter on one table (parses; not yet wired, see "Backing in the migrator RPCs")
-CREATE MIGRATION tenant42 CONNECTION onprem
-    FOR TABLE orders (id, total, tenant_id) WHERE (tenant_id = 42), customers
-    WITH (copy_data = true, sequence_margin = 1000);
+-- import all of it into the default tablegroup
+CREATE MIGRATION v2_in FROM v2 INTO default;
 
--- every table in a schema
-CREATE MIGRATION app_public CONNECTION onprem FOR TABLES IN SCHEMA public;
+ALTER MIGRATION v2_in PHASE IMPORT; -- first call: runs the full pipeline, lands IMPORTING
+SELECT * FROM multigres.stat_migration WHERE migration_name = 'v2_in';
+DROP MIGRATION v2_in FORCE;          -- cancel the import
 
--- the whole source database
-CREATE MIGRATION full_copy CONNECTION onprem FOR ALL TABLES;
-
-ALTER MIGRATION orders_move PHASE IMPORT; -- first call: runs the full pipeline, lands IMPORTING
-ALTER MIGRATION orders_move PHASE EXPORT WHEN (lag_bytes < '1 MiB') WITH (wait_timeout = '30s'); -- go-live cutover, gated on replication readiness
-ALTER MIGRATION orders_move PHASE IMPORT; -- roll back (stop serving → flip)
-SELECT * FROM multigres.stat_migration WHERE migration_name = 'orders_move';
-DROP MIGRATION IF EXISTS orders_move WITH (wait_timeout = '60s');
+-- parsed, refused with feature_not_supported for now
+CREATE MIGRATION tpcc_out FROM default INTO tpcc FOR TABLES IN SCHEMA tpcc;
+CREATE MIGRATION tpcc_split FROM tpcc INTO SHARDS ('0-80', '80-inf');
+CREATE MIGRATION tenant42 FROM v2 INTO default
+    FOR TABLE orders (id, total, tenant_id) WHERE (tenant_id = 42), customers;
 ```
 
 ### Partitioned and inherited tables
@@ -197,7 +205,7 @@ As mentioned above, this form is bypassing the serving gate the same way `CREATE
 | ---------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | migration_id     | bigint           | Generated internal id (a UnixNano timestamp captured at creation); the stable key, independent of migration_name                                                    |
 | migration_name   | text             | Optional human-friendly name, unique per target database; empty if none was given at create time                                                                    |
-| connection_name  | name             | Name of the connection the migration reads its source from (see `SHOW CONNECTION`)                                                                                  |
+| connection_name  | name             | Name of the connection the migration reads its source from: the one that serves its source tablegroup (see `SHOW CONNECTION`)                                       |
 | migration_target | shard_ref        | The destination shard: `(database, table_group, shard)`, typed `multigres.shard_ref`, matching `Migration.target` (`clustermetadata.ShardRef`)                      |
 | migration_phase  | text             | Lifecycle phase (CREATED, VALIDATING, SCHEMA_COPY, CREATE_PUBLICATION, COPYING, IMPORTING, EXPORTING, SWITCHING_TO_EXPORT, SWITCHING_TO_IMPORT, COMPLETING, FAILED) |
 | active_direction | text             | Which side is currently the publisher (IMPORT / EXPORT), read from the migration's stored direction                                                                 |

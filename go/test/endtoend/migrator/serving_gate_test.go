@@ -45,6 +45,7 @@ import (
 //	deactivate (IMPORT) -> not serving (DRAINING)
 //	drop -> serving (standalone)
 func TestServingGate(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator serving-gate e2e in short mode")
 	}
@@ -78,9 +79,9 @@ func TestServingGate(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)

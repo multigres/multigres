@@ -33,6 +33,7 @@ import (
 	"github.com/multigres/multigres/go/common/sqltypes"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
+	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor/mock"
 	"github.com/multigres/multigres/go/services/multipooler/internal/migration"
 )
@@ -58,12 +59,28 @@ func (f *fakeCoordinatorProvider) MigrationCoordinatorIfPrimary(context.Context)
 func newTestService(t *testing.T) (*migrationService, *mock.QueryService) {
 	t.Helper()
 	qs := mock.NewQueryService()
-	coord := migration.NewCoordinator(qs, slog.New(slog.DiscardHandler),
+	coord := migration.NewCoordinator(qs, slog.New(slog.DiscardHandler), fakeImportCatalog{},
 		func(context.Context, string) ([]string, error) { return []string{constants.DefaultShard}, nil },
 		func(string) (string, error) { return "host=target dbname=app", nil },
 		func(context.Context) error { return nil },
 		func(context.Context) error { return nil })
 	return &migrationService{manager: &fakeCoordinatorProvider{coord: coord}}, qs
+}
+
+// fakeImportCatalog resolves every source tablegroup to the connection "src"
+// and the table public.orders, and runs the caller's writes without a catalog.
+type fakeImportCatalog struct{}
+
+func (fakeImportCatalog) ResolveImportSource(context.Context, string) (migration.ImportSource, error) {
+	return migration.ImportSource{ConnectionName: "src", Tables: []string{"public.orders"}}, nil
+}
+
+func (fakeImportCatalog) CreateImport(ctx context.Context, _, _ string, _, _ int64, _ []string, write func(context.Context, executor.InternalTx) error) error {
+	return write(ctx, nil)
+}
+
+func (fakeImportCatalog) CancelImport(ctx context.Context, _, _ string, write func(context.Context, executor.InternalTx) error) error {
+	return write(ctx, nil)
 }
 
 // migrationRow builds one row in selectMigrationSQL's column order (see
@@ -95,6 +112,9 @@ func migrationRow(id int64, name string) *sqltypes.Row {
 		sqltypes.Value("2026-01-01T00:00:00Z"),    // created_at
 		nil,                                       // streaming_since
 		sqltypes.Value(""),                        // owner_role
+		sqltypes.Value(""),                        // operation_id
+		sqltypes.Value(""),                        // source_tablegroup
+		sqltypes.Value(""),                        // source_shard
 		sqltypes.Value(`["public.orders"]`),       // tables
 		nil,                                       // copy_recovery (NULL)
 	}}
@@ -355,14 +375,16 @@ func TestMigrationService_MissingConnectionsTable(t *testing.T) {
 		MessageType: 'E', Severity: "ERROR", Code: mterrors.PgSSUndefinedTable,
 		Message: `relation "multigres.connections" does not exist`,
 	})
+	// CreateMigration first checks that no migration exists.
+	qs.AddQueryPattern(selectMigrationPattern, mock.MakeQueryResult(nil, nil))
 	ctx := context.Background()
 
 	cases := map[string]func() error{
 		"CreateMigration": func() error {
 			_, err := svc.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{Migration: &migratorpb.MigrationRecord{
-				ConnectionName: "src",
-				Target:         &clustermetadatapb.ShardRef{Database: "app"},
-				Objects:        &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_Table{Table: &migratorpb.TableSpec{QualifiedNames: []string{"public.orders"}}}},
+				SourceTablegroup: "v2",
+				Target:           &clustermetadatapb.ShardRef{Database: "app", TableGroup: "default", Shard: "0-inf"},
+				Objects:          &migratorpb.SelectionObject{Object: &migratorpb.SelectionObject_All{All: true}},
 			}})
 			return err
 		},

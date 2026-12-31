@@ -38,7 +38,7 @@ func TestMigrationStatementsStringers(t *testing.T) {
 	assert.Contains(t, sc.String(), "ShowConnectionsStmt(src)")
 	assert.Equal(t, "SHOW", sc.StatementType())
 
-	cm := NewCreateMigrationStmt("m", "src", &MigrationTables{ForAllTables: true}, nil, false)
+	cm := NewCreateMigrationStmt("m", &MigrationEndpoint{TableGroup: "v2"}, &MigrationEndpoint{TableGroup: "default"}, &MigrationTables{ForAllTables: true}, nil, false)
 	assert.Contains(t, cm.String(), "CreateMigrationStmt(m)")
 	assert.Equal(t, "CREATE", cm.StatementType())
 
@@ -57,8 +57,9 @@ func TestMigrationStatementsStringers(t *testing.T) {
 // these constructors are exported, so a nil argument must not panic.
 func TestMigrationStatementConstructorsNilSafe(t *testing.T) {
 	assert.NotPanics(t, func() {
-		cm := NewCreateMigrationStmt("m", "src", nil, nil, false)
+		cm := NewCreateMigrationStmt("m", nil, nil, nil, nil, false)
 		assert.Equal(t, "m", cm.Name)
+		assert.True(t, cm.ForAllTables, "an omitted FOR is FOR ALL TABLES")
 	})
 	assert.NotPanics(t, func() {
 		am := NewAlterMigrationStmt("m", false, nil)
@@ -77,8 +78,12 @@ func TestMigrationStatementConstructorsNilSafe(t *testing.T) {
 // still re-parse, never silently drop the mandatory FOR clause or emit the
 // ungrammatical WITH ().
 func TestCreateMigrationStmtSqlStringDirectConstruction(t *testing.T) {
-	cm := NewCreateMigrationStmt("m", "src", &MigrationTables{}, nil, false)
+	cm := NewCreateMigrationStmt("m", &MigrationEndpoint{TableGroup: "v2"}, &MigrationEndpoint{TableGroup: "default"}, &MigrationTables{}, nil, false)
 	assert.Contains(t, cm.SqlString(), " FOR ALL TABLES")
+
+	// INTO with neither a tablegroup nor shards still renders INTO SHARDS.
+	cm = NewCreateMigrationStmt("m", &MigrationEndpoint{TableGroup: "v2"}, nil, nil, nil, false)
+	assert.Contains(t, cm.SqlString(), " INTO SHARDS () FOR ALL TABLES")
 
 	cm.Options = NewNodeList()
 	assert.NotContains(t, cm.SqlString(), "WITH ()")
@@ -89,7 +94,7 @@ func TestCreateMigrationStmtSqlStringDirectConstruction(t *testing.T) {
 // swept in.
 func TestIsMigrationDDL(t *testing.T) {
 	migrationDDL := []Stmt{
-		NewCreateMigrationStmt("m", "c", &MigrationTables{}, nil, false),
+		NewCreateMigrationStmt("m", &MigrationEndpoint{TableGroup: "v2"}, &MigrationEndpoint{TableGroup: "default"}, &MigrationTables{}, nil, false),
 		NewAlterMigrationStmt("m", false, &MigrationActionSpec{}),
 		NewDropMigrationStmt(NewNodeList(NewString("m")), false, &MigrationDropBehavior{}),
 		NewCreateConnectionStmt("src", nil, false),

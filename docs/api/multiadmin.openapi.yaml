@@ -3381,9 +3381,15 @@ components:
           description: |-
             connection_name is the name of the stored Connection this migration reads
              its source DSN from, live, for as long as the migration exists (see
-             Connection) — required, every migration has one. This is a standing
-             reference, not a one-time copy: altering the named connection takes
-             effect on the migration's very next action, not just at create time.
+             Connection). This is a standing reference, not a one-time copy: altering
+             the named connection takes effect on the migration's very next action,
+             not just at create time. For a migration from source_tablegroup, it is
+             the connection that serves the tablegroup, resolved when the migration is
+             created, and a CreateMigrationRequest leaves it empty. A
+             CreateMigrationRequest that sets it instead of source_tablegroup creates
+             a migration from the connection: the deprecated CREATE MIGRATION ...
+             CONNECTION form, which takes the tables objects names and has no catalog
+             operation.
           title: connection_name
           type: string
         id:
@@ -3400,12 +3406,29 @@ components:
         objects:
           $ref: '#/components/schemas/migrator.SelectionObject'
           title: objects
+        operationId:
+          description: |-
+            operation_id is the catalog operation of the import (a UUID). It is
+             created with the migration, and cancelled when the migration is dropped
+             before it switches. Output only.
+          title: operation_id
+          type: string
         sequenceMargin:
           description: |-
             sequence_margin is added past each sequence's max at a direction switch.
              Set at create time; not currently changeable afterward.
           pattern: ^-?[0-9]+$
           title: sequence_margin
+          type: string
+        sourceTablegroup:
+          description: |-
+            source_tablegroup is the foreign tablegroup the migration imports from
+             (created with CREATE FOREIGN TABLEGROUP ... CONNECTION). A
+             CreateMigrationRequest sets it or connection_name, not both. It must be an
+             active foreign tablegroup that has tables (ALTER FOREIGN TABLEGROUP ...
+             ADD TABLES IN SCHEMA), objects must select all tables, which are the
+             tablegroup's, and the target must be the default tablegroup.
+          title: source_tablegroup
           type: string
         target:
           $ref: '#/components/schemas/clustermetadata.ShardRef'
@@ -4707,6 +4730,23 @@ components:
         - FENCE_STATE_FENCED
       title: FenceState
       type: string
+    shardingcatalog.Operation:
+      additionalProperties: false
+      description: |-
+        Operation is an unfinished operation that moves data into the database's
+         tablegroups and whose start and end change routing, so that both advance
+         routing_version: an import.
+      properties:
+        kind:
+          description: 'kind is the operation''s kind: "import".'
+          title: kind
+          type: string
+        operationId:
+          description: operation_id is the operation's uuid.
+          title: operation_id
+          type: string
+      title: Operation
+      type: object
     shardingcatalog.Shard:
       additionalProperties: false
       description: Shard is one key range of a tablegroup.
@@ -4856,6 +4896,15 @@ components:
           pattern: ^-?[0-9]+$
           title: home_tablegroup_id
           type: string
+        operations:
+          description: |-
+            operations are the unfinished imports, ordered by operation_id. A gateway
+             refuses schema changes while there is one: an import's replication does
+             not carry them.
+          items:
+            $ref: '#/components/schemas/shardingcatalog.Operation'
+          title: operations
+          type: array
         planEpoch:
           description: |-
             plan_epoch advances with every catalog change that can change how an

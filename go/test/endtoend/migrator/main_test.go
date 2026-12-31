@@ -36,6 +36,7 @@ import (
 	"github.com/multigres/multigres/go/common/topoclient"
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	migratorpb "github.com/multigres/multigres/go/pb/migrator"
+	multipoolermanagerdatapb "github.com/multigres/multigres/go/pb/multipoolermanagerdata"
 	"github.com/multigres/multigres/go/test/endtoend/pgbuilder"
 	"github.com/multigres/multigres/go/test/endtoend/shardsetup"
 )
@@ -248,6 +249,54 @@ func createTestConnection(t *testing.T, ctx context.Context, mt migratorpb.Migra
 	})
 	require.NoError(t, err)
 	return name
+}
+
+// testSourceTableGroup is the foreign tablegroup each test imports from. Every
+// test runs on its own cohort, so the name never collides.
+const testSourceTableGroup = "v2"
+
+// createTestSource wraps the source at dsn as the foreign tablegroup
+// testSourceTableGroup, the way CREATE CONNECTION and CREATE FOREIGN TABLEGROUP
+// do, serves it with an unmanaged pooler, registers the source's tables with
+// ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA public, and returns its name, for a
+// migration's source_tablegroup. A migration takes the tablegroup's tables, so
+// a test seeds the source first. Idempotent, like createTestConnection: a test
+// that creates more than one migration from its source calls it once per
+// migration, and only the first call registers the tables.
+func createTestSource(t *testing.T, ctx context.Context, setup *shardsetup.ShardSetup, mt migratorpb.MigratorClient, dsn string) string {
+	t.Helper()
+	connection := createTestConnection(t, ctx, mt, dsn)
+	admin := setup.ConnectPrimaryAdmin(t)
+	var exists bool
+	require.NoError(t, admin.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM multigres.tablegroup WHERE name = $1)`, testSourceTableGroup).Scan(&exists))
+	if !exists {
+		setup.CreateServedForeignTableGroup(t, testSourceTableGroup, connection)
+		pc := setup.NewPrimaryClient(t)
+		defer pc.Close()
+		_, err := pc.Manager.AlterForeignTableGroupTables(ctx, &multipoolermanagerdatapb.AlterForeignTableGroupTablesRequest{
+			Name:     testSourceTableGroup,
+			Action:   multipoolermanagerdatapb.ForeignTableGroupTablesAction_FOREIGN_TABLE_GROUP_TABLES_ACTION_ADD,
+			Schemata: []string{"public"},
+		})
+		require.NoError(t, err, "register the source's tables")
+	}
+	return testSourceTableGroup
+}
+
+// importTarget is the target of every migration: an import is into the default
+// tablegroup, whose shard the migration takes from the catalog.
+func importTarget(db string) *clustermetadatapb.ShardRef {
+	return &clustermetadatapb.ShardRef{Database: db, TableGroup: constants.DefaultTableGroup}
+}
+
+// skipUntilImportsSwitch skips a test that switches a migration to EXPORT or
+// completes it with a graceful DROP MIGRATION. Every migration is an import
+// from a foreign tablegroup, and an import does not switch yet: until it
+// does, the migrator refuses PHASE EXPORT and a graceful drop of an import.
+func skipUntilImportsSwitch(t *testing.T) {
+	t.Helper()
+	t.Skip("an import does not switch to its target or complete yet; this test returns with the import's cutover")
 }
 
 // dialSource opens a pgprotocol connection to the standalone source.

@@ -37,9 +37,11 @@ func TestNewCoordinator(t *testing.T) {
 	drainForImport := func(context.Context) error { return nil }
 	releaseForExport := func(context.Context) error { return nil }
 
-	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), tableGroupShards, targetConnInfo, drainForImport, releaseForExport)
+	catalog := newFakeCatalog()
+	c := NewCoordinator(nil, slog.New(slog.DiscardHandler), catalog, tableGroupShards, targetConnInfo, drainForImport, releaseForExport)
 
 	require.NotNil(t, c.store)
+	require.Equal(t, ImportCatalog(catalog), c.catalog)
 	require.NotNil(t, c.target)
 	require.NotNil(t, c.newSource)
 	require.NotNil(t, c.now)

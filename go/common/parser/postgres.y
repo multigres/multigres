@@ -78,6 +78,7 @@ type ImportQual struct {
 	migrationAction *ast.MigrationActionSpec
 	migrationDropBehavior *ast.MigrationDropBehavior
 	migrationTables *ast.MigrationTables
+	migrationEndpoint *ast.MigrationEndpoint
 	keyword    string
 	bval       bool
 	byt        byte
@@ -508,7 +509,9 @@ type ImportQual struct {
 %type <migrationAction> migration_action
 %type <migrationDropBehavior> migration_drop_behavior
 %type <node>          opt_when_clause
-%type <migrationTables> migration_tables
+%type <migrationTables> migration_tables opt_migration_tables
+%type <migrationEndpoint> migration_target
+%type <str>          migration_tablegroup
 %type <stmt>         TransactionStmt TransactionStmtLegacy CreateRoleStmt AlterRoleStmt AlterRoleSetStmt DropRoleStmt CreateGroupStmt AlterGroupStmt CreateUserStmt GrantStmt RevokeStmt GrantRoleStmt RevokeRoleStmt AlterDefaultPrivilegesStmt CommentStmt SecLabelStmt DoStmt CallStmt
 %type <str>          opt_in_database
 %type <bval>         opt_transaction_chain
@@ -12789,15 +12792,61 @@ ShowConnectionsStmt:
 			}
 	;
 
+/*
+ * CREATE MIGRATION [IF NOT EXISTS] name
+ *     FROM source [SHARDS ('range', ...)]
+ *     INTO { target [SHARDS ('range', ...)] | SHARDS ('range', ...) }
+ *     [FOR { ALL TABLES | object [, ...] }]
+ *     [WITH (option [= value], ...)]
+ *
+ * A migration moves tables FROM one tablegroup INTO another, or reshards a
+ * tablegroup INTO new shards of its own. FOR defaults to ALL TABLES. The
+ * grammar takes every form; the gateway refuses the ones not supported yet.
+ *
+ * CREATE MIGRATION [IF NOT EXISTS] name CONNECTION conn
+ *     FOR { ALL TABLES | object [, ...] } [WITH (option [= value], ...)]
+ *
+ * is the deprecated form, which names a connection instead of a foreign
+ * tablegroup.
+ */
 CreateMigrationStmt:
-		CREATE MIGRATION name CONNECTION name FOR migration_tables opt_definition
+		CREATE MIGRATION name FROM migration_tablegroup opt_tablegroup_shards INTO migration_target opt_migration_tables opt_definition
 			{
-				$$ = ast.NewCreateMigrationStmt($3, $5, $7, $8, false)
+				$$ = ast.NewCreateMigrationStmt($3, &ast.MigrationEndpoint{TableGroup: $5, Shards: $6}, $8, $9, $10, false)
+			}
+	|	CREATE MIGRATION IF_P NOT EXISTS name FROM migration_tablegroup opt_tablegroup_shards INTO migration_target opt_migration_tables opt_definition
+			{
+				$$ = ast.NewCreateMigrationStmt($6, &ast.MigrationEndpoint{TableGroup: $8, Shards: $9}, $11, $12, $13, true)
+			}
+	|	CREATE MIGRATION name CONNECTION name FOR migration_tables opt_definition
+			{
+				$$ = ast.NewCreateMigrationConnectionStmt($3, $5, $7, $8, false)
 			}
 	|	CREATE MIGRATION IF_P NOT EXISTS name CONNECTION name FOR migration_tables opt_definition
 			{
-				$$ = ast.NewCreateMigrationStmt($6, $8, $10, $11, true)
+				$$ = ast.NewCreateMigrationConnectionStmt($6, $8, $10, $11, true)
 			}
+	;
+
+// migration_target is INTO's operand: another tablegroup, optionally limited
+// to some of its shards, or new shards of the source tablegroup (TableGroup
+// empty).
+migration_target:
+		migration_tablegroup opt_tablegroup_shards	{ $$ = &ast.MigrationEndpoint{TableGroup: $1, Shards: $2} }
+	|	SHARDS '(' shard_range_list ')'		{ $$ = &ast.MigrationEndpoint{Shards: $3} }
+	;
+
+// migration_tablegroup names a migration's tablegroup. The default
+// tablegroup's name is a reserved keyword, so it is spelled out here rather
+// than written "default".
+migration_tablegroup:
+		name			{ $$ = $1 }
+	|	DEFAULT			{ $$ = "default" }
+	;
+
+opt_migration_tables:
+		FOR migration_tables	{ $$ = $2 }
+	|	/* EMPTY */				{ $$ = &ast.MigrationTables{ForAllTables: true} }
 	;
 
 migration_tables:

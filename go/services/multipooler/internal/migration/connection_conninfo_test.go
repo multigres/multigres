@@ -187,7 +187,7 @@ func TestAnUnreadableConnectionIsReportedOnlyToACallerWhoMayUseIt(t *testing.T) 
 	})
 
 	t.Run("a migration cannot be created from it, and a stranger is told it does not exist", func(t *testing.T) {
-		p := CreateParams{ConnectionName: "src", TargetDatabase: "app", Tables: []string{"public.t"}}
+		p := CreateParams{SourceTableGroup: testSourceTableGroup, TargetDatabase: "app", Tables: []string{"*"}}
 
 		p.CallerRole = "mallory"
 		_, err := setup(t, false).c.CreateMigration(ctx, p)
@@ -242,7 +242,7 @@ func TestAStoredConnInfoThatIsNotValidIsRefusedWhereItIsUsed(t *testing.T) {
 			_, err = tc.c.openSource(context.Background(), &Migration{ConnectionID: defaultConnID})
 			require.ErrorIs(t, err, ErrInvalidConnection)
 			_, err = tc.c.CreateMigration(context.Background(), CreateParams{
-				ConnectionName: "src", TargetDatabase: "app", Tables: []string{"public.orders"},
+				SourceTableGroup: testSourceTableGroup, TargetDatabase: "app", Tables: []string{"*"},
 			})
 			require.ErrorIs(t, err, ErrInvalidConnection)
 			require.Empty(t, tc.dialed)

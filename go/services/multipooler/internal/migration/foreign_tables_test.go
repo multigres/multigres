@@ -24,6 +24,22 @@ import (
 	"github.com/multigres/multigres/go/common/mterrors"
 )
 
+func TestDiffTables(t *testing.T) {
+	found := []SourceTable{{Schema: "public", Name: "orders"}, {Schema: "app", Name: "items"}, {Schema: "public", Name: "users"}}
+
+	missing, extra := diffTables(found, []string{"public.users", "public.orders", "app.items"})
+	assert.Empty(t, missing, "the members are the tables found, in any order")
+	assert.Empty(t, extra)
+
+	missing, extra = diffTables(found, []string{"public.orders", "public.gone", "public.gone", "app.archived"})
+	assert.Equal(t, []string{"app.items", "public.users"}, missing, "tables found that are not members")
+	assert.Equal(t, []string{"app.archived", "public.gone"}, extra, "members not found, once each")
+
+	missing, extra = diffTables(nil, nil)
+	assert.Empty(t, missing)
+	assert.Empty(t, extra)
+}
+
 func TestSourceTable_QualifiedName(t *testing.T) {
 	assert.Equal(t, "app.items", SourceTable{Schema: "app", Name: "items"}.QualifiedName())
 }

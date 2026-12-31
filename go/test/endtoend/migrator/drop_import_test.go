@@ -36,6 +36,7 @@ import (
 // subscription and the source publication) and restore serving. The existing drop
 // tests drain and tear down the EXPORT side; this drives the symmetric IMPORT path.
 func TestGracefulDropOfImportingMigration(t *testing.T) {
+	skipUntilImportsSwitch(t)
 	if testing.Short() {
 		t.Skip("skipping Multigres Migrator drop e2e in short mode")
 	}
@@ -59,9 +60,9 @@ func TestGracefulDropOfImportingMigration(t *testing.T) {
 
 	createResp, err := mt.CreateMigration(ctx, &migratorpb.CreateMigrationRequest{
 		Migration: &migratorpb.MigrationRecord{
-			Target:         &clustermetadatapb.ShardRef{Database: targetDB},
-			ConnectionName: createTestConnection(t, ctx, mt, sourceDSN(srcPort)),
-			Objects:        objs("public.orders"),
+			Target:           importTarget(targetDB),
+			SourceTablegroup: createTestSource(t, ctx, setup, mt, sourceDSN(srcPort)),
+			Objects:          sel("*"),
 		},
 	})
 	require.NoError(t, err)

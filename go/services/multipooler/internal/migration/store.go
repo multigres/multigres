@@ -199,33 +199,19 @@ const connectionsPresentSQL = `SELECT to_regclass('multigres.connections') IS NO
 // composite's fields not sharing one order.
 const insertMigrationSQL = `INSERT INTO multigres.migration
 	(migration_id, migration_phase, migration_name, connection_id, migration_target,
-	 sequence_margin, copy_data, skip_schema_copy, direction, quiesce_roles, public_had_connect, quiesce_role_conn_limits, quiesce_roles_had_connect, owner_role)
-	VALUES ($1,$2,$3,$4,ROW($5,$7,$6)::multigres.shard_ref,$8,$9,$10,$11,$12,$13,$14,$15,$16)`
+	 sequence_margin, copy_data, skip_schema_copy, direction, quiesce_roles, public_had_connect, quiesce_role_conn_limits, quiesce_roles_had_connect, owner_role,
+	 operation_id, source_tablegroup, source_shard)
+	VALUES ($1,$2,$3,$4,ROW($5,$7,$6)::multigres.shard_ref,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::uuid,$18,$19)`
 
 // Insert writes a new migration row and its table list atomically. created_at
 // defaults to now(); streaming_since starts NULL.
 func (s *Store) Insert(ctx context.Context, m *Migration) error {
-	quiesceRolesJSON := marshalQuiesceColumn(m.QuiesceRoles, "[]")
-	connLimitsJSON := marshalQuiesceColumn(m.QuiesceRoleConnLimits, "{}")
-	hadConnectJSON := marshalQuiesceColumn(m.QuiesceRolesHadConnect, "{}")
 	tx, err := s.qs.BeginAdmin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin insert migration: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.QueryArgs(
-		ctx, insertMigrationSQL,
-		m.ID, string(m.Phase), nullableString(m.Name), m.ConnectionID,
-		m.TargetDatabase, m.TargetShard, m.TargetTableGroup, m.SequenceMargin, m.CopyData, m.SkipSchemaCopy,
-		string(m.effectiveDirection()), quiesceRolesJSON, m.PublicHadConnect, connLimitsJSON, hadConnectJSON, m.OwnerRole,
-	); err != nil {
-		if isConnectionsFKViolation(err) {
-			// The connection was deleted by another process after it was resolved.
-			return fmt.Errorf("insert migration: %w", ErrConnectionNotFound)
-		}
-		return fmt.Errorf("insert migration: %w", err)
-	}
-	if err := insertMigrationTables(ctx, tx, m.ID, m.Tables); err != nil {
+	if err := insertMigration(ctx, tx, m); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -233,6 +219,36 @@ func (s *Store) Insert(ctx context.Context, m *Migration) error {
 	}
 	s.invalidateCache()
 	return nil
+}
+
+// InsertIn is Insert inside the caller's transaction tx, which commits or
+// rolls it back: a migration whose row must commit with a catalog write (see
+// ImportCatalog). The cache is dropped either way, so the next Get/List reads
+// what the transaction left.
+func (s *Store) InsertIn(ctx context.Context, tx executor.InternalTx, m *Migration) error {
+	defer s.invalidateCache()
+	return insertMigration(ctx, tx, m)
+}
+
+// insertMigration writes a migration row and its table list in tx.
+func insertMigration(ctx context.Context, tx executor.InternalTx, m *Migration) error {
+	quiesceRolesJSON := marshalQuiesceColumn(m.QuiesceRoles, "[]")
+	connLimitsJSON := marshalQuiesceColumn(m.QuiesceRoleConnLimits, "{}")
+	hadConnectJSON := marshalQuiesceColumn(m.QuiesceRolesHadConnect, "{}")
+	if _, err := tx.QueryArgs(
+		ctx, insertMigrationSQL,
+		m.ID, string(m.Phase), nullableString(m.Name), m.ConnectionID,
+		m.TargetDatabase, m.TargetShard, m.TargetTableGroup, m.SequenceMargin, m.CopyData, m.SkipSchemaCopy,
+		string(m.effectiveDirection()), quiesceRolesJSON, m.PublicHadConnect, connLimitsJSON, hadConnectJSON, m.OwnerRole,
+		nullableString(m.OperationID), m.SourceTableGroup, m.SourceShard,
+	); err != nil {
+		if isConnectionsFKViolation(err) {
+			// The connection was deleted by another process after it was resolved.
+			return fmt.Errorf("insert migration: %w", ErrConnectionNotFound)
+		}
+		return fmt.Errorf("insert migration: %w", err)
+	}
+	return insertMigrationTables(ctx, tx, m.ID, m.Tables)
 }
 
 // updateMigrationSQL updates the mutable fields of a migration row. It does not
@@ -299,6 +315,16 @@ func (s *Store) Update(ctx context.Context, m *Migration) error {
 }
 
 const deleteMigrationSQL = `DELETE FROM multigres.migration WHERE migration_id=$1`
+
+// DeleteIn is Delete inside the caller's transaction tx, which commits or
+// rolls it back (see InsertIn). The cache is dropped either way.
+func (s *Store) DeleteIn(ctx context.Context, tx executor.InternalTx, id int64) error {
+	defer s.invalidateCache()
+	if _, err := tx.QueryArgs(ctx, deleteMigrationSQL, id); err != nil {
+		return fmt.Errorf("delete migration: %w", err)
+	}
+	return nil
+}
 
 // Delete removes a migration row; migration_tables rows cascade. Idempotent.
 func (s *Store) Delete(ctx context.Context, id int64) error {
@@ -391,6 +417,7 @@ const selectMigrationSQL = `SELECT m.migration_id, m.migration_phase, COALESCE(m
 	m.copy_data, m.skip_schema_copy, m.direction, m.quiesce_roles, m.public_had_connect,
 	m.quiesce_applied, m.quiesce_role_conn_limits, m.quiesce_roles_had_connect, m.last_error, m.reverse_link_error,
 	m.created_at, m.streaming_since, m.owner_role,
+	COALESCE(m.operation_id::text, ''), m.source_tablegroup, m.source_shard,
 	CASE WHEN count(t.table_name) = 0 THEN '[]'
 	     ELSE json_agg(t.schema_name || '.' || t.table_name)::text
 	END AS tables,
@@ -760,7 +787,7 @@ func scanMigration(row *sqltypes.Row) (*Migration, error) {
 		tablesJSON       string
 		recoveryJSON     *string
 	)
-	err := executor.ScanRow(row, &m.ID, &phase, &m.Name, &m.ConnectionID, &m.TargetDatabase, &m.TargetShard, &m.TargetTableGroup, &m.SequenceMargin, &m.CopyData, &m.SkipSchemaCopy, &direction, &quiesceRolesJSON, &m.PublicHadConnect, &m.QuiesceApplied, &connLimitsJSON, &hadConnectJSON, &m.LastError, &m.ReverseLinkError, &m.CreatedAt, &streaming, &m.OwnerRole, &tablesJSON, &recoveryJSON)
+	err := executor.ScanRow(row, &m.ID, &phase, &m.Name, &m.ConnectionID, &m.TargetDatabase, &m.TargetShard, &m.TargetTableGroup, &m.SequenceMargin, &m.CopyData, &m.SkipSchemaCopy, &direction, &quiesceRolesJSON, &m.PublicHadConnect, &m.QuiesceApplied, &connLimitsJSON, &hadConnectJSON, &m.LastError, &m.ReverseLinkError, &m.CreatedAt, &streaming, &m.OwnerRole, &m.OperationID, &m.SourceTableGroup, &m.SourceShard, &tablesJSON, &recoveryJSON)
 	if err != nil {
 		return nil, fmt.Errorf("scan migration: %w", err)
 	}

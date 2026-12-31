@@ -59,11 +59,14 @@ func TestJournal_LifecycleSequence(t *testing.T) {
 	ctx := context.Background()
 
 	created, err := tc.c.CreateMigration(ctx, CreateParams{
-		ConnectionName: "src", TargetDatabase: "app",
-		Tables: []string{"public.orders"}, CopyData: true,
+		SourceTableGroup: testSourceTableGroup, TargetDatabase: "app",
+		Tables: []string{"*"}, CopyData: true,
 	})
 	require.NoError(t, err)
 	id := created.ID
+	// An import does not switch yet, so the switches journaled below run on
+	// the migration as if it had no catalog operation.
+	tc.store.migs[id].OperationID = ""
 
 	_, err = tc.c.SetMigrationDirection(ctx, Ref{ID: id}, DirectionImport, ActivateOptions{})
 	require.NoError(t, err)

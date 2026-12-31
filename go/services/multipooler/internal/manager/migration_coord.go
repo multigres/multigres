@@ -161,7 +161,7 @@ func (pm *MultipoolerManager) migrationCoordinator() *migration.Coordinator {
 		if qs == nil {
 			return nil
 		}
-		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm.tableGroupShards, pm.targetConnInfo, pm.drainForMigrationImport, pm.releaseForMigrationExport)
+		pm.migrationCoord = migration.NewCoordinator(qs, pm.logger, pm, pm.tableGroupShards, pm.targetConnInfo, pm.drainForMigrationImport, pm.releaseForMigrationExport)
 	}
 	return pm.migrationCoord
 }

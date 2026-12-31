@@ -630,6 +630,7 @@ func (mg *Multigateway) Init(ctx context.Context, ts topoclient.Store) error {
 	// the plan cache starts empty.
 	if mg.schemaCatalog != nil {
 		mg.executor.SetCatalog(mg.schemaCatalog, mg.bufferConfig.Window.Get())
+		mg.executor.SetShardingCatalog(mg.schemaCatalog)
 	}
 	mg.executor.SetSlotBasedReplicationEnabled(mg.slotBasedReplicationEnabled.Get)
 	if mg.clusterViewsEnabled.Get() {

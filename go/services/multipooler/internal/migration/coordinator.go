@@ -23,9 +23,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/multigres/multigres/go/common/backingconn"
 	"github.com/multigres/multigres/go/common/constants"
 	"github.com/multigres/multigres/go/common/mterrors"
+	"github.com/multigres/multigres/go/common/parser/ast"
 	mtrpcpb "github.com/multigres/multigres/go/pb/mtrpc"
 	"github.com/multigres/multigres/go/services/multipooler/internal/executor"
 )
@@ -41,6 +44,11 @@ type Coordinator struct {
 	target migrationTarget
 	logger *slog.Logger
 
+	// catalog is the catalog side of an import (see ImportCatalog). May be
+	// nil, in which case no migration can be created and a migration that has
+	// a catalog operation cannot be dropped.
+	catalog ImportCatalog
+
 	// newSource opens the external source side over the operator-supplied DSN. It is
 	// a field (defaulted to the real newSource in NewCoordinator) so unit tests can
 	// substitute a fake source without a live Postgres — see ports.go.
@@ -51,6 +59,11 @@ type Coordinator struct {
 	// answers only with durable catalog state, so a migration never records a
 	// shard that a failover could take back.
 	tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error)
+
+	// diffSourceTables compares a foreign tablegroup's tables with what its
+	// external database has now (see DiffSourceTables). A field for the same
+	// reason as newSource.
+	diffSourceTables func(ctx context.Context, src *backingconn.Conn, selectors []TableSelector, members []string) (missing, extra []string, err error)
 
 	// targetConnInfo builds a libpq conninfo the external source can use to reach
 	// this (target) Postgres, for the reverse subscription in EXPORT direction.
@@ -92,11 +105,14 @@ type Coordinator struct {
 // touches the target (see the drainForImport field); pass nil to skip it.
 // releaseForExport is the synchronous serving flip run when the EXPORT cutover
 // commits (see the releaseForExport field); pass nil to leave it to the monitor.
-func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error), drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
+// catalog is the catalog side of an import (see ImportCatalog).
+func NewCoordinator(qs executor.InternalQueryService, logger *slog.Logger, catalog ImportCatalog, tableGroupShards func(ctx context.Context, tableGroup string) ([]string, error), targetConnInfo func(database string) (string, error), drainForImport func(ctx context.Context) error, releaseForExport func(ctx context.Context) error) *Coordinator {
 	return &Coordinator{
 		store:            NewStore(qs),
+		catalog:          catalog,
 		target:           newTarget(qs),
 		newSource:        func(ctx context.Context, src *backingconn.Conn) (migrationSource, error) { return newSource(ctx, src) },
+		diffSourceTables: DiffSourceTables,
 		logger:           logger,
 		tableGroupShards: tableGroupShards,
 		targetConnInfo:   targetConnInfo,
@@ -348,10 +364,16 @@ func (c *Coordinator) checkConnectionOwnershipByID(ctx context.Context, connID i
 
 // CreateParams is the input to CreateMigration.
 type CreateParams struct {
-	// ConnectionName names a stored Connection (see Connection) this migration
-	// reads its source DSN from, live, for as long as it exists: altering the
-	// named connection takes effect on this migration's very next action.
-	// Required — every migration has a source connection.
+	// SourceTableGroup names the foreign tablegroup the migration imports
+	// from: the migration is an import (see ImportCatalog). The migration
+	// reads its source DSN, live, from the connection that serves it (see
+	// Connection) for as long as the migration exists: altering that
+	// connection takes effect on the migration's very next action.
+	SourceTableGroup string
+	// ConnectionName names the connection the migration reads its source DSN
+	// from, live, instead of a source tablegroup: the deprecated CREATE
+	// MIGRATION ... CONNECTION form. Such a migration has no catalog
+	// operation. Exactly one of SourceTableGroup and ConnectionName is set.
 	ConnectionName string
 	TargetDatabase string
 	// TargetTableGroup is the tablegroup the migration imports into. Empty
@@ -366,7 +388,10 @@ type CreateParams struct {
 	Name string
 	// Tables is the flat selection ("*", "schema.*", "schema.table"); the RPC
 	// handler folds the structured selection (all_tables/schemas/table_specs) into
-	// it before calling.
+	// it before calling. A migration from a foreign tablegroup takes all of
+	// the tablegroup's tables, so it must be "*": the tables are the ones
+	// ALTER FOREIGN TABLEGROUP ... ADD TABLES IN SCHEMA registered. A migration from
+	// a connection resolves the wildcards against the source itself.
 	Tables []string
 	// CopyData chooses the initial-copy behavior (default true).
 	CopyData bool
@@ -416,13 +441,35 @@ func (c *Coordinator) resolveTarget(ctx context.Context, tableGroup, shard strin
 	return tableGroup, shards[0], nil
 }
 
+// checkNoMigration refuses when a migration already exists: only one migration
+// at a time is supported.
+func (c *Coordinator) checkNoMigration(ctx context.Context) error {
+	existing, err := c.store.List(ctx)
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		return fmt.Errorf("migration %d already exists (phase %s); only one migration is supported at a time, drop it first", existing[0].ID, existing[0].Phase)
+	}
+	return nil
+}
+
 // CreateMigration records a new migration (phase CREATED). It makes no changes
 // to either database, but it does validate the source read-only up front —
 // reachability, wal_level, and a usable replica identity per table — so an
 // unusable source is rejected at create time rather than at start.
+//
+// A migration from a foreign tablegroup (SourceTableGroup) is an import: it
+// takes the tablegroup's tables, and its row commits with the import's catalog
+// operation. A migration from a connection (ConnectionName, the deprecated
+// form) takes the tables it names, and has none.
 func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Projection, error) {
-	if p.ConnectionName == "" {
-		return nil, errors.New("source connection is required")
+	isImport := p.SourceTableGroup != ""
+	switch {
+	case isImport && p.ConnectionName != "":
+		return nil, errors.New("a migration has a source tablegroup or a source connection, not both")
+	case !isImport && p.ConnectionName == "":
+		return nil, errors.New("source tablegroup is required")
 	}
 	if p.TargetDatabase == "" {
 		return nil, errors.New("target database is required")
@@ -430,13 +477,38 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	if len(p.Tables) == 0 {
 		return nil, errors.New("at least one table is required")
 	}
-	// Resolve the named connection to its current DSN, used once, here, to
-	// validate reachability — it is not what gets persisted on the row (the row
+
+	connectionName := p.ConnectionName
+	selection := p.Tables
+	// selectors are what an import's source tablegroup was asked for (see
+	// ImportSource.Selectors).
+	var selectors []TableSelector
+	if isImport {
+		// An import's catalog operation commits with the migration row, which
+		// needs the coordinator to serve the catalog (see ImportCatalog).
+		if c.catalog == nil {
+			return nil, errors.New("migrations are not available on this pooler: it does not serve the catalog")
+		}
+		if len(p.Tables) != 1 || p.Tables[0] != "*" {
+			return nil, unsupportedMigration(fmt.Sprintf(
+				"migrating some tables of foreign tablegroup %q is not supported: a migration takes all its tables (FOR ALL TABLES)",
+				p.SourceTableGroup))
+		}
+		// The source tablegroup's connection and tables.
+		source, err := c.catalog.ResolveImportSource(ctx, p.SourceTableGroup)
+		if err != nil {
+			return nil, err
+		}
+		connectionName, selection, selectors = source.ConnectionName, source.Tables, source.Selectors
+	}
+
+	// The source's connection. Its DSN is used once, here, to validate
+	// reachability — it is not what gets persisted on the row (the row
 	// references the connection live by id; see m.ConnectionID below).
-	conn, err := c.store.GetConnectionByRef(ctx, Ref{Name: p.ConnectionName})
+	conn, err := c.store.GetConnectionByRef(ctx, Ref{Name: connectionName})
 	if err != nil {
 		if errors.Is(err, ErrConnectionNotFound) {
-			return nil, fmt.Errorf("connection %q does not exist", p.ConnectionName)
+			return nil, fmt.Errorf("connection %q does not exist", connectionName)
 		}
 		return nil, err
 	}
@@ -448,12 +520,15 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	// holding that source's credentials. checkConnectionOwnership masks a
 	// denial as the same "does not exist" error below, so a probing caller
 	// cannot learn whether a given connection name exists.
-	if err := c.checkConnectionOwnership(ctx, conn, p.CallerRole, fmt.Errorf("connection %q does not exist", p.ConnectionName)); err != nil {
+	if err := c.checkConnectionOwnership(ctx, conn, p.CallerRole, fmt.Errorf("connection %q does not exist", connectionName)); err != nil {
 		return nil, err
 	}
 	// Only a caller who may use the connection is told it cannot be read.
 	if err := conn.Unreadable(); err != nil {
 		return nil, err
+	}
+	if isImport && len(selection) == 0 {
+		return nil, noImportTables(p.SourceTableGroup)
 	}
 
 	// After the connection lookup, which reports a shard that is not the
@@ -470,14 +545,28 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		return nil, err
 	}
 
+	if isImport {
+		// The tablegroup's tables must still be every table its selectors
+		// resolve to now: a table the source has gained would not be
+		// migrated, and one it has lost cannot be.
+		missing, extra, err := c.diffSourceTables(ctx, srcConn, selectors, selection)
+		if err != nil {
+			return nil, err
+		}
+		if len(missing) > 0 || len(extra) > 0 {
+			return nil, staleImportTables(p.SourceTableGroup, selectors, missing, extra)
+		}
+	}
+
 	// Validate the source read-only before recording anything (no DB changes).
-	// Validate also resolves "*"/"schema.*" wildcards to the concrete owned tables.
+	// An import's tables are named tables; a migration from a connection has
+	// its "*"/"schema.*" wildcards resolved to the concrete owned tables.
 	src, err := c.newSource(ctx, srcConn)
 	if err != nil {
 		return nil, err
 	}
 	defer src.close()
-	info, resolvedTables, warnings, err := src.Validate(p.Tables)
+	info, resolvedTables, warnings, err := src.Validate(selection)
 	if err != nil {
 		return nil, err
 	}
@@ -512,10 +601,8 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	// serializes creates on the primary, so this check-then-insert cannot race
 	// another create in this coordinator. A FAILED migration still counts — its
 	// row must be explicitly dropped first.
-	if existing, err := c.store.List(ctx); err != nil {
+	if err := c.checkNoMigration(ctx); err != nil {
 		return nil, err
-	} else if len(existing) > 0 {
-		return nil, fmt.Errorf("migration %d already exists (phase %s); only one migration is supported at a time, drop it first", existing[0].ID, existing[0].Phase)
 	}
 
 	// The connection was resolved before the (slow) source validation above,
@@ -525,7 +612,7 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 	// migration.connection_id covers another process (see AddConnectionForeignKeySQL).
 	if _, err := c.store.GetConnectionByRef(ctx, Ref{ID: conn.ID}); err != nil {
 		if errors.Is(err, ErrConnectionNotFound) {
-			return nil, fmt.Errorf("connection %q does not exist", p.ConnectionName)
+			return nil, fmt.Errorf("connection %q does not exist", connectionName)
 		}
 		return nil, err
 	}
@@ -549,7 +636,24 @@ func (c *Coordinator) CreateMigration(ctx context.Context, p CreateParams) (*Pro
 		// state before revoking it.
 		PublicHadConnect: true,
 	}
-	if err := c.store.Insert(ctx, m); err != nil {
+	if !isImport {
+		if err := c.store.Insert(ctx, m); err != nil {
+			return nil, err
+		}
+		c.journal(ctx, m, JournalEventCreate, "")
+		return c.project(ctx, m, nil), nil
+	}
+	m.SourceTableGroup = p.SourceTableGroup
+	m.SourceShard = constants.DefaultShard
+	m.OperationID = uuid.NewString()
+	// The row commits with the import's catalog operation, or not at all. The
+	// tables stay members of the source tablegroup until the cutover. m.Tables
+	// is the one list: the row stores it, and the publication and the schema
+	// copy read it back from the row. The catalog write checks the source and
+	// its tables again under the catalog lock, so a source dropped, rebound or
+	// changed since it was resolved above is refused.
+	if err := c.catalog.CreateImport(ctx, m.OperationID, m.SourceTableGroup, m.ConnectionID, m.ID, m.Tables,
+		func(ctx context.Context, tx executor.InternalTx) error { return c.store.InsertIn(ctx, tx, m) }); err != nil {
 		return nil, err
 	}
 	c.journal(ctx, m, JournalEventCreate, "")
@@ -835,10 +939,19 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	if m.Phase == PhaseCompleting {
 		c.teardown(ctx, m, m.effectiveDirection())
 		c.journal(ctx, m, JournalEventDrop, "")
-		if err := c.store.Delete(ctx, m.ID); err != nil {
+		if err := c.deleteMigration(ctx, m); err != nil {
 			return nil, err
 		}
 		return c.project(ctx, m, nil), nil
+	}
+
+	// An import completes by switching to its target and then dropping the
+	// migration. Switching is not supported yet (see SetMigrationDirection),
+	// so an import can only be cancelled.
+	if m.OperationID != "" && !opts.Force {
+		return nil, mterrors.WithCode(mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+			fmt.Sprintf("migration %q has not switched to its target and cannot be completed", m.displayName()),
+			"DROP MIGRATION ... FORCE cancels it."), mtrpcpb.Code_FAILED_PRECONDITION)
 	}
 
 	// Capture the direction while the phase still carries one — PhaseCompleting
@@ -920,10 +1033,87 @@ func (c *Coordinator) DropMigration(ctx context.Context, ref Ref, opts DropOptio
 	}); err != nil {
 		c.logger.WarnContext(ctx, "append migration journal entry", "migration", m.ID, "event", string(JournalEventDrop), "error", err)
 	}
-	if err := c.store.Delete(ctx, m.ID); err != nil {
+	if err := c.deleteMigration(ctx, m); err != nil {
 		return nil, err
 	}
 	return c.project(ctx, m, nil), nil
+}
+
+// cancelledImportReason is the last error a cancelled import's catalog
+// operation ends with.
+const cancelledImportReason = "cancelled by DROP MIGRATION"
+
+// deleteMigration removes m's row, after its replication has been torn down.
+// A migration with a catalog operation is an import that has not switched
+// (only those can be dropped, see DropMigration): the row goes in one
+// transaction with the cancellation of the operation. If the pooler fails
+// between the teardown and this, the row remains, and dropping the migration
+// again finishes the job: the teardown is idempotent, and so is cancelling an
+// operation that is already cancelled.
+func (c *Coordinator) deleteMigration(ctx context.Context, m *Migration) error {
+	if m.OperationID == "" {
+		return c.store.Delete(ctx, m.ID)
+	}
+	if c.catalog == nil {
+		return fmt.Errorf("migration %d has a catalog operation, and this pooler does not serve the catalog", m.ID)
+	}
+	return c.catalog.CancelImport(ctx, m.OperationID, cancelledImportReason,
+		func(ctx context.Context, tx executor.InternalTx) error { return c.store.DeleteIn(ctx, tx, m.ID) })
+}
+
+// maxNamedImportTables caps the tables an import refusal names in each list.
+const maxNamedImportTables = 20
+
+// noImportTables is the error for a migration from a foreign tablegroup that
+// has no tables.
+func noImportTables(source string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("foreign tablegroup %q has no tables", source), "")
+	diag.Hint = fmt.Sprintf("ALTER FOREIGN TABLEGROUP %s ADD TABLES IN SCHEMA registers them.", source)
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// staleImportTables is the error for a migration from a foreign tablegroup
+// whose tables are no longer the tables its selectors resolve to: missing are
+// tables the external database has that are not the tablegroup's, extra the
+// tablegroup's tables it no longer has. The hint registers them again from
+// the same schemas.
+func staleImportTables(source string, selectors []TableSelector, missing, extra []string) error {
+	diag := mterrors.NewPgError("ERROR", mterrors.PgSSObjectNotInPrerequisiteState,
+		fmt.Sprintf("the tables of foreign tablegroup %q no longer match its external database", source), "")
+	var detail []string
+	if len(missing) > 0 {
+		detail = append(detail, "Not in the tablegroup: "+namedTables(missing)+".")
+	}
+	if len(extra) > 0 {
+		detail = append(detail, "No longer in the external database: "+namedTables(extra)+".")
+	}
+	diag.Detail = strings.Join(detail, " ")
+	schemas := make([]string, 0, len(selectors))
+	for _, s := range selectors {
+		if s.Kind == SelectorSchema {
+			schemas = append(schemas, ast.QuoteIdentifier(s.Schema))
+		}
+	}
+	diag.Hint = fmt.Sprintf("ALTER FOREIGN TABLEGROUP %[1]s DROP ALL TABLES, then ALTER FOREIGN TABLEGROUP %[1]s ADD TABLES IN SCHEMA %[2]s, registers its current tables.",
+		source, strings.Join(schemas, ", "))
+	return mterrors.WithCode(diag, mtrpcpb.Code_FAILED_PRECONDITION)
+}
+
+// namedTables lists tables, at most maxNamedImportTables of them.
+func namedTables(tables []string) string {
+	named := strings.Join(tables[:min(len(tables), maxNamedImportTables)], ", ")
+	if more := len(tables) - maxNamedImportTables; more > 0 {
+		named += fmt.Sprintf(", and %d more", more)
+	}
+	return named
+}
+
+// unsupportedMigration is the error for a migration shape this release does
+// not support, with the SQLSTATE a SQL client sees.
+func unsupportedMigration(message string) error {
+	return mterrors.WithCode(mterrors.NewPgError("ERROR", mterrors.PgSSFeatureNotSupported, message, ""),
+		mtrpcpb.Code_UNIMPLEMENTED)
 }
 
 // waitStreamingLocked polls until the migration reaches a caught-up streaming
@@ -1469,6 +1659,13 @@ func (c *Coordinator) SetMigrationDirection(ctx context.Context, ref Ref, target
 	if err := c.checkConnectionOwnershipByID(ctx, m.ConnectionID, opts.CallerRole, ErrNotFound); err != nil {
 		c.mu.Unlock()
 		return nil, err
+	}
+
+	// Switching an import to its target is not supported yet.
+	if target == DirectionExport && m.OperationID != "" {
+		c.mu.Unlock()
+		return nil, unsupportedMigration(fmt.Sprintf(
+			"switching migration %q to its target (PHASE EXPORT) is not supported yet", m.displayName()))
 	}
 
 	// Not-yet-started IMPORT: subsumes the old StartMigration. A CREATED (or
@@ -2566,7 +2763,11 @@ type Projection struct {
 	// ConnectionName is the name of the Connection this migration's source
 	// resolves through (see Migration.ConnectionID). Exposed to the migrator
 	// gRPC API as Migration.connection_name.
-	ConnectionName   string
+	ConnectionName string
+	// SourceTableGroup and OperationID are the foreign tablegroup the
+	// migration imports from and its catalog operation (see Migration).
+	SourceTableGroup string
+	OperationID      string
 	Phase            Phase
 	ActiveDirection  Direction
 	TargetDatabase   string
@@ -2611,6 +2812,8 @@ func (c *Coordinator) project(ctx context.Context, m *Migration, status *Subscri
 		Name:             m.Name,
 		Source:           source,
 		ConnectionName:   connectionName,
+		SourceTableGroup: m.SourceTableGroup,
+		OperationID:      m.OperationID,
 		Phase:            m.Phase,
 		ActiveDirection:  directionOf(m.Phase),
 		TargetDatabase:   m.TargetDatabase,

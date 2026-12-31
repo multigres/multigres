@@ -65,7 +65,13 @@ ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS quiesce_role_conn_limit
 
 ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS quiesce_roles_had_connect TEXT NOT NULL DEFAULT '{}';
 
-ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS copy_recovery JSONB NULL
+ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS copy_recovery JSONB NULL;
+
+ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS operation_id UUID NULL;
+
+ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS source_tablegroup TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE multigres.migration ADD COLUMN IF NOT EXISTS source_shard TEXT NOT NULL DEFAULT ''
 -- catalog shard only
 DO $fk$
 BEGIN

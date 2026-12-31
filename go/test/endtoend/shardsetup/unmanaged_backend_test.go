@@ -108,39 +108,6 @@ func externalDSN(port int) string {
 	return fmt.Sprintf("postgres://postgres:%s@127.0.0.1:%d/postgres?sslmode=disable", externalPostgresPassword, port)
 }
 
-// startTestProcessEnv runs a binary with extra environment variables for the
-// lifetime of the test, and returns a function that stops it early.
-func startTestProcessEnv(t *testing.T, env []string, binary string, args ...string) (stop func()) {
-	t.Helper()
-	logPath := filepath.Join(t.TempDir(), binary+".log")
-	logFile, err := os.Create(logPath)
-	require.NoError(t, err)
-	cmd := executil.Command(context.Background(), binary, args...).WithProcessGroup()
-	cmd.SetStdout(logFile)
-	cmd.SetStderr(logFile)
-	cmd.SetEnv(append(utils.BaseTestEnv(), env...))
-	require.NoError(t, cmd.Start())
-	stopped := false
-	stop = func() {
-		if stopped {
-			return
-		}
-		stopped = true
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, _ = cmd.Stop(ctx)
-	}
-	t.Cleanup(func() {
-		stop()
-		_ = logFile.Close()
-		if t.Failed() {
-			data, _ := os.ReadFile(logPath)
-			t.Logf("%s log:\n%s", binary, data)
-		}
-	})
-	return stop
-}
-
 // seedExternalTablegroup creates a foreign tablegroup the way an operator does: a named
 // connection in multigres.connections, then CreateForeignTableGroup naming it. It returns the tablegroup's
 // id and its creation's operation id, and removes the rows when the test ends.
@@ -175,27 +142,6 @@ func seedExternalTablegroup(t *testing.T, s *ShardSetup, tablegroup, connection 
 		require.NoError(t, err)
 	})
 	return id, resp.GetOperationId()
-}
-
-// unmanagedPooler is a running unmanaged multipooler process.
-type unmanagedPooler struct {
-	grpcPort int
-	stop     func()
-}
-
-// startUnmanagedPooler starts a pooler told only its tablegroup id and shard.
-func startUnmanagedPooler(t *testing.T, s *ShardSetup, name, tablegroup string, tablegroupID int64) *unmanagedPooler {
-	t.Helper()
-	grpcPort := utils.GetFreePort(t)
-	args := []string{
-		"--database=postgres", "--table-group=" + tablegroup, "--shard=0-inf",
-		"--tablegroup-id=" + strconv.FormatInt(tablegroupID, 10),
-		"--cell=" + s.CellName, "--service-id=" + name, "--hostname=localhost",
-		"--grpc-port=" + strconv.Itoa(grpcPort), "--http-port=" + strconv.Itoa(utils.GetFreePort(t)),
-		"--service-map=grpc-pooler,grpc-poolermanager,grpc-consensus",
-		"--topo-global-server-addresses=" + s.EtcdClientAddr, "--topo-global-root=/multigres/global",
-	}
-	return &unmanagedPooler{grpcPort: grpcPort, stop: startTestProcessEnv(t, nil, "multipooler", args...)}
 }
 
 // firstHealth reads one message from the pooler's health stream.

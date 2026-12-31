@@ -403,9 +403,15 @@ export class MigrationRecord extends Message<MigrationRecord> {
   /**
    * connection_name is the name of the stored Connection this migration reads
    * its source DSN from, live, for as long as the migration exists (see
-   * Connection) — required, every migration has one. This is a standing
-   * reference, not a one-time copy: altering the named connection takes
-   * effect on the migration's very next action, not just at create time.
+   * Connection). This is a standing reference, not a one-time copy: altering
+   * the named connection takes effect on the migration's very next action,
+   * not just at create time. For a migration from source_tablegroup, it is
+   * the connection that serves the tablegroup, resolved when the migration is
+   * created, and a CreateMigrationRequest leaves it empty. A
+   * CreateMigrationRequest that sets it instead of source_tablegroup creates
+   * a migration from the connection: the deprecated CREATE MIGRATION ...
+   * CONNECTION form, which takes the tables objects names and has no catalog
+   * operation.
    *
    * @generated from field: string connection_name = 3;
    */
@@ -436,6 +442,27 @@ export class MigrationRecord extends Message<MigrationRecord> {
    */
   sequenceMargin = protoInt64.zero;
 
+  /**
+   * source_tablegroup is the foreign tablegroup the migration imports from
+   * (created with CREATE FOREIGN TABLEGROUP ... CONNECTION). A
+   * CreateMigrationRequest sets it or connection_name, not both. It must be an
+   * active foreign tablegroup that has tables (ALTER FOREIGN TABLEGROUP ...
+   * ADD TABLES IN SCHEMA), objects must select all tables, which are the
+   * tablegroup's, and the target must be the default tablegroup.
+   *
+   * @generated from field: string source_tablegroup = 8;
+   */
+  sourceTablegroup = "";
+
+  /**
+   * operation_id is the catalog operation of the import (a UUID). It is
+   * created with the migration, and cancelled when the migration is dropped
+   * before it switches. Output only.
+   *
+   * @generated from field: string operation_id = 9;
+   */
+  operationId = "";
+
   constructor(data?: PartialMessage<MigrationRecord>) {
     super();
     proto3.util.initPartial(data, this);
@@ -450,6 +477,8 @@ export class MigrationRecord extends Message<MigrationRecord> {
     { no: 4, name: "target", kind: "message", T: ShardRef },
     { no: 6, name: "objects", kind: "message", T: SelectionObject },
     { no: 7, name: "sequence_margin", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 8, name: "source_tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 9, name: "operation_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): MigrationRecord {
