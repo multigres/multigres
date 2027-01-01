@@ -2561,7 +2561,7 @@
   {
     "comment": "triggers - Statement 527",
     "query": "create constraint trigger parted_trig_two after insert on parted_constr deferrable initially deferred for each row when (bark(new.b) AND new.a % 2 = 1) execute procedure trigger_notice_ab()",
-    "expected": "CREATE CONSTRAINT TRIGGER parted_trig_two AFTER INSERT ON parted_constr DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW WHEN (bark(new.b) AND new.a % 2 = 1) EXECUTE FUNCTION trigger_notice_ab()"
+    "expected": "CREATE CONSTRAINT TRIGGER parted_trig_two AFTER INSERT ON parted_constr DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (bark(new.b) AND new.a % 2 = 1) EXECUTE FUNCTION trigger_notice_ab()"
   },
   {
     "comment": "triggers - Statement 528",
@@ -2676,12 +2676,12 @@
   {
     "comment": "triggers - Statement 550",
     "query": "create constraint trigger parted_trigger after update on parted_trigger from parted_referenced for each row execute procedure trigger_notice_ab()",
-    "expected": "CREATE CONSTRAINT TRIGGER parted_trigger AFTER UPDATE ON parted_trigger FROM parted_referenced DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trigger_notice_ab()"
+    "expected": "CREATE CONSTRAINT TRIGGER parted_trigger AFTER UPDATE ON parted_trigger FROM parted_referenced NOT DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trigger_notice_ab()"
   },
   {
     "comment": "triggers - Statement 551",
     "query": "create constraint trigger parted_trigger after update on unparted_trigger from parted_referenced for each row execute procedure trigger_notice_ab()",
-    "expected": "CREATE CONSTRAINT TRIGGER parted_trigger AFTER UPDATE ON unparted_trigger FROM parted_referenced DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION trigger_notice_ab()"
+    "expected": "CREATE CONSTRAINT TRIGGER parted_trigger AFTER UPDATE ON unparted_trigger FROM parted_referenced NOT DEFERRABLE FOR EACH ROW EXECUTE FUNCTION trigger_notice_ab()"
   },
   {
     "comment": "triggers - Statement 552",

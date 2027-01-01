@@ -899,7 +899,7 @@
   {
     "comment": "constraints - Statement 190",
     "query": "CREATE TABLE deferred_excl ( f1 int, f2 int, CONSTRAINT deferred_excl_con EXCLUDE (f1 WITH =) INITIALLY DEFERRED )",
-    "expected": "CREATE TABLE deferred_excl (f1 INT, f2 INT, CONSTRAINT deferred_excl_con EXCLUDE USING btree (f1 WITH =) INITIALLY DEFERRED)"
+    "expected": "CREATE TABLE deferred_excl (f1 INT, f2 INT, CONSTRAINT deferred_excl_con EXCLUDE USING btree (f1 WITH =) DEFERRABLE INITIALLY DEFERRED)"
   },
   {
     "comment": "constraints - Statement 191",

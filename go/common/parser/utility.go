@@ -326,7 +326,8 @@ func extractArgTypes(parameters *ast.NodeList) *ast.NodeList {
 // processConstraintAttributeSpec processes constraint attribute specification bits.
 // This is a simplified version of processCASbits from PostgreSQL.
 func processConstraintAttributeSpec(casbits int, constraint *ast.Constraint) {
-	if casbits&ast.CAS_DEFERRABLE != 0 {
+	// INITIALLY DEFERRED implies DEFERRABLE, as in PostgreSQL's processCASbits.
+	if casbits&(ast.CAS_DEFERRABLE|ast.CAS_INITIALLY_DEFERRED) != 0 {
 		constraint.Deferrable = true
 	} else if casbits&ast.CAS_NOT_DEFERRABLE != 0 {
 		constraint.Deferrable = false

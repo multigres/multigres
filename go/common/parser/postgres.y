@@ -8348,7 +8348,7 @@ alter_table_cmd:
 					cmd := ast.NewAlterTableCmd(ast.AT_AlterConstraint, "", nil)
 					constraint := ast.NewConstraint(ast.CONSTR_FOREIGN)
 					constraint.Conname = $3
-					constraint.Deferrable = ($4 & ast.CAS_DEFERRABLE) != 0
+					constraint.Deferrable = ($4 & (ast.CAS_DEFERRABLE | ast.CAS_INITIALLY_DEFERRED)) != 0
 					constraint.Initdeferred = ($4 & ast.CAS_INITIALLY_DEFERRED) != 0
 					cmd.Def = constraint
 					$$ = cmd
@@ -10300,7 +10300,7 @@ ConstraintAttributeSpec:
 
 				// Check for conflicts (NOT DEFERRABLE + INITIALLY DEFERRED)
 				if (newspec & (ast.CAS_NOT_DEFERRABLE | ast.CAS_INITIALLY_DEFERRED)) == (ast.CAS_NOT_DEFERRABLE | ast.CAS_INITIALLY_DEFERRED) {
-					// This would be an error in real PostgreSQL parser
+					yylex.Error("constraint declared INITIALLY DEFERRED must be DEFERRABLE")
 				}
 
 				$$ = newspec
@@ -10749,8 +10749,8 @@ CreateTrigStmt:
 						Columns: columns,
 						WhenClause: $15,
 						Transitions: nil,
-						Deferrable: true, // Default for constraint triggers
-						Initdeferred: false,
+						Deferrable: ($11 & (ast.CAS_DEFERRABLE | ast.CAS_INITIALLY_DEFERRED)) != 0,
+						Initdeferred: ($11 & ast.CAS_INITIALLY_DEFERRED) != 0,
 						Constrrel: $10,
 					}
 					$$ = stmt
