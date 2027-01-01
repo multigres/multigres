@@ -3555,6 +3555,573 @@ export class DropForeignTableGroupResponse extends Message<DropForeignTableGroup
 }
 
 /**
+ * ShardTransaction names the client transaction that a sharded table change
+ * belongs to, by the transaction it runs on one shard of the change's
+ * tablegroup. It is what that shard's primary can be asked about, to find
+ * changes whose transaction ended without telling the catalog (see
+ * BeginShardedTableChange); nothing asks yet.
+ *
+ * The gateway reads xact_id and xact_start_usec in the client's transaction
+ * on the shard, in one statement, which any role may run:
+ *
+ *   SELECT pg_current_xact_id()::text,
+ *          (extract(epoch FROM transaction_timestamp()) * 1000000)::bigint
+ *
+ * @generated from message multipoolermanagerdata.ShardTransaction
+ */
+export class ShardTransaction extends Message<ShardTransaction> {
+  /**
+   * tablegroup and shard name the shard: an active shard of the tablegroup
+   * the change is in, and one of the shards the statement runs on. The
+   * gateway takes the first in range order.
+   *
+   * @generated from field: string tablegroup = 1;
+   */
+  tablegroup = "";
+
+  /**
+   * @generated from field: string shard = 2;
+   */
+  shard = "";
+
+  /**
+   * xact_id is the transaction's id on that shard, pg_current_xact_id(): the
+   * 64-bit id, which does not wrap around.
+   *
+   * @generated from field: int64 xact_id = 3;
+   */
+  xactId = protoInt64.zero;
+
+  /**
+   * xact_start_usec is when the transaction began on that shard,
+   * transaction_timestamp(), in microseconds since the Unix epoch. It tells
+   * the transaction from another one with the same id: a PostgreSQL that
+   * restarts, in place after a crash or as another node after a failover,
+   * can give out again an id whose transaction left nothing behind.
+   *
+   * @generated from field: int64 xact_start_usec = 4;
+   */
+  xactStartUsec = protoInt64.zero;
+
+  /**
+   * consensus_rule is the rule the gateway knew the shard's primary to be
+   * primary under when it began the transaction there. A pooler that is
+   * primary under an older rule was deposed before the transaction began,
+   * and what it says about the transaction is not believed.
+   *
+   * @generated from field: clustermetadata.RuleNumber consensus_rule = 5;
+   */
+  consensusRule?: RuleNumber;
+
+  constructor(data?: PartialMessage<ShardTransaction>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.ShardTransaction";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "shard", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "xact_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 4, name: "xact_start_usec", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 5, name: "consensus_rule", kind: "message", T: RuleNumber },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ShardTransaction {
+    return new ShardTransaction().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ShardTransaction {
+    return new ShardTransaction().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ShardTransaction {
+    return new ShardTransaction().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ShardTransaction | PlainMessage<ShardTransaction> | undefined, b: ShardTransaction | PlainMessage<ShardTransaction> | undefined): boolean {
+    return proto3.util.equals(ShardTransaction, a, b);
+  }
+}
+
+/**
+ * ShardedTableRegistration describes a sharded table to record: a table with
+ * a primary shard key in a managed tablegroup other than the default one.
+ *
+ * @generated from message multipoolermanagerdata.ShardedTableRegistration
+ */
+export class ShardedTableRegistration extends Message<ShardedTableRegistration> {
+  /**
+   * tablegroup is the tablegroup the table is created in.
+   *
+   * @generated from field: string tablegroup = 1;
+   */
+  tablegroup = "";
+
+  /**
+   * schema_name and table_name are the table's resolved name. Table names are
+   * unique within a schema across all tablegroups.
+   *
+   * @generated from field: string schema_name = 2;
+   */
+  schemaName = "";
+
+  /**
+   * @generated from field: string table_name = 3;
+   */
+  tableName = "";
+
+  /**
+   * shard_key_name names the primary shard key. Empty generates
+   * <table_name>_shard_key.
+   *
+   * @generated from field: string shard_key_name = 4;
+   */
+  shardKeyName = "";
+
+  /**
+   * shard_key_columns are the key's columns, in key order. The shard index
+   * decides how many it takes; the built-in hash index takes one.
+   *
+   * @generated from field: repeated string shard_key_columns = 5;
+   */
+  shardKeyColumns: string[] = [];
+
+  /**
+   * shard_index names the shard index the key uses. It must be active.
+   *
+   * @generated from field: string shard_index = 6;
+   */
+  shardIndex = "";
+
+  /**
+   * if_not_exists makes the registration of a name that is already
+   * registered in the same tablegroup need no intent, whatever its shard
+   * key, instead of failing the call: the shards skip the statement. A name
+   * registered in another tablegroup is refused all the same, since the
+   * statement would create a table on this tablegroup's shards. So is a
+   * table that another transaction is dropping (FAILED_PRECONDITION,
+   * object_in_use): the shards create the table once that one commits.
+   *
+   * @generated from field: bool if_not_exists = 7;
+   */
+  ifNotExists = false;
+
+  /**
+   * shards are the shards the gateway runs the statement on. They must be
+   * the tablegroup's active shards, in any order.
+   *
+   * @generated from field: repeated string shards = 8;
+   */
+  shards: string[] = [];
+
+  /**
+   * replaces_intent_id is set by a transaction that drops a sharded table and
+   * then creates one of the same name: it is the intent of that removal,
+   * which frees the name when the two commit together. A removal in the
+   * same tablegroup must be of the same ShardTransaction. Zero otherwise.
+   *
+   * @generated from field: int64 replaces_intent_id = 9;
+   */
+  replacesIntentId = protoInt64.zero;
+
+  constructor(data?: PartialMessage<ShardedTableRegistration>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.ShardedTableRegistration";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "tablegroup", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "schema_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "table_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "shard_key_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "shard_key_columns", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 6, name: "shard_index", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 7, name: "if_not_exists", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 8, name: "shards", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 9, name: "replaces_intent_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ShardedTableRegistration {
+    return new ShardedTableRegistration().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ShardedTableRegistration {
+    return new ShardedTableRegistration().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ShardedTableRegistration {
+    return new ShardedTableRegistration().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ShardedTableRegistration | PlainMessage<ShardedTableRegistration> | undefined, b: ShardedTableRegistration | PlainMessage<ShardedTableRegistration> | undefined): boolean {
+    return proto3.util.equals(ShardedTableRegistration, a, b);
+  }
+}
+
+/**
+ * ShardedTableRemoval names a sharded table to remove from the catalog: one
+ * that is registered.
+ *
+ * @generated from message multipoolermanagerdata.ShardedTableRemoval
+ */
+export class ShardedTableRemoval extends Message<ShardedTableRemoval> {
+  /**
+   * schema_name and table_name are the table's resolved name.
+   *
+   * @generated from field: string schema_name = 1;
+   */
+  schemaName = "";
+
+  /**
+   * @generated from field: string table_name = 2;
+   */
+  tableName = "";
+
+  /**
+   * table_id is the table's catalog id in the snapshot the gateway planned
+   * the drop on. A name that is not registered under this id is refused with
+   * ABORTED: the snapshot is stale. Required.
+   *
+   * @generated from field: int64 table_id = 3;
+   */
+  tableId = protoInt64.zero;
+
+  /**
+   * shards are the shards the gateway runs the statement on. They must be
+   * the active shards of the table's tablegroup, in any order.
+   *
+   * @generated from field: repeated string shards = 4;
+   */
+  shards: string[] = [];
+
+  constructor(data?: PartialMessage<ShardedTableRemoval>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.ShardedTableRemoval";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "schema_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "table_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "table_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 4, name: "shards", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ShardedTableRemoval {
+    return new ShardedTableRemoval().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ShardedTableRemoval {
+    return new ShardedTableRemoval().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ShardedTableRemoval {
+    return new ShardedTableRemoval().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ShardedTableRemoval | PlainMessage<ShardedTableRemoval> | undefined, b: ShardedTableRemoval | PlainMessage<ShardedTableRemoval> | undefined): boolean {
+    return proto3.util.equals(ShardedTableRemoval, a, b);
+  }
+}
+
+/**
+ * BeginShardedTableChangeRequest records the intent of one statement to
+ * create or drop a sharded table. See the RPC's comment.
+ *
+ * @generated from message multipoolermanagerdata.BeginShardedTableChangeRequest
+ */
+export class BeginShardedTableChangeRequest extends Message<BeginShardedTableChangeRequest> {
+  /**
+   * transaction is the client transaction the statement runs in. Required.
+   *
+   * @generated from field: multipoolermanagerdata.ShardTransaction transaction = 1;
+   */
+  transaction?: ShardTransaction;
+
+  /**
+   * @generated from oneof multipoolermanagerdata.BeginShardedTableChangeRequest.change
+   */
+  change: {
+    /**
+     * @generated from field: multipoolermanagerdata.ShardedTableRegistration register = 2;
+     */
+    value: ShardedTableRegistration;
+    case: "register";
+  } | {
+    /**
+     * @generated from field: multipoolermanagerdata.ShardedTableRemoval unregister = 3;
+     */
+    value: ShardedTableRemoval;
+    case: "unregister";
+  } | { case: undefined; value?: undefined } = { case: undefined };
+
+  constructor(data?: PartialMessage<BeginShardedTableChangeRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.BeginShardedTableChangeRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "transaction", kind: "message", T: ShardTransaction },
+    { no: 2, name: "register", kind: "message", T: ShardedTableRegistration, oneof: "change" },
+    { no: 3, name: "unregister", kind: "message", T: ShardedTableRemoval, oneof: "change" },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): BeginShardedTableChangeRequest {
+    return new BeginShardedTableChangeRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): BeginShardedTableChangeRequest {
+    return new BeginShardedTableChangeRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): BeginShardedTableChangeRequest {
+    return new BeginShardedTableChangeRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: BeginShardedTableChangeRequest | PlainMessage<BeginShardedTableChangeRequest> | undefined, b: BeginShardedTableChangeRequest | PlainMessage<BeginShardedTableChangeRequest> | undefined): boolean {
+    return proto3.util.equals(BeginShardedTableChangeRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.BeginShardedTableChangeResponse
+ */
+export class BeginShardedTableChangeResponse extends Message<BeginShardedTableChangeResponse> {
+  /**
+   * intent_id names the recorded intent, for CommitShardedTableChanges and
+   * AbortShardedTableChanges. Zero when the change needs none: a
+   * registration with if_not_exists of a table that is registered in the
+   * same tablegroup. The statement is then expected to be skipped on every
+   * shard, and the gateway fails it if a shard created the table.
+   *
+   * @generated from field: int64 intent_id = 1;
+   */
+  intentId = protoInt64.zero;
+
+  constructor(data?: PartialMessage<BeginShardedTableChangeResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.BeginShardedTableChangeResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "intent_id", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): BeginShardedTableChangeResponse {
+    return new BeginShardedTableChangeResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): BeginShardedTableChangeResponse {
+    return new BeginShardedTableChangeResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): BeginShardedTableChangeResponse {
+    return new BeginShardedTableChangeResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: BeginShardedTableChangeResponse | PlainMessage<BeginShardedTableChangeResponse> | undefined, b: BeginShardedTableChangeResponse | PlainMessage<BeginShardedTableChangeResponse> | undefined): boolean {
+    return proto3.util.equals(BeginShardedTableChangeResponse, a, b);
+  }
+}
+
+/**
+ * CommitShardedTableChangesRequest turns the intents of a client transaction
+ * into the catalog's tables. See the RPC's comment.
+ *
+ * @generated from message multipoolermanagerdata.CommitShardedTableChangesRequest
+ */
+export class CommitShardedTableChangesRequest extends Message<CommitShardedTableChangesRequest> {
+  /**
+   * intent_ids are the intents to commit, in statement order, so a
+   * transaction that drops a table and creates it again lists the removal
+   * first. One that is not recorded fails the whole call with NOT_FOUND.
+   *
+   * @generated from field: repeated int64 intent_ids = 1;
+   */
+  intentIds: bigint[] = [];
+
+  /**
+   * transactions are the client transaction's ShardTransactions. Every
+   * intent they still have, and every other intent of the transactions of
+   * intent_ids, is deleted with the commit: what the transaction recorded
+   * and then gave up, such as an intent written before a ROLLBACK TO
+   * SAVEPOINT whose removal failed. Only tablegroup, shard, xact_id and
+   * xact_start_usec are read.
+   *
+   * @generated from field: repeated multipoolermanagerdata.ShardTransaction transactions = 2;
+   */
+  transactions: ShardTransaction[] = [];
+
+  constructor(data?: PartialMessage<CommitShardedTableChangesRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.CommitShardedTableChangesRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "intent_ids", kind: "scalar", T: 3 /* ScalarType.INT64 */, repeated: true },
+    { no: 2, name: "transactions", kind: "message", T: ShardTransaction, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CommitShardedTableChangesRequest {
+    return new CommitShardedTableChangesRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CommitShardedTableChangesRequest {
+    return new CommitShardedTableChangesRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CommitShardedTableChangesRequest {
+    return new CommitShardedTableChangesRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CommitShardedTableChangesRequest | PlainMessage<CommitShardedTableChangesRequest> | undefined, b: CommitShardedTableChangesRequest | PlainMessage<CommitShardedTableChangesRequest> | undefined): boolean {
+    return proto3.util.equals(CommitShardedTableChangesRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.CommitShardedTableChangesResponse
+ */
+export class CommitShardedTableChangesResponse extends Message<CommitShardedTableChangesResponse> {
+  /**
+   * routing_version and plan_epoch are the catalog's versions once the
+   * changes have committed: a gateway whose snapshot is at routing_version or
+   * later sees them. When the call committed no intent, they are the
+   * versions the catalog already had.
+   *
+   * @generated from field: int64 routing_version = 1;
+   */
+  routingVersion = protoInt64.zero;
+
+  /**
+   * @generated from field: int64 plan_epoch = 2;
+   */
+  planEpoch = protoInt64.zero;
+
+  constructor(data?: PartialMessage<CommitShardedTableChangesResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.CommitShardedTableChangesResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "routing_version", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 2, name: "plan_epoch", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CommitShardedTableChangesResponse {
+    return new CommitShardedTableChangesResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CommitShardedTableChangesResponse {
+    return new CommitShardedTableChangesResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CommitShardedTableChangesResponse {
+    return new CommitShardedTableChangesResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CommitShardedTableChangesResponse | PlainMessage<CommitShardedTableChangesResponse> | undefined, b: CommitShardedTableChangesResponse | PlainMessage<CommitShardedTableChangesResponse> | undefined): boolean {
+    return proto3.util.equals(CommitShardedTableChangesResponse, a, b);
+  }
+}
+
+/**
+ * AbortShardedTableChangesRequest deletes intents. See the RPC's comment.
+ *
+ * @generated from message multipoolermanagerdata.AbortShardedTableChangesRequest
+ */
+export class AbortShardedTableChangesRequest extends Message<AbortShardedTableChangesRequest> {
+  /**
+   * intent_ids are the intents to delete. One that is not recorded is
+   * skipped.
+   *
+   * @generated from field: repeated int64 intent_ids = 1;
+   */
+  intentIds: bigint[] = [];
+
+  /**
+   * transactions are client transactions whose every intent is deleted, as
+   * for a transaction that rolled back. Only tablegroup, shard, xact_id and
+   * xact_start_usec are read.
+   *
+   * @generated from field: repeated multipoolermanagerdata.ShardTransaction transactions = 2;
+   */
+  transactions: ShardTransaction[] = [];
+
+  constructor(data?: PartialMessage<AbortShardedTableChangesRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.AbortShardedTableChangesRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "intent_ids", kind: "scalar", T: 3 /* ScalarType.INT64 */, repeated: true },
+    { no: 2, name: "transactions", kind: "message", T: ShardTransaction, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AbortShardedTableChangesRequest {
+    return new AbortShardedTableChangesRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AbortShardedTableChangesRequest {
+    return new AbortShardedTableChangesRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AbortShardedTableChangesRequest {
+    return new AbortShardedTableChangesRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AbortShardedTableChangesRequest | PlainMessage<AbortShardedTableChangesRequest> | undefined, b: AbortShardedTableChangesRequest | PlainMessage<AbortShardedTableChangesRequest> | undefined): boolean {
+    return proto3.util.equals(AbortShardedTableChangesRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message multipoolermanagerdata.AbortShardedTableChangesResponse
+ */
+export class AbortShardedTableChangesResponse extends Message<AbortShardedTableChangesResponse> {
+  constructor(data?: PartialMessage<AbortShardedTableChangesResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "multipoolermanagerdata.AbortShardedTableChangesResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AbortShardedTableChangesResponse {
+    return new AbortShardedTableChangesResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AbortShardedTableChangesResponse {
+    return new AbortShardedTableChangesResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AbortShardedTableChangesResponse {
+    return new AbortShardedTableChangesResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AbortShardedTableChangesResponse | PlainMessage<AbortShardedTableChangesResponse> | undefined, b: AbortShardedTableChangesResponse | PlainMessage<AbortShardedTableChangesResponse> | undefined): boolean {
+    return proto3.util.equals(AbortShardedTableChangesResponse, a, b);
+  }
+}
+
+/**
  * ListTableGroupsRequest lists the tablegroups the provisioner should have
  * and the ones it should remove.
  *

@@ -1002,6 +1002,18 @@ func dropTableGroupTx(ctx context.Context, tx executor.InternalTx, req *multipoo
 		if tables > 0 {
 			return nil, catalogNoSnapshotChange, mterrors.Errorf(mtrpcpb.Code_FAILED_PRECONDITION, "tablegroup %q contains %d table(s)", req.GetName(), tables)
 		}
+		// A transaction that is creating a table in the tablegroup has no
+		// tablegroup_table row yet, only an intent (sharded_table_ops.go).
+		// The drop is refused rather than made to wait for it: the
+		// transaction may never end, and this write holds the catalog_state
+		// lock.
+		held, err := tableGroupHasIntents(ctx, tx, id)
+		if err != nil {
+			return nil, catalogNoSnapshotChange, err
+		}
+		if held {
+			return nil, catalogNoSnapshotChange, errTableGroupInUse(req.GetName())
+		}
 		if _, err := tx.QueryArgs(ctx,
 			"UPDATE multigres.tablegroup SET state = $2 WHERE tablegroup_id = $1 AND state = $3",
 			id, tableGroupStateDropping, tableGroupStateActive); err != nil {

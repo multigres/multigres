@@ -244,10 +244,238 @@ managed one, as PostgreSQL's `DROP TABLE` refuses a foreign table: `INVALID_ARGU
 that names the statement to use, which the gateway returns as it is.
 
 Both also refuse the default tablegroup and any tablegroup that contains
-tables, with `FAILED_PRECONDITION`.
+tables, with `FAILED_PRECONDITION`, and an active tablegroup in which an open
+transaction is creating or dropping a table (see [Sharded table intents](#sharded-table-intents)).
 
 The default tablegroup is seeded `active` at catalog creation, so creating it
 is `ALREADY_EXISTS` like any other active tablegroup.
+
+## Sharded table intents
+
+A sharded `CREATE TABLE` or `DROP TABLE` runs in the client's transaction,
+which holds the table on every shard of its tablegroup until it commits. Three
+things follow:
+
+- the catalog must not show a table the client then rolls back;
+- two transactions must not both create a table of one name, or both drop one
+  table, and find out only when the second commits;
+- the tablegroup must not be dropped while the transaction is open.
+
+The catalog holds no lock for the life of the client's transaction to get
+these. It records an **intent**: a row of `multigres.table_intent` that says
+what the statement will do and which transaction it runs in. The intent is
+written when the statement runs, turned into the table's catalog rows when
+the client commits, and deleted when it rolls back. Whatever would conflict
+with it reads the intents in its own catalog write, and is refused at once.
+
+The gateway runs no loop and retries nothing: it makes each call once, on the
+path of the statement, the commit or the rollback. An intent whose
+transaction ended without the gateway saying so stays until an
+`AbortShardedTableChanges` call removes it: nothing finds it yet (see
+[What is not covered](#what-is-not-covered)).
+
+The gateway does not run sharded table DDL yet. The catalog side is in place
+for it, and what follows includes what the gateway has to do.
+
+### What an intent records
+
+| Column                                                  | Meaning                                                                                                                                            |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `intent_id`                                             | What the gateway keeps for the statement, and names when it commits or aborts it                                                                   |
+| `kind`                                                  | `create` or `drop`                                                                                                                                 |
+| `schema_name`, `table_name`                             | The table                                                                                                                                          |
+| `tablegroup_id`                                         | The table's tablegroup. `DropTableGroup` reads it                                                                                                  |
+| `table_id`                                              | `drop` only: the registered table the statement removes                                                                                            |
+| `shard_index_id`, `shard_key_name`, `shard_key_columns` | `create` only: the primary shard key, as it was checked when the statement ran                                                                     |
+| `replaces_intent_id`                                    | `create` only: the `drop` intent of the same transaction that frees the name (see [Statements in one transaction](#statements-in-one-transaction)) |
+| `shard_id`, `xact_id`, `xact_start_usec`                | The client's transaction, as one shard of the tablegroup knows it: the shard, the transaction's id there, and when it began there                  |
+| `coordinator_term`, `leader_subterm`                    | The consensus rule that shard was served under, as the gateway knew it when the statement ran                                                      |
+| `created_at`                                            | When the intent was written, for whoever looks at one that stayed                                                                                  |
+
+A partial unique index allows one `create` intent for a name, and another one
+`drop` intent for a table.
+
+Intents are in a table of their own, not a state of `tablegroup_table` rows. A
+transaction may drop a table and create another of its name, so the table
+that is registered and the one that is pending exist at once, under a name
+the table has unique. And a routing snapshot reads `tablegroup_table` whole:
+no reader has to know to leave pending rows out.
+
+An intent is not part of the routing snapshot. Writing or deleting one
+advances neither `routing_version` nor `plan_epoch`, so no gateway reloads
+for it.
+
+The transaction and the rule are recorded so that the shard can be asked what
+became of a transaction that ended without removing its intent. So far the
+catalog only compares the transaction, to tell a transaction's own intents
+from another's.
+
+### The calls
+
+All three go to the catalog primary, and each is one catalog write, like every
+other: it takes the `catalog_state` lock, so nothing it reads changes before
+it writes.
+
+**`BeginShardedTableChange`** records the intent of one statement. The request
+has the registration or the removal, and the client's transaction. The call
+makes every check the catalog can make, so that a statement fails before the
+client commits, not as it does:
+
+- A registration is refused if a table of the name is registered
+  (`duplicate_table`), unless the statement says `IF NOT EXISTS` and the table
+  is in the same tablegroup, where the statement is a no-op on the shards
+  too: the call then returns intent id 0 and records nothing. A table that
+  another transaction is dropping is not skipped: the call is refused as for
+  any table in use (below), because the shards would create the table once
+  the drop commits. The tablegroup must exist, be active and be managed, and
+  cannot be the default one. The shard index must exist, be active, and take
+  the key's columns.
+- A removal names the table by the id the gateway's snapshot has for it, and
+  is refused with `ABORTED` if the catalog has no table of that name and id.
+- Either is refused with `ABORTED` unless the shards the statement runs on
+  are exactly the tablegroup's active shards. A gateway that planned on a
+  snapshot the catalog has moved on from would otherwise leave a shard with a
+  table the others lack.
+- A table that an intent of **another** transaction is creating or dropping
+  is refused at once, with `FAILED_PRECONDITION` and an `object_in_use`
+  (`55006`) diagnostic. The call does not wait for that transaction: it holds
+  the `catalog_state` lock, and the transaction may never end.
+- An intent of the **same** transaction is the caller's own: this call again
+  after its answer was lost, or the statement of a savepoint the client
+  rolled back to. A registration takes its place, under a new intent id that
+  the gateway keeps instead of the earlier one, and a removal, which says
+  nothing but which table, is answered with the id of the intent there is.
+
+**`CommitShardedTableChanges`** is called once the gateway has committed the
+client's transaction on the shards. It lists the transaction's intents, in
+the order of their statements, and the transaction. In one write it applies
+each intent (a `create` inserts the `tablegroup_table`, `shard_key` and
+`shard_key_column` rows, a `drop` deletes them), deletes them, deletes every
+other intent of the same transaction, and advances `routing_version` and
+`plan_epoch` once. If any listed intent is not recorded the call is
+`NOT_FOUND` and nothing is applied: a transaction's tables are registered
+together or not at all. The write does not stop when its caller stops
+waiting.
+
+**`AbortShardedTableChanges`** deletes intents: the ones listed, and every
+intent of the transactions listed. An intent that is already gone is skipped,
+so the call can be repeated. It changes no snapshot.
+
+### What the gateway does
+
+1. **At the statement.** In the client's transaction on the first of the
+   tablegroup's active shards, in range order, the gateway reads the
+   transaction's identity:
+
+   ```sql
+   SELECT pg_current_xact_id()::text,
+          (extract(epoch FROM transaction_timestamp()) * 1000000)::bigint
+   ```
+
+   Any role may run it. `pg_current_xact_id()` gives the transaction an id if
+   it had none and returns the top-level transaction's id inside a savepoint,
+   so every statement of a transaction reads the same pair. The gateway sends
+   it with the shard's name and the consensus rule it knows the shard's
+   primary to serve under, and keeps the intent id it gets back. A refusal
+   fails the statement.
+
+   The catalog needs the transaction to be open, with its id, when the call
+   is made, and no more than that. Calling before the statement runs on the
+   shards has the advantage that a name another transaction is creating is
+   refused at once, where the shards would make the statement wait for that
+   transaction.
+
+   An answer of intent id 0, to an `IF NOT EXISTS` of a registered table,
+   means the catalog expects the statement to change nothing. The gateway
+   then requires every shard to skip the statement, which PostgreSQL reports
+   with the notice `relation ... already exists, skipping` (`42P07`), and
+   fails the statement if any shard created the table. A transaction can
+   drop the table between the call and the statement, and a table the shards
+   then create has no intent to make it the catalog's.
+
+2. **At `COMMIT`.** The gateway commits the shards, then calls
+   `CommitShardedTableChanges` with the intents it kept and the transaction,
+   and answers the client. If the call fails, the transaction is committed
+   on the shards and the catalog has not followed; see
+   [What is not covered](#what-is-not-covered).
+
+3. **At `ROLLBACK`**, or when the transaction fails, the gateway calls
+   `AbortShardedTableChanges` with the transaction. If the call fails, or the
+   gateway is gone, the intents stay; see
+   [What is not covered](#what-is-not-covered).
+
+4. **At `ROLLBACK TO SAVEPOINT`.** The gateway calls
+   `AbortShardedTableChanges` with the intents of the statements that were
+   rolled back. If the call fails, those intents stay until the transaction
+   ends, which harms nothing: a statement the client runs again takes the
+   place of the intent it left, the commit deletes every intent of the
+   transaction that it does not list, and a rollback deletes them all.
+
+### Statements in one transaction
+
+| The client runs                                     | The gateway calls                                                                                                                                                                                          |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CREATE TABLE t`, then `DROP TABLE t`               | `Abort` of the `create` intent. The table was never registered, so there is nothing to remove                                                                                                              |
+| `DROP TABLE t`, then `CREATE TABLE t`               | `Begin` of the removal, then `Begin` of the registration with `replaces_intent_id` set to the removal's intent. At commit the removal is listed before the registration, or the call is `INVALID_ARGUMENT` |
+| The same, then `ROLLBACK TO` before the `DROP`      | `Abort` of the removal. The registration goes with it: `replaces_intent_id` is a foreign key with `ON DELETE CASCADE`, so no `create` intent is left waiting for a name that will not be freed             |
+| `CREATE TABLE IF NOT EXISTS t`, with `t` registered | `Begin` returns 0: nothing to commit or abort. Every shard must skip the statement, or it fails                                                                                                            |
+| The same, while another transaction is dropping `t` | `Begin` is refused with `object_in_use`, as for any table in use                                                                                                                                           |
+| `DROP TABLE t`, then `CREATE TABLE IF NOT EXISTS t` | As for `DROP TABLE t`, then `CREATE TABLE t`: the statement creates the table, so the registration names the removal. Without `replaces_intent_id` the call is `INVALID_ARGUMENT`                          |
+| `CREATE TABLE IF NOT EXISTS t`, twice               | One `Begin`. The second statement is a no-op on the shards, and the gateway already has the intent                                                                                                         |
+| Tables in two tablegroups                           | An intent per statement, each naming the transaction on the first shard of its own tablegroup. One `Commit`, or one `Abort`, lists them all                                                                |
+
+### DROP TABLEGROUP
+
+`DropTableGroup` refuses a tablegroup that has an intent, as it refuses one
+that has a table: at once, with `FAILED_PRECONDITION` and an `object_in_use`
+(`55006`) diagnostic, as PostgreSQL refuses to drop a database that has
+sessions. It does not wait, for the reason `BeginShardedTableChange` does
+not. A statement that arrives after the drop is told the tablegroup is not
+active, before it has created anything.
+
+The shards a statement runs on are checked when it runs, not again at the
+commit. Whatever changes which shards of an active tablegroup are active, as
+a reshard will, must therefore treat an intent as `DropTableGroup` does:
+refuse to start while the tablegroup has one, and move the tablegroup out of
+`active` so that no new one is recorded.
+
+### What is not covered
+
+- **The commit is not atomic.** The gateway commits the shards and then the
+  catalog. If the second step fails, the shards have a table the catalog
+  lacks, or lack one it has, until someone repeats the call. The intent
+  stays and keeps the name held. Closing this is the job of two-phase commit,
+  in which committing the intent becomes one of the transaction's
+  participants.
+- **Intents nobody removed.** An intent outlives its transaction when the
+  gateway died, when its connection to the shard broke, or when the `Abort`
+  call failed. It then holds the table's name and its tablegroup until an
+  `AbortShardedTableChanges` call names it. Finding such intents is not built
+  yet.
+- **Checks the catalog cannot make.** That the key column exists, is
+  `NOT NULL` and has a type the shard index accepts is left to the gateway,
+  which sees the statement.
+- **Names the catalog does not place.** A table without a shard key has no
+  catalog row, and the gateway sends the statements that name it to the home
+  tablegroup. The catalog does not know its name, so the registration of a
+  sharded table of that name is not refused. Once it commits, every statement
+  that names the table goes to the new, empty one. The other table is still
+  in the home tablegroup, and is reached again when the sharded one is
+  dropped. Only the gateway can see this, by looking for a relation of the
+  name in the home tablegroup before it calls `BeginShardedTableChange`. That
+  narrows the window and does not close it: a table created there at the same
+  moment is not seen. It is a follow-up, with the gateway's side of the DDL.
+
+### The design that was not chosen
+
+Before this one, a transaction held its tablegroup with a row lock: a
+`SECURITY DEFINER` function took `FOR SHARE` on the tablegroup's row in the
+client's transaction on the catalog shard, and `DropTableGroup` asked for it
+`NOWAIT`. That needed a transaction on the catalog shard for as long as the
+client's was open, a function any role could call, and every catalog writer
+to know which lock strength to use so as not to wait for a client. It also
+reserved no name: two transactions could create the same table and learn of
+it at the second commit.
 
 ## Foreign tablegroups
 
@@ -414,5 +642,6 @@ What this looks like from each side:
 | Teardown never deletes the pooler records                    | The drop stays `dropping`, with `poolers_registered` showing what is left                                                                                                                                                                                                                                                                 |
 | The provisioner never releases its claim                     | The drop stays `dropping` until the claim is released or an operator removes it, like a leaked Kubernetes finalizer                                                                                                                                                                                                                       |
 | The list comes from a former primary that lags               | A change is delayed; nothing is removed, since absence is not a signal                                                                                                                                                                                                                                                                    |
+| `DropTableGroup` while the tablegroup has a table intent     | Refused at once with `object_in_use`; the caller retries once the transaction has ended                                                                                                                                                                                                                                                   |
 | Duplicate `CreateTableGroup` or `DropTableGroup`             | The second caller gets the same operation                                                                                                                                                                                                                                                                                                 |
 | Drop then recreate with the same name                        | The new id excludes the old poolers                                                                                                                                                                                                                                                                                                       |

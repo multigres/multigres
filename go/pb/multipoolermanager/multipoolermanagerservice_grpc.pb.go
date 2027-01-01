@@ -57,6 +57,9 @@ const (
 	MultipoolerManager_GetOperation_FullMethodName               = "/multipoolermanager.MultipoolerManager/GetOperation"
 	MultipoolerManager_DropTableGroup_FullMethodName             = "/multipoolermanager.MultipoolerManager/DropTableGroup"
 	MultipoolerManager_DropForeignTableGroup_FullMethodName      = "/multipoolermanager.MultipoolerManager/DropForeignTableGroup"
+	MultipoolerManager_BeginShardedTableChange_FullMethodName    = "/multipoolermanager.MultipoolerManager/BeginShardedTableChange"
+	MultipoolerManager_CommitShardedTableChanges_FullMethodName  = "/multipoolermanager.MultipoolerManager/CommitShardedTableChanges"
+	MultipoolerManager_AbortShardedTableChanges_FullMethodName   = "/multipoolermanager.MultipoolerManager/AbortShardedTableChanges"
 	MultipoolerManager_ListTableGroups_FullMethodName            = "/multipoolermanager.MultipoolerManager/ListTableGroups"
 	MultipoolerManager_GetShardingCatalog_FullMethodName         = "/multipoolermanager.MultipoolerManager/GetShardingCatalog"
 	MultipoolerManager_GetSchemaCatalog_FullMethodName           = "/multipoolermanager.MultipoolerManager/GetSchemaCatalog"
@@ -287,14 +290,73 @@ type MultipoolerManagerClient interface {
 	// its id and no claim for it remain in topology. A tablegroup still
 	// being created has that creation cancelled instead. The default
 	// tablegroup, tablegroups that contain tables, and tablegroups a routing
-	// rule names as source or target cannot be dropped. Idempotent: a repeat
-	// while dropping returns the existing operation.
+	// rule names as source or target cannot be dropped. An active tablegroup
+	// in which a transaction is creating or dropping a table (it has a sharded
+	// table intent, see BeginShardedTableChange) is refused with
+	// FAILED_PRECONDITION (object_in_use). Idempotent: a repeat while dropping
+	// returns the existing operation.
 	DropTableGroup(ctx context.Context, in *multipoolermanagerdata.DropTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DropTableGroupResponse, error)
 	// DropForeignTableGroup records the intent to drop a foreign tablegroup, as
 	// DropTableGroup does for a managed one, with the same lifecycle and
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(ctx context.Context, in *multipoolermanagerdata.DropForeignTableGroupRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.DropForeignTableGroupResponse, error)
+	// BeginShardedTableChange records the intent of one statement to create or
+	// drop a sharded table: the catalog side of CREATE TABLE ... PRIMARY SHARD
+	// KEY ... TABLEGROUP and of DROP TABLE on a sharded table
+	// (docs/sharding/tablegroup-operations.md). The gateway calls it while the
+	// statement runs in the client's transaction, once that transaction has an
+	// id on a shard of the tablegroup.
+	//
+	// The statement runs in a transaction the client may still roll back, so
+	// the catalog's tables do not change here. The call makes every check the
+	// catalog can make and writes an intent, a row outside the routing
+	// snapshot, which reserves the table's name and keeps its tablegroup from
+	// being dropped. CommitShardedTableChanges turns intents into the
+	// catalog's tables when the client commits, and AbortShardedTableChanges
+	// deletes them when it rolls back. An intent neither call has removed
+	// stays recorded: nothing removes it yet.
+	//
+	// A registration is refused for the default tablegroup (INVALID_ARGUMENT),
+	// for a tablegroup or shard index that does not exist (NOT_FOUND), for a
+	// tablegroup that is not active or is foreign and a shard index the key
+	// cannot use (FAILED_PRECONDITION), and for a name that is already
+	// registered (ALREADY_EXISTS, unless if_not_exists and the name is
+	// registered in the same tablegroup, or replaces_intent_id names the
+	// intent that removes it). A removal is refused with ABORTED when the name
+	// is not registered under table_id. Either is refused with ABORTED when
+	// the shards the gateway runs the statement on are not the tablegroup's
+	// active shards: both mean it planned the statement on a stale snapshot.
+	// A change of a table that another transaction's intent is creating or
+	// dropping is refused at once with FAILED_PRECONDITION (object_in_use); it
+	// does not wait for that transaction. An intent of the same transaction
+	// for the same change is the caller's own, from a call whose answer was
+	// lost or a statement it rolled back to a savepoint: the call takes its
+	// place, so it can be repeated. Only the catalog shard's elected primary
+	// accepts the call.
+	BeginShardedTableChange(ctx context.Context, in *multipoolermanagerdata.BeginShardedTableChangeRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.BeginShardedTableChangeResponse, error)
+	// CommitShardedTableChanges turns the intents of a client transaction into
+	// the catalog's tables, as the gateway commits that transaction: a
+	// registration inserts the table and its primary shard key, a removal
+	// deletes them. The intents are applied in the order given and deleted, in
+	// one catalog write: all of them commit, at one routing_version, or none
+	// does. An intent that is not recorded fails the whole call with
+	// NOT_FOUND: the intent was committed, aborted or replaced before.
+	//
+	// The commit is not atomic with the shards. The gateway commits the shards
+	// and then calls, so a call that fails leaves tables on the shards that
+	// the catalog does not have, with their intents still recorded. The write
+	// does not stop when its caller stops waiting. Closing the window is left
+	// to two-phase commit. Only the catalog shard's elected primary accepts
+	// the call.
+	CommitShardedTableChanges(ctx context.Context, in *multipoolermanagerdata.CommitShardedTableChangesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.CommitShardedTableChangesResponse, error)
+	// AbortShardedTableChanges deletes intents: the ones a statement recorded
+	// before the client rolled back to a savepoint, by id, and every intent of
+	// a transaction that rolled back, by transaction. An intent that is not
+	// recorded is skipped, so the call can be repeated. Nothing a routing
+	// snapshot holds changes. Only the catalog shard's elected primary accepts
+	// the call.
+	AbortShardedTableChanges(ctx context.Context, in *multipoolermanagerdata.AbortShardedTableChangesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.AbortShardedTableChangesResponse, error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -580,6 +642,36 @@ func (c *multipoolerManagerClient) DropForeignTableGroup(ctx context.Context, in
 	return out, nil
 }
 
+func (c *multipoolerManagerClient) BeginShardedTableChange(ctx context.Context, in *multipoolermanagerdata.BeginShardedTableChangeRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.BeginShardedTableChangeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.BeginShardedTableChangeResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_BeginShardedTableChange_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *multipoolerManagerClient) CommitShardedTableChanges(ctx context.Context, in *multipoolermanagerdata.CommitShardedTableChangesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.CommitShardedTableChangesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.CommitShardedTableChangesResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_CommitShardedTableChanges_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *multipoolerManagerClient) AbortShardedTableChanges(ctx context.Context, in *multipoolermanagerdata.AbortShardedTableChangesRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.AbortShardedTableChangesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(multipoolermanagerdata.AbortShardedTableChangesResponse)
+	err := c.cc.Invoke(ctx, MultipoolerManager_AbortShardedTableChanges_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *multipoolerManagerClient) ListTableGroups(ctx context.Context, in *multipoolermanagerdata.ListTableGroupsRequest, opts ...grpc.CallOption) (*multipoolermanagerdata.ListTableGroupsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(multipoolermanagerdata.ListTableGroupsResponse)
@@ -847,14 +939,73 @@ type MultipoolerManagerServer interface {
 	// its id and no claim for it remain in topology. A tablegroup still
 	// being created has that creation cancelled instead. The default
 	// tablegroup, tablegroups that contain tables, and tablegroups a routing
-	// rule names as source or target cannot be dropped. Idempotent: a repeat
-	// while dropping returns the existing operation.
+	// rule names as source or target cannot be dropped. An active tablegroup
+	// in which a transaction is creating or dropping a table (it has a sharded
+	// table intent, see BeginShardedTableChange) is refused with
+	// FAILED_PRECONDITION (object_in_use). Idempotent: a repeat while dropping
+	// returns the existing operation.
 	DropTableGroup(context.Context, *multipoolermanagerdata.DropTableGroupRequest) (*multipoolermanagerdata.DropTableGroupResponse, error)
 	// DropForeignTableGroup records the intent to drop a foreign tablegroup, as
 	// DropTableGroup does for a managed one, with the same lifecycle and
 	// refusals. Each refuses a tablegroup of the other kind with
 	// wrong_object_type, as PostgreSQL refuses DROP TABLE on a foreign table.
 	DropForeignTableGroup(context.Context, *multipoolermanagerdata.DropForeignTableGroupRequest) (*multipoolermanagerdata.DropForeignTableGroupResponse, error)
+	// BeginShardedTableChange records the intent of one statement to create or
+	// drop a sharded table: the catalog side of CREATE TABLE ... PRIMARY SHARD
+	// KEY ... TABLEGROUP and of DROP TABLE on a sharded table
+	// (docs/sharding/tablegroup-operations.md). The gateway calls it while the
+	// statement runs in the client's transaction, once that transaction has an
+	// id on a shard of the tablegroup.
+	//
+	// The statement runs in a transaction the client may still roll back, so
+	// the catalog's tables do not change here. The call makes every check the
+	// catalog can make and writes an intent, a row outside the routing
+	// snapshot, which reserves the table's name and keeps its tablegroup from
+	// being dropped. CommitShardedTableChanges turns intents into the
+	// catalog's tables when the client commits, and AbortShardedTableChanges
+	// deletes them when it rolls back. An intent neither call has removed
+	// stays recorded: nothing removes it yet.
+	//
+	// A registration is refused for the default tablegroup (INVALID_ARGUMENT),
+	// for a tablegroup or shard index that does not exist (NOT_FOUND), for a
+	// tablegroup that is not active or is foreign and a shard index the key
+	// cannot use (FAILED_PRECONDITION), and for a name that is already
+	// registered (ALREADY_EXISTS, unless if_not_exists and the name is
+	// registered in the same tablegroup, or replaces_intent_id names the
+	// intent that removes it). A removal is refused with ABORTED when the name
+	// is not registered under table_id. Either is refused with ABORTED when
+	// the shards the gateway runs the statement on are not the tablegroup's
+	// active shards: both mean it planned the statement on a stale snapshot.
+	// A change of a table that another transaction's intent is creating or
+	// dropping is refused at once with FAILED_PRECONDITION (object_in_use); it
+	// does not wait for that transaction. An intent of the same transaction
+	// for the same change is the caller's own, from a call whose answer was
+	// lost or a statement it rolled back to a savepoint: the call takes its
+	// place, so it can be repeated. Only the catalog shard's elected primary
+	// accepts the call.
+	BeginShardedTableChange(context.Context, *multipoolermanagerdata.BeginShardedTableChangeRequest) (*multipoolermanagerdata.BeginShardedTableChangeResponse, error)
+	// CommitShardedTableChanges turns the intents of a client transaction into
+	// the catalog's tables, as the gateway commits that transaction: a
+	// registration inserts the table and its primary shard key, a removal
+	// deletes them. The intents are applied in the order given and deleted, in
+	// one catalog write: all of them commit, at one routing_version, or none
+	// does. An intent that is not recorded fails the whole call with
+	// NOT_FOUND: the intent was committed, aborted or replaced before.
+	//
+	// The commit is not atomic with the shards. The gateway commits the shards
+	// and then calls, so a call that fails leaves tables on the shards that
+	// the catalog does not have, with their intents still recorded. The write
+	// does not stop when its caller stops waiting. Closing the window is left
+	// to two-phase commit. Only the catalog shard's elected primary accepts
+	// the call.
+	CommitShardedTableChanges(context.Context, *multipoolermanagerdata.CommitShardedTableChangesRequest) (*multipoolermanagerdata.CommitShardedTableChangesResponse, error)
+	// AbortShardedTableChanges deletes intents: the ones a statement recorded
+	// before the client rolled back to a savepoint, by id, and every intent of
+	// a transaction that rolled back, by transaction. An intent that is not
+	// recorded is skipped, so the call can be repeated. Nothing a routing
+	// snapshot holds changes. Only the catalog shard's elected primary accepts
+	// the call.
+	AbortShardedTableChanges(context.Context, *multipoolermanagerdata.AbortShardedTableChangesRequest) (*multipoolermanagerdata.AbortShardedTableChangesResponse, error)
 	// ListTableGroups returns every non-default tablegroup with its shard
 	// layout: creating and active ones for the provisioner to provision,
 	// dropping ones for it to remove. See ListTableGroupsResponse for why a
@@ -978,6 +1129,15 @@ func (UnimplementedMultipoolerManagerServer) DropTableGroup(context.Context, *mu
 }
 func (UnimplementedMultipoolerManagerServer) DropForeignTableGroup(context.Context, *multipoolermanagerdata.DropForeignTableGroupRequest) (*multipoolermanagerdata.DropForeignTableGroupResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DropForeignTableGroup not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) BeginShardedTableChange(context.Context, *multipoolermanagerdata.BeginShardedTableChangeRequest) (*multipoolermanagerdata.BeginShardedTableChangeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BeginShardedTableChange not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) CommitShardedTableChanges(context.Context, *multipoolermanagerdata.CommitShardedTableChangesRequest) (*multipoolermanagerdata.CommitShardedTableChangesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CommitShardedTableChanges not implemented")
+}
+func (UnimplementedMultipoolerManagerServer) AbortShardedTableChanges(context.Context, *multipoolermanagerdata.AbortShardedTableChangesRequest) (*multipoolermanagerdata.AbortShardedTableChangesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AbortShardedTableChanges not implemented")
 }
 func (UnimplementedMultipoolerManagerServer) ListTableGroups(context.Context, *multipoolermanagerdata.ListTableGroupsRequest) (*multipoolermanagerdata.ListTableGroupsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListTableGroups not implemented")
@@ -1426,6 +1586,60 @@ func _MultipoolerManager_DropForeignTableGroup_Handler(srv interface{}, ctx cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MultipoolerManager_BeginShardedTableChange_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.BeginShardedTableChangeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).BeginShardedTableChange(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_BeginShardedTableChange_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).BeginShardedTableChange(ctx, req.(*multipoolermanagerdata.BeginShardedTableChangeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MultipoolerManager_CommitShardedTableChanges_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.CommitShardedTableChangesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).CommitShardedTableChanges(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_CommitShardedTableChanges_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).CommitShardedTableChanges(ctx, req.(*multipoolermanagerdata.CommitShardedTableChangesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MultipoolerManager_AbortShardedTableChanges_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(multipoolermanagerdata.AbortShardedTableChangesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MultipoolerManagerServer).AbortShardedTableChanges(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MultipoolerManager_AbortShardedTableChanges_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MultipoolerManagerServer).AbortShardedTableChanges(ctx, req.(*multipoolermanagerdata.AbortShardedTableChangesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MultipoolerManager_ListTableGroups_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(multipoolermanagerdata.ListTableGroupsRequest)
 	if err := dec(in); err != nil {
@@ -1585,6 +1799,18 @@ var MultipoolerManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DropForeignTableGroup",
 			Handler:    _MultipoolerManager_DropForeignTableGroup_Handler,
+		},
+		{
+			MethodName: "BeginShardedTableChange",
+			Handler:    _MultipoolerManager_BeginShardedTableChange_Handler,
+		},
+		{
+			MethodName: "CommitShardedTableChanges",
+			Handler:    _MultipoolerManager_CommitShardedTableChanges_Handler,
+		},
+		{
+			MethodName: "AbortShardedTableChanges",
+			Handler:    _MultipoolerManager_AbortShardedTableChanges_Handler,
 		},
 		{
 			MethodName: "ListTableGroups",

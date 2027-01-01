@@ -59,7 +59,7 @@ const legacyCatalogSQL = `BEGIN;
 DROP VIEW IF EXISTS multigres.stat_migration, multigres.operations;
 DROP FUNCTION IF EXISTS multigres.cancel_operation(uuid);
 ALTER TABLE multigres.migration DROP CONSTRAINT IF EXISTS migration_connections_fkey;
-DROP TABLE multigres.shard_primary, multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
+DROP TABLE multigres.table_intent, multigres.shard_primary, multigres.foreign_tablegroup, multigres.admission_fence_ack, multigres.admission_fence, multigres.shard_key_column, multigres.shard_key, multigres.shard_index,
 	multigres.tablegroup_table, multigres.shard, multigres.tablegroup, multigres.operation,
 	multigres.connections, multigres.catalog_state;
 CREATE TABLE multigres.tablegroup (
@@ -114,10 +114,10 @@ func catalogFormatVersion(t *testing.T, db *sql.DB) int {
 }
 
 // currentCatalogFormat is the format this binary writes. Format 2 deleted
-// rows only, format 3 changed a column default and format 4 added
-// catalog_state.home_tablegroup_id, so the other tables keep the format 1
-// columns.
-const currentCatalogFormat = 4
+// rows only, format 3 changed a column default, format 4 added
+// catalog_state.home_tablegroup_id and format 5 inserted a row, so the other
+// tables keep the format 1 columns.
+const currentCatalogFormat = 5
 
 // requireCurrentCatalog asserts db holds exactly the current catalog, with
 // the format 1 tables and their initial rows, and none of the legacy column
@@ -197,7 +197,15 @@ func requireCurrentCatalog(t *testing.T, db *sql.DB) {
 		  AND pg_get_constraintdef(oid) LIKE '%type%'`).Scan(&typeChecks))
 	assert.Zero(t, typeChecks, "shard_index.type must not be limited to a fixed list")
 
-	for _, table := range []string{"tablegroup_table", "shard_index", "shard_key", "shard_key_column", "operation", "connections", "admission_fence", "foreign_tablegroup"} {
+	// The one shard index a catalog starts with is the built-in hash index,
+	// which a primary shard key uses unless it names another. A fresh catalog
+	// gets it from the seed, and so does an existing one, at format 5.
+	var indexes string
+	require.NoError(t, db.QueryRow(`SELECT coalesce(string_agg(concat_ws('/', name, type, params::text, state), ' ' ORDER BY name), '')
+		FROM multigres.shard_index`).Scan(&indexes))
+	assert.Equal(t, "hash/hash/{}/active", indexes)
+
+	for _, table := range []string{"tablegroup_table", "shard_key", "shard_key_column", "operation", "connections", "admission_fence", "foreign_tablegroup", "table_intent"} {
 		var n int
 		require.NoError(t, db.QueryRow(`SELECT count(*) FROM multigres.`+table).Scan(&n))
 		assert.Zero(t, n, "multigres.%s should start empty", table)
