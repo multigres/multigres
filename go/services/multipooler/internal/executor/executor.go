@@ -38,6 +38,7 @@ import (
 	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connpoolmanager"
+	"github.com/multigres/multigres/go/services/multipooler/internal/pools/admin"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/regular"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/reserved"
 	"github.com/multigres/multigres/go/tools/ctxutil"
@@ -75,6 +76,12 @@ type Executor struct {
 	// table, so replicas/standbys must skip the best-effort writes even when the
 	// feature flag is enabled.
 	backendVpidTrackingWritable atomic.Bool
+
+	// cleanupLockWait is how long ConcludeTransaction, DiscardTempTables,
+	// CopyAbort and ReleaseReservedConnection wait for an operation still
+	// running on their reserved connection before terminating its backend (see
+	// lockReservedConnForCleanup). defaultCleanupLockWait outside tests.
+	cleanupLockWait time.Duration
 }
 
 func (e *Executor) sessionSettingsFromOptions(options *query.ExecuteOptions) map[string]string {
@@ -87,6 +94,15 @@ func (e *Executor) sessionSettingsFromOptions(options *query.ExecuteOptions) map
 // vpidReleaseTimeout bounds the best-effort vpid mapping cleanup that runs at
 // reserved-connection release.
 const vpidReleaseTimeout = 5 * time.Second
+
+// defaultCleanupLockWait bounds how long a request that ends a transaction, a
+// COPY or a reservation waits for an operation still running on its reserved
+// connection before it terminates the backend (see
+// lockReservedConnForCleanup). A cancelled statement unwinds in milliseconds.
+// The wait leaves room inside the 5 seconds the gateway gives its cleanup on a
+// client disconnect. If the terminate itself is slow, the gateway stops
+// waiting and clears its tracking, and the pooler finishes on its own.
+const defaultCleanupLockWait = 3 * time.Second
 
 func (e *Executor) vpidReleaseCleanup() reserved.ReleaseCleanup {
 	return func(conn *regular.Conn) bool {
@@ -118,6 +134,7 @@ func NewExecutor(logger *slog.Logger, poolManager connpoolmanager.PoolManager, p
 		poolerID:                   poolerID,
 		metrics:                    newQueryStats(),
 		backendVpidTrackingEnabled: backendVpidTrackingEnabled,
+		cleanupLockWait:            defaultCleanupLockWait,
 	}
 }
 
@@ -170,10 +187,9 @@ func (e *Executor) ExecuteQuery(ctx context.Context, target *query.Target, sql s
 	// Check if we should use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		poolType = poolTypeReserved
-		reservedConn, done, _ := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-		if reservedConn == nil {
-			// Connection destroyed — return zero state so gateway clears its tracking
-			return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		reservedConn, done, err := e.lookupReservedConn(ctx, options, user)
+		if err != nil {
+			return nil, nil, err
 		}
 		defer done()
 
@@ -290,10 +306,9 @@ func (e *Executor) StreamExecute(
 	// Case 1: Use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		poolType = poolTypeReserved
-		reservedConn, done, _ := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-		if reservedConn == nil {
-			// Connection destroyed — return zero state so gateway clears its tracking
-			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		reservedConn, done, err := e.lookupReservedConn(ctx, options, user)
+		if err != nil {
+			return nil, err
 		}
 		defer done()
 
@@ -1039,9 +1054,9 @@ func (e *Executor) portalExecuteWithReserved(
 	// Check if we should use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		var done func()
-		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-		if reservedConn == nil {
-			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		reservedConn, done, err = e.lookupReservedConn(ctx, options, user)
+		if err != nil {
+			return nil, err
 		}
 		defer done()
 	} else {
@@ -1347,6 +1362,90 @@ func (e *Executor) portalExecuteWithRegular(
 	return nil, nil
 }
 
+// lookupReservedConn looks up the reserved connection that options names and
+// takes its lock for the calling operation, waiting for an operation already
+// running on it for as long as ctx allows (see reserved.Pool.Get). On success
+// the caller must call the returned done function when its operation has
+// finished. done is never nil.
+//
+// On failure the error is the one the entry point returns to the gateway,
+// with no reservation state:
+//
+//   - The reservation is gone: the reserved-connection-terminated error
+//     (mterrors.IsReservedConnectionTerminated), so the gateway clears its
+//     tracking.
+//   - ctx ended while another operation still held the connection: an error
+//     that wraps reserved.ErrConnInUse and the cause of the context's end.
+//     The reservation is still there and this operation did not touch it, so
+//     it is not reported terminated. No state goes with the error: its
+//     caller's context has ended.
+//
+// This is the lookup for statements and for the steps of a COPY. The requests
+// that end a transaction, a COPY or the reservation itself use
+// lockReservedConnForCleanup.
+func (e *Executor) lookupReservedConn(ctx context.Context, options *query.ExecuteOptions, user string) (*reserved.Conn, func(), error) {
+	connID := options.GetReservedConnectionId()
+	rc, done, err := e.poolManager.GetReservedConn(ctx, int64(connID), user)
+	if errors.Is(err, reserved.ErrConnNotFound) {
+		// Connection destroyed: the gateway clears its tracking on this error.
+		err = mterrors.NewReservedConnectionTerminated(connID)
+	}
+	return rc, done, err
+}
+
+// lockReservedConnForCleanup is the lookup for the requests that end something
+// on a reserved connection: ConcludeTransaction, DiscardTempTables, CopyAbort
+// and ReleaseReservedConnection. what names the request in the log.
+//
+// The gateway acts on the answer of such a request at once: it tells the
+// client the transaction is over, goes on using the reservation as if the COPY
+// had ended, or forgets the reservation. So the request cannot fail with "in
+// use": it either gets the connection or makes sure it is gone.
+//
+//   - It waits for an operation already running on the connection for up to
+//     Executor.cleanupLockWait, whatever the state of ctx: a release or a COPY
+//     abort cleans up after a caller that has gone, and a session with no
+//     statement timeout sends COMMIT and ROLLBACK with no deadline at all.
+//   - If the operation outlasts the wait, the backend is terminated through
+//     the pool's kill path, which does not take the lock. PostgreSQL rolls the
+//     transaction back and frees its locks. The operation that held the
+//     connection fails on a dead backend and releases the connection when it
+//     ends. If the terminate itself fails, the socket is closed all the same
+//     and the reservation ends; the backend then rolls back when it next
+//     reads or writes that socket.
+//
+// ctx may have ended by the time the lock is taken. ConcludeTransaction and
+// DiscardTempTables then send nothing (see there).
+//
+// On failure the error is the reserved-connection-terminated error, as for a
+// reservation that was already gone, and the gateway clears its tracking.
+// done is never nil.
+func (e *Executor) lockReservedConnForCleanup(ctx context.Context, options *query.ExecuteOptions, user, what string) (*reserved.Conn, func(), error) {
+	connID := options.GetReservedConnectionId()
+	waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cleanupLockWait)
+	defer cancel()
+
+	rc, done, err := e.poolManager.GetReservedConn(waitCtx, int64(connID), user)
+	if err == nil {
+		return rc, done, nil
+	}
+
+	if errors.Is(err, reserved.ErrConnInUse) {
+		killCtx, cancelKill := context.WithTimeout(context.WithoutCancel(ctx), admin.DefaultCancelTimeout)
+		defer cancelKill()
+		found := e.poolManager.KillReservedConn(killCtx, int64(connID), user)
+		// What became of the backend is in the pool's own log line: terminated,
+		// or socket closed after a failed terminate.
+		e.logger.WarnContext(ctx, "an operation still held a reserved connection after the wait: ending the reservation",
+			"request", what,
+			"reserved_conn_id", connID,
+			"waited", e.cleanupLockWait,
+			// false: the reservation was already gone when the wait ended.
+			"reservation_found", found)
+	}
+	return nil, done, mterrors.NewReservedConnectionTerminated(connID)
+}
+
 func reservedConnTerminatedError(connID int64, err error) error {
 	var diag *mterrors.PgDiagnostic
 	if errors.As(err, &diag) {
@@ -1456,9 +1555,10 @@ func (e *Executor) Describe(
 	var reservedConn *reserved.Conn // non-nil iff using an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		var done func()
-		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-		if reservedConn == nil {
-			return nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		var err error
+		reservedConn, done, err = e.lookupReservedConn(ctx, options, user)
+		if err != nil {
+			return nil, err
 		}
 		defer done()
 
@@ -1597,9 +1697,9 @@ func (e *Executor) CopyReady(
 	// Check if we should use an existing reserved connection
 	if options != nil && options.ReservedConnectionId > 0 {
 		var done func()
-		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-		if reservedConn == nil {
-			return 0, nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		reservedConn, done, err = e.lookupReservedConn(ctx, options, user)
+		if err != nil {
+			return 0, nil, nil, err
 		}
 		defer done()
 
@@ -1732,9 +1832,9 @@ func (e *Executor) CopySendData(
 	user := e.getUserFromOptions(options)
 
 	// Get the reserved connection
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok || reservedConn == nil {
-		return mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+	reservedConn, done, err := e.lookupReservedConn(ctx, options, user)
+	if err != nil {
+		return err
 	}
 	defer done()
 
@@ -1750,7 +1850,7 @@ func (e *Executor) CopySendData(
 	// statement if ctx is cancelled meanwhile: PostgreSQL then ends the COPY
 	// and drops what it is sent, and the write returns.
 	stopWatch := conn.WatchContextCancel(ctx)
-	err := conn.WriteCopyData(data)
+	err = conn.WriteCopyData(data)
 	stopWatch()
 	if err != nil {
 		e.logger.ErrorContext(ctx, "failed to write COPY data",
@@ -1788,9 +1888,9 @@ func (e *Executor) CopyFinalize(
 	user := e.getUserFromOptions(options)
 
 	// Get the reserved connection
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok || reservedConn == nil {
-		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+	reservedConn, done, err := e.lookupReservedConn(ctx, options, user)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer done()
 
@@ -1912,9 +2012,13 @@ func (e *Executor) CopyAbort(
 	user := e.getUserFromOptions(options)
 
 	// Get the reserved connection
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok || reservedConn == nil {
-		// Already cleaned up — return zero state
+	// The abort must leave the backend out of the COPY or gone: the gateway
+	// goes on using the reservation as if the COPY were over. So it waits for
+	// an operation still running on the connection, and terminates the backend
+	// if that operation outlasts the wait (see lockReservedConnForCleanup).
+	reservedConn, done, err := e.lockReservedConnForCleanup(ctx, options, user, "COPY abort")
+	if err != nil {
+		// Already cleaned up, or terminated just now — return zero state
 		e.logger.DebugContext(ctx, "COPY connection already cleaned up",
 			"conn_id", options.ReservedConnectionId)
 		return nil, nil
@@ -2026,9 +2130,9 @@ func (e *Executor) CopyOutReady(
 
 	if options != nil && options.ReservedConnectionId > 0 {
 		var done func()
-		reservedConn, done, _ = e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-		if reservedConn == nil {
-			return 0, nil, nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		reservedConn, done, err = e.lookupReservedConn(ctx, options, user)
+		if err != nil {
+			return 0, nil, nil, nil, err
 		}
 		defer done()
 		// When tracking is enabled, the vpid mapping row was written at reservation
@@ -2131,9 +2235,9 @@ func (e *Executor) CopyOutStream(
 	}
 
 	user := e.getUserFromOptions(options)
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok || reservedConn == nil {
-		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+	reservedConn, done, err := e.lookupReservedConn(ctx, options, user)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer done()
 
@@ -2319,12 +2423,31 @@ func (e *Executor) ConcludeTransaction(
 		"chain", chain)
 
 	// Get the reserved connection
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok {
+	// A conclusion that cannot have the connection concludes nothing, and the
+	// gateway reports any failed conclusion to the client as a transaction that
+	// is over. So if the operation running on the connection outlasts the wait,
+	// the backend is terminated, which ends the transaction for certain and
+	// frees its locks, and the reservation is reported gone (see
+	// lockReservedConnForCleanup).
+	reservedConn, done, err := e.lockReservedConnForCleanup(ctx, options, user, "transaction conclusion")
+	if err != nil {
 		// Connection destroyed — return zero state so gateway clears its tracking
-		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+		return nil, nil, err
 	}
 	defer done()
+
+	// The wait for the connection does not end with ctx. A conclusion whose
+	// caller has gone is not sent. The request returns an error and no state,
+	// on which the gateway clears its reservation (over gRPC it has usually
+	// stopped listening already), so nobody would track what survived. The
+	// backend is closed, which rolls the transaction back: what a conclusion
+	// that fails on an ended context already leads to
+	// (concludeTransactionError), without sending a COMMIT that could still
+	// take effect.
+	if ctx.Err() != nil {
+		reservedConn.Release(reserved.ReleaseError, nil)
+		return nil, nil, context.Cause(ctx)
+	}
 
 	// Execute COMMIT or ROLLBACK using the reserved connection's methods,
 	// which handle both the SQL execution and reason removal. Keep PostgreSQL's
@@ -2485,13 +2608,27 @@ func (e *Executor) DiscardTempTables(
 		"user", user,
 		"reserved_conn_id", options.ReservedConnectionId)
 
-	// Get the reserved connection
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok {
-		// Connection destroyed — return zero state so gateway clears its tracking
-		return nil, nil, mterrors.NewReservedConnectionTerminated(options.ReservedConnectionId)
+	// Get the reserved connection.
+	//
+	// The gateway forgets the reservation after any error from this request,
+	// and any error below closes the backend. So a DISCARD TEMP that cannot
+	// have the connection must not leave it behind with its locks and nobody
+	// tracking it: if the operation running on it outlasts the wait, the
+	// backend is terminated and the reservation reported gone (see
+	// lockReservedConnForCleanup).
+	reservedConn, done, err := e.lockReservedConnForCleanup(ctx, options, user, "DISCARD TEMP")
+	if err != nil {
+		return nil, nil, err
 	}
 	defer done()
+
+	// The wait does not end with ctx. A DISCARD TEMP whose caller has gone is
+	// not sent, and the backend is closed, as after any other failure here
+	// (see ConcludeTransaction).
+	if ctx.Err() != nil {
+		reservedConn.Release(reserved.ReleaseError, nil)
+		return nil, nil, fmt.Errorf("DISCARD TEMP failed: %w", context.Cause(ctx))
+	}
 
 	// Send DISCARD TEMP to PostgreSQL to drop all temp tables on this backend.
 	if _, err := reservedConn.Query(ctx, "DISCARD TEMP"); err != nil {
@@ -2554,9 +2691,16 @@ func (e *Executor) ReleaseReservedConnection(
 
 	user := e.getUserFromOptions(options)
 
-	reservedConn, done, ok := e.poolManager.GetReservedConn(int64(options.ReservedConnectionId), user)
-	if !ok || reservedConn == nil {
-		// Already cleaned up or timed out
+	// The lookup waits for an operation still running on the connection, such
+	// as a cancelled statement that is unwinding: the cleanup below must have
+	// the backend to itself, or its ROLLBACK and CopyFail would interleave with
+	// that operation's protocol exchange and the backend could go back to the
+	// pool while the operation still used it. If the operation outlasts the
+	// wait, the backend is terminated: nobody is coming back for this
+	// reservation (see lockReservedConnForCleanup).
+	reservedConn, done, err := e.lockReservedConnForCleanup(ctx, options, user, "release")
+	if err != nil {
+		// Already cleaned up, timed out, or terminated just now
 		return nil, nil
 	}
 	defer done()

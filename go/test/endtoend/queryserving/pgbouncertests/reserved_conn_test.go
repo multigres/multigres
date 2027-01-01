@@ -470,3 +470,152 @@ func queryBackendPid(t *testing.T, ctx context.Context, conn *pgx.Conn) int {
 	require.NoError(t, conn.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid))
 	return pid
 }
+
+// TestReservedConnectionReleaseWaitsForCancelledStatement covers the release
+// that follows a cancelled statement. A client cancels a statement on its
+// reserved connection and disconnects. The gateway cancels the request and,
+// the client being gone, releases the session's reservation at once, while on
+// the pooler the cancelled statement is still unwinding on the backend: here
+// it spends a second in an exception handler before it gives up.
+//
+// One operation runs on a reserved connection at a time, so the release must
+// wait for the statement: it then cleans the backend up alone and hands it
+// back to the pool. Run alongside the statement, its cleanup would share the
+// socket with it, and the backend could go back to the pool while the
+// statement still used it.
+//
+// mg.pooler.reserved.lock_waits shows the wait. What is left behind shows that
+// the cleanup ran: the session's temp table is gone, and its backend is either
+// idle in the pool or closed, never left in the middle of something.
+func TestReservedConnectionReleaseWaitsForCancelledStatement(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping in short mode")
+	}
+	if utils.ShouldSkipRealPostgres() {
+		t.Skip("PostgreSQL binaries not found, skipping")
+	}
+
+	setup, cleanup := shardsetup.NewIsolated(t,
+		shardsetup.WithMultipoolerCount(2), // primary + standby (bootstrap needs 2)
+		shardsetup.WithMultigateway(),
+		shardsetup.WithMetricsExport(),
+	)
+	defer cleanup()
+	setup.WaitForMultigatewayQueryServing(t)
+
+	ctx := utils.WithTimeout(t, 120*time.Second)
+	gatewayDSN := shardsetup.GetTestUserDSN("localhost", setup.MultigatewayPgPort, "sslmode=disable", "connect_timeout=5")
+
+	poolerPort, ok := setup.MetricsPorts[setup.GetPrimary(t).Name]
+	require.True(t, ok, "no metrics port for the primary pooler")
+	// lockWaits returns mg.pooler.reserved.lock_waits by outcome.
+	lockWaits := func() map[string]float64 {
+		byOutcome := map[string]float64{}
+		for _, s := range utils.ParseMetrics(utils.ScrapeMetrics(t, poolerPort)) {
+			if s.Name == "mg_pooler_reserved_lock_waits_total" {
+				byOutcome[s.Labels["outcome"]] += s.Value
+			}
+		}
+		return byOutcome
+	}
+	require.Empty(t, lockWaits(), "nothing has waited for a reserved connection yet")
+
+	// eventually polls cond on the test goroutine: the conditions below scrape
+	// metrics and query through one connection, and may fail the test, which
+	// require.Eventually's own goroutine must not do.
+	eventually := func(cond func() bool, timeout time.Duration, msg string) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatal(msg)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	observer := connectGateway(t, ctx, gatewayDSN)
+	defer observer.Close(ctx)
+	// backendState returns the pg_stat_activity state of the backend pid, or
+	// "" once the backend is gone.
+	backendState := func(pid int) string {
+		var state string
+		err := observer.QueryRow(ctx, "SELECT state FROM pg_stat_activity WHERE pid = $1", pid).Scan(&state)
+		if err != nil {
+			require.ErrorIs(t, err, pgx.ErrNoRows)
+			return ""
+		}
+		return state
+	}
+	tempTables := func() int {
+		var n int
+		require.NoError(t, observer.QueryRow(ctx,
+			"SELECT count(*) FROM pg_class WHERE relname = 'release_wait_tmp'").Scan(&n))
+		return n
+	}
+
+	// A temp table reserves a backend for the session outside any transaction:
+	// a cancelled statement then leaves the gateway tracking the reservation,
+	// which it releases when the client goes away.
+	conn := connectGateway(t, ctx, gatewayDSN)
+	_, err := conn.Exec(ctx, "CREATE TEMP TABLE release_wait_tmp (id int)")
+	require.NoError(t, err)
+	pid := queryBackendPid(t, ctx, conn)
+	require.Equal(t, pid, queryBackendPid(t, ctx, conn), "the temp table must pin the session to one backend")
+	require.Equal(t, 1, tempTables())
+
+	// The statement sleeps until it is cancelled, and then takes a second more
+	// to unwind. That is inside the two seconds the pooler gives a cancelled
+	// statement before it closes its connection.
+	const slowToCancel = "DO $$ BEGIN PERFORM pg_sleep(60); " +
+		"EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(1); RAISE; END $$"
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Exec(ctx, slowToCancel)
+		statementDone <- err
+	}()
+	eventually(func() bool { return backendState(pid) == "active" }, 15*time.Second,
+		"the statement must be running on the reserved backend before it is cancelled")
+
+	// Cancel the statement and go away without waiting for the answer.
+	procID, secret := backendCancelKey(t, conn)
+	require.NoError(t, sendCancelRequest("localhost", setup.MultigatewayPgPort, procID, secret))
+	require.NoError(t, conn.PgConn().Conn().Close())
+	select {
+	case err := <-statementDone:
+		require.Error(t, err, "the statement's connection was closed under it")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the client's statement did not return after its connection was closed")
+	}
+
+	// The release found the statement still on the connection and waited. It
+	// either got the connection once the statement had unwound, or found that
+	// the statement's own failure had released it (a loaded machine can take
+	// the unwinding past the pooler's grace).
+	var waits map[string]float64
+	eventually(func() bool {
+		waits = lockWaits()
+		return waits["acquired"]+waits["gone"] >= 1
+	}, 20*time.Second, "the release must have waited for the cancelled statement on the reserved connection")
+	t.Logf("mg.pooler.reserved.lock_waits by outcome: %v", waits)
+
+	// The cleanup ran and left nothing half done: the temp table is gone, and
+	// the backend is idle in the pool or closed.
+	eventually(func() bool { return tempTables() == 0 }, 20*time.Second,
+		"the session's temp table must be dropped by the release")
+	eventually(func() bool {
+		state := backendState(pid)
+		return state == "" || state == "idle"
+	}, 20*time.Second, "the reserved backend must end up idle in the pool or closed")
+
+	// The pool is intact: new sessions are served, on a clean backend.
+	fresh := connectGateway(t, ctx, gatewayDSN)
+	defer fresh.Close(ctx)
+	for range 5 {
+		var one int
+		require.NoError(t, fresh.QueryRow(ctx, "SELECT 1").Scan(&one))
+		require.Equal(t, 1, one)
+	}
+	_, err = fresh.Exec(ctx, "SELECT * FROM release_wait_tmp")
+	require.Error(t, err, "no later session may see the disconnected session's temp table")
+}

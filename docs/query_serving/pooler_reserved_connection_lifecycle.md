@@ -102,12 +102,53 @@ did not ask to end it.
   client that sends nothing for longer than the timeout in the middle of a COPY
   is still reaped.
 
-  In use is a count, not a lock. A second operation that arrives while one is
-  running is let through, as it was before in-use tracking existed, and the
-  connection stays in use until both have returned. The gateway sends one
-  request at a time for a session, but its cleanup on client disconnect can
-  arrive while a cancelled statement is still unwinding on the pooler.
-  `mg.pooler.reserved.overlapping_operations` counts how often that happens.
+  In use is an exclusive lock: one operation runs on a reserved connection at a
+  time, and a second one that arrives meanwhile waits for it. The gateway sends
+  one request at a time for a session, but its cleanup on client disconnect
+  (`ReleaseReservedConnection`) can arrive while a cancelled statement is still
+  unwinding on the pooler. The cleanup then waits for the statement, so its
+  `ROLLBACK` never shares the socket with it and the backend does not return to
+  the pool under it. `mg.pooler.reserved.lock_waits` counts how often a lookup
+  has to wait, by how the wait ended.
+
+  What happens when the running operation outlasts the wait depends on the
+  request:
+  - A statement, a portal or a COPY data step waits as long as its caller does,
+    then fails with an "in use" error that wraps the caller's cancellation or
+    deadline error. That is not a lost reservation: the pooler still holds it,
+    does not report it terminated, and leaves the backend alone.
+  - A request that ends something (`ConcludeTransaction` for `COMMIT` and
+    `ROLLBACK`, `DiscardTempTables`, `CopyAbort`, `ReleaseReservedConnection`)
+    waits up to three seconds, whatever becomes of its caller, and then
+    terminates the backend. The gateway acts on the answer of such a request at
+    once, so it must either get the connection or make sure it is gone. It
+    answers as for a reservation that is already gone: with
+    `reserved connection terminated`, or with success for a release or a COPY
+    abort. PostgreSQL rolls the transaction back, and the operation that held
+    the connection fails on the dead backend and releases the connection when
+    it ends: a kill never releases a connection that an operation holds. If
+    the terminate itself fails, the pooler closes the backend's socket and
+    ends the reservation all the same; the backend rolls back when it next
+    reads or writes that socket.
+
+  A `COMMIT`, `ROLLBACK` or `DISCARD TEMP` that gets the connection after its
+  caller has gone is not sent, and the backend is closed. The request returns
+  an error and no reservation state, on which the gateway clears its tracking
+  (over gRPC it has usually stopped listening already), so nothing may stay
+  reserved; a session that held temp tables or other session state on that
+  backend is ended. This is what a conclusion that fails on an ended context
+  leads to already, without sending a `COMMIT` that could still take effect.
+
+  A lookup whose connection is released or killed while it waits finds the
+  reservation gone, exactly as if it had arrived later.
+
+  A `COPY ... FROM STDIN` takes the lock for one step at a time (start, each
+  chunk, finish, abort), not for its whole length, so a release can run between
+  two steps. It then aborts the COPY and releases the reservation alone, and
+  the steps that were still on their way find the reservation gone. A
+  `COPY ... TO STDOUT` has two steps, its start and its whole data stream. A
+  release waits for the stream to end or to be cancelled, for those three
+  seconds.
 
 - **Graceful drain exceeded its grace period.** On a not-serving transition the
   pooler force-closes every reserved connection that outlives
@@ -214,8 +255,11 @@ A reservation that disappears **without** an error was released on purpose
 - `go/test/endtoend/queryserving/reservation_loss_test.go`,
   `reserved_conn_error_recovery_test.go`, `temp_table_timeout_test.go` and
   `transaction_failover_test.go` cover the end-to-end behaviour.
-- `reserved_inuse_test.go` in `go/services/multipooler/internal/pools/reserved/`
-  and `executor_inuse_test.go` in `go/services/multipooler/internal/executor/`
-  cover in-use tracking;
+- `reserved_inuse_test.go` and `reserved_lock_test.go` in
+  `go/services/multipooler/internal/pools/reserved/`, and
+  `executor_inuse_test.go` and `executor_lock_test.go` in
+  `go/services/multipooler/internal/executor/`, cover in-use tracking and the
+  per-connection lock;
   `go/test/endtoend/queryserving/pgbouncertests/reserved_conn_test.go` covers
-  the inactivity timeout end to end, including operations that outlast it.
+  the inactivity timeout end to end, including operations that outlast it, and
+  a release that waits for a cancelled statement.

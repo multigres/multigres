@@ -165,20 +165,24 @@ func TestPool_Get(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a connection.
-	conn, _, err := pool.NewConn(ctx, nil)
+	conn, connDone, err := pool.NewConn(ctx, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
+	// The operation that created it has finished: the connection is free.
+	connDone()
+
 	// Get by ID should work.
-	retrieved, _, ok := pool.Get(connID)
-	require.True(t, ok)
+	retrieved, retrievedDone, err := pool.Get(ctx, connID)
+	require.NoError(t, err)
 	assert.Equal(t, connID, retrieved.ConnID())
 
 	// Get with invalid ID should fail.
-	_, _, ok = pool.Get(999999)
-	assert.False(t, ok)
+	_, _, err = pool.Get(ctx, 999999)
+	assert.ErrorIs(t, err, ErrConnNotFound)
 
-	conn.Release(ReleaseCommit, nil)
+	retrieved.Release(ReleaseCommit, nil)
+	retrievedDone()
 }
 
 func TestPool_Close(t *testing.T) {
@@ -719,8 +723,8 @@ func TestConn_Release(t *testing.T) {
 	assert.True(t, conn.IsReleased())
 
 	// Should no longer be in active map.
-	_, _, ok := pool.Get(connID)
-	assert.False(t, ok)
+	_, _, err = pool.Get(ctx, connID)
+	assert.ErrorIs(t, err, ErrConnNotFound)
 
 	// Double release should be no-op.
 	conn.Release(ReleaseCommit, nil) // Should not panic
@@ -849,8 +853,8 @@ func TestConn_ReleaseError(t *testing.T) {
 	assert.True(t, conn.IsReleased())
 
 	// Should no longer be in active map.
-	_, _, ok := pool.Get(connID)
-	assert.False(t, ok)
+	_, _, err = pool.Get(ctx, connID)
+	assert.ErrorIs(t, err, ErrConnNotFound)
 
 	// Release count should be incremented.
 	stats = pool.Stats()

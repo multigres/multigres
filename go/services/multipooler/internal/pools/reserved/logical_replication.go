@@ -135,9 +135,11 @@ func (p *Pool) NewLogicalReplicationConn(ctx context.Context) (*Conn, error) {
 
 	c := newConn(pooled, connID, p, nil)
 	c.AddReservationReason(protoutil.ReasonLogicalReplication)
-	// In use by the caller, as from NewConn. The caller streams on it until
-	// Release, so it stays in use for its whole life: nothing ends the use.
-	c.inUse = 1
+	// Locked by the caller, as from NewConn. The caller streams on it until
+	// Release and is given no done function, so it stays in use for its whole life.
+	// Nothing looks it up by ID: its ID never leaves the pooler.
+	c.inUse = true
+	c.noDone = true
 	c.inUseSince = time.Now()
 
 	// Deliberately leave inactivityTimeout = 0 so the reserved pool's idleKiller

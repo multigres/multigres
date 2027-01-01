@@ -284,8 +284,8 @@ func (e *Executor) Begin(ctx context.Context) (InternalTx, error) {
 	// The done function is discarded on purpose: the handle holds the
 	// connection until Commit or Rollback releases it, with no idle time in
 	// between that the inactivity timeout could measure, so the connection
-	// stays in use for its whole life.
-	reservedConn, _, err := e.poolManager.NewReservedConn(ctx, nil, e.poolManager.PgUser(), nil, nil)
+	// stays in use for its whole life. WithoutDone tells the pool so.
+	reservedConn, _, err := e.poolManager.NewReservedConn(ctx, nil, e.poolManager.PgUser(), nil, nil, reserved.WithoutDone())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create reserved connection: %w", err)
 	}

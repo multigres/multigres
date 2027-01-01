@@ -95,8 +95,9 @@ type PoolManager interface {
 	// validate-with-retry behavior. Key-consumption semantics match
 	// GetRegularConn. The connection is returned in use, as from
 	// GetReservedConn, with the done function that ends that use. A caller
-	// that holds the connection for its whole life discards done. done is
-	// never nil: on error it does nothing.
+	// that holds the connection for its whole life passes
+	// reserved.WithoutDone() and discards done. done is never nil: on error
+	// it does nothing.
 	NewReservedConn(ctx context.Context, settings map[string]string, user string, clientKey, serverKey []byte, opts ...reserved.ReservedConnOption) (conn *reserved.Conn, done func(), err error)
 
 	// NewLogicalReplicationConn opens a dedicated, session-pinned backend with
@@ -107,11 +108,21 @@ type PoolManager interface {
 	NewLogicalReplicationConn(ctx context.Context, user string, clientKey, serverKey []byte) (*reserved.Conn, error)
 
 	// GetReservedConn retrieves an existing reserved connection by ID for the
-	// specified user and marks it in use. The caller must call the returned
-	// done function when its operation has finished: the inactivity timeout
-	// does not reap a connection that is in use. done is never nil, and
-	// calling it more than once is harmless (see reserved.Pool.Get).
-	GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool)
+	// specified user and takes its lock for the caller's operation, waiting,
+	// for as long as ctx allows, for an operation already running on it. The
+	// caller must call the returned done function when its operation has
+	// finished: until then the inactivity timeout does not reap the connection
+	// and no other operation can use it. done is never nil, and calling it
+	// more than once is harmless. The error is reserved.ErrConnNotFound if the
+	// reservation is gone, or one that wraps reserved.ErrConnInUse if ctx ended
+	// during the wait (see reserved.Pool.Get).
+	GetReservedConn(ctx context.Context, connID int64, user string) (conn *reserved.Conn, done func(), err error)
+
+	// KillReservedConn terminates the backend of a reserved connection and
+	// ends the reservation, whether or not an operation is running on it. It
+	// does not wait for the connection's lock: its job is to interrupt
+	// whatever holds it. Returns false if the reservation was already gone.
+	KillReservedConn(ctx context.Context, connID int64, user string) bool
 
 	// --- Drain ---
 

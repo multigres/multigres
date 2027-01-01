@@ -669,22 +669,71 @@ func TestManager_GetReservedConn(t *testing.T) {
 	ctx := context.Background()
 
 	// Create a reserved connection.
-	conn, _, err := manager.NewReservedConn(ctx, nil, "testuser", nil, nil)
+	conn, connDone, err := manager.NewReservedConn(ctx, nil, "testuser", nil, nil)
 	require.NoError(t, err)
 	connID := conn.ConnID()
 
+	// The operation that created it has finished: the connection is free.
+	connDone()
+
 	// Retrieve by ID.
-	retrieved, _, ok := manager.GetReservedConn(connID, "testuser")
-	require.True(t, ok)
+	retrieved, retrievedDone, err := manager.GetReservedConn(ctx, connID, "testuser")
+	require.NoError(t, err)
 	assert.Equal(t, connID, retrieved.ConnID())
 
-	conn.Release(reserved.ReleaseCommit, nil)
+	retrieved.Release(reserved.ReleaseCommit, nil)
+	retrievedDone()
+}
+
+func TestManager_GetReservedConn_NotFound(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+
+	manager := newTestManager(t, server)
+	defer manager.Close()
+
+	// Non-existent connection ID.
+	_, _, err := manager.GetReservedConn(t.Context(), 999999, "testuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
+}
+
+func TestManager_GetReservedConn_UserNotFound(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	server.SetNeverFail(true)
+
+	manager := newTestManager(t, server)
+	defer manager.Close()
+
+	// No user pools exist yet.
+	_, _, err := manager.GetReservedConn(t.Context(), 1, "unknownuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
+}
+
+// A manager that has not been opened has no pools to look in. It still returns
+// a done function, so a caller can defer it before looking at the error.
+func TestManager_GetReservedConn_NotOpened(t *testing.T) {
+	manager := &Manager{}
+
+	conn, done, err := manager.GetReservedConn(t.Context(), 1, "testuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
+	assert.Nil(t, conn)
+	require.NotNil(t, done)
+	done()
+}
+
+// The same goes for a kill: there is nothing to kill.
+func TestManager_KillReservedConn_NotOpened(t *testing.T) {
+	manager := &Manager{}
+	assert.False(t, manager.KillReservedConn(t.Context(), 1, "testuser"))
 }
 
 // TestManager_ReservedConnDone: the done functions that NewReservedConn and
 // GetReservedConn return are the reserved pool's own. The manager must not
-// lose one on the way up: the connection would then stay in use for ever, and
-// the idle killer never reaps a connection that is in use.
+// lose one on the way up: the connection would then stay locked for ever: no other
+// operation could use it, and the idle killer never reaps a connection that is
+// in use.
 func TestManager_ReservedConnDone(t *testing.T) {
 	server := fakepgserver.New(t)
 	defer server.Close()
@@ -702,8 +751,8 @@ func TestManager_ReservedConnDone(t *testing.T) {
 	done()
 	assert.Zero(t, inUse(), "done must end the use that NewReservedConn started")
 
-	_, done, ok := manager.GetReservedConn(conn.ConnID(), "testuser")
-	require.True(t, ok)
+	_, done, err = manager.GetReservedConn(t.Context(), conn.ConnID(), "testuser")
+	require.NoError(t, err)
 	assert.Equal(t, 1, inUse(), "a looked-up reserved connection is in use")
 	done()
 	assert.Zero(t, inUse(), "done must end the use that GetReservedConn started")
@@ -719,8 +768,8 @@ func TestManager_ReservedConnDone_NeverNil(t *testing.T) {
 	manager := newTestManager(t, server)
 
 	// No pool for this user.
-	conn, done, ok := manager.GetReservedConn(1, "unknownuser")
-	assert.False(t, ok)
+	conn, done, err := manager.GetReservedConn(t.Context(), 1, "unknownuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
 	assert.Nil(t, conn)
 	require.NotNil(t, done)
 	done()
@@ -729,8 +778,8 @@ func TestManager_ReservedConnDone_NeverNil(t *testing.T) {
 	created, createdDone, err := manager.NewReservedConn(context.Background(), nil, "testuser", nil, nil)
 	require.NoError(t, err)
 	createdDone()
-	conn, done, ok = manager.GetReservedConn(created.ConnID()+1, "testuser")
-	assert.False(t, ok)
+	conn, done, err = manager.GetReservedConn(t.Context(), created.ConnID()+1, "testuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
 	assert.Nil(t, conn)
 	require.NotNil(t, done)
 	done()
@@ -745,49 +794,43 @@ func TestManager_ReservedConnDone_NeverNil(t *testing.T) {
 	require.NotNil(t, done)
 	done()
 
-	conn, done, ok = manager.GetReservedConn(created.ConnID(), "testuser")
-	assert.False(t, ok)
+	conn, done, err = manager.GetReservedConn(t.Context(), created.ConnID(), "testuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
 	assert.Nil(t, conn)
 	require.NotNil(t, done)
 	done()
 }
 
-func TestManager_GetReservedConn_NotFound(t *testing.T) {
+// TestManager_KillReservedConn: a kill ends a reservation whatever holds it,
+// and the manager says whether there was one to end. The operation that holds
+// the connection releases it when it ends.
+func TestManager_KillReservedConn(t *testing.T) {
 	server := fakepgserver.New(t)
 	defer server.Close()
 	server.SetNeverFail(true)
 
 	manager := newTestManager(t, server)
 	defer manager.Close()
+	ctx := t.Context()
 
-	// Non-existent connection ID.
-	_, _, ok := manager.GetReservedConn(999999, "testuser")
-	assert.False(t, ok)
-}
+	// Held by its creator: the kill does not wait for the lock.
+	conn, done, err := manager.NewReservedConn(ctx, nil, "testuser", nil, nil)
+	require.NoError(t, err)
+	defer done()
 
-func TestManager_GetReservedConn_UserNotFound(t *testing.T) {
-	server := fakepgserver.New(t)
-	defer server.Close()
-	server.SetNeverFail(true)
+	assert.False(t, manager.KillReservedConn(ctx, conn.ConnID(), "unknownuser"))
+	assert.False(t, manager.KillReservedConn(ctx, conn.ConnID()+1, "testuser"))
+	assert.False(t, conn.IsClosed())
 
-	manager := newTestManager(t, server)
-	defer manager.Close()
+	assert.True(t, manager.KillReservedConn(ctx, conn.ConnID(), "testuser"))
+	assert.True(t, conn.IsClosed())
+	_, _, err = manager.GetReservedConn(ctx, conn.ConnID(), "testuser")
+	assert.ErrorIs(t, err, reserved.ErrConnNotFound)
+	assert.False(t, manager.KillReservedConn(ctx, conn.ConnID(), "testuser"), "already gone")
 
-	// No user pools exist yet.
-	_, _, ok := manager.GetReservedConn(1, "unknownuser")
-	assert.False(t, ok)
-}
-
-// A manager that has not been opened has no pools to look in. It still returns
-// a done function, so a caller can defer it before looking at ok.
-func TestManager_GetReservedConn_NotOpened(t *testing.T) {
-	manager := &Manager{}
-
-	conn, done, ok := manager.GetReservedConn(1, "testuser")
-	assert.False(t, ok)
-	assert.Nil(t, conn)
-	require.NotNil(t, done)
+	assert.False(t, conn.IsReleased(), "the operation that holds the connection releases it")
 	done()
+	assert.True(t, conn.IsReleased())
 }
 
 func TestManager_Stats(t *testing.T) {

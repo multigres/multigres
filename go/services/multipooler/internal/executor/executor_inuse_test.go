@@ -30,21 +30,26 @@ import (
 	multipoolerpb "github.com/multigres/multigres/go/pb/multipoolerservice"
 	"github.com/multigres/multigres/go/pb/query"
 	"github.com/multigres/multigres/go/services/multipooler/internal/connstate"
+	"github.com/multigres/multigres/go/services/multipooler/internal/pools/admin"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/connpool"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/regular"
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/reserved"
 )
 
 // lookupPoolManager is a stubPoolManager whose GetReservedConn looks the
-// connection up in a real reserved pool, so that a lookup marks the connection
-// in use exactly as the real pool manager's does.
+// connection up in a real reserved pool, so that a lookup takes the
+// connection's lock, and waits for it, exactly as the real pool manager's does.
 type lookupPoolManager struct {
 	stubPoolManager
 	pool *reserved.Pool
 }
 
-func (m *lookupPoolManager) GetReservedConn(connID int64, _ string) (*reserved.Conn, func(), bool) {
-	return m.pool.Get(connID)
+func (m *lookupPoolManager) GetReservedConn(ctx context.Context, connID int64, _ string) (*reserved.Conn, func(), error) {
+	return m.pool.Get(ctx, connID)
+}
+
+func (m *lookupPoolManager) KillReservedConn(ctx context.Context, connID int64, _ string) bool {
+	return m.pool.KillConnection(ctx, connID) == nil
 }
 
 // newInUseTestExecutor returns an Executor over a real reserved pool on a fake
@@ -52,9 +57,25 @@ func (m *lookupPoolManager) GetReservedConn(connID int64, _ string) (*reserved.C
 // that its idle killer never runs during a test.
 func newInUseTestExecutor(t *testing.T) (*Executor, *reserved.Pool, *connstate.SettingsCache) {
 	t.Helper()
+	e, pool, cache, _ := newInUseTestExecutorOnServer(t)
+	return e, pool, cache
+}
+
+// newInUseTestExecutorOnServer is newInUseTestExecutor for a test that also
+// scripts the fake server.
+func newInUseTestExecutorOnServer(t *testing.T) (*Executor, *reserved.Pool, *connstate.SettingsCache, *fakepgserver.Server) {
+	t.Helper()
 	server := fakepgserver.New(t)
 	t.Cleanup(server.Close)
 	server.SetNeverFail(true)
+
+	// The admin pool is what terminates a backend: the path a cleanup takes
+	// when the operation holding its connection outlasts the wait.
+	adminPool := admin.NewPool(context.Background(), &admin.PoolConfig{
+		ClientConfig:   server.ClientConfig(),
+		ConnPoolConfig: &connpool.Config{Capacity: 1, MaxIdleCount: 1},
+	})
+	adminPool.Open()
 
 	cache := connstate.NewSettingsCache(16)
 	pool := reserved.NewPool(context.Background(), &reserved.PoolConfig{
@@ -62,11 +83,13 @@ func newInUseTestExecutor(t *testing.T) (*Executor, *reserved.Pool, *connstate.S
 		SettingsCache:     cache,
 		RegularPoolConfig: &regular.PoolConfig{
 			ClientConfig:   server.ClientConfig(),
+			AdminPool:      adminPool,
 			ConnPoolConfig: &connpool.Config{Capacity: 2, MaxIdleCount: 2},
 		},
 	})
-	// Registered after the server's cleanup so that it runs first: the fake
+	// Registered after the server's cleanup so that they run first: the fake
 	// server's Close waits for its connections to go away.
+	t.Cleanup(adminPool.Close)
 	t.Cleanup(pool.Close)
 
 	pm := &lookupPoolManager{
@@ -74,17 +97,18 @@ func newInUseTestExecutor(t *testing.T) (*Executor, *reserved.Pool, *connstate.S
 		pool:            pool,
 	}
 	e := NewExecutor(slog.Default(), pm, &clustermetadatapb.ID{Cell: "cell1", Name: "pooler1"}, false)
-	return e, pool, cache
+	return e, pool, cache, server
 }
 
 // TestEntryPointsLeaveReservedConnIdle: every executor entry point that looks
-// up or creates a reserved connection must end its use of it before it
-// returns. One that forgets leaves the connection in use for ever, and the
-// idle killer never reaps a connection that is in use: an abandoned
-// reservation would then hold its backend until the pooler restarts.
+// up or creates a reserved connection must end its use of it, exactly once,
+// before it returns. One that forgets leaves the connection locked for ever:
+// every later statement of the session waits for it until its own deadline,
+// and the idle killer never reaps a connection that is in use, so an abandoned
+// reservation would hold its backend until the pooler restarts.
 //
 // Each case is arranged so that the reservation survives the call. A released
-// connection is out of the pool whatever its count says, so it would prove
+// connection is out of the pool whatever its lock says, so it would prove
 // nothing.
 //
 // The COPY data path (CopyReady, CopyFinalize, CopyOutReady, CopyOutStream)
@@ -151,10 +175,10 @@ func TestEntryPointsLeaveReservedConnIdle(t *testing.T) {
 			ctx := t.Context()
 
 			// A reservation between two statements: nothing is running on it.
-			rconn, done, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
+			rconn, rconnDone, err := pool.NewConn(ctx, cache.GetOrCreate(nil))
 			require.NoError(t, err)
 			rconn.AddReservationReason(existingReasons)
-			done()
+			rconnDone()
 			require.Zero(t, pool.Stats().InUse)
 
 			err = tc.run(ctx, e, &query.ExecuteOptions{User: "postgres", ReservedConnectionId: uint64(rconn.ConnID())})
@@ -163,7 +187,7 @@ func TestEntryPointsLeaveReservedConnIdle(t *testing.T) {
 			stats := pool.Stats()
 			require.Equal(t, 1, stats.Active, "the reservation must survive the call, or the check below proves nothing")
 			assert.Zero(t, stats.InUse, "the entry point returned with the reserved connection still in use")
-			assert.Zero(t, stats.OverlapCount)
+			assert.Zero(t, stats.LockWaitCount)
 		})
 	}
 
@@ -202,10 +226,10 @@ func TestEntryPointsLeaveReservedConnIdle(t *testing.T) {
 func TestCopySendData_CancelledRequest(t *testing.T) {
 	e, pool, cache := newInUseTestExecutor(t)
 
-	rconn, done, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
+	rconn, rconnDone, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonCopy)
-	done()
+	rconnDone()
 	opts := &query.ExecuteOptions{ReservedConnectionId: uint64(rconn.ConnID())}
 
 	cause := errors.New("the client cancelled its COPY")
@@ -237,10 +261,10 @@ func TestCopySendData_CancelledRequest(t *testing.T) {
 func TestReleaseReservedConnection_StuckCopyHonoursDeadline(t *testing.T) {
 	e, pool, cache := newInUseTestExecutor(t)
 
-	rconn, endUse, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
+	rconn, rconnDone, err := pool.NewConn(t.Context(), cache.GetOrCreate(nil))
 	require.NoError(t, err)
 	rconn.AddReservationReason(protoutil.ReasonCopy)
-	endUse()
+	rconnDone()
 	opts := &query.ExecuteOptions{ReservedConnectionId: uint64(rconn.ConnID())}
 	backend := rconn.Conn()
 
@@ -291,4 +315,24 @@ func TestBegin_KeepsReservedConnInUse(t *testing.T) {
 	stats = pool.Stats()
 	assert.Zero(t, stats.Active)
 	assert.Zero(t, stats.InUse)
+}
+
+// TestBegin_HoldsConnWithoutDone: the handle never calls a done function, and
+// says so when it creates its connection. So a kill that finds the connection
+// in use (here the drain's) releases it, and does not leave the release to a
+// done call that will never come.
+func TestBegin_HoldsConnWithoutDone(t *testing.T) {
+	e, pool, _, server := newInUseTestExecutorOnServer(t)
+	ctx := t.Context()
+
+	_, err := e.Begin(ctx)
+	require.NoError(t, err)
+
+	// The drain's terminate finds the backend gone.
+	server.AddQueryPattern(`SELECT CASE WHEN pg_terminate_backend.*`,
+		fakepgserver.MakeResult([]string{"case"}, [][]any{{"t"}}))
+	killed, err := pool.KillAllForDrain(ctx, 5*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, 1, killed)
+	assert.Equal(t, int64(1), pool.Stats().ReleaseCount, "the drain releases a connection whose holder never calls done")
 }

@@ -980,23 +980,43 @@ func (m *Manager) reopenWaitCh() <-chan struct{} {
 }
 
 // GetReservedConn retrieves an existing reserved connection by ID for the specified user
-// and marks it in use. The caller must call the returned done function when its
-// operation has finished; until then the inactivity timeout does not reap the connection.
-// Returns nil, false if the user pool doesn't exist, the connection is not found, or has timed out.
-// done is never nil: when no connection is returned it does nothing.
-func (m *Manager) GetReservedConn(connID int64, user string) (conn *reserved.Conn, done func(), ok bool) {
+// and takes its lock for the caller's operation, waiting, for as long as ctx allows, for
+// an operation already running on it. The caller must call the returned done function
+// when its operation has finished; until then the inactivity timeout does not reap the
+// connection and no other operation can use it.
+// Returns reserved.ErrConnNotFound if the user pool doesn't exist, the connection is not
+// found, or has timed out, and an error that wraps reserved.ErrConnInUse if ctx ended
+// during the wait (see reserved.Pool.Get). done is never nil: when no connection is
+// returned it does nothing.
+func (m *Manager) GetReservedConn(ctx context.Context, connID int64, user string) (conn *reserved.Conn, done func(), err error) {
 	// Lock-free read via atomic snapshot
 	pools := m.userPoolsSnapshot.Load()
 	if pools == nil {
-		return nil, noopDone, false
+		return nil, noopDone, reserved.ErrConnNotFound
 	}
 
 	pool, ok := (*pools)[user]
 	if !ok {
-		return nil, noopDone, false
+		return nil, noopDone, reserved.ErrConnNotFound
 	}
 
-	return pool.GetReservedConn(connID)
+	return pool.GetReservedConn(ctx, connID)
+}
+
+// KillReservedConn terminates the backend of a reserved connection and ends the
+// reservation, whether or not an operation is running on it (see
+// reserved.Pool.KillConnection). Returns false if the user pool doesn't exist or
+// the reservation was already gone.
+func (m *Manager) KillReservedConn(ctx context.Context, connID int64, user string) bool {
+	pools := m.userPoolsSnapshot.Load()
+	if pools == nil {
+		return false
+	}
+	pool, ok := (*pools)[user]
+	if !ok {
+		return false
+	}
+	return pool.KillReservedConn(ctx, connID)
 }
 
 // --- Stats ---
