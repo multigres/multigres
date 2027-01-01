@@ -187,6 +187,52 @@ func TestRoutingSnapshot(t *testing.T) {
 		assert.Equal(t, freshVersion+1, createdVersion, "one creation advances routing_version once")
 	})
 
+	// A transaction that is creating a sharded table has an intent in the
+	// table's tablegroup until it ends. DROP TABLEGROUP does not wait for it,
+	// and says why it is refused. The tablegroup here is a fixture, active
+	// without shards of its own to provision, and so is the intent: no
+	// transaction runs, and no pooler serves the shard for the catalog
+	// primary to ask about it, so the intent stays until the test removes it.
+	// Nothing else in the test knows either.
+	t.Run("DROP TABLEGROUP is refused while a transaction is creating a table in the tablegroup", func(t *testing.T) {
+		catalog := connectToCatalog(t, setup)
+		defer catalog.Close()
+		_, err := catalog.ExecContext(t.Context(), `WITH tg AS (
+				INSERT INTO multigres.tablegroup (name, state) VALUES ('held', 'active') RETURNING tablegroup_id),
+			sh AS (
+				INSERT INTO multigres.shard (tablegroup_id, shard_name, state) SELECT tablegroup_id, '0-inf', 'active' FROM tg
+				RETURNING tablegroup_id, shard_id)
+			INSERT INTO multigres.table_intent (kind, schema_name, table_name, tablegroup_id, shard_index_id,
+				shard_key_name, shard_key_columns, shard_id, xact_id, xact_start_usec, coordinator_term, leader_subterm)
+			SELECT 'create', 'public', 'held_events', sh.tablegroup_id, i.shard_index_id,
+				'held_events_shard_key', '["id"]', sh.shard_id, 1000, 1700000000000000, 1, 0
+			FROM sh, multigres.shard_index i WHERE i.name = 'hash'`)
+		require.NoError(t, err)
+		defer func() {
+			_, err := catalog.ExecContext(t.Context(), `WITH held AS (
+					SELECT tablegroup_id FROM multigres.tablegroup WHERE name = 'held'),
+				intents AS (
+					DELETE FROM multigres.table_intent WHERE tablegroup_id IN (SELECT tablegroup_id FROM held) RETURNING 1),
+				gone AS (
+					DELETE FROM multigres.shard WHERE tablegroup_id IN (SELECT tablegroup_id FROM held) RETURNING tablegroup_id)
+				DELETE FROM multigres.tablegroup WHERE tablegroup_id IN (SELECT tablegroup_id FROM gone)`)
+			assert.NoError(t, err, "the fixture tablegroup is removed")
+		}()
+
+		began := time.Now()
+		_, err = gatewayConn(t, setup).ExecContext(t.Context(), `DROP TABLEGROUP held`)
+		var pqErr *pq.Error
+		require.ErrorAs(t, err, &pqErr)
+		assert.Equal(t, "55006", string(pqErr.Code), "object_in_use: %v", err)
+		assert.Equal(t, `tablegroup "held" is being used by a table change that has not finished`, pqErr.Message)
+		assert.Contains(t, pqErr.Hint, "Retry once that transaction has committed or rolled back")
+		assert.Less(t, time.Since(began), 5*time.Second, "the statement waited for the transaction")
+
+		var state string
+		require.NoError(t, catalog.QueryRowContext(t.Context(), `SELECT state FROM multigres.tablegroup WHERE name = 'held'`).Scan(&state))
+		assert.Equal(t, "active", state, "the refused drop changed nothing")
+	})
+
 	// CREATE FOREIGN TABLEGROUP waits for its creation to end, as CREATE
 	// TABLEGROUP does. Nothing serves the external database here, so the test
 	// ends the creation with DROP FOREIGN TABLEGROUP from another session.

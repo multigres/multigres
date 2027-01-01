@@ -960,6 +960,218 @@ message DropForeignTableGroupResponse {
   bool cancelled_creation = 4;
 }
 
+// ShardTransaction names the client transaction that a sharded table change
+// belongs to, by the transaction it runs on one shard of the change's
+// tablegroup. The catalog primary asks that shard's primary what became of
+// the transaction, to find changes whose transaction ended without telling
+// the catalog (see BeginShardedTableChange).
+//
+// The gateway reads xact_id and xact_start_usec in the client's transaction
+// on the shard, in one statement, which any role may run:
+//
+//   SELECT pg_current_xact_id()::text,
+//          (extract(epoch FROM transaction_timestamp()) * 1000000)::bigint
+message ShardTransaction {
+  // tablegroup and shard name the shard: an active shard of the tablegroup
+  // the change is in, and one of the shards the statement runs on. The
+  // gateway takes the first in range order.
+  string tablegroup = 1;
+  string shard = 2;
+  // xact_id is the transaction's id on that shard, pg_current_xact_id(): the
+  // 64-bit id, which does not wrap around.
+  int64 xact_id = 3;
+  // xact_start_usec is when the transaction began on that shard,
+  // transaction_timestamp(), in microseconds since the Unix epoch. It tells
+  // the transaction from another one with the same id: a PostgreSQL that
+  // restarts, in place after a crash or as another node after a failover,
+  // can give out again an id whose transaction left nothing behind. The
+  // gateway reads both with one statement in the transaction
+  // (shardingcatalog.ShardTransactionSQL in go/common), so that the number
+  // is the one the shard computes when it is asked about the transaction.
+  int64 xact_start_usec = 4;
+  // consensus_rule is the rule the gateway knew the shard's primary to be
+  // primary under when it began the transaction there. A pooler that is
+  // primary under an older rule was deposed before the transaction began,
+  // and what it says about the transaction is not believed.
+  clustermetadata.RuleNumber consensus_rule = 5;
+}
+
+// ShardedTableRegistration describes a sharded table to record: a table with
+// a primary shard key in a managed tablegroup other than the default one.
+message ShardedTableRegistration {
+  // tablegroup is the tablegroup the table is created in.
+  string tablegroup = 1;
+  // schema_name and table_name are the table's resolved name. Table names are
+  // unique within a schema across all tablegroups.
+  string schema_name = 2;
+  string table_name = 3;
+  // shard_key_name names the primary shard key. Empty generates
+  // <table_name>_shard_key.
+  string shard_key_name = 4;
+  // shard_key_columns are the key's columns, in key order. The shard index
+  // decides how many it takes; the built-in hash index takes one.
+  repeated string shard_key_columns = 5;
+  // shard_index names the shard index the key uses. It must be active.
+  string shard_index = 6;
+  // if_not_exists makes the registration of a name that is already
+  // registered in the same tablegroup need no intent, whatever its shard
+  // key, instead of failing the call: the shards skip the statement. A name
+  // registered in another tablegroup is refused all the same, since the
+  // statement would create a table on this tablegroup's shards. So is a
+  // table that another transaction is dropping (FAILED_PRECONDITION,
+  // object_in_use): the shards create the table once that one commits.
+  bool if_not_exists = 7;
+  // shards are the shards the gateway runs the statement on. They must be
+  // the tablegroup's active shards, in any order.
+  repeated string shards = 8;
+  // replaces_intent_id is set by a transaction that drops a sharded table and
+  // then creates one of the same name: it is the intent of that removal,
+  // which frees the name when the two commit together. A removal in the
+  // same tablegroup must be of the same ShardTransaction. Zero otherwise.
+  int64 replaces_intent_id = 9;
+}
+
+// ShardedTableRemoval names a sharded table to remove from the catalog: one
+// that is registered.
+message ShardedTableRemoval {
+  // schema_name and table_name are the table's resolved name.
+  string schema_name = 1;
+  string table_name = 2;
+  // table_id is the table's catalog id in the snapshot the gateway planned
+  // the drop on. A name that is not registered under this id is refused with
+  // ABORTED: the snapshot is stale. Required.
+  int64 table_id = 3;
+  // shards are the shards the gateway runs the statement on. They must be
+  // the active shards of the table's tablegroup, in any order.
+  repeated string shards = 4;
+}
+
+// BeginShardedTableChangeRequest records the intent of one statement to
+// create or drop a sharded table. See the RPC's comment.
+message BeginShardedTableChangeRequest {
+  // transaction is the client transaction the statement runs in. Required.
+  ShardTransaction transaction = 1;
+  oneof change {
+    ShardedTableRegistration register = 2;
+    ShardedTableRemoval unregister = 3;
+  }
+}
+
+message BeginShardedTableChangeResponse {
+  // intent_id names the recorded intent, for CommitShardedTableChanges and
+  // AbortShardedTableChanges. Zero when the change needs none: a
+  // registration with if_not_exists of a table that is registered in the
+  // same tablegroup. The statement is then expected to be skipped on every
+  // shard, and the gateway fails it if a shard created the table.
+  int64 intent_id = 1;
+}
+
+// CommitShardedTableChangesRequest turns the intents of a client transaction
+// into the catalog's tables. See the RPC's comment.
+message CommitShardedTableChangesRequest {
+  // intent_ids are the intents to commit, in statement order, so a
+  // transaction that drops a table and creates it again lists the removal
+  // first. One that is not recorded fails the whole call with NOT_FOUND.
+  repeated int64 intent_ids = 1;
+  // transactions are the client transaction's ShardTransactions. Every
+  // intent they still have, and every other intent of the transactions of
+  // intent_ids, is deleted with the commit: what the transaction recorded
+  // and then gave up, such as an intent written before a ROLLBACK TO
+  // SAVEPOINT whose removal failed. Only tablegroup, shard, xact_id and
+  // xact_start_usec are read.
+  repeated ShardTransaction transactions = 2;
+}
+
+message CommitShardedTableChangesResponse {
+  // routing_version and plan_epoch are the catalog's versions once the
+  // changes have committed: a gateway whose snapshot is at routing_version or
+  // later sees them. When the call committed no intent, they are the
+  // versions the catalog already had.
+  int64 routing_version = 1;
+  int64 plan_epoch = 2;
+}
+
+// AbortShardedTableChangesRequest deletes intents. See the RPC's comment.
+message AbortShardedTableChangesRequest {
+  // intent_ids are the intents to delete. One that is not recorded is
+  // skipped.
+  repeated int64 intent_ids = 1;
+  // transactions are client transactions whose every intent is deleted, as
+  // for a transaction that rolled back. Only tablegroup, shard, xact_id and
+  // xact_start_usec are read.
+  repeated ShardTransaction transactions = 2;
+}
+
+message AbortShardedTableChangesResponse {
+}
+
+// TransactionStatus is what became of a transaction on a shard's PostgreSQL:
+// the transaction a caller names by its id and its start time, which is not
+// always the one that has the id now.
+enum TransactionStatus {
+  TRANSACTION_STATUS_UNSPECIFIED = 0;
+  // A session is running the transaction: one has the id, in a transaction
+  // that began at the start time.
+  TRANSACTION_STATUS_IN_PROGRESS = 1;
+  // A transaction of the id committed. It is the one named, unless the id
+  // was given out twice (see TRANSACTION_STATUS_ID_REUSED) and the second
+  // transaction is the one that committed, which this PostgreSQL cannot tell
+  // apart.
+  TRANSACTION_STATUS_COMMITTED = 2;
+  // The transaction rolled back, or was in progress when its PostgreSQL
+  // stopped. If the id was given out twice, both transactions ended without
+  // committing.
+  TRANSACTION_STATUS_ABORTED = 3;
+  // A transaction of the id ended so long ago that PostgreSQL no longer
+  // keeps how (pg_xact_status returns NULL).
+  TRANSACTION_STATUS_FORGOTTEN = 4;
+  // This PostgreSQL has no transaction of the id: none is running, and none
+  // has ended. The transaction ran on a PostgreSQL that stopped, and nothing
+  // it wrote outlived it.
+  TRANSACTION_STATUS_NOT_STARTED = 5;
+  // Another transaction has the id: one is running that began at another
+  // time. The transaction named ran on a PostgreSQL that stopped, and
+  // nothing it wrote outlived it, or the id would not have been given out
+  // again.
+  TRANSACTION_STATUS_ID_REUSED = 6;
+  // Something has the id that cannot be told from the transaction named: a
+  // prepared transaction, which has no start time, a session that does not
+  // show its own (track_activities is off), or a transaction that began or
+  // ended while the answer was read. Ask again.
+  TRANSACTION_STATUS_UNKNOWN = 7;
+}
+
+// TransactionRef names a transaction on a shard, as ShardTransaction does.
+message TransactionRef {
+  // xact_id is the transaction's 64-bit id, pg_current_xact_id().
+  int64 xact_id = 1;
+  // xact_start_usec is transaction_timestamp() in the transaction, in
+  // microseconds since the Unix epoch.
+  int64 xact_start_usec = 2;
+}
+
+// GetTransactionStatusRequest asks a shard's primary what became of
+// transactions it ran. See the RPC's comment.
+message GetTransactionStatusRequest {
+  // tablegroup_id, tablegroup and shard name the shard the caller means, as
+  // in RegisterShardPrimaryRequest. A pooler of another shard refuses the
+  // call.
+  int64 tablegroup_id = 1;
+  string tablegroup = 2;
+  string shard = 3;
+  // transactions are the transactions to look up. Their number is not
+  // limited. Each is answered on its own, so a caller with more than it
+  // wants in one request can split them across several calls.
+  repeated TransactionRef transactions = 4;
+}
+
+message GetTransactionStatusResponse {
+  // consensus_rule is the rule the pooler is primary under.
+  clustermetadata.RuleNumber consensus_rule = 1;
+  // statuses has one entry for each of transactions, in order.
+  repeated TransactionStatus statuses = 2;
+}
+
 // ListTableGroupsRequest lists the tablegroups the provisioner should have
 // and the ones it should remove.
 message ListTableGroupsRequest {

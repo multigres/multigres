@@ -281,6 +281,30 @@ func changeSQL(changes []schemadiff.Change) []string {
 	return out
 }
 
+// changeObjects returns what each change is made to.
+func changeObjects(changes []schemadiff.Change) []string {
+	out := make([]string, len(changes))
+	for i, ch := range changes {
+		out[i] = ch.Object
+	}
+	return out
+}
+
+// declaredSincePR1807 is what the declaration has that the catalog of pr1807,
+// the last frozen snapshot, does not: what each change of a convergence of a
+// catalog of that shape is made to, in order. The table
+// multigres.table_intent takes eleven changes: the table, its two CHECK
+// constraints, its primary key and its two partial unique indexes, and then,
+// with the other foreign keys, its five. The one change to catalog_state is
+// the foreign key of the home tablegroup column, which format 4 adds without
+// it. Everything here is an addition, which an older binary's ensure keeps or
+// converges back without losing a row.
+var declaredSincePR1807 = slices.Concat(
+	slices.Repeat([]string{"table_intent"}, 6),
+	[]string{"catalog_state"},
+	slices.Repeat([]string{"table_intent"}, 5),
+)
+
 // TestCatalogHistory_EverySnapshotToEveryOther diffs the empty catalog of every
 // snapshot to every other, upgrades and downgrades alike, both dropping the
 // tables the target does not have and keeping them, and requires each diff to
@@ -527,10 +551,10 @@ func convergeCatalog(t *testing.T, ctx context.Context, c conn) []schemadiff.Cha
 // (TestCatalogHistory_LegacyNeedsAMigration), and loses its seed rows with
 // the tables format 1 drops; every snapshot runs formats 3 and 4, as the
 // ensure does before the convergence. pr1777 then, and pr1807, the last shape
-// catalogTables created, lack only the foreign key of the home tablegroup
-// column format 4 adds, and current already has everything, so the
-// convergence changes nothing on an up-to-date catalog. A snapshot that has
-// routing_rule keeps it: the
+// catalogTables created, have every table and view as the declaration has
+// it, so the convergence gives them only what the declaration has gained
+// since (declaredSincePR1807), and current, which is the declaration, gets
+// nothing. A snapshot that has routing_rule keeps it: the
 // declaration no longer has it, and no migration drops it, since binaries
 // from before routing rules were removed read it.
 func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
@@ -550,9 +574,7 @@ func TestCatalogDeclaration_ConvergesEveryCatalog(t *testing.T) {
 			applied := convergeCatalog(t, ctx, c)
 			switch snap.name {
 			case "pr1777", "pr1807":
-				assert.Equal(t, []string{
-					"ALTER TABLE catalog_state ADD CONSTRAINT catalog_state_home_tablegroup_id_fkey FOREIGN KEY (home_tablegroup_id) REFERENCES tablegroup(tablegroup_id)",
-				}, changeSQL(applied))
+				assert.Equal(t, declaredSincePR1807, changeObjects(applied), "%v", changeSQL(applied))
 			case "current":
 				assert.Empty(t, changeSQL(applied))
 			}

@@ -26,6 +26,12 @@ CREATE TABLE scratch.foreign_tablegroup (tablegroup_id BIGINT PRIMARY KEY REFERE
 
 CREATE TABLE scratch.shard_primary (shard_id BIGINT PRIMARY KEY REFERENCES scratch.shard(shard_id) ON DELETE CASCADE, coordinator_term BIGINT NOT NULL, leader_subterm BIGINT NOT NULL, pooler_id TEXT NOT NULL, registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
 
+CREATE TABLE scratch.table_intent (intent_id BIGINT GENERATED ALWAYS AS IDENTITY CONSTRAINT table_intent_pkey PRIMARY KEY, kind TEXT NOT NULL CONSTRAINT table_intent_kind_check CHECK (kind IN ('create', 'drop')), schema_name TEXT NOT NULL, table_name TEXT NOT NULL, tablegroup_id BIGINT NOT NULL CONSTRAINT table_intent_tablegroup_id_fkey REFERENCES scratch.tablegroup(tablegroup_id), table_id BIGINT CONSTRAINT table_intent_table_id_fkey REFERENCES scratch.tablegroup_table(table_id), shard_index_id BIGINT CONSTRAINT table_intent_shard_index_id_fkey REFERENCES scratch.shard_index(shard_index_id), shard_key_name TEXT, shard_key_columns JSONB, replaces_intent_id BIGINT CONSTRAINT table_intent_replaces_intent_id_fkey REFERENCES scratch.table_intent(intent_id) ON DELETE CASCADE, shard_id BIGINT NOT NULL CONSTRAINT table_intent_shard_id_fkey REFERENCES scratch.shard(shard_id), xact_id BIGINT NOT NULL, xact_start_usec BIGINT NOT NULL, coordinator_term BIGINT NOT NULL, leader_subterm BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), CONSTRAINT table_intent_kind_columns_check CHECK (CASE kind WHEN 'create' THEN table_id IS NULL AND shard_index_id IS NOT NULL AND shard_key_name IS NOT NULL AND shard_key_columns IS NOT NULL ELSE table_id IS NOT NULL AND shard_index_id IS NULL AND shard_key_name IS NULL AND shard_key_columns IS NULL AND replaces_intent_id IS NULL END));
+
+CREATE UNIQUE INDEX table_intent_one_create_per_name ON scratch.table_intent USING btree ( schema_name, table_name ) WHERE kind = 'create';
+
+CREATE UNIQUE INDEX table_intent_one_drop_per_table ON scratch.table_intent USING btree ( table_id ) WHERE kind = 'drop';
+
 CREATE VIEW scratch.operations AS SELECT operation_id, kind, state, CAST((request ->> 'tablegroup_id') AS BIGINT) AS tablegroup_id, request ->> 'name' AS tablegroup_name, request -> 'shards' AS shards, cancel_requested, last_error, created_at, updated_at FROM scratch.operation;
 
 CREATE FUNCTION scratch.cancel_operation (UUID) RETURNS BOOLEAN LANGUAGE plpgsql AS $$

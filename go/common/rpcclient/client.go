@@ -244,6 +244,10 @@ type MultipoolerClient interface {
 	// sender is its shard's primary under a consensus rule.
 	RegisterShardPrimary(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.RegisterShardPrimaryRequest) (*multipoolermanagerdatapb.RegisterShardPrimaryResponse, error)
 
+	// GetTransactionStatus asks a shard's primary pooler what became of
+	// transactions its PostgreSQL ran.
+	GetTransactionStatus(ctx context.Context, pooler *clustermetadatapb.Multipooler, request *multipoolermanagerdatapb.GetTransactionStatusRequest) (*multipoolermanagerdatapb.GetTransactionStatusResponse, error)
+
 	//
 	// Manager Service Methods - Tablegroup operations (catalog primary only)
 	//

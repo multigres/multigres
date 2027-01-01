@@ -48,10 +48,19 @@ func (env *tableGroupTestEnv) dropLookupOn(connection string, rows ...[]any) {
 	env.expect(regexp.QuoteMeta(selectTableGroupConnectionSQL), []string{"name"}, served)
 }
 
-// expectTableCount answers the check DropTableGroup makes of an active
-// tablegroup: how many tables it contains.
+// expectTableCount answers the checks DropTableGroup makes of an active
+// tablegroup: how many tables it contains, and, for one that contains none,
+// that no transaction is creating one in it. A test in which one is calls
+// expectIntentCount first.
 func (env *tableGroupTestEnv) expectTableCount(tables int64) {
 	env.expect("SELECT count\\(\\*\\) FROM multigres.tablegroup_table", []string{"count"}, [][]any{{tables}})
+	env.expectIntentCount(0)
+}
+
+// expectIntentCount answers how many sharded table intents the tablegroup
+// has.
+func (env *tableGroupTestEnv) expectIntentCount(intents int64) {
+	env.expect(exactly(countTableGroupIntentsSQL), []string{"count"}, [][]any{{intents}})
 }
 
 func TestDropTableGroup_ActiveRecordsADrop(t *testing.T) {
@@ -81,6 +90,7 @@ func TestDropTableGroup_ActiveRecordsADrop(t *testing.T) {
 		"SELECT tablegroup_id, state FROM multigres.tablegroup WHERE name = $1 FOR UPDATE",
 		selectTableGroupConnectionSQL,
 		"SELECT count(*) FROM multigres.tablegroup_table WHERE tablegroup_id = $1",
+		countTableGroupIntentsSQL,
 		"UPDATE multigres.tablegroup SET state = $2 WHERE tablegroup_id = $1 AND state = $3",
 		"INSERT INTO multigres.operation (operation_id, kind, state, request) VALUES ($1, $2, $3, $4::jsonb)",
 		snapshotTableGroupsQuery, snapshotShardsQuery, snapshotTablesQuery,
@@ -103,6 +113,27 @@ func TestDropTableGroup_ActiveWithTablesIsRefused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
 	assert.Contains(t, err.Error(), "contains 3 table(s)")
+	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
+	assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
+}
+
+// A transaction that is creating a table in the tablegroup has only an intent
+// there, no table yet. The drop is refused at once, as PostgreSQL refuses to
+// drop a database that has sessions: it does not wait for the transaction.
+func TestDropTableGroup_ActiveWithAnIntentIsRefused(t *testing.T) {
+	env := newCatalogTestEnv(t)
+	env.expectLock()
+	env.dropLookup([]any{testTableGroupID, tableGroupStateActive})
+	env.expectIntentCount(1)
+	env.expectTableCount(0)
+	env.expect("^ROLLBACK$", nil, nil)
+
+	_, err := env.pm.DropTableGroup(t.Context(), &multipoolermanagerdatapb.DropTableGroupRequest{Name: "commerce"})
+	require.Error(t, err)
+	assert.Equal(t, mtrpcpb.Code_FAILED_PRECONDITION, mterrors.Code(err))
+	assert.Equal(t, mterrors.PgSSObjectInUse, mterrors.ExtractSQLSTATE(err))
+	assert.Contains(t, err.Error(), `tablegroup "commerce" is being used by a table change that has not finished`)
+	assert.Equal(t, [][]any{{testTableGroupID}}, env.argsOf("FROM multigres.table_intent"))
 	assert.Empty(t, env.queriesMatching("UPDATE multigres"), "nothing is changed")
 	assert.Empty(t, env.queriesMatching("COMMIT"), "nothing is committed")
 }

@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/multigres/multigres/go/common/topoclient"
@@ -115,6 +117,13 @@ type FakeClient struct {
 	RegisterShardPrimaryRequests []*multipoolermanagerdatapb.RegisterShardPrimaryRequest
 	// RegisterShardPrimaryErr, if set, fails every RegisterShardPrimary call.
 	RegisterShardPrimaryErr error
+	// GetTransactionStatusRequests records every GetTransactionStatus
+	// request, failed ones included, in call order.
+	GetTransactionStatusRequests []*multipoolermanagerdatapb.GetTransactionStatusRequest
+	// GetTransactionStatusResponses is the answer GetTransactionStatus gives
+	// for a pooler. A pooler without one refuses as a pooler that is not its
+	// shard's primary does.
+	GetTransactionStatusResponses map[topoclient.ComponentID]*multipoolermanagerdatapb.GetTransactionStatusResponse
 
 	// OnManagerHealthStream, if set, is called after each FakeManagerHealthStream
 	// is created. Tests use this to capture the stream and inject snapshots.
@@ -681,6 +690,44 @@ func (f *FakeClient) RegisterShardPrimary(ctx context.Context, pooler *clusterme
 		return nil, err
 	}
 	return &multipoolermanagerdatapb.RegisterShardPrimaryResponse{}, nil
+}
+
+// GetTransactionStatus records the request and answers with the response set
+// for the pooler in GetTransactionStatusResponses, unless an error is
+// injected for the pooler. A pooler with no response refuses.
+func (f *FakeClient) GetTransactionStatus(ctx context.Context, pooler *clustermetadatapb.Multipooler, req *multipoolermanagerdatapb.GetTransactionStatusRequest) (*multipoolermanagerdatapb.GetTransactionStatusResponse, error) {
+	poolerID := f.getPoolerID(pooler)
+	f.logCall("GetTransactionStatus", poolerID)
+	f.mu.Lock()
+	f.GetTransactionStatusRequests = append(f.GetTransactionStatusRequests, req)
+	resp := f.GetTransactionStatusResponses[poolerID]
+	f.mu.Unlock()
+	if err := f.checkError(poolerID); err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, status.Error(codes.FailedPrecondition, "fake: pooler is not its shard's primary")
+	}
+	return resp, nil
+}
+
+// SetGetTransactionStatusResponse sets the answer GetTransactionStatus gives
+// for a pooler; nil makes the pooler refuse again.
+func (f *FakeClient) SetGetTransactionStatusResponse(pooler *clustermetadatapb.Multipooler, resp *multipoolermanagerdatapb.GetTransactionStatusResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.GetTransactionStatusResponses == nil {
+		f.GetTransactionStatusResponses = make(map[topoclient.ComponentID]*multipoolermanagerdatapb.GetTransactionStatusResponse)
+	}
+	f.GetTransactionStatusResponses[f.getPoolerID(pooler)] = resp
+}
+
+// GetGetTransactionStatusRequests returns a copy of the GetTransactionStatus
+// requests made so far.
+func (f *FakeClient) GetGetTransactionStatusRequests() []*multipoolermanagerdatapb.GetTransactionStatusRequest {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return slices.Clone(f.GetTransactionStatusRequests)
 }
 
 // SetRegisterShardPrimaryError sets the error every RegisterShardPrimary call

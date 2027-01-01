@@ -451,6 +451,45 @@ func (s *managerService) DropForeignTableGroup(ctx context.Context, req *multipo
 	return resp, nil
 }
 
+// BeginShardedTableChange records the intent of a statement to create or drop
+// a sharded table.
+func (s *managerService) BeginShardedTableChange(ctx context.Context, req *multipoolermanagerdatapb.BeginShardedTableChangeRequest) (*multipoolermanagerdatapb.BeginShardedTableChangeResponse, error) {
+	resp, err := s.manager.BeginShardedTableChange(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// CommitShardedTableChanges turns a transaction's sharded table intents into
+// the catalog's tables.
+func (s *managerService) CommitShardedTableChanges(ctx context.Context, req *multipoolermanagerdatapb.CommitShardedTableChangesRequest) (*multipoolermanagerdatapb.CommitShardedTableChangesResponse, error) {
+	resp, err := s.manager.CommitShardedTableChanges(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// AbortShardedTableChanges deletes sharded table intents.
+func (s *managerService) AbortShardedTableChanges(ctx context.Context, req *multipoolermanagerdatapb.AbortShardedTableChangesRequest) (*multipoolermanagerdatapb.AbortShardedTableChangesResponse, error) {
+	resp, err := s.manager.AbortShardedTableChanges(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
+// GetTransactionStatus reports what became of transactions this pooler's
+// PostgreSQL ran.
+func (s *managerService) GetTransactionStatus(ctx context.Context, req *multipoolermanagerdatapb.GetTransactionStatusRequest) (*multipoolermanagerdatapb.GetTransactionStatusResponse, error) {
+	resp, err := s.manager.GetTransactionStatus(ctx, req)
+	if err != nil {
+		return nil, mterrors.ToGRPC(err)
+	}
+	return resp, nil
+}
+
 // DropTableGroup records the intent to drop a tablegroup.
 func (s *managerService) DropTableGroup(ctx context.Context, req *multipoolermanagerdatapb.DropTableGroupRequest) (*multipoolermanagerdatapb.DropTableGroupResponse, error) {
 	resp, err := s.manager.DropTableGroup(ctx, req)

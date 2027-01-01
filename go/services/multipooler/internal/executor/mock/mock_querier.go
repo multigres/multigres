@@ -40,9 +40,10 @@ type queryPattern struct {
 	result       *sqltypes.Result
 	err          error
 	callback     func(string)
-	argsCallback func(string, []any)           // callback that receives the query's arguments
-	ctxCallback  func(context.Context, string) // callback that receives context for blocking tests
-	consumeOnce  bool                          // if true, pattern is removed after first match
+	argsCallback func(string, []any)                           // callback that receives the query's arguments
+	ctxCallback  func(context.Context, string)                 // callback that receives context for blocking tests
+	answer       func(string, []any) (*sqltypes.Result, error) // if set, computes the result from the query's arguments
+	consumeOnce  bool                                          // if true, pattern is removed after first match
 }
 
 // NewQueryService creates a new mock query service for testing.
@@ -83,6 +84,18 @@ func (m *QueryService) AddQueryPatternWithArgsCallback(pattern string, result *s
 		pattern:      regexp.MustCompile(pattern),
 		result:       result,
 		argsCallback: callback,
+	})
+}
+
+// AddQueryPatternWithAnswer adds a query pattern whose result is computed, on every match, from
+// the arguments the query was run with (nil for a query run without arguments). This is useful
+// when one statement must answer differently by argument, such as a lookup by id.
+func (m *QueryService) AddQueryPatternWithAnswer(pattern string, answer func(query string, args []any) (*sqltypes.Result, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.patterns = append(m.patterns, queryPattern{
+		pattern: regexp.MustCompile(pattern),
+		answer:  answer,
 	})
 }
 
@@ -206,6 +219,9 @@ func (m *QueryService) query(ctx context.Context, queryStr string, args []any) (
 	}
 	if matched.ctxCallback != nil {
 		matched.ctxCallback(ctx, queryStr)
+	}
+	if matched.answer != nil {
+		return matched.answer(queryStr, args)
 	}
 	if matched.err != nil {
 		return nil, matched.err
