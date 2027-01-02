@@ -6,7 +6,7 @@
   {
     "comment": "subselect - Statement 2",
     "query": "SELECT 1 AS zero WHERE 1 NOT IN (SELECT 1)",
-    "expected": "SELECT 1 AS zero WHERE 1 NOT IN (SELECT 1)"
+    "expected": "SELECT 1 AS zero WHERE NOT 1 IN (SELECT 1)"
   },
   {
     "comment": "subselect - Statement 3",
@@ -129,7 +129,7 @@
   {
     "comment": "subselect - Statement 27",
     "query": "SELECT f1, f2 FROM SUBSELECT_TBL WHERE (f1, f2) NOT IN (SELECT f2, CAST(f3 AS int4) FROM SUBSELECT_TBL WHERE f3 IS NOT NULL)",
-    "expected": "SELECT f1, f2 FROM subselect_tbl WHERE (f1, f2) NOT IN (SELECT f2, CAST(f3 AS INT) FROM subselect_tbl WHERE f3 IS NOT NULL)"
+    "expected": "SELECT f1, f2 FROM subselect_tbl WHERE NOT (f1, f2) IN (SELECT f2, CAST(f3 AS INT) FROM subselect_tbl WHERE f3 IS NOT NULL)"
   },
   {
     "comment": "subselect - Statement 28",
@@ -203,7 +203,7 @@
   {
     "comment": "subselect - Statement 43",
     "query": "SELECT ss.f1 AS \"Correlated Field\", ss.f3 AS \"Second Field\" FROM SUBSELECT_TBL ss WHERE f1 NOT IN (SELECT f1+1 FROM INT4_TBL WHERE f1 != ss.f1 AND f1 < 2147483647)",
-    "expected": "SELECT ss.f1 AS \"Correlated Field\", ss.f3 AS \"Second Field\" FROM subselect_tbl AS ss WHERE f1 NOT IN (SELECT f1 + 1 FROM int4_tbl WHERE f1 <> ss.f1 AND f1 < 2147483647)"
+    "expected": "SELECT ss.f1 AS \"Correlated Field\", ss.f3 AS \"Second Field\" FROM subselect_tbl AS ss WHERE NOT f1 IN (SELECT f1 + 1 FROM int4_tbl WHERE f1 <> ss.f1 AND f1 < 2147483647)"
   },
   {
     "comment": "subselect - Statement 44",
@@ -668,7 +668,7 @@
   {
     "comment": "subselect - Statement 138",
     "query": "select * from outer_7597 where (f1, f2) not in (select * from inner_7597)",
-    "expected": "SELECT * FROM outer_7597 WHERE (f1, f2) NOT IN (SELECT * FROM inner_7597)"
+    "expected": "SELECT * FROM outer_7597 WHERE NOT (f1, f2) IN (SELECT * FROM inner_7597)"
   },
   {
     "comment": "subselect - Statement 139",
@@ -713,7 +713,7 @@
   {
     "comment": "subselect - Statement 147",
     "query": "select * from outer_text where (f1, f2) not in (select * from inner_text)",
-    "expected": "SELECT * FROM outer_text WHERE (f1, f2) NOT IN (SELECT * FROM inner_text)"
+    "expected": "SELECT * FROM outer_text WHERE NOT (f1, f2) IN (SELECT * FROM inner_text)"
   },
   {
     "comment": "subselect - Statement 148",
@@ -898,7 +898,7 @@
   {
     "comment": "subselect - Statement 184",
     "query": "select * from notinouter where a not in (select b from notininner)",
-    "expected": "SELECT * FROM notinouter WHERE a NOT IN (SELECT b FROM notininner)"
+    "expected": "SELECT * FROM notinouter WHERE NOT a IN (SELECT b FROM notininner)"
   },
   {
     "comment": "subselect - Statement 185",
@@ -918,12 +918,12 @@
   {
     "comment": "subselect - Statement 188",
     "query": "explain (verbose, costs off) select * from (values (3 not in (select * from (values (1), (2)) ss1)), (false) ) ss",
-    "expected": "EXPLAIN (VERBOSE true, COSTS false) SELECT * FROM (VALUES (3 NOT IN (SELECT * FROM (VALUES (1), (2)) AS ss1)), (FALSE)) AS ss"
+    "expected": "EXPLAIN (VERBOSE true, COSTS false) SELECT * FROM (VALUES (NOT 3 IN (SELECT * FROM (VALUES (1), (2)) AS ss1)), (FALSE)) AS ss"
   },
   {
     "comment": "subselect - Statement 189",
     "query": "select * from (values (3 not in (select * from (values (1), (2)) ss1)), (false) ) ss",
-    "expected": "SELECT * FROM (VALUES (3 NOT IN (SELECT * FROM (VALUES (1), (2)) AS ss1)), (FALSE)) AS ss"
+    "expected": "SELECT * FROM (VALUES (NOT 3 IN (SELECT * FROM (VALUES (1), (2)) AS ss1)), (FALSE)) AS ss"
   },
   {
     "comment": "subselect - Statement 190",

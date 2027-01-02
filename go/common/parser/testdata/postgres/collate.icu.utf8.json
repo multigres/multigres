@@ -1520,7 +1520,7 @@
   {
     "comment": "collate.icu.utf8 - Statement 351",
     "query": "SELECT * FROM outer_text WHERE (f1, f2) NOT IN (SELECT * FROM inner_text)",
-    "expected": "SELECT * FROM outer_text WHERE (f1, f2) NOT IN (SELECT * FROM inner_text)"
+    "expected": "SELECT * FROM outer_text WHERE NOT (f1, f2) IN (SELECT * FROM inner_text)"
   },
   {
     "comment": "collate.icu.utf8 - Statement 352",

@@ -1045,7 +1045,7 @@ func (c *CollateClause) SqlString() string {
 
 	// Add the expression if present
 	if c.Arg != nil {
-		parts = append(parts, c.Arg.SqlString())
+		parts = append(parts, operandSqlString(c.Arg))
 	}
 
 	// Add COLLATE and collation name

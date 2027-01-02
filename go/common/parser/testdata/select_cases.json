@@ -102,36 +102,67 @@
   },
   {
     "comment": "NOT IN subquery",
-    "query": "SELECT a FROM t WHERE a NOT IN (SELECT b FROM u)"
+    "query": "SELECT a FROM t WHERE a NOT IN (SELECT b FROM u)",
+    "expected": "SELECT a FROM t WHERE NOT a IN (SELECT b FROM u)"
   },
   {
     "comment": "NOT IN subquery tested with IS NULL",
-    "query": "SELECT a NOT IN (SELECT b FROM u) IS NULL FROM t"
+    "query": "SELECT a NOT IN (SELECT b FROM u) IS NULL FROM t",
+    "expected": "SELECT (NOT a IN (SELECT b FROM u)) IS NULL FROM t"
   },
   {
     "comment": "NOT IN subquery tested with IS NOT TRUE",
-    "query": "SELECT a FROM t WHERE a NOT IN (SELECT b FROM u) IS NOT TRUE"
+    "query": "SELECT a FROM t WHERE a NOT IN (SELECT b FROM u) IS NOT TRUE",
+    "expected": "SELECT a FROM t WHERE (NOT a IN (SELECT b FROM u)) IS NOT TRUE"
   },
   {
     "comment": "NOT IN subquery as the left operand of an operator",
-    "query": "SELECT a NOT IN (SELECT b FROM u) || 'x' FROM t"
+    "query": "SELECT a NOT IN (SELECT b FROM u) || 'x' FROM t",
+    "expected": "SELECT (NOT a IN (SELECT b FROM u)) || 'x' FROM t"
+  },
+  {
+    "comment": "NOT IN subquery as the left operand of IN",
+    "query": "SELECT a NOT IN (SELECT b FROM u) IN (SELECT c FROM v) FROM t",
+    "expected": "SELECT (NOT a IN (SELECT b FROM u)) IN (SELECT c FROM v) FROM t"
+  },
+  {
+    "comment": "NOT IN subquery with COLLATE",
+    "query": "SELECT a NOT IN (SELECT b FROM u) COLLATE \"C\" FROM t",
+    "expected": "SELECT (NOT a IN (SELECT b FROM u)) COLLATE \"C\" FROM t"
   },
   {
     "comment": "Prefix NOT applies to the whole IS NULL test",
     "query": "SELECT NOT a IN (SELECT b FROM u) IS NULL FROM t"
   },
   {
-    "comment": "Prefix NOT stays in front after an operator that binds tighter than IN",
-    "query": "SELECT 'x' || NOT a IN (SELECT b FROM u) FROM t"
+    "comment": "Prefix NOT after a unary operator",
+    "query": "SELECT - NOT a IN (SELECT b FROM u) FROM t",
+    "expected": "SELECT -(NOT a IN (SELECT b FROM u)) FROM t"
   },
   {
-    "comment": "Prefix NOT stays in front after a qualified operator",
-    "query": "SELECT 'x' OPERATOR(pg_catalog.||) NOT a IN (SELECT b FROM u) FROM t"
+    "comment": "Prefix NOT after LIKE",
+    "query": "SELECT c LIKE NOT a IN (SELECT b FROM u) FROM t",
+    "expected": "SELECT c LIKE (NOT a IN (SELECT b FROM u)) FROM t"
   },
   {
-    "comment": "Prefix NOT after a comparison",
-    "query": "SELECT c = NOT a IN (SELECT b FROM u) FROM t",
-    "expected": "SELECT c = a NOT IN (SELECT b FROM u) FROM t"
+    "comment": "Prefix NOT after an operator",
+    "query": "SELECT 'x' || NOT a IN (SELECT b FROM u) FROM t",
+    "expected": "SELECT 'x' || (NOT a IN (SELECT b FROM u)) FROM t"
+  },
+  {
+    "comment": "IS NOT DOCUMENT tested with IS NULL",
+    "query": "SELECT x IS NOT DOCUMENT IS NULL FROM t",
+    "expected": "SELECT (NOT x IS DOCUMENT) IS NULL FROM t"
+  },
+  {
+    "comment": "IS NOT NORMALIZED tested with IS NULL",
+    "query": "SELECT x IS NOT NORMALIZED IS NULL FROM t",
+    "expected": "SELECT (NOT x is normalized) IS NULL FROM t"
+  },
+  {
+    "comment": "IS NOT JSON tested with IS NULL",
+    "query": "SELECT x IS NOT JSON IS NULL FROM t",
+    "expected": "SELECT (NOT x IS JSON) IS NULL FROM t"
   },
   {
     "comment": "Complex arithmetic",

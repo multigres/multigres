@@ -131,6 +131,18 @@ func (a *A_Expr) opName() string {
 	return ""
 }
 
+// operandSqlString deparses n as an operand of another expression. Parentheses in
+// the source are kept as ParenExpr, so a bare BoolExpr operand comes from a grammar
+// rule that puts a NOT on top, such as "a NOT IN (subquery)" or "a IS NOT JSON".
+// NOT binds looser than the operators around it, so it needs parentheses here:
+// "NOT a IN (subquery) IS NULL" would negate the IS NULL instead.
+func operandSqlString(n Node) string {
+	if _, ok := n.(*BoolExpr); ok {
+		return "(" + n.SqlString() + ")"
+	}
+	return n.SqlString()
+}
+
 // unwrapLikeEscape returns the (pattern, escape) pair from a
 // `pg_catalog.<wrapper>(pattern[, escape])` FuncCall, where wrapper is one of
 // "like_escape" or "similar_to_escape". The parser folds LIKE/ILIKE/SIMILAR
@@ -155,9 +167,9 @@ func unwrapLikeEscape(expr Node, wrapper string) (pattern string, escape string)
 	if funcCall.Args == nil || funcCall.Args.Len() == 0 {
 		return "", ""
 	}
-	pattern = funcCall.Args.Items[0].SqlString()
+	pattern = operandSqlString(funcCall.Args.Items[0])
 	if funcCall.Args.Len() >= 2 {
-		escape = funcCall.Args.Items[1].SqlString()
+		escape = operandSqlString(funcCall.Args.Items[1])
 	}
 	return pattern, escape
 }
@@ -189,31 +201,6 @@ func opNameOrOperatorSyntax(name *NodeList) string {
 	return fmt.Sprintf("OPERATOR(%s)", strings.Join(parts, "."))
 }
 
-// rightOperandString deparses the right operand of a binary operator. An operator
-// that binds tighter than IN would take the left side of "x NOT IN (subquery)" for
-// itself, so there the NOT is printed in front: "a || NOT x IN (subquery)".
-func (a *A_Expr) rightOperandString() string {
-	if b, ok := a.Rexpr.(*BoolExpr); ok {
-		if s, ok := b.notInSubquery(); ok && !a.isComparison() {
-			return "NOT " + s.SqlString()
-		}
-	}
-	return a.Rexpr.SqlString()
-}
-
-// isComparison reports whether the operator is one of those that bind looser than
-// IN, BETWEEN and LIKE in the PostgreSQL grammar.
-func (a *A_Expr) isComparison() bool {
-	if a.Name.Len() != 1 {
-		return false
-	}
-	switch a.opName() {
-	case "<", ">", "=", "<=", ">=", "<>":
-		return true
-	}
-	return false
-}
-
 // SqlString returns the SQL representation of the A_Expr
 func (a *A_Expr) SqlString() string {
 	switch a.Kind {
@@ -229,13 +216,13 @@ func (a *A_Expr) SqlString() string {
 
 			// Format the expression with OPERATOR syntax
 			if a.Lexpr != nil && a.Rexpr != nil {
-				leftStr := a.Lexpr.SqlString()
-				rightStr := a.rightOperandString()
+				leftStr := operandSqlString(a.Lexpr)
+				rightStr := operandSqlString(a.Rexpr)
 				return fmt.Sprintf("%s %s %s", leftStr, qualifiedOp, rightStr)
 			}
 			// Unary qualified operator (rare but possible)
 			if a.Lexpr == nil && a.Rexpr != nil {
-				return fmt.Sprintf("%s %s", qualifiedOp, a.Rexpr.SqlString())
+				return fmt.Sprintf("%s %s", qualifiedOp, operandSqlString(a.Rexpr))
 			}
 			return "UNKNOWN_EXPR"
 		}
@@ -254,11 +241,11 @@ func (a *A_Expr) SqlString() string {
 		// Unary operators (NOT, unary +, unary -)
 		if a.Lexpr == nil && a.Rexpr != nil {
 			if op == "NOT" {
-				return "NOT " + a.Rexpr.SqlString()
+				return "NOT " + operandSqlString(a.Rexpr)
 			}
 			// Without a space, an operand that starts with an operator joins with
 			// this one: "- -a" becomes a "--" comment, "@ -5" the operator "@-".
-			operand := a.Rexpr.SqlString()
+			operand := operandSqlString(a.Rexpr)
 			if operand != "" && strings.ContainsRune(operatorNameChars, rune(operand[0])) {
 				return op + " " + operand
 			}
@@ -267,8 +254,8 @@ func (a *A_Expr) SqlString() string {
 
 		// Binary operators
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
-			rightStr := a.rightOperandString()
+			leftStr := operandSqlString(a.Lexpr)
+			rightStr := operandSqlString(a.Rexpr)
 			return fmt.Sprintf("%s %s %s", leftStr, op, rightStr)
 		}
 
@@ -276,7 +263,7 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_IN:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			// Determine if this is IN or NOT IN based on the operator
 			var op string
 			if a.Name != nil && len(a.Name.Items) > 0 {
@@ -303,10 +290,10 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_LIKE:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			pattern, escape := unwrapLikeEscape(a.Rexpr, "like_escape")
 			if pattern == "" {
-				pattern = a.Rexpr.SqlString()
+				pattern = operandSqlString(a.Rexpr)
 			}
 			op := "LIKE"
 			if a.opName() == "!~~" {
@@ -320,10 +307,10 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_ILIKE:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			pattern, escape := unwrapLikeEscape(a.Rexpr, "like_escape")
 			if pattern == "" {
-				pattern = a.Rexpr.SqlString()
+				pattern = operandSqlString(a.Rexpr)
 			}
 			op := "ILIKE"
 			if a.opName() == "!~~*" {
@@ -338,7 +325,7 @@ func (a *A_Expr) SqlString() string {
 	case AEXPR_OP_ANY:
 		// Handle scalar op ANY (array) expressions
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			rightStr := a.Rexpr.SqlString()
 
 			op := opNameOrOperatorSyntax(a.Name)
@@ -352,7 +339,7 @@ func (a *A_Expr) SqlString() string {
 	case AEXPR_OP_ALL:
 		// Handle scalar op ALL (array) expressions
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			rightStr := a.Rexpr.SqlString()
 
 			op := opNameOrOperatorSyntax(a.Name)
@@ -366,8 +353,8 @@ func (a *A_Expr) SqlString() string {
 	case AEXPR_DISTINCT:
 		// Handle IS DISTINCT FROM expressions
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
-			rightStr := a.Rexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
+			rightStr := operandSqlString(a.Rexpr)
 			return fmt.Sprintf("%s IS DISTINCT FROM %s", leftStr, rightStr)
 		}
 		return "DISTINCT_EXPR"
@@ -375,8 +362,8 @@ func (a *A_Expr) SqlString() string {
 	case AEXPR_NOT_DISTINCT:
 		// Handle IS NOT DISTINCT FROM expressions
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
-			rightStr := a.Rexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
+			rightStr := operandSqlString(a.Rexpr)
 			return fmt.Sprintf("%s IS NOT DISTINCT FROM %s", leftStr, rightStr)
 		}
 		return "NOT_DISTINCT_EXPR"
@@ -392,11 +379,11 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_BETWEEN:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			// Rexpr should be a NodeList with two elements
 			if nodeList, ok := a.Rexpr.(*NodeList); ok && nodeList.Len() >= 2 {
-				lowerStr := nodeList.Items[0].SqlString()
-				upperStr := nodeList.Items[1].SqlString()
+				lowerStr := operandSqlString(nodeList.Items[0])
+				upperStr := operandSqlString(nodeList.Items[1])
 				return fmt.Sprintf("%s BETWEEN %s AND %s", leftStr, lowerStr, upperStr)
 			}
 		}
@@ -404,11 +391,11 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_NOT_BETWEEN:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			// Rexpr should be a NodeList with two elements
 			if nodeList, ok := a.Rexpr.(*NodeList); ok && nodeList.Len() >= 2 {
-				lowerStr := nodeList.Items[0].SqlString()
-				upperStr := nodeList.Items[1].SqlString()
+				lowerStr := operandSqlString(nodeList.Items[0])
+				upperStr := operandSqlString(nodeList.Items[1])
 				return fmt.Sprintf("%s NOT BETWEEN %s AND %s", leftStr, lowerStr, upperStr)
 			}
 		}
@@ -416,11 +403,11 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_BETWEEN_SYM:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			// Rexpr should be a NodeList with two elements
 			if nodeList, ok := a.Rexpr.(*NodeList); ok && nodeList.Len() >= 2 {
-				lowerStr := nodeList.Items[0].SqlString()
-				upperStr := nodeList.Items[1].SqlString()
+				lowerStr := operandSqlString(nodeList.Items[0])
+				upperStr := operandSqlString(nodeList.Items[1])
 				return fmt.Sprintf("%s BETWEEN SYMMETRIC %s AND %s", leftStr, lowerStr, upperStr)
 			}
 		}
@@ -428,11 +415,11 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_NOT_BETWEEN_SYM:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 			// Rexpr should be a NodeList with two elements
 			if nodeList, ok := a.Rexpr.(*NodeList); ok && nodeList.Len() >= 2 {
-				lowerStr := nodeList.Items[0].SqlString()
-				upperStr := nodeList.Items[1].SqlString()
+				lowerStr := operandSqlString(nodeList.Items[0])
+				upperStr := operandSqlString(nodeList.Items[1])
 				return fmt.Sprintf("%s NOT BETWEEN SYMMETRIC %s AND %s", leftStr, lowerStr, upperStr)
 			}
 		}
@@ -440,11 +427,11 @@ func (a *A_Expr) SqlString() string {
 
 	case AEXPR_SIMILAR:
 		if a.Lexpr != nil && a.Rexpr != nil {
-			leftStr := a.Lexpr.SqlString()
+			leftStr := operandSqlString(a.Lexpr)
 
 			pattern, escape := unwrapLikeEscape(a.Rexpr, "similar_to_escape")
 			if pattern == "" {
-				pattern = a.Rexpr.SqlString()
+				pattern = operandSqlString(a.Rexpr)
 			}
 
 			op := "SIMILAR TO"
@@ -987,6 +974,7 @@ func (f *FuncCall) SqlString() string {
 		// "x IS [form] NORMALIZED" SQL syntax. As with normalize above, only the
 		// keyword syntax (COERCE_SQL_SYNTAX) deparses this way; an explicit
 		// is_normalized(a, b) call round-trips as a plain function call.
+		operand := operandSqlString(f.Args.Items[0])
 		if len(f.Args.Items) == 2 {
 			normalForm := argStrs[1] // Default to the string representation
 			if constNode, ok := f.Args.Items[1].(*A_Const); ok && constNode.Val != nil {
@@ -996,9 +984,9 @@ func (f *FuncCall) SqlString() string {
 					normalForm = strVal.SVal
 				}
 			}
-			result = fmt.Sprintf("%s is %s normalized", argStrs[0], normalForm)
+			result = fmt.Sprintf("%s is %s normalized", operand, normalForm)
 		} else {
-			result = argStrs[0] + " is normalized"
+			result = operand + " is normalized"
 		}
 	} else if strings.ToLower(funcName) == "system_user" && len(argStrs) == 0 {
 		// SYSTEM_USER function call with no arguments should be deparsed as SYSTEM_USER (SQL value function)

@@ -1332,7 +1332,7 @@ func (j *JsonIsPredicate) SqlString() string {
 	var result strings.Builder
 
 	if j.Expr != nil {
-		result.WriteString(j.Expr.SqlString())
+		result.WriteString(operandSqlString(j.Expr))
 		result.WriteString(" IS JSON")
 
 		switch j.ItemType {
