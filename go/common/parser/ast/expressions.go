@@ -1167,7 +1167,7 @@ func (s *SubLink) SqlString() string {
 		// expr op ALL(subquery)
 		if s.Testexpr != nil && s.OperName != nil && len(s.OperName.Items) > 0 {
 			op := opNameOrOperatorSyntax(s.OperName)
-			return fmt.Sprintf("%s %s ALL (%s)", s.Testexpr.SqlString(), op, s.Subselect.SqlString())
+			return fmt.Sprintf("%s %s ALL (%s)", operandSqlString(s.Testexpr), op, s.Subselect.SqlString())
 		}
 		return fmt.Sprintf("ALL (%s)", s.Subselect.SqlString())
 
@@ -1176,12 +1176,12 @@ func (s *SubLink) SqlString() string {
 		if s.Testexpr != nil {
 			// Special case: OperName nil means it's IN not = ANY
 			if s.OperName == nil {
-				return fmt.Sprintf("%s IN (%s)", s.Testexpr.SqlString(), s.Subselect.SqlString())
+				return fmt.Sprintf("%s IN (%s)", operandSqlString(s.Testexpr), s.Subselect.SqlString())
 			}
 			// Regular ANY with operator
 			if len(s.OperName.Items) > 0 {
 				op := opNameOrOperatorSyntax(s.OperName)
-				return fmt.Sprintf("%s %s ANY (%s)", s.Testexpr.SqlString(), op, s.Subselect.SqlString())
+				return fmt.Sprintf("%s %s ANY (%s)", operandSqlString(s.Testexpr), op, s.Subselect.SqlString())
 			}
 		}
 		return fmt.Sprintf("ANY (%s)", s.Subselect.SqlString())
@@ -1190,7 +1190,7 @@ func (s *SubLink) SqlString() string {
 		// (expr list) op (subquery)
 		if s.Testexpr != nil && s.OperName != nil && len(s.OperName.Items) > 0 {
 			op := opNameOrOperatorSyntax(s.OperName)
-			return fmt.Sprintf("%s %s (%s)", s.Testexpr.SqlString(), op, s.Subselect.SqlString())
+			return fmt.Sprintf("%s %s (%s)", operandSqlString(s.Testexpr), op, s.Subselect.SqlString())
 		}
 		return fmt.Sprintf("(%s)", s.Subselect.SqlString())
 
@@ -2248,7 +2248,7 @@ func (x *XmlExpr) SqlString() string {
 
 	case IS_DOCUMENT:
 		if x.Args != nil && len(x.Args.Items) > 0 && x.Args.Items[0] != nil {
-			result.WriteString(x.Args.Items[0].SqlString())
+			result.WriteString(operandSqlString(x.Args.Items[0]))
 		}
 		result.WriteString(" IS DOCUMENT")
 

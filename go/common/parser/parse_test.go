@@ -256,7 +256,8 @@ var boolOptionSpellings = map[string]string{
 // comparison. Crucially, the rules only collapse node classes where the
 // deparser is loss-free (boolean option spellings and bare flags, the CROSS
 // JOIN spelling, the implicit pg_catalog type schema, the default IN parameter
-// mode, and order-independent ALTER DEFAULT PRIVILEGES options). They never
+// mode, order-independent ALTER DEFAULT PRIVILEGES options, and the parentheses
+// around a negated operand). They never
 // touch a clause whose absence would indicate information loss, so genuine
 // deparser bugs still surface.
 func canonicalizeForRoundtrip(stmt ast.Stmt) ast.Stmt {
@@ -281,6 +282,13 @@ func canonicalizeForRoundtrip(stmt ast.Stmt) ast.Stmt {
 				if v, isBool := boolOptionSpellings[strings.ToLower(n.SVal)]; isBool {
 					n.SVal = v
 				}
+			}
+		case *ast.ParenExpr:
+			// `a NOT IN (SELECT ...) IS NULL` is deparsed as
+			// `(NOT a IN (SELECT ...)) IS NULL`. Only the ParenExpr is dropped, so a
+			// NOT that moved to another operand still fails the check.
+			if b, ok := n.Expr.(*ast.BoolExpr); ok && b.Boolop == ast.NOT_EXPR {
+				cursor.Replace(b)
 			}
 		case *ast.ExplainStmt:
 			// EXPLAIN options are a fixed set of boolean flags; a bare flag

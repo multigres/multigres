@@ -702,6 +702,24 @@ func TestPrefixOperatorsKeptApartInBackendSQL(t *testing.T) {
 	}
 }
 
+func TestNegatedOperandsKeptInBackendSQL(t *testing.T) {
+	for sql, want := range map[string]string{
+		"SELECT id FROM t WHERE a NOT IN (SELECT b FROM u) IS NULL AND id > 1":   "SELECT id FROM t WHERE (NOT a IN (SELECT b FROM u)) IS NULL AND id > 1",
+		"DELETE FROM t WHERE a NOT IN (SELECT b FROM u WHERE c = 1) IS NOT TRUE": "DELETE FROM t WHERE (NOT a IN (SELECT b FROM u WHERE c = 1)) IS NOT TRUE",
+		"SELECT id FROM t WHERE x IS NOT JSON IS NULL":                           "SELECT id FROM t WHERE (NOT x IS JSON) IS NULL",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			mock := &mockExec{}
+			exec := newTestExecutor(mock)
+			defer exec.planCache.Close()
+
+			_, err := exec.StreamExecute(t.Context(), testConn(), nil, sql, parseOne(t, sql), noopCallback)
+			require.NoError(t, err)
+			assert.Equal(t, want, mock.lastStreamExecuteSQL.Load())
+		})
+	}
+}
+
 func TestCrossProtocol_MixedWorkload(t *testing.T) {
 	mock := &mockExec{}
 	exec := newTestExecutor(mock)

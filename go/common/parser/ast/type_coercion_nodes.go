@@ -494,7 +494,7 @@ func (nt *NullTest) String() string {
 func (nt *NullTest) SqlString() string {
 	var result strings.Builder
 
-	result.WriteString(nt.Arg.SqlString())
+	result.WriteString(operandSqlString(nt.Arg))
 
 	switch nt.Nulltesttype {
 	case IS_NULL:
@@ -586,7 +586,7 @@ func (bt *BooleanTest) String() string {
 func (bt *BooleanTest) SqlString() string {
 	var result strings.Builder
 
-	result.WriteString(bt.Arg.SqlString())
+	result.WriteString(operandSqlString(bt.Arg))
 
 	switch bt.Booltesttype {
 	case IS_TRUE:
